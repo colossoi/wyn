@@ -1,0 +1,17 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["spirv", "wgsl"]
+--! spirv_round_trip = true
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = [":source-name \"filtered_packed\""]
+--! [[artifacts]]
+--! path = "output.wgsl"
+--! targets = ["wgsl"]
+--! contains = ["atomicAdd("]
+--! excludes = ["atomicCompareExchangeWeak("]
+
+entry filtered_packed(arena: *[32]i32, limit: i32) []i32 =
+  let live = filter(|i| i < limit, iota(8)) in
+  let (values, rows) = Segmented.flatmap(arena, |i| (iota(i % 3),i), live) in
+  map(|(row,side)| if Segmented.size(row) == 0 then side else Segmented.get(values,row,0), rows)

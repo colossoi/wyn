@@ -45,6 +45,7 @@ impl Body<'_, '_, '_> {
         let lane_bound = self
             .integer_literal(&lanes)
             .or_else(|| self.compiler.execution.storage.static_count.get(source).copied())
+            .or_else(|| self.compiler.execution.storage.outer_capacity.get(source).copied())
             .and_then(|n| u32::try_from(n).ok());
         let possible_count =
             row_bound.or_else(|| self.integer_literal(&capacity).and_then(|n| u32::try_from(n).ok()));
