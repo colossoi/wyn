@@ -6,7 +6,7 @@ use crate::egglog::execution::{ColumnScan, Dispatch, KernelAlgorithm};
 use crate::egglog::graph::CollectiveInput;
 use crate::egglog::to_ssa::host;
 use crate::egglog::to_ssa::runtime_binding;
-use crate::host::Expr;
+use crate::host::{Expr, InitialContents};
 use crate::op::{BinaryOperator, OpTag, PureViewSource};
 use crate::ssa::ir::InstPlacement;
 use crate::ssa::layout::{storage_elem_stride, storage_value_type};
@@ -789,8 +789,13 @@ impl Body<'_, '_, '_> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         self.values.insert(plan.count, width.clone());
-        let output =
-            self.collection_storage(&ty, &CollectionShape::Device(shape), None, self.current()?)?;
+        let output = self.collection_storage(
+            &ty,
+            &CollectionShape::Device(shape),
+            None,
+            self.current()?,
+            InitialContents::Zeroed,
+        )?;
         self.collections.insert(name, Collection::Allocated(output.clone()));
         let dispatch = *self.compiler.execution.dispatch(operation)?;
         let (start, step) = self.invocation_partition(dispatch)?;
@@ -836,11 +841,12 @@ impl Body<'_, '_, '_> {
         shape: &CollectionShape,
         capacity: Option<i64>,
         block: BlockId,
+        initial_contents: InitialContents,
     ) -> Result<Typed, OptimizeError> {
         if let Type::Constructed(name @ (TypeName::Tuple(_) | TypeName::Record(_)), fields) = ty {
             let values = fields
                 .iter()
-                .map(|field| self.collection_storage(field, shape, capacity, block))
+                .map(|field| self.collection_storage(field, shape, capacity, block, initial_contents))
                 .collect::<Result<Vec<_>, _>>()?;
             let ty = Type::Constructed(
                 name.clone(),
@@ -925,7 +931,8 @@ impl Body<'_, '_, '_> {
             length = Expr::Multiply(Box::new(length), Box::new(extent.clone()));
         }
         let bytes = Expr::Multiply(Box::new(length), Box::new(Expr::Integer(stride.into())));
-        let (binding, mut value) = self.device_buffer_at(&element, bytes, count, block)?;
+        let (binding, mut value) =
+            self.device_buffer_at(&element, bytes, count, block, initial_contents)?;
         if !rest.is_empty() {
             let mut fields = vec![element, types::array_variant_view()];
             fields.extend(shape.iter().map(|_| Type::Constructed(TypeName::SizePlaceholder, vec![])));

@@ -14,8 +14,8 @@ use crate::egglog::query::Query;
 use crate::flow::ExecutionModel;
 use crate::host::{
     BufferJoin, BufferLen, BufferSource, ComputePipeline, ComputeStage, DispatchLoop, DispatchLoopControl,
-    DispatchSize, Expr, FrameGraph, LoopCarry, ModuleInterface, Pipeline, ScalarExpr, ScalarSource,
-    ScalarTask, ScalarType,
+    DispatchSize, Expr, FrameGraph, InitialContents, LoopCarry, ModuleInterface, Pipeline, ScalarExpr,
+    ScalarSource, ScalarTask, ScalarType,
 };
 use crate::host::{
     DrawBufferRef, GraphicsInvocation, GraphicsPipeline, GraphicsStage, ResultKind, ResultShape,
@@ -486,6 +486,7 @@ pub(super) fn lower(
                         host: StorageHost {
                             logical_resource: resource,
                             length,
+                            initial_contents: InitialContents::Zeroed,
                         },
                     });
                 }
@@ -2292,7 +2293,7 @@ impl Body<'_, '_, '_> {
         count: Typed,
     ) -> Result<(BindingRef, Typed), OptimizeError> {
         let block = self.current()?;
-        self.device_buffer_at(element, bytes, count, block)
+        self.device_buffer_at(element, bytes, count, block, InitialContents::Zeroed)
     }
 
     pub(in crate::egglog::to_ssa) fn device_buffer_at(
@@ -2301,6 +2302,7 @@ impl Body<'_, '_, '_> {
         bytes: Expr,
         count: Typed,
         block: crate::ssa::types::BlockId,
+        initial_contents: InitialContents,
     ) -> Result<(BindingRef, Typed), OptimizeError> {
         let element = storage_value_type(element);
         let Some(stride) = storage_elem_stride(&element) else {
@@ -2322,6 +2324,7 @@ impl Body<'_, '_, '_> {
             host: StorageHost {
                 logical_resource: name,
                 length,
+                initial_contents,
             },
         });
         let ty = types::view_array_with_size(

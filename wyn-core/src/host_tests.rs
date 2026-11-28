@@ -17,6 +17,7 @@ fn result_program(fields: Vec<(&str, crate::types::Type)>, kind: crate::host::Re
             name: (*name).into(),
             resource: None,
             length: Some(BufferLen::Fixed { bytes: 64 }),
+            initial_contents: crate::host::InitialContents::Zeroed,
             members: vec![],
         })
         .collect();
@@ -93,6 +94,7 @@ fn graphics_program() -> Program {
             name: "positions".into(),
             resource: None,
             length: None,
+            initial_contents: InitialContents::Zeroed,
             members: vec![],
         },
         Binding::Texture {
@@ -154,6 +156,7 @@ fn map_program(input: &str, alias: bool, push_constant: bool) -> Program {
         name: input.into(),
         resource: None,
         length: None,
+        initial_contents: InitialContents::Zeroed,
         members: vec![],
     }];
     if !alias {
@@ -171,6 +174,7 @@ fn map_program(input: &str, alias: bool, push_constant: bool) -> Program {
                 elem_bytes: 4,
                 src_elem_bytes: 4,
             }),
+            initial_contents: InitialContents::Zeroed,
         });
     }
     if push_constant {

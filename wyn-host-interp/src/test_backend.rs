@@ -24,6 +24,8 @@ impl Backend for Trace {
     fn call(&mut self, _: &Program, name: &str, args: &[Value]) -> Result<Value> {
         Ok(match name {
             "gpu-alloc" => self.input(vec![0; args[0].u64()? as usize]),
+            "gpu-alloc-uninitialized" => self.input(vec![0xa5; args[0].u64()? as usize]),
+            "gpu-scratch" => self.input(vec![0xa5; args[1].u64()? as usize]),
             "gpu-buffer-size" => Value::Number(Number::U64(self.buffers[&args[0].handle()?].len() as u64)),
             "gpu-buffer-view" => {
                 let bytes = args[1].u64()? as usize;

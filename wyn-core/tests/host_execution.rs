@@ -772,6 +772,7 @@ fn readbacks_are_shared_until_a_writer_and_unselected_reads_remain_lazy() {
         resource: None,
         members: vec![],
         length: Some(BufferLen::Fixed { bytes: 4 }),
+        initial_contents: wyn_host::InitialContents::Zeroed,
     }];
     for binding in 1..=2 {
         bindings.push(Binding::StorageBuffer {
@@ -785,6 +786,7 @@ fn readbacks_are_shared_until_a_writer_and_unselected_reads_remain_lazy() {
             length: Some(BufferLen::Computed {
                 bytes: Expr::Scalar(count.clone()).multiply(Expr::Integer(4)),
             }),
+            initial_contents: wyn_host::InitialContents::Zeroed,
         });
     }
     let mut stages = Vec::new();

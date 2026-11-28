@@ -469,39 +469,6 @@ impl Program {
         }
     }
 
-    fn loop_resources(
-        &self,
-        operations: &[Operation],
-        resources: &mut BTreeSet<ResourceId>,
-    ) -> Result<(), HostError> {
-        for operation in operations {
-            if let Operation::JoinBuffer { pipeline, source, .. } = operation {
-                for binding in source.bindings() {
-                    resources.insert(self.scalar_resource(*pipeline, binding)?);
-                }
-            }
-            if let Operation::Loop {
-                pipeline,
-                region,
-                test,
-                body,
-                ..
-            } = operation
-            {
-                let repeated = &self.interface.dispatch_loops[*region];
-                for carry in &repeated.carried {
-                    resources.insert(self.scalar_resource(*pipeline, &carry.binding)?);
-                    for binding in carry.initial.bindings().chain(carry.next.bindings()) {
-                        resources.insert(self.scalar_resource(*pipeline, binding)?);
-                    }
-                }
-                self.loop_resources(body, resources)?;
-                self.loop_resources(test, resources)?;
-            }
-        }
-        Ok(())
-    }
-
     fn rust_allocation(
         &self,
         a: &Allocation,
@@ -514,7 +481,11 @@ impl Program {
         let mut scratch = Vec::new();
 
         match a {
-            Allocation::Buffer { resource: r, bytes } => {
+            Allocation::Buffer {
+                resource: r,
+                bytes,
+                initial_contents,
+            } => {
                 let id = resource(*r);
                 let bytes = self.rust_expr(bytes, entry)?;
                 let length = format_ident!("resource_{}_bytes", r.0);
@@ -526,11 +497,13 @@ impl Program {
                 } else {
                     context.scratch = true;
                     let slot = r.0;
-                    scratch.push(quote! {
-                        if let Some(cached_buffer) = context.scratch.get(&#slot) {
-                            encoder.clear_buffer(cached_buffer, 0, None);
-                        }
-                    });
+                    if *initial_contents == crate::InitialContents::Zeroed {
+                        scratch.push(quote! {
+                            if let Some(cached_buffer) = context.scratch.get(&#slot) {
+                                encoder.clear_buffer(cached_buffer, 0, None);
+                            }
+                        });
+                    }
                     quote!(support::scratch_buffer(device, &mut context.scratch, #slot, &descriptor))
                 };
                 let mutable = carried.contains(r).then(|| quote!(mut));

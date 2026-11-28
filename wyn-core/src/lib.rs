@@ -444,6 +444,7 @@ fn adapt_host_interface_for_wgsl(
                 length: Some(BufferLen::Fixed {
                     bytes: u64::from(block.size),
                 }),
+                initial_contents: host::InitialContents::Zeroed,
                 members: block
                     .members
                     .iter()

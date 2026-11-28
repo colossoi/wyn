@@ -476,6 +476,7 @@ pub struct FrameResource {
     pub kind: FrameResourceKind,
     pub bindings: Vec<FrameBindingRef>,
     pub extent: Option<FrameResourceExtent>,
+    pub initial_contents: InitialContents,
     pub first_pass: Option<usize>,
     pub last_pass: Option<usize>,
 }
@@ -488,6 +489,16 @@ pub enum FrameResourceKind {
     Texture,
     Sampler,
     StorageTexture,
+}
+
+/// Contents required when a device buffer is acquired for an entry invocation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InitialContents {
+    /// Every byte is zero before the entry first uses the buffer.
+    #[default]
+    Zeroed,
+    /// Existing bytes are unspecified and must be written before they are read.
+    Uninitialized,
 }
 
 #[derive(Debug, Clone)]
@@ -1027,6 +1038,8 @@ pub enum Binding {
         /// parameter blocks. `None` for variable host inputs (sized from the
         /// supplied data) and ordinary unsized outputs.
         length: Option<BufferLen>,
+        /// Contents required before the first shader access.
+        initial_contents: InitialContents,
         /// Named fields when this storage binding represents a packed
         /// host-populated parameter block. Ordinary array buffers leave this
         /// empty.
@@ -1233,6 +1246,7 @@ impl FrameGraphBuilder {
                 kind,
                 bindings: Vec::new(),
                 extent: binding_extent(binding),
+                initial_contents: binding_initial_contents(binding),
                 first_pass: None,
                 last_pass: None,
             });
@@ -1240,6 +1254,9 @@ impl FrameGraphBuilder {
         };
 
         let resource = &mut self.graph.resources[index];
+        if binding_initial_contents(binding) == InitialContents::Zeroed {
+            resource.initial_contents = InitialContents::Zeroed;
+        }
         // Bindings merging onto one resource are normally the same kind. Two
         // cross-kind cases exist: a sampled texture view aliasing its
         // storage-texture backing (keyed to that StorageTexture slot), and the
@@ -1308,6 +1325,7 @@ impl FrameGraphBuilder {
             kind,
             bindings: Vec::new(),
             extent: None,
+            initial_contents: InitialContents::Zeroed,
             first_pass: None,
             last_pass: None,
         });
@@ -1502,6 +1520,13 @@ fn resource_name(binding: &Binding) -> &str {
             ..
         } => resource,
         _ => binding_name(binding),
+    }
+}
+
+fn binding_initial_contents(binding: &Binding) -> InitialContents {
+    match binding {
+        Binding::StorageBuffer { initial_contents, .. } => *initial_contents,
+        _ => InitialContents::Zeroed,
     }
 }
 

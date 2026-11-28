@@ -4,8 +4,9 @@ use thiserror::Error;
 
 use crate::{
     arithmetic, Binding, BufferLen, BufferSource, BufferUsage, DepthTest, DispatchLoopControl,
-    DispatchSize, DrawBufferRef, DrawCall, DrawCount, FrameResource, FrameResourceKind, ModuleInterface,
-    Pipeline, ResultShape, ScalarExpr, ScalarSource, SourceResultBinding, StorageTextureSize,
+    DispatchSize, DrawBufferRef, DrawCall, DrawCount, FrameResource, FrameResourceKind, InitialContents,
+    ModuleInterface, Pipeline, ResultShape, ScalarExpr, ScalarSource, SourceResultBinding,
+    StorageTextureSize,
 };
 
 mod readbacks;
@@ -220,6 +221,7 @@ pub enum Allocation {
     Buffer {
         resource: ResourceId,
         bytes: Expr,
+        initial_contents: InitialContents,
     },
     Texture {
         resource: ResourceId,
@@ -347,6 +349,39 @@ pub struct Program {
 }
 
 impl Program {
+    pub(crate) fn loop_resources(
+        &self,
+        operations: &[Operation],
+        resources: &mut BTreeSet<ResourceId>,
+    ) -> Result<(), HostError> {
+        for operation in operations {
+            if let Operation::JoinBuffer { pipeline, source, .. } = operation {
+                for binding in source.bindings() {
+                    resources.insert(self.scalar_resource(*pipeline, binding)?);
+                }
+            }
+            if let Operation::Loop {
+                pipeline,
+                region,
+                test,
+                body,
+                ..
+            } = operation
+            {
+                let repeated = &self.interface.dispatch_loops[*region];
+                for carry in &repeated.carried {
+                    resources.insert(self.scalar_resource(*pipeline, &carry.binding)?);
+                    for binding in carry.initial.bindings().chain(carry.next.bindings()) {
+                        resources.insert(self.scalar_resource(*pipeline, binding)?);
+                    }
+                }
+                self.loop_resources(body, resources)?;
+                self.loop_resources(test, resources)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Build host functions from published shader interfaces and resource dependencies.
     pub fn new(mut interface: ModuleInterface) -> Result<Self, HostError> {
         let expected_passes: usize = interface
@@ -372,6 +407,7 @@ impl Program {
                             kind: FrameResourceKind::StorageBuffer,
                             bindings: vec![],
                             extent: None,
+                            initial_contents: InitialContents::Zeroed,
                             first_pass: None,
                             last_pass: None,
                         });
@@ -384,6 +420,7 @@ impl Program {
                         kind: FrameResourceKind::Texture,
                         bindings: vec![],
                         extent: None,
+                        initial_contents: InitialContents::Zeroed,
                         first_pass: None,
                         last_pass: None,
                     });
@@ -1167,6 +1204,7 @@ impl Program {
         pipelines: &BTreeSet<usize>,
     ) -> Result<Option<Allocation>, HostError> {
         let resource = &self.interface.frame_graph.resources[id.0];
+        let initial_contents = resource.initial_contents;
         let refs =
             resource.bindings.iter().filter(|b| pipelines.contains(&b.pipeline_index)).collect::<Vec<_>>();
         if refs.iter().any(|r| self.bindings(r.pipeline_index)[r.binding_index].is_input()) {
@@ -1221,7 +1259,11 @@ impl Program {
                             bytes
                         }
                     };
-                    return Ok(Some(Allocation::Buffer { resource: id, bytes }));
+                    return Ok(Some(Allocation::Buffer {
+                        resource: id,
+                        bytes,
+                        initial_contents,
+                    }));
                 }
                 Binding::StorageTexture { size, .. } => {
                     let (width, height) = match size {

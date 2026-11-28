@@ -54,6 +54,7 @@ pub struct WgpuBackend {
     batching: bool,
     buffer_pool: Vec<Buffer>,
     pool_bytes: u64,
+    scratch_buffers: BTreeMap<String, Buffer>,
     empty_storage_bytes: u64,
     profile: RefCell<profile::Profile>,
     pub dispatch_overrides: BTreeMap<String, [u32; 3]>,
@@ -173,6 +174,7 @@ impl WgpuBackend {
             batching: false,
             buffer_pool: Vec::new(),
             pool_bytes: 0,
+            scratch_buffers: BTreeMap::new(),
             empty_storage_bytes,
             profile: RefCell::new(profile::Profile::new()),
             dispatch_overrides: BTreeMap::new(),
@@ -365,6 +367,14 @@ impl WgpuBackend {
     }
 
     pub fn allocate_buffer(&mut self, bytes: u64) -> Result<Value> {
+        self.allocate_buffer_with_contents(bytes, true)
+    }
+
+    fn allocate_uninitialized_buffer(&mut self, bytes: u64) -> Result<Value> {
+        self.allocate_buffer_with_contents(bytes, false)
+    }
+
+    fn physical_buffer_size(&self, bytes: u64) -> Result<u64> {
         // Storage bindings need room for one shader element even for empty logical arrays.
         let capacity = if bytes == 0 { self.empty_storage_bytes } else { bytes.max(4) };
         let physical =
@@ -372,15 +382,21 @@ impl WgpuBackend {
         if physical > self.device.limits().max_buffer_size {
             return Err(gpu_error("buffer exceeds device limit"));
         }
+        Ok(physical)
+    }
+
+    fn allocate_buffer_with_contents(&mut self, bytes: u64, zeroed: bool) -> Result<Value> {
+        let physical = self.physical_buffer_size(bytes)?;
         let buffer =
             if let Some(index) = self.buffer_pool.iter().position(|buffer| buffer.size() == physical) {
                 let buffer = self.buffer_pool.swap_remove(index);
                 self.pool_bytes -= buffer.size();
-                // Allocation promises zeroed bytes, including padding. Record the
-                // clear after all earlier uses, even when recycling within a batch.
-                let mut encoder = self.take_encoder();
-                encoder.clear_buffer(&buffer, 0, None);
-                self.record(encoder);
+                if zeroed {
+                    // Record the clear after all earlier uses, even when recycling within a batch.
+                    let mut encoder = self.take_encoder();
+                    encoder.clear_buffer(&buffer, 0, None);
+                    self.record(encoder);
+                }
                 buffer
             } else {
                 self.device.create_buffer(&BufferDescriptor {
@@ -397,6 +413,29 @@ impl WgpuBackend {
                 })
             };
         Ok(self.insert(Resource::Buffer(buffer, bytes, true), false))
+    }
+
+    fn scratch_buffer(&mut self, slot: &str, bytes: u64) -> Result<Value> {
+        let physical = self.physical_buffer_size(bytes)?;
+        let buffer = if let Some(buffer) = self.scratch_buffers.get(slot).filter(|b| b.size() == physical) {
+            buffer.clone()
+        } else {
+            let buffer = self.device.create_buffer(&BufferDescriptor {
+                label: Some("WHL scratch buffer"),
+                size: physical,
+                usage: BufferUsages::STORAGE
+                    | BufferUsages::UNIFORM
+                    | BufferUsages::COPY_SRC
+                    | BufferUsages::COPY_DST
+                    | BufferUsages::VERTEX
+                    | BufferUsages::INDEX
+                    | BufferUsages::INDIRECT,
+                mapped_at_creation: false,
+            });
+            self.scratch_buffers.insert(slot.to_owned(), buffer.clone());
+            buffer
+        };
+        Ok(self.insert(Resource::Buffer(buffer, bytes, false), false))
     }
 
     fn take_encoder(&self) -> wgpu::CommandEncoder {

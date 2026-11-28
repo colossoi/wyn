@@ -41,6 +41,14 @@ impl WgpuBackend {
                 arity(args, 1)?;
                 self.allocate_buffer(args[0].u64()?)
             }
+            "gpu-alloc-uninitialized" => {
+                arity(args, 1)?;
+                self.allocate_uninitialized_buffer(args[0].u64()?)
+            }
+            "gpu-scratch" => {
+                arity(args, 2)?;
+                self.scratch_buffer(args[0].text()?, args[1].u64()?)
+            }
             "gpu-free" => {
                 arity(args, 1)?;
                 let id = args[0].handle()?;

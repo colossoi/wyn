@@ -14,6 +14,29 @@ fn expression(body: &str) -> Result<Value> {
 }
 
 #[test]
+fn uninitialized_allocations_are_not_modeled_as_zeroed() {
+    let program = Program::default();
+    let mut backend = Trace::default();
+    let allocation = backend
+        .call(
+            &program,
+            "gpu-alloc-uninitialized",
+            &[Value::Number(Number::U64(4))],
+        )
+        .unwrap();
+    assert_eq!(backend.buffers[&allocation.handle().unwrap()], [0xa5; 4]);
+
+    let scratch = backend
+        .call(
+            &program,
+            "gpu-scratch",
+            &[Value::Symbol("slot".into()), Value::Number(Number::U64(4))],
+        )
+        .unwrap();
+    assert_eq!(backend.buffers[&scratch.handle().unwrap()], [0xa5; 4]);
+}
+
+#[test]
 fn select_is_eager_and_preserves_operand_order() {
     for (condition, expected) in [("t", 9), ("nil", 3)] {
         assert_eq!(

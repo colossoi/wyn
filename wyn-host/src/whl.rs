@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 mod device_loop;
@@ -390,12 +391,35 @@ impl Program {
         }
     }
 
-    fn write_allocation(&self, out: &mut String, allocation: &Allocation) -> Result<(), HostError> {
+    fn write_allocation(
+        &self,
+        out: &mut String,
+        entry: &Entry,
+        allocation: &Allocation,
+    ) -> Result<(), HostError> {
         let target = resource(allocation.resource());
         writeln!(out, "    (if {target} (gpu-free {target}))")?;
         match allocation {
-            Allocation::Buffer { resource: r, bytes } => {
-                writeln!(out, "    (setq {} (gpu-alloc {}))", resource(*r), bytes.to_whl()?)?
+            Allocation::Buffer {
+                resource: r,
+                bytes,
+                initial_contents,
+            } => {
+                let bytes = bytes.to_whl()?;
+                let mut carried = BTreeSet::new();
+                self.loop_resources(&entry.operations, &mut carried)?;
+                let call = match initial_contents {
+                    crate::InitialContents::Zeroed => format!("(gpu-alloc {bytes})"),
+                    crate::InitialContents::Uninitialized
+                        if !entry.results.contains(r) && !carried.contains(r) =>
+                    {
+                        format!("(gpu-scratch '{} {bytes})", resource(*r))
+                    }
+                    crate::InitialContents::Uninitialized => {
+                        format!("(gpu-alloc-uninitialized {bytes})")
+                    }
+                };
+                writeln!(out, "    (setq {} {call})", resource(*r))?
             }
             Allocation::Texture {
                 resource: r,
@@ -529,7 +553,7 @@ impl Program {
             }
             match op {
                 Operation::Bind { name, value } => writeln!(out, "    (setq {name} {})", crate::scalar_emit::whl_scalar(value, &ScalarSource::resource)?)?,
-                Operation::Allocate(allocation) => self.write_allocation(out, allocation)?,
+                Operation::Allocate(allocation) => self.write_allocation(out, entry, allocation)?,
                 Operation::JoinBuffer { pipeline, target, source } => {
                     self.write_buffer_bindings(out, entry, *pipeline, std::iter::once((&ScalarSource::Resource(*target), source)))?;
                 }

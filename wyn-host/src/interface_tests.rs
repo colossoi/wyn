@@ -315,6 +315,7 @@ fn producer_consumer_descriptor(producer_first: bool) -> ModuleInterface {
         name: name.to_string(),
         resource: Some("inst".to_string()),
         length: None,
+        initial_contents: super::InitialContents::Zeroed,
         members: Vec::new(),
     };
     let stage = |entry: &str| ComputeStage {
@@ -381,6 +382,7 @@ fn input_names_are_scoped_to_the_authored_entry() {
                 name: "xs".into(),
                 resource: None,
                 length: Some(super::BufferLen::Fixed { bytes }),
+                initial_contents: super::InitialContents::Zeroed,
                 members: vec![],
             };
             if case == "same entry" {

@@ -8,7 +8,7 @@ use crate::egglog::graph::{Formula, Origin};
 use crate::egglog::payload::Payload;
 use crate::egglog::query::Query;
 use crate::egglog::to_ssa::{host, runtime_binding, same_value_structure};
-use crate::host::Expr;
+use crate::host::{Expr, InitialContents};
 use crate::op::{BinaryOperator, OpTag, PureViewSource};
 use crate::ssa::layout::{storage_elem_stride, storage_value_type};
 use crate::ssa::types::InstKind;
@@ -816,7 +816,7 @@ impl Body<'_, '_, '_> {
                 storage
             } else {
                 let capacity = self.compiler.execution.storage.outer_capacity.get(&name).copied();
-                self.collection_storage(&ty, &shape, capacity, block)?
+                self.collection_storage(&ty, &shape, capacity, block, InitialContents::Zeroed)?
             };
             self.collections.insert(name, Collection::Allocated(storage));
         }
@@ -920,7 +920,13 @@ impl Body<'_, '_, '_> {
             (source.ty, count, length, None)
         };
         let block = self.current()?;
-        self.collection_storage(&ty, &CollectionShape::outer(count, length), capacity, block)
+        self.collection_storage(
+            &ty,
+            &CollectionShape::outer(count, length),
+            capacity,
+            block,
+            InitialContents::Uninitialized,
+        )
     }
 
     pub(in crate::egglog::to_ssa) fn reuse_storage(

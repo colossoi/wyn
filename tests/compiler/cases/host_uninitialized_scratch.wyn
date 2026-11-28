@@ -1,0 +1,12 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["spirv", "wgsl"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = ["(gpu-scratch '"]
+--! excludes = ["(gpu-alloc-uninitialized "]
+
+entry consume_scratch(xs:[]i32) []i32 =
+  let n = length(xs) in
+  let written = scatter(scratch(n),iota(n),map(|x|x+1,xs)) in
+  map(|i|written[n-1-i],iota(n))

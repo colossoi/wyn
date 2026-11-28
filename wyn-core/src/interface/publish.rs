@@ -40,6 +40,7 @@ pub(crate) struct OutputHost {
 pub(crate) struct StorageHost {
     pub logical_resource: String,
     pub length: crate::host::BufferLen,
+    pub initial_contents: crate::host::InitialContents,
 }
 
 impl EntryPoint {
@@ -228,6 +229,9 @@ impl ModuleInterfacePublish for ModuleInterface {
                         length: generated
                             .map(|decl| decl.host.length.clone())
                             .or_else(|| input.host.length.clone()),
+                        initial_contents: generated
+                            .map(|decl| decl.host.initial_contents)
+                            .unwrap_or_default(),
                         members: Vec::new(),
                     };
                     let Some(slot) = binding_slot(&binding) else {
@@ -324,6 +328,7 @@ impl ModuleInterfacePublish for ModuleInterface {
                     name: format!("{}_gather_b{}", entry.name, decl.binding.binding),
                     resource: Some(decl.host.logical_resource.clone()),
                     length: Some(decl.host.length.clone()),
+                    initial_contents: decl.host.initial_contents,
                     members: Vec::new(),
                 };
                 let Some(slot) = binding_slot(&binding) else {
@@ -364,6 +369,7 @@ impl ModuleInterfacePublish for ModuleInterface {
                     length: generated
                         .map(|decl| decl.host.length.clone())
                         .or_else(|| output.host.length.clone()),
+                    initial_contents: generated.map(|decl| decl.host.initial_contents).unwrap_or_default(),
                     members: Vec::new(),
                 };
                 let Some(slot) = binding_slot(&binding) else {

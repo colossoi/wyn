@@ -48,7 +48,7 @@ impl Program {
         let mut dispatches = Vec::new();
         for operation in body {
             match operation {
-                Operation::Allocate(Allocation::Buffer { resource, bytes }) => {
+                Operation::Allocate(Allocation::Buffer { resource, bytes, .. }) => {
                     let Some(bytes) = bytes.constant()?.and_then(|bytes| u64::try_from(bytes).ok()) else {
                         return Ok(None);
                     };
@@ -180,7 +180,7 @@ impl Program {
         )?;
         for operation in body {
             if let Operation::Allocate(allocation) = operation {
-                self.write_allocation(out, allocation)?;
+                self.write_allocation(out, entry, allocation)?;
             }
         }
         let bytes = 12 * (plan.dispatches.len() + 1);
