@@ -333,3 +333,69 @@ fn storage_array_length_excludes_vertex_buffer_padding() {
         assert_eq!(u32::from_le_bytes(bytes.try_into().unwrap()), length as u32);
     }
 }
+
+#[test]
+fn compute_batch_preserves_dependencies_across_transfers_and_indirect_dispatch() {
+    let source = r#"
+        (define-host-program :version 1)
+        (define-gpu-module 'shaders :format :wgsl :path "increment.wgsl")
+        (define-gpu-kernel 'increment :module 'shaders :entry "increment"
+          :workgroup-size '(1 1 1)
+          :parameters '((values :buffer :read-write :min-bytes 4))
+          :abi '((values :storage 0 0)))
+    "#;
+    let program = Program::parse(source).unwrap();
+    let (_, gpu) = backend("(define-host-program :version 1)");
+    let shader = br#"
+        @group(0) @binding(0) var<storage, read_write> values: array<u32>;
+        @compute @workgroup_size(1) fn increment() { values[0] += 1u; }
+    "#;
+    let sources = BTreeMap::from([("shaders".into(), shader.to_vec())]);
+    let mut gpu = WgpuBackend::with_sources(gpu.device, gpu.queue, &program, &sources).unwrap();
+    let input = gpu.allocate_buffer(4).unwrap();
+    let output = gpu.allocate_buffer(4).unwrap();
+    let arguments = gpu.allocate_buffer(12).unwrap();
+    let number = |n| Value::Number(Number::U64(n));
+    let direct = vec![
+        Value::Symbol("increment".into()),
+        Value::Symbol(":groups".into()),
+        Value::List(vec![number(1), number(1), number(1)]),
+        Value::Symbol(":args".into()),
+        Value::List(vec![input.clone()]),
+    ];
+    gpu.begin(&[input.clone(), output.clone(), arguments.clone()]).unwrap();
+    gpu.write_buffer(&input, 0, &7u32.to_le_bytes()).unwrap();
+    for _ in 0..2 {
+        gpu.call(&program, "gpu-dispatch", &direct).unwrap();
+    }
+    assert_eq!(gpu.compute_commands.borrow().len(), 2);
+    gpu.call(
+        &program,
+        "gpu-copy",
+        &[output.clone(), number(0), input.clone(), number(0), number(4)],
+    )
+    .unwrap();
+    assert!(gpu.compute_commands.borrow().is_empty());
+    gpu.write_buffer(&arguments, 0, &[1u32.to_le_bytes(); 3].concat()).unwrap();
+    gpu.call(
+        &program,
+        "gpu-dispatch",
+        &[
+            Value::Symbol("increment".into()),
+            Value::Symbol(":indirect".into()),
+            Value::List(vec![arguments, number(0)]),
+            Value::Symbol(":args".into()),
+            Value::List(vec![output.clone()]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(gpu.read_buffer(&output, 0, 4).unwrap(), 10u32.to_le_bytes());
+    gpu.call(&program, "gpu-dispatch", &direct).unwrap();
+    gpu.finish(&Err(gpu_error("aborted invocation"))).unwrap();
+    assert!(gpu.compute_commands.borrow().is_empty());
+    assert_eq!(gpu.read_buffer(&input, 0, 4).unwrap(), 9u32.to_le_bytes());
+    // Calls outside an invocation retain immediate submission semantics.
+    gpu.call(&program, "gpu-dispatch", &direct).unwrap();
+    assert!(gpu.compute_commands.borrow().is_empty());
+    assert_eq!(gpu.read_buffer(&input, 0, 4).unwrap(), 10u32.to_le_bytes());
+}

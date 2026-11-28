@@ -16,8 +16,9 @@ use std::fs;
 use std::path::Path;
 use std::sync::mpsc;
 use wgpu::{
-    Buffer, BufferDescriptor, BufferUsages, ComputePipeline, Device, Queue, RenderPipeline, Sampler,
-    ShaderModule, ShaderModuleDescriptor, ShaderSource, Texture, TextureView,
+    BindGroup, Buffer, BufferDescriptor, BufferUsages, CommandEncoder, ComputePassDescriptor,
+    ComputePipeline, Device, Queue, RenderPipeline, Sampler, ShaderModule, ShaderModuleDescriptor,
+    ShaderSource, Texture, TextureView,
 };
 
 #[derive(Clone)]
@@ -39,6 +40,21 @@ enum Resource {
     Sampler(Sampler),
 }
 
+enum ComputeGrid {
+    Direct([u32; 3]),
+    Indirect {
+        arguments: Buffer,
+        offset: u64,
+    },
+}
+
+struct ComputeCommand {
+    pipeline: ComputePipeline,
+    bindings: Vec<BindGroup>,
+    pushes: Vec<(u32, Vec<u8>)>,
+    grid: ComputeGrid,
+}
+
 pub struct WgpuBackend {
     pub device: Device,
     pub queue: Queue,
@@ -51,6 +67,7 @@ pub struct WgpuBackend {
     checkpoint: u64,
     next: u64,
     commands: RefCell<Option<wgpu::CommandEncoder>>,
+    compute_commands: RefCell<Vec<ComputeCommand>>,
     batching: bool,
     buffer_pool: Vec<Buffer>,
     pool_bytes: u64,
@@ -171,6 +188,7 @@ impl WgpuBackend {
             checkpoint: 0,
             next: 0,
             commands: RefCell::new(None),
+            compute_commands: RefCell::new(Vec::new()),
             batching: false,
             buffer_pool: Vec::new(),
             pool_bytes: 0,
@@ -438,11 +456,41 @@ impl WgpuBackend {
         Ok(self.insert(Resource::Buffer(buffer, bytes, false), false))
     }
 
-    fn take_encoder(&self) -> wgpu::CommandEncoder {
-        self.commands
+    // Transfers, clears, and draws must follow every deferred dispatch.
+    fn take_encoder(&self) -> CommandEncoder {
+        let mut encoder = self
+            .commands
             .borrow_mut()
             .take()
-            .unwrap_or_else(|| self.device.create_command_encoder(&Default::default()))
+            .unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
+        self.encode_compute_commands(&mut encoder);
+        encoder
+    }
+
+    fn encode_compute_commands(&self, encoder: &mut CommandEncoder) {
+        let commands = std::mem::take(&mut *self.compute_commands.borrow_mut());
+        if commands.is_empty() {
+            return;
+        }
+        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+            label: Some("WHL compute batch"),
+            timestamp_writes: None,
+        });
+        for command in &commands {
+            pass.set_pipeline(&command.pipeline);
+            for (set, group) in command.bindings.iter().enumerate() {
+                pass.set_bind_group(set as u32, group, &[]);
+            }
+            for (offset, bytes) in &command.pushes {
+                pass.set_push_constants(*offset, bytes);
+            }
+            match &command.grid {
+                ComputeGrid::Direct([x, y, z]) => pass.dispatch_workgroups(*x, *y, *z),
+                ComputeGrid::Indirect { arguments, offset } => {
+                    pass.dispatch_workgroups_indirect(arguments, *offset);
+                }
+            }
+        }
     }
 
     fn record(&self, encoder: wgpu::CommandEncoder) {
@@ -455,7 +503,8 @@ impl WgpuBackend {
 
     /// Submit everything preceding an external consumer or a CPU readback.
     pub fn flush(&self) {
-        if let Some(encoder) = self.commands.borrow_mut().take() {
+        if self.commands.borrow().is_some() || !self.compute_commands.borrow().is_empty() {
+            let encoder = self.take_encoder();
             self.submit(encoder);
         }
     }
@@ -651,6 +700,7 @@ impl Backend for WgpuBackend {
             self.flush();
         } else {
             self.commands.borrow_mut().take();
+            self.compute_commands.borrow_mut().clear();
             self.profile.borrow_mut().discard_unsubmitted();
         }
         self.batching = false;

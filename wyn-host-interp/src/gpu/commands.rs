@@ -1,5 +1,5 @@
 use super::bindings::{comparison, dimension};
-use super::{gpu_error, options, texture_format, Resource, WgpuBackend};
+use super::{gpu_error, options, texture_format, ComputeCommand, ComputeGrid, Resource, WgpuBackend};
 use crate::{Number, NumberType, Program, Result, Value};
 use wgpu::{AddressMode, BufferUsages, FilterMode, SamplerDescriptor};
 use wgpu::{
@@ -553,6 +553,22 @@ impl WgpuBackend {
         let stamp = self.timestamp_pass(entry);
         let (pipeline, layouts) = &self.computes[name];
         let (bindings, pushes) = self.bind_groups(kernel, o.get(":args")?.list()?, layouts)?;
+        if stamp.is_none() && self.batching {
+            let grid = match grid {
+                Grid::Direct(groups) => ComputeGrid::Direct(groups),
+                Grid::Indirect { arguments, offset } => ComputeGrid::Indirect {
+                    arguments: self.buffer(arguments)?.clone(),
+                    offset,
+                },
+            };
+            self.compute_commands.borrow_mut().push(ComputeCommand {
+                pipeline: pipeline.clone(),
+                bindings,
+                pushes,
+                grid,
+            });
+            return Ok(Value::Nil);
+        }
         let mut encoder = self.take_encoder();
         {
             let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
