@@ -1,4 +1,4 @@
-"""Check clock debt/pause/reset and equal physics time at different render rates."""
+"""Check the fixed three-tick render cadence, pause, and reset."""
 import importlib.util
 import json
 import math
@@ -39,25 +39,17 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='fluid-clock-') as directory:
         directory = Path(directory)
         for target in ('spirv', 'wgsl'):
-            cadence, cases = run(ROOT / 'fluid-simulation/test/clock.wyn', directory, target)
-            # f32 elapsed-time accumulation allows less than 1.2 microseconds of drift.
-            close(cadence, [450, 0, 450, 0, 450, 0], tolerance=1e-4)
-            close(cases, [82, 1, 0, 8, 0, 1, 0, 2,
-                          .25, 0, 0, 0, .25, 1, 0, 0,
-                          .25, 1, 0, 3, 0, 1, 0, 0, .25+3, 1, 1, 0])
+            cases = run(ROOT / 'fluid-simulation/test/clock.wyn', directory, target)
+            assert flatten(cases) == [3, 0, 0, 0], cases
             shader, _ = module('build').build(WYN, directory / target, particles=8, target=target)
-            # Two initial reset frames; then six ticks at either render cadence.
-            slow = frame_run(shader, 4, 1/30)
-            fast = frame_run(shader, 6, 1/60)
-            for name in ('result_0', 'result_1', 'result_2'):
-                close(flatten(slow[name]), flatten(fast[name]))
-            assert slow['result_3'] is False and fast['result_3'] is False
-            close(flatten(slow['result_4']), [0, 1, 0, 3])
-            close(flatten(fast['result_4']), [0, 1, 0, 2])
+            # Two initial reset frames; every later running frame advances three ticks.
+            advanced = frame_run(shader, 4)
+            assert advanced['result_3'] is False
+            close(flatten(advanced['result_4']), [0, 0, 0, 3])
             initial = frame_run(shader, 2)
             paused = frame_run(shader, 6, running=False)
             for name in ('result_0', 'result_1', 'result_2'):
                 close(flatten(initial[name]), flatten(paused[name]))
             close(flatten(paused['result_4']), [0, 0, 0, 0])
-            assert flatten(slow['result_0']) != flatten(initial['result_0']), 'physics must advance'
-            print(f'{target}: clock cases pass; 30/60 FPS produce identical six-tick states; pause preserves state')
+            assert flatten(advanced['result_0']) != flatten(initial['result_0']), 'physics must advance'
+            print(f'{target}: three fixed ticks per running frame; reset and pause preserve state')

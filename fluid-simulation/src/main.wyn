@@ -9,11 +9,11 @@ import "config"
 
 -- Preserve a complete spatial rebuild/refinement and DFSPH step per physics tick.
 -- Each tick reads frozen particle state and rebuilds neighbors before the solver.
--- Clock.schedule retains elapsed-time debt; render only after completed ticks.
+-- A running render frame advances exactly three fixed 1/90-second ticks.
 -- Overflow is latched until reset so a frozen simulation cannot look successful.
 entry fluid(previous_positions: []vec4f32, previous_velocities: []vec4f32,
             previous_tree: []u32, previous_clock: [1]vec4f32,
-            delta_time: f32, frame: u32, preset: i32, running: i32,
+            frame: u32, preset: i32, running: i32,
             resolution: vec3f32, mouse: vec4f32,
             keyboard: texture2d, _kbd_samp: sampler,
             screen: render_target<vec4f32>)
@@ -30,7 +30,7 @@ entry fluid(previous_positions: []vec4f32, previous_velocities: []vec4f32,
   let old_tree = previous_tree[0..tree_capacity] in
   let starting_tree = map(|i| if reset then
     if i == 0 then 0u32 else 1073741824u32 else old_tree[i],tree_slots) in
-  let (steps,pending) = Clock.schedule(previous_clock[0],delta_time,active,reset) in
+  let steps = Clock.schedule(active,reset) in
   let failed = !reset && previous_clock[0].z != 0.0 in
   let (positions,velocities,tree,overflow,completed) =
     loop (p,v,tree,overflow,tick) = (current_p,current_v,starting_tree,failed,0i32)
@@ -42,7 +42,6 @@ entry fluid(previous_positions: []vec4f32, previous_velocities: []vec4f32,
       let next_p = map(|i| if failed then p[i] else stepped_p[i],0i32..<count) in
       let next_v = map(|i| if failed then v[i] else stepped_v[i],0i32..<count) in
       (next_p,next_v,next_tree,failed,tick + (if failed then 0i32 else 1i32)) in
-  let clock = [@[pending-f32(completed),if active then 1.0 else 0.0,
-                if overflow then 1.0 else 0.0,f32(completed)]] in
+  let clock = [@[0.0,0.0,if overflow then 1.0 else 0.0,f32(completed)]] in
   let image = Renderer.render(positions,velocities,resolution,mouse,bounds,overflow,screen) in
   (positions,velocities,tree,overflow,clock,image)
