@@ -24,6 +24,14 @@
       "initial": {
         "kind": "zero"
       }
+    },
+    {
+      "entry": "fluid",
+      "input": "previous_clock",
+      "result": 4,
+      "initial": {
+        "kind": "zero"
+      }
     }
   ]
 }

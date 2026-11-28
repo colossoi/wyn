@@ -1,5 +1,6 @@
 module Spatial = import "pkg:spatial"
 module Fluid = import "dfsph"
+module Clock = import "clock"
 import "pkg:presets"
 module Renderer = import "pkg:renderer"
 import "config"
@@ -11,11 +12,12 @@ import "config"
 -- Clock.schedule retains elapsed-time debt; render only after completed ticks.
 -- Overflow is latched until reset so a frozen simulation cannot look successful.
 entry fluid(previous_positions: []vec4f32, previous_velocities: []vec4f32,
-            previous_tree: []u32, frame: u32, preset: i32, running: i32,
+            previous_tree: []u32, previous_clock: [1]vec4f32,
+            delta_time: f32, frame: u32, preset: i32, running: i32,
             resolution: vec3f32, mouse: vec4f32,
             keyboard: texture2d, _kbd_samp: sampler,
             screen: render_target<vec4f32>)
-    ([]vec4f32,[]vec4f32,[]u32,bool,render_target<vec4f32>) =
+    ([]vec4f32,[]vec4f32,[]u32,bool,[1]vec4f32,render_target<vec4f32>) =
   let reset = frame < 2u32 || texture_load(keyboard,@[82i32,0i32],0).x > 0.5 in
   let active = (texture_load(keyboard,@[32i32,2i32],0).x > 0.5) != (running != 0) in
   let prev_p = previous_positions[0..count] in
@@ -28,11 +30,19 @@ entry fluid(previous_positions: []vec4f32, previous_velocities: []vec4f32,
   let old_tree = previous_tree[0..tree_capacity] in
   let starting_tree = map(|i| if reset then
     if i == 0 then 0u32 else 1073741824u32 else old_tree[i],tree_slots) in
-  let (sorted_p,sorted_v,tree,neighbors,counts,overflow) = Spatial.prepare(
-    current_p,current_v,0i32..<count,starting_tree,tree_slots,
-    0i32..<((count+31)/32),max(bounds.x,max(bounds.y,bounds.z)),Fluid.h,leaf_threshold) in
-  let (stepped_p,stepped_v) = Fluid.step_neighbors(sorted_p,sorted_v,bounds,neighbors,counts) in
-  let positions = map(|i| if active && !reset && !overflow then stepped_p[i] else current_p[i],0i32..<count) in
-  let velocities = map(|i| if active && !reset && !overflow then stepped_v[i] else current_v[i],0i32..<count) in
+  let (steps,pending) = Clock.schedule(previous_clock[0],delta_time,active,reset) in
+  let failed = !reset && previous_clock[0].z != 0.0 in
+  let (positions,velocities,tree,overflow,completed) =
+    loop (p,v,tree,overflow,tick) = (current_p,current_v,starting_tree,failed,0i32)
+    while tick < steps && !overflow do
+      let (sorted_p,sorted_v,next_tree,neighbors,counts,failed) = Spatial.prepare(
+        p,v,0i32..<count,tree,tree_slots,0i32..<((count+31)/32),
+        max(bounds.x,max(bounds.y,bounds.z)),Fluid.h,leaf_threshold) in
+      let (stepped_p,stepped_v) = Fluid.step_neighbors(sorted_p,sorted_v,bounds,neighbors,counts) in
+      let next_p = map(|i| if failed then p[i] else stepped_p[i],0i32..<count) in
+      let next_v = map(|i| if failed then v[i] else stepped_v[i],0i32..<count) in
+      (next_p,next_v,next_tree,failed,tick + (if failed then 0i32 else 1i32)) in
+  let clock = [@[pending-f32(completed),if active then 1.0 else 0.0,
+                if overflow then 1.0 else 0.0,f32(completed)]] in
   let image = Renderer.render(positions,velocities,resolution,mouse,bounds,overflow,screen) in
-  (positions,velocities,tree,overflow,image)
+  (positions,velocities,tree,overflow,clock,image)

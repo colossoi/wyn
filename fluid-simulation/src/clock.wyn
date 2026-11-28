@@ -1,0 +1,13 @@
+-- Clock state: x = pending physics ticks, y = previously running, z = latched
+-- overflow, w = ticks completed in the last frame. Physics remains fixed at
+-- 1/90 s (upstream db25b179 physics_config.rs); rendering never changes its dt.
+-- Retain fractional ticks and catch-up debt. Eight ticks/frame bounds work to
+-- keep the viewer responsive; exceeding that budget defers time, never drops it.
+-- Reset clears the clock; pause retains debt but adds no inactive time. Ignore
+-- the resume interval because it belongs to the preceding paused frame.
+def schedule(previous: vec4f32, delta_time: f32, active: bool, reset: bool) (i32,f32) =
+  let pending = if reset then 0.0 else previous.x +
+    (if active && previous.y > 0.0 then max(delta_time,0.0)*90.0 else 0.0) in
+  let steps = if active && !reset && previous.z == 0.0 then
+    i32(min(f32.floor(pending),8.0)) else 0i32 in
+  (steps,pending)

@@ -1,0 +1,22 @@
+module Clock = import "../src/clock"
+
+def advance(previous: vec4f32, delta: f32, active: bool, reset: bool) vec4f32 =
+  let (steps,pending) = Clock.schedule(previous,delta,active,reset) in
+  @[pending-f32(steps),if active then 1.0 else 0.0,
+    if reset then 0.0 else previous.z,f32(steps)]
+
+def cadence(frames: i32, delta: f32) vec2f32 =
+  let (state,total) = loop (state,total) = (@[0.0,1.0,0.0,0.0],0.0) for _i<frames do
+    let next = advance(state,delta,true,false) in (next,total+next.w) in
+  @[total,state.x]
+
+entry clock_cases() ([3]vec2f32,[7]vec4f32) =
+  let stall = advance(@[0.0,1.0,0.0,0.0],1.0,true,false) in
+  let catchup = loop state=stall for _i<11 do advance(state,0.0,true,false) in
+  let pause = advance(@[0.25,1.0,0.0,0.0],100.0,false,false) in
+  let resume = advance(pause,100.0,true,false) in
+  let normal = advance(resume,1.0/30.0,true,false) in
+  let reset = advance(stall,100.0,true,true) in
+  let overflow = advance(@[0.25,1.0,1.0,0.0],1.0/30.0,true,false) in
+  ([cadence(150,1.0/30.0),cadence(300,1.0/60.0),cadence(720,1.0/144.0)],
+   [stall,catchup,pause,resume,normal,reset,overflow])

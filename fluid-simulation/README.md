@@ -56,12 +56,13 @@ the feedback storage sizes in `launch.py` when changing the scene. Rendering
 uses four vertices per visible particle. No upstream performance claim applies.
 
 The pass ordering and default one iteration per pressure solve match upstream.
-The timestep is fixed at 1/90 second per rendered frame, so wall-clock playback
-speed depends on frame rate. Pausing preserves state but still evaluates the
-compute passes. Camera pan and wheel zoom are not implemented.
+Physics advances in fixed 1/90-second ticks using accumulated elapsed time,
+independently of rendering. Catch-up work is bounded per frame and remaining
+time is retained. Pausing preserves state without running physics.
+Camera pan and wheel zoom are not implemented.
 
 `fluid.viz.json` refers to the authored `fluid` entry and its position, velocity,
-and tree results. Generated stage names are managed by the host program.
+tree, and clock results. Generated stage names are managed by the host program.
 Revisit the sidecar if changing the authored result order.
 
 ## Validation
@@ -90,6 +91,7 @@ Set `WYN_GPU_PROFILE=1` on a viewer invocation to inspect shader compilation,
 per-pass GPU timestamps and host readback waits directly.
 
 ```bash
+python3 fluid-simulation/test/check_clock.py
 python3 fluid-simulation/test/check.py
 python3 fluid-simulation/test/check_neighbors_step.py
 python3 fluid-simulation/test/spatial_check.py
