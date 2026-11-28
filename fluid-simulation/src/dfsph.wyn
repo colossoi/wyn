@@ -1,6 +1,14 @@
 -- DFSPH equations ported from MarcVivas/fluid-simulation (MIT).
 -- Unit particle mass; positions.w is collision radius. Exact compact support.
 -- Each map is a parallel particle pass; gathers publish intermediate buffers.
+-- Preserve upstream db25b179 DFSPH: fixed 1/90 s, poly6 density, spiky gradient,
+-- then density/factor -> divergence projection -> forces -> density projection
+-- -> integration; one iteration per projection, each reading frozen velocities.
+-- Keep h=1.7, rest density=1, factor epsilon=1e-6, gradient cutoff squared=1e-12,
+-- gravity, damping, wall repulsion and radius-aware collision response unchanged.
+-- Solver equations and accuracy must not be traded for FPS. Upstream references:
+-- src/world/particles/physics_config.rs and src/backends/vulkan/particles/physics/
+-- solver.rs plus dfsph/*.shader.slang at db25b1794c0d420a76436fef81d27a84d83f7742.
 def dt: f32 = 1.0 / 90.0
 def h: f32 = 1.7
 def rest_density: f32 = 1.0

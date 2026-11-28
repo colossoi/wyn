@@ -1,6 +1,11 @@
 module Tree = import "octree"
 module Hilbert = import "hilbert"
 
+-- Preserve Warren-Salmon placeholder keys, contiguous eight-child groups,
+-- decoded Hilbert boxes and sorted-particle ranges. Depth partitioning replaces
+-- upstream node sorting; it must retain equivalent links and traversal order.
+-- Reference: upstream db25b179, src/backends/vulkan/particles/physics/octree/.
+
 -- Integer first-bit-high, used by upstream's Warren-Salmon node keys.
 def high_bit(x: u32) i32 =
   let (x,a) = if x >= 65536u32 then (x >> 16u32,16i32) else (x,0i32) in

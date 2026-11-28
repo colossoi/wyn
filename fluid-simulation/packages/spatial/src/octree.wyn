@@ -1,5 +1,10 @@
 -- Cornerstone octree, same split rule and 30-bit key domain as upstream.
 -- Trailing entries are the 2^30 sentinel. The last active boundary is sentinel.
+-- Preserve ten levels, eight-way splits for count > ncrit when span >= 8,
+-- ordered leaf boundaries and split-only maintenance=false in the simulator.
+-- Early exit is legal only after convergence; capacity failure must be reported.
+-- Scheduling/compaction changes must produce the same tree. Reference: upstream
+-- db25b179, src/backends/vulkan/particles/physics/octree/octree_constructor.rs.
 def sentinel: u32 = 1073741824u32
 
 def lower_bound_between<[n]>(keys: [n]u32, value: u32, first: i32, last: i32) i32 =
