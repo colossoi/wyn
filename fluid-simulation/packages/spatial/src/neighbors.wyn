@@ -68,6 +68,8 @@ def collect_linked_particle_neighbors<[n],[r]>(i: i32, positions: [n]vec4f32,
     let range = range_at(li) in
     let (result,count) = loop (result,count) = (result,count) for batch<range.y/4 do
       let first = range.x+batch*4 in
+      -- Compiler TODO after synchronization work: preserve the enclosing i<n proof so positions[i]
+      -- can be shared outside this loop (500k spike: 10.149 ms pass, 57.906 ms GPU frame).
       -- Fetch all four independent positions before testing or appending.
       let r0 = positions[i].xyz-positions[first].xyz in
       let r1 = positions[i].xyz-positions[first+1].xyz in
