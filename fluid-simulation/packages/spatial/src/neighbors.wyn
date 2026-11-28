@@ -33,7 +33,7 @@ def linked_leaf_neighbors<[n],[m],[k]>(leaf: i32, positions: [n]vec4f32, offsets
     while j < last do (min(lo,positions[j].xyz),max(hi,positions[j].xyz),j+1) in
   let lo = lo-radius in
   let hi = hi+radius in
-  let initial = replicate(386,-1i32) with [0] = children[0] in
+  let initial: [386]i32 = scratch(386) with [0] = children[0] in
   let (scratch,_,_,_,_,_,count,overflow) =
     loop (scratch,old,nodes,offset,lane,new,count,overflow) =
       (initial,0i32,1i32,0i32,0i32,0i32,0i32,false)
