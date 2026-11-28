@@ -24,7 +24,7 @@ def intersects(a: vec3f32,b: vec3f32,c: vec3f32,d: vec3f32) bool =
 -- One scratch array holds the 128 queue entries followed by the candidate row.
 def linked_leaf_neighbors<[n],[m],[k]>(leaf: i32, positions: [n]vec4f32, offsets: [m]i32,
     children: [k]i32, boxes: [k]vec4f32, ranges: [k]vec2i32, node_count: i32, radius: f32) [258]i32 =
-  let empty = replicate(258,-1i32) in
+  let empty: [258]i32 = scratch(258) in
   if leaf+1 >= length(offsets) then (empty with [256] = 0) with [257] = 0 else
   if offsets[leaf] == offsets[leaf+1] then
     (empty with [256] = 0) with [257] = 0 else
