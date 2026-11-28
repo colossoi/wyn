@@ -8,8 +8,8 @@ use crate::binding_layout::{
 use crate::builtins::catalog;
 use crate::egglog::dataflow::ir::Code;
 use crate::egglog::execution::{Execution, LaunchGrouping, StepKind};
-use crate::egglog::graph::CollectiveInput;
 use crate::egglog::graph::Formula;
+use crate::egglog::graph::{CollectiveInput, Origin};
 use crate::egglog::query::Query;
 use crate::flow::ExecutionModel;
 use crate::host::{
@@ -261,11 +261,15 @@ pub(super) fn lower(
             pending_observable: false,
             restore_names: None,
             dispatch_override: None,
+            indirect_grids: LookupMap::default(),
+            indirect_requests: LookupMap::default(),
+            indirect_dispatches: LookupMap::default(),
             stages: vec![],
             entries: vec![],
             loops: vec![],
             buffer_joins: vec![],
         };
+        emission.plan_indirect_dispatches()?;
         emission.prepare_input_lengths()?;
         emission.restart()?;
         let live = live_names(&emission.body, &[], region)?;
@@ -1032,6 +1036,9 @@ struct EntryEmission<'a, 'p, 'source> {
     pending_observable: bool,
     restore_names: Option<LookupSet<Value>>,
     dispatch_override: Option<((u32, u32, u32), DispatchSize)>,
+    indirect_grids: LookupMap<(Value, u32), BindingRef>,
+    indirect_requests: LookupMap<Value, (Value, Value, u32)>,
+    indirect_dispatches: LookupMap<Value, BindingRef>,
     stages: Vec<ComputeStage>,
     entries: Vec<EntryPoint>,
     loops: Vec<DispatchLoop>,
@@ -1388,6 +1395,15 @@ impl EntryEmission<'_, '_, '_> {
         } else {
             self.invocation.clone()
         };
+        if let Some(statement) = self.body.active_dispatch {
+            if let Some(binding) = self.indirect_dispatches.get(&statement) {
+                dispatch_size = DispatchSize::Indirect {
+                    set: binding.set,
+                    binding: binding.binding,
+                    offset: 0,
+                };
+            }
+        }
         if let Some(condition) = &self.body.guard {
             let enabled = Expr::Scalar(ScalarExpr::If {
                 condition: Box::new(condition.clone()),
@@ -1404,6 +1420,9 @@ impl EntryEmission<'_, '_, '_> {
                     ],
                 ),
                 DispatchSize::Computed { elements, groups } => (elements, groups),
+                DispatchSize::Indirect { .. } => {
+                    return Err(error("guarded indirect dispatch is unsupported"));
+                }
             };
             groups[0] = Expr::Multiply(Box::new(groups[0].clone()), Box::new(enabled));
             dispatch_size = DispatchSize::Computed { elements, groups };
@@ -1547,6 +1566,128 @@ impl EntryEmission<'_, '_, '_> {
         self.restart()
     }
 
+    fn plan_indirect_dispatches(&mut self) -> Result<(), OptimizeError> {
+        let mut requests = Vec::new();
+        for steps in self.body.compiler.execution.regions.values() {
+            for step in steps {
+                if !matches!(step.kind, StepKind::Dispatch { .. }) {
+                    continue;
+                }
+                let statement = step.operation;
+                let dispatch = *self.body.compiler.execution.dispatch(statement)?;
+                if dispatch.grid.is_some()
+                    || dispatch.groups.is_some()
+                    || dispatch.local_size.1 != 1
+                    || dispatch.local_size.2 != 1
+                {
+                    continue;
+                }
+                let launch = self.body.compiler.execution.launch(statement)?;
+                let [extent] = launch.extents.as_slice() else {
+                    continue;
+                };
+                if self.body.query().lookup("StaticIndex", *extent)?.is_some() {
+                    continue;
+                }
+                let fields = self.body.query().enode("IndexValue", *extent)?;
+                let Some([name]) = fields.as_deref() else {
+                    continue;
+                };
+                let reference = self.body.query().constructor("ValueNameRef", *name)?;
+                let Some(reference) = reference else {
+                    continue;
+                };
+                let Some(Origin::Result(_, _)) = self.body.query().0.origin(reference) else {
+                    continue;
+                };
+                requests.push((statement, *extent, *name, dispatch.local_size.0));
+            }
+        }
+        self.indirect_requests.extend(
+            requests.into_iter().map(|(statement, extent, name, width)| (statement, (extent, name, width))),
+        );
+        Ok(())
+    }
+
+    fn write_indirect_grid(
+        &mut self,
+        extent: Value,
+        width: u32,
+        count: Typed,
+    ) -> Result<BindingRef, OptimizeError> {
+        let zero = self.body.literal(0, &count.ty)?;
+        let positive = self.body.binary(BinaryOperator::Greater, count.clone(), zero.clone())?;
+        let count = self.body.select(positive, count, zero)?;
+        let count = self.body.cast(count, &Body::number(0).ty)?;
+        let groups = self.body.binary(BinaryOperator::Add, count, Body::number(width.saturating_sub(1)))?;
+        let groups = self.body.binary(BinaryOperator::Divide, groups, Body::number(width))?;
+        let limit = Body::number(65_535);
+        let within_limit = self.body.binary(BinaryOperator::LessEqual, groups.clone(), limit.clone())?;
+        let groups = self.body.select(within_limit, groups, limit)?;
+        let block = self.body.current()?;
+        let (binding, grid) = self.body.device_buffer_at(
+            &Body::number(0).ty,
+            Expr::Integer(12),
+            Body::number(3),
+            block,
+            InitialContents::Uninitialized,
+        )?;
+        self.body.store(grid.clone(), Body::number(0), groups)?;
+        self.body.store(grid.clone(), Body::number(1), Body::number(1))?;
+        self.body.store(grid, Body::number(2), Body::number(1))?;
+        self.indirect_grids.insert((extent, width), binding);
+        self.pending = true;
+        self.pending_observable = true;
+        Ok(binding)
+    }
+
+    fn prepare_planned_indirect_dispatch(
+        &mut self,
+        statement: Value,
+        live: &LookupSet<Value>,
+    ) -> Result<(), OptimizeError> {
+        let Some(&(extent, name, width)) = self.indirect_requests.get(&statement) else {
+            return Ok(());
+        };
+        let key = (extent, width);
+        let binding = if let Some(binding) = self.indirect_grids.get(&key).copied() {
+            binding
+        } else {
+            if self.body.active_dispatch.is_some() || self.body.guard.is_some() {
+                return Ok(());
+            }
+            if !matches!(
+                self.body.host_values.get(&name),
+                Some(ScalarExpr::Read {
+                    source: ScalarSource::Binding { .. },
+                    ty: ScalarType::I32,
+                    ..
+                })
+            ) {
+                return Ok(());
+            }
+            let Ok(count) = self.body.named(name) else {
+                return Ok(());
+            };
+            let binding = self.write_indirect_grid(extent, width, count)?;
+            self.dispatch_override = Some((
+                (1, 1, 1),
+                DispatchSize::Fixed {
+                    x: 1,
+                    y: 1,
+                    z: 1,
+                    explicit: true,
+                },
+            ));
+            let mut preserve = statement_names(self.body.compiler.execution, &[statement]);
+            preserve.extend(live.iter().copied());
+            self.flush(&preserve, vec![], true)?;
+            binding
+        };
+        self.indirect_dispatches.insert(statement, binding);
+        Ok(())
+    }
+
     fn statements(&mut self, region: Value, after: &LookupSet<Value>) -> Result<(), OptimizeError> {
         let Some(steps) = self.body.compiler.execution.regions.get(&region) else {
             return Err(error("host region has no physical schedule"));
@@ -1564,7 +1705,18 @@ impl EntryEmission<'_, '_, '_> {
             }
             match &step.kind {
                 StepKind::Dispatch { terminal, epilogue } => {
-                    self.materialize_cpu_captures(&step.cpu_captures)?;
+                    self.prepare_planned_indirect_dispatch(statement, &live)?;
+                    let indirect_name = self
+                        .indirect_dispatches
+                        .get(&statement)
+                        .and_then(|_| self.indirect_requests.get(&statement).map(|request| request.1));
+                    let captures = step
+                        .cpu_captures
+                        .iter()
+                        .copied()
+                        .filter(|capture| Some(*capture) != indirect_name)
+                        .collect::<Vec<_>>();
+                    self.materialize_cpu_captures(&captures)?;
                     self.body.active_dispatch = Some(statement);
                     if let Some(plan) = self.body.compiler.execution.collectives.get(&statement).cloned() {
                         self.emit_collective(

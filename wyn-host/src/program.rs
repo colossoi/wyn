@@ -273,6 +273,12 @@ pub enum Operation {
         stage: usize,
         groups: [Expr; 3],
     },
+    DispatchIndirect {
+        pipeline: usize,
+        stage: usize,
+        arguments: ResourceId,
+        offset: u64,
+    },
     Draw {
         pipeline: usize,
     },
@@ -286,6 +292,7 @@ impl Operation {
             | Self::JoinBuffer { pipeline, .. }
             | Self::Scalar { pipeline, .. }
             | Self::Dispatch { pipeline, .. }
+            | Self::DispatchIndirect { pipeline, .. }
             | Self::Draw { pipeline } => Some(*pipeline),
         }
     }
@@ -505,14 +512,20 @@ impl Program {
             let (owner, operation) = match &program.interface.pipelines[pipeline] {
                 Pipeline::Compute(compute) => {
                     let stage = &compute.stages[pass.stage_index];
-                    (
-                        stage.owner.clone(),
-                        Operation::Dispatch {
+                    let operation = match &stage.dispatch_size {
+                        DispatchSize::Indirect { set, binding, offset } => Operation::DispatchIndirect {
+                            pipeline,
+                            stage: pass.stage_index,
+                            arguments: program.slot_resource(pipeline, *set, *binding)?,
+                            offset: *offset,
+                        },
+                        _ => Operation::Dispatch {
                             pipeline,
                             stage: pass.stage_index,
                             groups: program.groups(pipeline, &stage.dispatch_size)?,
                         },
-                    )
+                    };
+                    (stage.owner.clone(), operation)
                 }
                 Pipeline::Graphics(g) => {
                     let Some(stage) = g.stages.first() else {
@@ -535,7 +548,9 @@ impl Program {
             entry_stages.entry(entry.name.clone()).or_default().push(key);
             let mut replaced = matches!(&operation, Operation::Dispatch { groups, .. }
                 if groups.iter().any(|group| matches!(group, Expr::Integer(0))));
-            if let Operation::Dispatch { stage, .. } = &operation {
+            if let Operation::Dispatch { stage, .. } | Operation::DispatchIndirect { stage, .. } =
+                &operation
+            {
                 let Pipeline::Compute(compute) = &program.interface.pipelines[pipeline] else {
                     return Err(HostError::Invalid(
                         "compute operation in graphics pipeline".into(),
@@ -829,6 +844,9 @@ impl Program {
                 }
                 Ok(groups)
             }
+            DispatchSize::Indirect { .. } => Err(HostError::Invalid(
+                "indirect dispatch does not have host group expressions".into(),
+            )),
         }
     }
 
@@ -1143,11 +1161,16 @@ impl Program {
                 dependencies.writes.insert(id);
                 dependencies.scalar(value, |source| self.scalar_resource(*pipeline, source))?;
             }
-            Operation::Dispatch { pipeline, .. } | Operation::Draw { pipeline } => {
+            Operation::Dispatch { pipeline, .. }
+            | Operation::DispatchIndirect { pipeline, .. }
+            | Operation::Draw { pipeline } => {
                 let stage = if let Operation::Dispatch { stage, groups, .. } = operation {
                     for group in groups {
                         group.dependencies(&mut dependencies)?;
                     }
+                    *stage
+                } else if let Operation::DispatchIndirect { stage, arguments, .. } = operation {
+                    dependencies.resources.insert(*arguments);
                     *stage
                 } else {
                     if let Pipeline::Graphics(graphics) = &self.interface.pipelines[*pipeline] {
@@ -1243,7 +1266,7 @@ impl Program {
                             };
                             let domain = p.stages.iter().find_map(|s| match &s.dispatch_size {
                                 DispatchSize::Computed { elements, .. } => Some(elements),
-                                DispatchSize::Fixed { .. } => None,
+                                DispatchSize::Fixed { .. } | DispatchSize::Indirect { .. } => None,
                             });
                             let Some(domain) = domain else {
                                 return Ok(None);

@@ -511,6 +511,7 @@ fn runtime_collective_scratch_matches_its_bounded_chunk_grid() {
             DispatchSize::Computed { groups, .. } => {
                 groups.iter().map(|g| allocation_index(g, elements)).product()
             }
+            DispatchSize::Indirect { .. } => panic!("collective dispatch must have a host-known size"),
         };
         assert!((1..=256).contains(&groups));
         for length in scratch {

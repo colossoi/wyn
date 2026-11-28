@@ -543,7 +543,9 @@ impl Program {
     ) -> Result<(), HostError> {
         for op in operations {
             let pipeline = match op {
-                Operation::Dispatch { pipeline, .. } | Operation::Draw { pipeline } => Some(*pipeline),
+                Operation::Dispatch { pipeline, .. }
+                | Operation::DispatchIndirect { pipeline, .. }
+                | Operation::Draw { pipeline } => Some(*pipeline),
                 _ => None,
             };
             if let Some(pipeline) = pipeline {
@@ -593,6 +595,17 @@ impl Program {
                     writeln!(out, "    {}", self.whl_scalar_task(*pipeline, &task)?)?;
                 }
                 Operation::Dispatch { pipeline: p, stage: s, groups } => writeln!(out, "    (gpu-dispatch 'kernel-{p}-{s}\n      :groups (list {} {} {})\n      :args (list {}))", groups[0].to_whl()?, groups[1].to_whl()?, groups[2].to_whl()?, self.arguments(*p, Some(*s))?)?,
+                Operation::DispatchIndirect {
+                    pipeline: p,
+                    stage: s,
+                    arguments,
+                    offset,
+                } => writeln!(
+                    out,
+                    "    (gpu-dispatch 'kernel-{p}-{s}\n      :indirect (list {} (i64 {offset}))\n      :args (list {}))",
+                    resource(*arguments),
+                    self.arguments(*p, Some(*s))?,
+                )?,
                 Operation::Draw { pipeline } => self.write_draw(out, *pipeline)?,
             }
             if pipeline.is_some() {

@@ -768,6 +768,7 @@ fn segment_lengths_are_bound_inside_each_workgroup() {
                 Some(4),
                 "row lengths do not determine the number of segments"
             ),
+            DispatchSize::Indirect { .. } => panic!("segment rows have a static launch count"),
         }
     }
 }

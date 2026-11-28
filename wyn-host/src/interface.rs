@@ -375,8 +375,25 @@ impl FrameGraph {
             match pipeline {
                 Pipeline::Compute(compute) => {
                     for (stage_index, stage) in compute.stages.iter().enumerate() {
-                        let accesses =
+                        let mut accesses =
                             builder.stage_accesses(pipeline_index, &compute.bindings, &stage.uses)?;
+                        if let DispatchSize::Indirect { set, binding, .. } = stage.dispatch_size {
+                            let Some(binding_index) = compute
+                                .bindings
+                                .iter()
+                                .position(|candidate| candidate.slot() == Some((set, binding)))
+                            else {
+                                return Err(format!(
+                                    "indirect dispatch binding {set}:{binding} is not declared"
+                                ));
+                            };
+                            let resource = builder.ensure_binding(
+                                pipeline_index,
+                                binding_index,
+                                &compute.bindings[binding_index],
+                            );
+                            push_unique_access(&mut accesses.reads, FrameAccess { resource });
+                        }
                         builder.push_pass(
                             FramePassKind::Compute,
                             stage.entry_point.clone(),
@@ -980,6 +997,12 @@ pub enum DispatchSize {
         /// Physical workgroup counts, including any selected rounding and limits.
         groups: [Expr; 3],
     },
+    /// Workgroup counts stored in a GPU buffer as three little-endian `u32`s.
+    Indirect {
+        set: u32,
+        binding: u32,
+        offset: u64,
+    },
 }
 
 impl DispatchSize {
@@ -1000,11 +1023,14 @@ impl DispatchSize {
     }
 
     pub fn reads_mut(&mut self, visit: &mut impl FnMut(&mut ScalarSource, &mut u32)) {
-        if let Self::Computed { elements, groups } = self {
-            elements.reads_mut(visit);
-            for group in groups {
-                group.reads_mut(visit);
+        match self {
+            Self::Computed { elements, groups } => {
+                elements.reads_mut(visit);
+                for group in groups {
+                    group.reads_mut(visit);
+                }
             }
+            Self::Fixed { .. } | Self::Indirect { .. } => {}
         }
     }
 }

@@ -906,8 +906,15 @@ impl Body<'_, '_, '_> {
             } else {
                 None
             };
-            let capacity =
-                self.compiler.execution.storage.static_count.get(&name).copied().filter(|size| *size >= 0);
+            let capacity = self
+                .compiler
+                .execution
+                .storage
+                .static_count
+                .get(&name)
+                .or_else(|| self.compiler.execution.storage.outer_capacity.get(&name))
+                .copied()
+                .filter(|size| *size >= 0);
             (ty, count, length, capacity)
         } else {
             let [source] = inputs else {

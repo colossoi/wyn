@@ -4,7 +4,7 @@
 --! spirv_round_trip = true
 --! [[artifacts]]
 --! path = "output.wynhost"
---! contains = [":source-name \"filtered_packed\""]
+--! contains = [":source-name \"filtered_packed\"", ":indirect"]
 --! [[artifacts]]
 --! path = "output.wgsl"
 --! targets = ["wgsl"]

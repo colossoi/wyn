@@ -659,6 +659,22 @@ impl Program {
                     context.compute.insert((*pipeline, *stage), create);
                     run
                 }
+                Operation::DispatchIndirect {
+                    pipeline,
+                    stage,
+                    arguments,
+                    offset,
+                } => {
+                    let (create, run) = self.rust_dispatch_indirect(
+                        *pipeline,
+                        *stage,
+                        *arguments,
+                        *offset,
+                        format,
+                    )?;
+                    context.compute.insert((*pipeline, *stage), create);
+                    run
+                }
                 Operation::Draw { pipeline } => {
                     let (count, create, run) = self.rust_draw(*pipeline, ordinal, entry, format)?;
                     context.graphics.insert(*pipeline, (count, create));
@@ -772,6 +788,38 @@ impl Program {
                 pass.set_pipeline(&pipeline);#(#sets)*
                 pass.dispatch_workgroups(groups[0],groups[1],groups[2]);
             }
+        }};
+        Ok((create, run))
+    }
+
+    fn rust_dispatch_indirect(
+        &self,
+        p: usize,
+        s: usize,
+        arguments: ResourceId,
+        offset: u64,
+        format: ShaderFormat,
+    ) -> Result<(TokenStream, TokenStream), HostError> {
+        let Pipeline::Compute(c) = &self.interface.pipelines[p] else {
+            return Err(HostError::Invalid("dispatch without compute declaration".into()));
+        };
+        let name = &c.stages[s].entry_point;
+        let cached = compute_name(p, s);
+        let layout = self.rust_layout(p, Some(s), format)?;
+        let (bindings, sets) = self.rust_bindings(p, Some(s))?;
+        let arguments = resource(arguments);
+        let create = quote! {
+            #layout
+            let pipeline=device.create_compute_pipeline(&ComputePipelineDescriptor{
+                label:Some(#name),layout:Some(&layout),module:&shader,entry_point:Some(#name),compilation_options:Default::default(),cache:None,
+            });
+        };
+        let run = quote! {{
+            let pipeline = &context.#cached;
+            #bindings
+            let mut pass=encoder.begin_compute_pass(&ComputePassDescriptor{label:Some(#name),timestamp_writes:None});
+            pass.set_pipeline(&pipeline);#(#sets)*
+            pass.dispatch_workgroups_indirect(&#arguments,#offset);
         }};
         Ok((create, run))
     }

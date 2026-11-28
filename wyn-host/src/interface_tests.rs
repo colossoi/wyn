@@ -455,6 +455,30 @@ fn dispatch_sized_allocations_keep_the_unrounded_expression() {
 }
 
 #[test]
+fn indirect_dispatch_reads_its_argument_buffer_and_reaches_both_hosts() {
+    let mut descriptor = producer_consumer_descriptor(true);
+    let Pipeline::Compute(producer) = &mut descriptor.pipelines[0] else {
+        panic!("compute producer");
+    };
+    producer.stages[0].dispatch_size = DispatchSize::Indirect {
+        set: 0,
+        binding: 0,
+        offset: 12,
+    };
+    descriptor.frame_graph = descriptor.frame_graph.refresh_resources(&descriptor.pipelines).unwrap();
+    let program = crate::Program::new(descriptor).unwrap();
+    let entry = program.entries.iter().find(|entry| entry.name == "producer").unwrap();
+    assert!(entry
+        .operations
+        .iter()
+        .any(|operation| matches!(operation, crate::Operation::DispatchIndirect { offset: 12, .. })));
+    let whl = program.to_whl("test.wgsl", crate::ShaderFormat::Wgsl).unwrap();
+    assert!(whl.contains(":indirect (list resource-0 (i64 12))"), "{whl}");
+    let rust = program.to_rust_wgpu("test.wgsl", crate::ShaderFormat::Wgsl).unwrap();
+    assert!(rust.contains("dispatch_workgroups_indirect"), "{rust}");
+}
+
+#[test]
 fn frame_graph_reports_a_selected_cycle() {
     let descriptor = producer_consumer_descriptor(true);
     let graph =
