@@ -498,6 +498,35 @@ impl Program {
                 }
             }
         }
+        // Loop carries publish handles on completion, outside shader writes.
+        // Consumers in other pipelines must wait for that publication too.
+        for repeated in &program.interface.dispatch_loops {
+            let targets = repeated
+                .carried
+                .iter()
+                .map(|carry| program.scalar_resource(repeated.pipeline, &carry.binding))
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            let passes = &mut program.interface.frame_graph.passes;
+            let Some(completion) = passes.iter().position(|pass| {
+                (pass.pipeline_index, pass.stage_index) == (repeated.pipeline, repeated.completion)
+            }) else {
+                return Err(HostError::Invalid("loop has no completion pass".into()));
+            };
+            for pass in passes.iter_mut() {
+                let internal = pass.pipeline_index == repeated.pipeline
+                    && (repeated.setup..=repeated.completion).contains(&pass.stage_index);
+                if !internal
+                    && pass
+                        .reads
+                        .iter()
+                        .chain(&pass.writes)
+                        .any(|access| targets.contains(&ResourceId(access.resource)))
+                    && !pass.depends_on.contains(&completion)
+                {
+                    pass.depends_on.push(completion);
+                }
+            }
+        }
         let order = program
             .interface
             .frame_graph
