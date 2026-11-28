@@ -896,6 +896,7 @@ fn signed_shift_counts_validate_in_wgsl() {
             text.contains(if operator == BinaryOperator::ShiftLeft { "<<" } else { ">>" }),
             "{text}"
         );
+        assert_eq!(text.matches("@interpolate(flat)").count(), 2, "{text}");
         validate_wgsl(&text);
     }
 }

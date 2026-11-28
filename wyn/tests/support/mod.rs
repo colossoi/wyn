@@ -92,13 +92,20 @@ pub fn validate_shader_with(path: &Path, target: &str, spirv_val: &Path) -> Resu
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(format!("could not run spirv-val: {error}")),
         }
+        if source.len() % size_of::<u32>() != 0 {
+            return Err("SPIR-V byte length is not a multiple of four".into());
+        }
+        let words = source
+            .chunks_exact(size_of::<u32>())
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        use spirv_tools::val::Validator;
+        return spirv_tools::val::create(None)
+            .validate(words, None)
+            .map_err(|error| format!("SPIRV-Tools validation failed: {error}"));
     }
 
-    // Naga supports a subset of SPIR-V; unsupported features fail rather than skip validation.
     let module = match target {
-        "spirv" => naga::front::spv::parse_u8_slice(&source, &Default::default()).map_err(|error| {
-            format!("Naga SPIR-V parse failed (install spirv-val for full support): {error}")
-        })?,
         "wgsl" => {
             let source = std::str::from_utf8(&source).map_err(|error| error.to_string())?;
             naga::front::wgsl::parse_str(source).map_err(|error| error.emit_to_string(source))?

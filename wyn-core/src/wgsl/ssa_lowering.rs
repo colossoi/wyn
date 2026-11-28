@@ -1404,6 +1404,7 @@ impl<'a> LowerCtx<'a> {
             ),
         };
         let stage_is_fragment = matches!(entry.execution_model, ExecutionModel::Fragment);
+        let stage_is_vertex = matches!(entry.execution_model, ExecutionModel::Vertex);
 
         // Parameters: one per entry input. Each gets an attribute based on
         // its decoration (@builtin(...) or @location(N)). Interface names
@@ -1529,7 +1530,7 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 Some(IoDecoration::Location(n)) => (
-                    format!("@location({}) ", n),
+                    location_attribute(n, &input.ty, stage_is_fragment),
                     user_ty_str.clone(),
                     mangled_name.clone(),
                 ),
@@ -1574,7 +1575,7 @@ impl<'a> LowerCtx<'a> {
                             })?;
                             format!("@builtin({}) ", wgsl_b)
                         }
-                        Some(IoDecoration::Location(n)) => format!("@location({}) ", n),
+                        Some(IoDecoration::Location(n)) => location_attribute(n, &out.ty, stage_is_vertex),
                         // A `#[target(name)]` render output takes its color
                         // attachment slot from its position in the return tuple.
                         None => String::new(),
@@ -1597,7 +1598,9 @@ impl<'a> LowerCtx<'a> {
                                     })?;
                                 format!("@builtin({}) ", wgsl_b)
                             }
-                            Some(IoDecoration::Location(n)) => format!("@location({}) ", n),
+                            Some(IoDecoration::Location(n)) => {
+                                location_attribute(n, &out.ty, stage_is_vertex)
+                            }
                             None => {
                                 return Err(err_wgsl!(
                                     "entry '{}' output #{} has no decoration; multi-output \
@@ -1814,6 +1817,18 @@ impl<'a> LowerCtx<'a> {
 
 /// Map a SPIR-V `BuiltIn` decoration to its WGSL `@builtin(...)` spelling.
 /// Returns `None` for builtins WGSL doesn't expose (caller should error).
+fn location_attribute(location: u32, ty: &types::Type, interpolated: bool) -> String {
+    let integer = match ty {
+        PolyType::Constructed(TypeName::Int(_) | TypeName::UInt(_), _) => true,
+        PolyType::Constructed(TypeName::Vec, components) => {
+            components.first().is_some_and(types::is_integer_type)
+        }
+        _ => false,
+    };
+    let interpolation = if interpolated && integer { " @interpolate(flat)" } else { "" };
+    format!("@location({location}){interpolation} ")
+}
+
 fn map_builtin_to_wgsl(b: &spirv::BuiltIn, _stage_is_fragment: bool) -> Option<&'static str> {
     Some(match b {
         spirv::BuiltIn::Position => "position",

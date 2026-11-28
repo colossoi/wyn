@@ -70,7 +70,7 @@ fn parameter_blocks_preserve_aggregate_padding_and_member_alignment() {
         let ssa = pipeline::lower(&source, CodegenTarget::Portable);
         let spirv = wyn_core::lower_ssa_to_spirv(ssa.clone()).unwrap();
         let module = naga::front::spv::Frontend::new(spirv.spirv.into_iter(), &Default::default()).parse().unwrap();
-        let (_, block) = module.global_variables.iter().find(|(_, v)| v.space == naga::AddressSpace::PushConstant).unwrap();
+        let (_, block) = module.global_variables.iter().find(|(_, v)| v.space == naga::AddressSpace::Immediate).unwrap();
         let naga::TypeInner::Struct { members, .. } = &module.types[block.ty].inner else { panic!("parameter block"); };
         assert_eq!(members.iter().map(|m| m.offset).collect::<Vec<_>>(), offsets);
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();

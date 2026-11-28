@@ -1038,11 +1038,8 @@ fn push_constant_record_padding_precedes_the_next_parameter() {
         let output = lower_ssa_to_spirv(pipeline::lower(&source, CodegenTarget::Spirv)).unwrap();
         let module =
             naga::front::spv::Frontend::new(output.spirv.into_iter(), &Default::default()).parse().unwrap();
-        let (_, block) = module
-            .global_variables
-            .iter()
-            .find(|(_, v)| v.space == naga::AddressSpace::PushConstant)
-            .unwrap();
+        let (_, block) =
+            module.global_variables.iter().find(|(_, v)| v.space == naga::AddressSpace::Immediate).unwrap();
         let naga::TypeInner::Struct { members, .. } = &module.types[block.ty].inner else {
             panic!("push constant struct")
         };
