@@ -1,5 +1,5 @@
 use crate::egglog::dataflow::{
-    edit,
+    cse, edit,
     ir::{self, Bounds, Code, Name},
 };
 use crate::egglog::graph::Formula;
@@ -82,6 +82,37 @@ fn copy_forwarding_preserves_captures_loop_entries_and_backedges() -> Result<(),
         let copy = query.constructor("OperationId", id)?.unwrap();
         assert!(!query.0.has_operation(copy));
     }
+    Ok(())
+}
+
+#[test]
+fn stable_read_reuse_waits_for_current_effects() -> Result<(), OptimizeError> {
+    let mut graph = test_graph::import("entry main(xs:[]i32,a:i32,b:i32) (i32,i32)=(xs[a],xs[b])")?;
+    analysis::run(&mut graph)?;
+    let root = test_graph::root(&graph);
+    let reads = Query(&graph)
+        .operations(root)?
+        .into_iter()
+        .filter(|&op| graph.code(op).unwrap() == Code::Index)
+        .collect::<Vec<_>>();
+    let &[first, second] = reads.as_slice() else {
+        panic!("expected two index operations");
+    };
+    let index = graph.input(first, 1_i64)?;
+    let first_value = graph.output(first, 0_i64)?;
+    let second_value = graph.output(second, 0_i64)?;
+    graph.update(|mut sink| sink.set_input(second, 1_i64, index))?;
+    edit::changed(&mut graph)?;
+
+    assert!(!analysis::current(&graph)?);
+    assert!(Query(&graph).lookup("PureOperation", second)?.is_some());
+    assert!(!cse::find(&mut graph, vec![root])?.contains_key(&second_value));
+
+    analysis::ensure(&mut graph)?;
+    assert_eq!(
+        cse::find(&mut graph, vec![root])?.get(&second_value),
+        Some(&first_value)
+    );
     Ok(())
 }
 

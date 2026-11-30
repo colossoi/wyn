@@ -2,7 +2,7 @@
 //! The scalar interner shares definitions in a single region. Reuse also sees
 //! dominating definitions in enclosing regions and pending fusion edits.
 use super::{body::BodyGraph, ir::Code};
-use crate::egglog::analysis::typed;
+use crate::egglog::analysis::{self, typed};
 use crate::egglog::graph::{Formula, Graph};
 use crate::egglog::{query::Query, timing, OptimizeError};
 use crate::memory_ir::{Definition, OperationId, RegionId, ValueRef};
@@ -180,18 +180,23 @@ impl Reuse<Value> {
         query: Query<'_>,
         region: Value,
         products: &mut LookupMap<Value, SmallVec<[Value; 2]>>,
-        writes: &LookupSet<Value>,
+        writes: Option<&LookupSet<Value>>,
     ) -> Result<(), OptimizeError> {
         let mut definitions = Vec::new();
         let graph = query.0;
-        let mut read_only = !writes.contains(&region);
         let operations = match graph.region_orders.get(&region) {
             Some(ordered) if !graph.dirty_orders.contains(&region) => Cow::Borrowed(ordered.as_slice()),
             _ => Cow::Owned(query.operations(region)?),
         };
         // Missing effects are unknown, not evidence that reads are stable.
-        for &operation in operations.iter() {
-            read_only &= query.lookup("PureOperation", operation)?.is_some();
+        let mut read_only = writes.is_some_and(|writes| !writes.contains(&region));
+        if read_only {
+            for &operation in operations.iter() {
+                if query.lookup("PureOperation", operation)?.is_none() {
+                    read_only = false;
+                    break;
+                }
+            }
         }
         for &operation in operations.iter() {
             for child in query.0.attached_regions(operation) {
@@ -200,6 +205,7 @@ impl Reuse<Value> {
             let code = graph.code(operation)?;
             let stable_read = read_only && matches!(code, Code::Index | Code::TraversalInput);
             let pure_call = code == Code::Call
+                && writes.is_some()
                 && query
                     .lookup("PureOperation", operation)?
                     .is_some_and(|flag| graph.value_to_base::<bool>(flag))
@@ -290,18 +296,23 @@ pub(in crate::egglog) fn find(
     invalidate(graph);
     let mut reuse = Reuse::<Value>::default();
     let mut products = LookupMap::new();
+    let effects_current = analysis::current(graph)?;
     let mut writes = LookupSet::new();
-    Query(graph).for_each("RegionWrite", |row| {
-        writes.insert(row[0]);
-        Ok(())
-    })?;
+    if effects_current {
+        Query(graph).for_each("RegionWrite", |row| {
+            writes.insert(row[0]);
+            Ok(())
+        })?;
+    }
+    let writes = effects_current.then_some(&writes);
     for region in roots {
         if graph.clean_expression_roots.contains(&region) {
             continue;
         }
         let previous = reuse.replacements.len();
-        reuse.execution_region(Query(graph), region, &mut products, &writes)?;
-        if reuse.replacements.len() == previous {
+        reuse.execution_region(Query(graph), region, &mut products, writes)?;
+        // A structural-only search must leave the effect-aware search eligible.
+        if effects_current && reuse.replacements.len() == previous {
             graph.clean_expression_roots.insert(region);
         }
     }
