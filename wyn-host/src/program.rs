@@ -123,7 +123,23 @@ impl Dependencies {
 impl Expr {
     /// Evaluate capacity arithmetic that does not depend on host inputs or resources.
     pub fn constant(&self) -> Result<Option<i64>, HostError> {
+        self.constant_with_buffers(|_| None)
+    }
+
+    pub(crate) fn constant_with_buffers(
+        &self,
+        bytes: impl Fn(ResourceId) -> Option<i64> + Copy,
+    ) -> Result<Option<i64>, HostError> {
         let (left, right, operation): (_, _, fn(i64, i64) -> Result<i64, HostError>) = match self {
+            Self::BufferSize(resource) => return Ok(bytes(*resource)),
+            Self::BufferLength { source, stride } => {
+                let ScalarSource::Resource(resource) = source else {
+                    return Ok(None);
+                };
+                return bytes(*resource)
+                    .map(|size| arithmetic::floor(size, i64::from(*stride)))
+                    .transpose();
+            }
             Self::Integer(value) => return Ok(Some(*value)),
             Self::Scalar(ScalarExpr::I32(value)) => return Ok(Some(i64::from(*value))),
             Self::Scalar(ScalarExpr::U32(value)) => return Ok(Some(i64::from(*value))),
@@ -136,7 +152,10 @@ impl Expr {
             Self::Max(a, b) => (a, b, |a, b| Ok(a.max(b))),
             _ => return Ok(None),
         };
-        match (left.constant()?, right.constant()?) {
+        match (
+            left.constant_with_buffers(bytes)?,
+            right.constant_with_buffers(bytes)?,
+        ) {
             (Some(left), Some(right)) => operation(left, right).map(Some),
             _ => Ok(None),
         }
@@ -335,7 +354,7 @@ impl Entry {
     }
 }
 
-fn walk_operations(operations: &[Operation]) -> impl Iterator<Item = &Operation> {
+pub(crate) fn walk_operations(operations: &[Operation]) -> impl Iterator<Item = &Operation> {
     let mut pending: Vec<_> = operations.iter().rev().collect();
     std::iter::from_fn(move || {
         let operation = pending.pop()?;
@@ -1239,6 +1258,34 @@ impl Program {
             }
         }
         Ok(dependencies)
+    }
+
+    pub(crate) fn directly_uses_resource(
+        &self,
+        operation: &Operation,
+        resource: ResourceId,
+    ) -> Result<bool, HostError> {
+        let mut dependencies = Dependencies::default();
+        match operation {
+            Operation::Allocate(allocation) => {
+                for expression in allocation.expressions() {
+                    expression.dependencies(&mut dependencies)?;
+                }
+            }
+            Operation::Loop { pipeline, region, .. } => {
+                let loop_ = &self.interface.dispatch_loops[*region];
+                dependencies.scalar(loop_.control.expression(), |source| {
+                    self.scalar_resource(*pipeline, source)
+                })?;
+                for carry in &loop_.carried {
+                    dependencies.resource(self.scalar_resource(*pipeline, &carry.binding)?, 0);
+                    dependencies.extend(self.buffer_dependencies(*pipeline, &carry.initial)?);
+                    dependencies.extend(self.buffer_dependencies(*pipeline, &carry.next)?);
+                }
+            }
+            _ => dependencies = self.operation_dependencies(operation)?,
+        }
+        Ok(dependencies.resources.contains(&resource) || dependencies.writes.contains(&resource))
     }
 
     fn resolve_size_sources(&self, pipeline: usize, expr: &mut Expr) -> Result<(), HostError> {

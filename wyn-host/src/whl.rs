@@ -3,6 +3,8 @@ use std::fmt::Write;
 
 mod device_loop;
 
+use device_loop::{DeviceLoop, DeviceLoops};
+
 use crate::{
     Access, Allocation, Binding, BlendMode, BufferLen, BufferSource, CullMode, DepthTest, DrawCall,
     DrawCount, Entry, Expr, FillMode, FrameResourceKind, FrontFace, HostError, IndexFormat, Operation,
@@ -237,8 +239,11 @@ impl Program {
             }
         }
         for entry in &self.entries {
-            self.write_device_loop_kernels(&mut out, &entry.operations)?;
-            self.write_entry(&mut out, entry)?;
+            let loops = self.device_loops(entry)?;
+            for plan in loops.values() {
+                plan.write_kernels(&mut out)?;
+            }
+            self.write_entry(&mut out, entry, &loops)?;
         }
         Ok(out)
     }
@@ -540,6 +545,8 @@ impl Program {
         out: &mut String,
         entry: &Entry,
         operations: &[Operation],
+        loops: &DeviceLoops,
+        guard: Option<&DeviceLoop>,
     ) -> Result<(), HostError> {
         for op in operations {
             let pipeline = match op {
@@ -554,58 +561,122 @@ impl Program {
                 writeln!(out, "    )")?;
             }
             match op {
-                Operation::Bind { name, value } => writeln!(out, "    (setq {name} {})", crate::scalar_emit::whl_scalar(value, &ScalarSource::resource)?)?,
+                Operation::Bind { name, value } => writeln!(
+                    out,
+                    "    (setq {name} {})",
+                    crate::scalar_emit::whl_scalar(value, &ScalarSource::resource)?
+                )?,
                 Operation::Allocate(allocation) => self.write_allocation(out, entry, allocation)?,
-                Operation::JoinBuffer { pipeline, target, source } => {
-                    self.write_buffer_bindings(out, entry, *pipeline, std::iter::once((&ScalarSource::Resource(*target), source)))?;
+                Operation::JoinBuffer {
+                    pipeline,
+                    target,
+                    source,
+                } => {
+                    self.write_buffer_bindings(
+                        out,
+                        entry,
+                        *pipeline,
+                        std::iter::once((&ScalarSource::Resource(*target), source)),
+                    )?;
                 }
-                Operation::Loop { pipeline, region, test, body } => {
-                    if self.write_device_loop(out, entry, *pipeline, *region, test, body)? {
+                Operation::Loop {
+                    pipeline,
+                    region,
+                    test,
+                    body,
+                } => {
+                    if let Some(plan) = loops.get(region) {
+                        self.write_device_loop(out, entry, *pipeline, body, loops, plan, guard)?;
                         continue;
                     }
                     let repeated = &self.interface.dispatch_loops[*region];
-                    self.write_buffer_bindings(out, entry, *pipeline, repeated.carried.iter().map(|carry| (&carry.binding, &carry.initial)))?;
+                    self.write_buffer_bindings(
+                        out,
+                        entry,
+                        *pipeline,
+                        repeated.carried.iter().map(|carry| (&carry.binding, &carry.initial)),
+                    )?;
                     match &repeated.control {
                         crate::DispatchLoopControl::Counted { count, index } => {
                             let index = resource(self.scalar_resource(*pipeline, index)?);
-                            writeln!(out, "    (dotimes (iteration {})", self.whl_scalar(*pipeline, count)?)?;
+                            writeln!(
+                                out,
+                                "    (dotimes (iteration {})",
+                                self.whl_scalar(*pipeline, count)?
+                            )?;
                             writeln!(out, "      (gpu-write-scalar {index} 0 'i32 (i32 iteration))")?;
                         }
-                        crate::DispatchLoopControl::While { initial_condition, condition, .. } => {
+                        crate::DispatchLoopControl::While {
+                            initial_condition,
+                            condition,
+                            ..
+                        } => {
                             let condition = self.whl_scalar(*pipeline, condition)?;
                             let (bindings, condition) = if let Some(initial) = initial_condition {
                                 let initial = if *initial { "t" } else { "nil" };
-                                ("(first-dispatch-iteration t nil)",
-                                 format!("(if first-dispatch-iteration {initial} {condition})"))
+                                (
+                                    "(first-dispatch-iteration t nil)",
+                                    format!("(if first-dispatch-iteration {initial} {condition})"),
+                                )
                             } else {
                                 ("", condition)
                             };
                             writeln!(out, "    (do ({bindings}) ((not (progn")?;
-                            self.write_operations(out, entry, test)?;
+                            self.write_operations(out, entry, test, loops, guard)?;
                             writeln!(out, "      {condition})) nil)")?;
                         }
                     }
-                    self.write_operations(out, entry, body)?;
-                    self.write_buffer_bindings(out, entry, *pipeline, repeated.carried.iter().map(|carry| (&carry.binding, &carry.next)))?;
+                    self.write_operations(out, entry, body, loops, guard)?;
+                    self.write_buffer_bindings(
+                        out,
+                        entry,
+                        *pipeline,
+                        repeated.carried.iter().map(|carry| (&carry.binding, &carry.next)),
+                    )?;
                     writeln!(out, "    )")?;
                 }
-                Operation::Scalar { pipeline, task, value } => {
+                Operation::Scalar {
+                    pipeline,
+                    task,
+                    value,
+                } => {
                     let mut task = self.interface.scalar_tasks[*task].clone();
                     task.value = value.clone();
                     writeln!(out, "    {}", self.whl_scalar_task(*pipeline, &task)?)?;
                 }
-                Operation::Dispatch { pipeline: p, stage: s, groups } => writeln!(out, "    (gpu-dispatch 'kernel-{p}-{s}\n      :groups (list {} {} {})\n      :args (list {}))", groups[0].to_whl()?, groups[1].to_whl()?, groups[2].to_whl()?, self.arguments(*p, Some(*s))?)?,
+                Operation::Dispatch {
+                    pipeline: p,
+                    stage: s,
+                    groups,
+                } => {
+                    let launch = match guard {
+                        Some(guard) => guard.direct(groups)?,
+                        None => format!(
+                            ":groups (list {} {} {})",
+                            groups[0].to_whl()?,
+                            groups[1].to_whl()?,
+                            groups[2].to_whl()?
+                        ),
+                    };
+                    writeln!(
+                        out,
+                        "    (gpu-dispatch 'kernel-{p}-{s} {launch} :args (list {}))",
+                        self.arguments(*p, Some(*s))?
+                    )?;
+                }
                 Operation::DispatchIndirect {
                     pipeline: p,
                     stage: s,
                     arguments,
                     offset,
-                } => writeln!(
-                    out,
-                    "    (gpu-dispatch 'kernel-{p}-{s}\n      :indirect (list {} (i64 {offset}))\n      :args (list {}))",
-                    resource(*arguments),
-                    self.arguments(*p, Some(*s))?,
-                )?,
+                } => {
+                    let bindings = self.arguments(*p, Some(*s))?;
+                    if let Some(guard) = guard {
+                        guard.write_indirect(out, *arguments, *p, *s, &bindings)?;
+                    } else {
+                        writeln!(out, "    (gpu-dispatch 'kernel-{p}-{s}\n      :indirect (list {} (i64 {offset}))\n      :args (list {bindings}))", resource(*arguments))?;
+                    }
+                }
                 Operation::Draw { pipeline } => self.write_draw(out, *pipeline)?,
             }
             if pipeline.is_some() {
@@ -615,7 +686,7 @@ impl Program {
         Ok(())
     }
 
-    fn write_entry(&self, out: &mut String, entry: &Entry) -> Result<(), HostError> {
+    fn write_entry(&self, out: &mut String, entry: &Entry, loops: &DeviceLoops) -> Result<(), HostError> {
         let name = symbol(&entry.name);
         writeln!(
             out,
@@ -697,7 +768,7 @@ impl Program {
             writeln!(out, "    ({name} nil)")?;
         }
         writeln!(out, "  )")?;
-        self.write_operations(out, entry, &entry.operations)?;
+        self.write_operations(out, entry, &entry.operations, loops, None)?;
         writeln!(out, "    (let* (")?;
         let mut results = Vec::new();
         for (i, &id) in entry.results.iter().enumerate() {

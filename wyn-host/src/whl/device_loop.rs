@@ -1,35 +1,155 @@
 use super::{resource, string};
+use crate::program::walk_operations;
 use crate::{
-    Allocation, BufferSource, DispatchLoopControl, Entry, HostError, Operation, Program, ResourceId,
-    ScalarExpr, ScalarType,
+    Allocation, Binding, BufferSource, DispatchLoop, DispatchLoopControl, Entry, Expr, HostError,
+    Operation, Program, ResourceId, ScalarExpr, ScalarType,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+pub(super) type DeviceLoops = BTreeMap<usize, DeviceLoop>;
+
 struct Carry {
     current: ResourceId,
     next: ResourceId,
-    bytes: u64,
+    allocation: ResourceId,
+    words: u32,
 }
 
-struct DeviceLoop {
+pub(super) struct DeviceLoop {
+    region: usize,
     maximum: u32,
-    predicate: usize,
-    carried: Vec<Carry>,
-    dispatches: Vec<(usize, [u32; 3])>,
+    predicate: ResourceId,
+    carries: Vec<Carry>,
+    grids: BTreeSet<[u32; 3]>,
+    masks_indirect: bool,
+}
+
+fn fixed_sizes(definitions: BTreeMap<ResourceId, Vec<Expr>>) -> BTreeMap<ResourceId, i64> {
+    let mut sizes = BTreeMap::new();
+    let evaluate = |expr: &Expr, sizes: &BTreeMap<ResourceId, i64>| {
+        expr.constant_with_buffers(|id| sizes.get(&id).copied()).ok().flatten()
+    };
+    // Seed recursive size definitions from the first known source. Then drop
+    // candidates without proof from every assignment, including the backedge.
+    loop {
+        let before = sizes.len();
+        for (resource, expressions) in &definitions {
+            if !sizes.contains_key(resource) {
+                if let Some(bytes) = expressions.iter().find_map(|expr| evaluate(expr, &sizes)) {
+                    sizes.insert(*resource, bytes);
+                }
+            }
+        }
+        if sizes.len() == before {
+            break;
+        }
+    }
+    loop {
+        let previous = sizes.clone();
+        sizes
+            .retain(|id, size| definitions[id].iter().all(|expr| evaluate(expr, &previous) == Some(*size)));
+        if sizes.len() == previous.len() {
+            return sizes;
+        }
+    }
+}
+
+fn dimensions(groups: &[Expr; 3]) -> Result<Option<[u32; 3]>, HostError> {
+    let mut sizes = [0; 3];
+    for (group, size) in groups.iter().zip(&mut sizes) {
+        let Some(value @ 1..=65_535) = group.constant()? else {
+            return Ok(None);
+        };
+        *size = value as u32;
+    }
+    Ok(Some(sizes))
 }
 
 impl Program {
-    fn device_loop(
+    pub(super) fn device_loops(&self, entry: &Entry) -> Result<DeviceLoops, HostError> {
+        let loops = walk_operations(&entry.operations)
+            .filter(|op| matches!(op, Operation::Loop { .. }))
+            .collect::<Vec<_>>();
+        if !loops.iter().any(|op| {
+            matches!(op, Operation::Loop { region, .. } if
+                matches!(self.interface.dispatch_loops[*region].control,
+                    DispatchLoopControl::While { maximum: Some(1..=16), .. }))
+        }) {
+            return Ok(BTreeMap::new());
+        }
+        let mut definitions = BTreeMap::<_, Vec<_>>::new();
+        let mut add_sources = |target, pipeline, sources: &[&BufferSource]| -> Result<(), HostError> {
+            for source in sources {
+                for binding in source.bindings() {
+                    definitions
+                        .entry(target)
+                        .or_default()
+                        .push(Expr::BufferSize(self.scalar_resource(pipeline, binding)?));
+                }
+            }
+            Ok(())
+        };
+        for op in walk_operations(&entry.operations) {
+            match op {
+                Operation::Loop { pipeline, region, .. } => {
+                    for carry in &self.interface.dispatch_loops[*region].carried {
+                        add_sources(
+                            self.scalar_resource(*pipeline, &carry.binding)?,
+                            *pipeline,
+                            &[&carry.initial, &carry.next],
+                        )?;
+                    }
+                }
+                Operation::JoinBuffer {
+                    pipeline,
+                    target,
+                    source,
+                } => add_sources(*target, *pipeline, &[source])?,
+                _ => {}
+            }
+        }
+        for allocation in entry.allocations() {
+            if let Allocation::Buffer { resource, bytes, .. } = allocation {
+                definitions.entry(*resource).or_default().push(bytes.clone());
+            }
+        }
+        definitions.retain(|id, _| !entry.inputs.contains(id));
+        let sizes = fixed_sizes(definitions);
+        let mut plans = BTreeMap::new();
+        for op in loops.into_iter().rev() {
+            let Operation::Loop {
+                pipeline,
+                region,
+                test,
+                body,
+            } = op
+            else {
+                continue;
+            };
+            if test.is_empty() {
+                if let Some(plan) =
+                    self.plan_device_loop(entry, *pipeline, *region, body, &sizes, &plans)?
+                {
+                    plans.insert(*region, plan);
+                }
+            }
+        }
+        Ok(plans)
+    }
+
+    fn plan_device_loop(
         &self,
+        entry: &Entry,
         pipeline: usize,
         region: usize,
-        test: &[Operation],
         body: &[Operation],
+        sizes: &BTreeMap<ResourceId, i64>,
+        plans: &DeviceLoops,
     ) -> Result<Option<DeviceLoop>, HostError> {
-        let loop_ = &self.interface.dispatch_loops[region];
+        let repeated = &self.interface.dispatch_loops[region];
         let DispatchLoopControl::While {
-            initial_condition: Some(true),
+            initial_condition,
             condition:
                 ScalarExpr::Read {
                     source,
@@ -37,64 +157,25 @@ impl Program {
                     ty: ScalarType::Bool,
                 },
             maximum: Some(maximum @ 1..=16),
-        } = &loop_.control
+        } = &repeated.control
         else {
             return Ok(None);
         };
-        if !test.is_empty() {
+        let predicate = self.scalar_resource(pipeline, source)?;
+        let mut plan = DeviceLoop {
+            region,
+            maximum: *maximum,
+            predicate,
+            carries: Vec::new(),
+            grids: BTreeSet::new(),
+            masks_indirect: false,
+        };
+        let mut local = BTreeMap::new();
+        if !self.plan_device_body(entry, body, sizes, plans, &mut local, &mut plan)? {
             return Ok(None);
         }
-        let mut allocations = BTreeMap::new();
-        let mut dispatches = Vec::new();
-        for operation in body {
-            match operation {
-                Operation::Allocate(Allocation::Buffer { resource, bytes, .. }) => {
-                    let Some(bytes) = bytes.constant()?.and_then(|bytes| u64::try_from(bytes).ok()) else {
-                        return Ok(None);
-                    };
-                    if bytes == 0 || bytes % 4 != 0 || allocations.insert(*resource, bytes).is_some() {
-                        return Ok(None);
-                    }
-                }
-                Operation::Dispatch {
-                    pipeline: owner,
-                    stage,
-                    groups,
-                } if *owner == pipeline => {
-                    let mut dimensions = [0; 3];
-                    for (out, expr) in dimensions.iter_mut().zip(groups) {
-                        let Some(group @ 1..=65_535) = expr.constant()? else {
-                            return Ok(None);
-                        };
-                        *out = group as u32;
-                    }
-                    dispatches.push((*stage, dimensions));
-                }
-                _ => return Ok(None),
-            }
-        }
-        // Limit extra per-stage bindings to the storage limit already required
-        // by at least one dispatch in the original loop.
-        let max_bindings = dispatches
-            .iter()
-            .map(|(stage, _)| {
-                self.parameter_indices(pipeline, Some(*stage))
-                    .into_iter()
-                    .filter(|&index| {
-                        matches!(
-                            self.bindings(pipeline)[index],
-                            crate::Binding::StorageBuffer { .. }
-                        )
-                    })
-                    .count()
-            })
-            .max()
-            .unwrap_or(0);
-        let predicate = self.scalar_resource(pipeline, source)?;
-        let mut carried = Vec::new();
-        let mut unique = BTreeSet::new();
-        let mut predicate_index = None;
-        for carry in &loop_.carried {
+        let mut distinct = BTreeSet::new();
+        for carry in &repeated.carried {
             let (BufferSource::Binding(initial), BufferSource::Binding(next)) =
                 (&carry.initial, &carry.next)
             else {
@@ -103,60 +184,154 @@ impl Program {
             let current = self.scalar_resource(pipeline, &carry.binding)?;
             let initial = self.scalar_resource(pipeline, initial)?;
             let next = self.scalar_resource(pipeline, next)?;
-            let Some(bytes) = allocations.remove(&next) else {
+            let Some(&allocation) = local.get(&next) else {
                 return Ok(None);
             };
-            if allocations.contains_key(&initial) || !unique.insert(current) || !unique.insert(next) {
+            let Some(&bytes) = sizes.get(&next) else {
+                return Ok(None);
+            };
+            // A guaranteed first round publishes its new backing without copying
+            // the input. Every subsequent round starts with the backedge size.
+            if local.contains_key(&current)
+                || !distinct.insert(allocation)
+                || (*initial_condition != Some(true) && sizes.get(&initial) != Some(&bytes))
+                || bytes <= 0
+                || bytes % 4 != 0
+                || (current == predicate && bytes != 4)
+            {
                 return Ok(None);
             }
-            if current == predicate {
-                if bytes != 4 {
-                    return Ok(None);
-                }
-                predicate_index = Some(carried.len());
-            }
-            carried.push(Carry { current, next, bytes });
+            let Ok(words) = u32::try_from(bytes / 4) else {
+                return Ok(None);
+            };
+            plan.carries.push(Carry {
+                current,
+                next,
+                allocation,
+                words,
+            });
         }
-        let Some(predicate) = predicate_index else {
-            return Ok(None);
-        };
-        if !allocations.is_empty()
-            || dispatches.is_empty()
-            || carried.len() + 3 > max_bindings
-            || carried.len() * 2 > max_bindings
+        let max_bindings = repeated
+            .body
+            .iter()
+            .map(|stage| {
+                self.parameter_indices(pipeline, Some(*stage))
+                    .into_iter()
+                    .filter(|&index| {
+                        matches!(self.bindings(pipeline)[index], Binding::StorageBuffer { .. })
+                    })
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
+        if !plan.carries.iter().any(|carry| carry.current == predicate)
+            || plan.carries.len() * 2 > max_bindings
         {
             return Ok(None);
         }
-        Ok(Some(DeviceLoop {
-            maximum: *maximum,
-            predicate,
-            carried,
-            dispatches,
-        }))
+        Ok(Some(plan))
     }
 
-    pub(super) fn write_device_loop_kernels(
+    fn plan_device_body(
         &self,
-        out: &mut String,
-        operations: &[Operation],
-    ) -> Result<(), HostError> {
-        for operation in operations {
-            if let Operation::Loop {
-                pipeline,
-                region,
-                test,
-                body,
-            } = operation
-            {
-                if let Some(plan) = self.device_loop(*pipeline, *region, test, body)? {
-                    plan.write_kernels(out, *region)?;
-                } else {
-                    self.write_device_loop_kernels(out, test)?;
-                    self.write_device_loop_kernels(out, body)?;
+        entry: &Entry,
+        body: &[Operation],
+        sizes: &BTreeMap<ResourceId, i64>,
+        plans: &DeviceLoops,
+        local: &mut BTreeMap<ResourceId, ResourceId>,
+        plan: &mut DeviceLoop,
+    ) -> Result<bool, HostError> {
+        for op in body {
+            match op {
+                Operation::Allocate(Allocation::Buffer { resource, .. })
+                    if sizes.get(resource).is_some_and(|size| *size >= 0) =>
+                {
+                    local.insert(*resource, *resource);
                 }
+                Operation::Dispatch { groups, .. } => {
+                    let Some(groups) = dimensions(groups)? else {
+                        return Ok(false);
+                    };
+                    plan.grids.insert(groups);
+                }
+                Operation::DispatchIndirect {
+                    arguments, offset: 0, ..
+                } if sizes.get(arguments).is_some_and(|size| *size >= 12) => {
+                    plan.masks_indirect = true;
+                }
+                Operation::Loop {
+                    pipeline,
+                    region,
+                    test,
+                    body,
+                } => {
+                    let repeated = &self.interface.dispatch_loops[*region];
+                    if let Some(nested) = plans.get(region) {
+                        for carry in &nested.carries {
+                            if !local.contains_key(&carry.current) {
+                                return Ok(false);
+                            }
+                            local.insert(carry.current, carry.allocation);
+                        }
+                    } else if let DispatchLoopControl::Counted {
+                        count: ScalarExpr::I32(1..),
+                        index,
+                    } = &repeated.control
+                    {
+                        let index = self.scalar_resource(*pipeline, index)?;
+                        if !test.is_empty() || !self.private_loop_index(entry, repeated, index)? {
+                            return Ok(false);
+                        }
+                        for carry in &repeated.carried {
+                            let current = self.scalar_resource(*pipeline, &carry.binding)?;
+                            if !matches!(carry.initial, BufferSource::Binding(_))
+                                || !matches!(carry.next, BufferSource::Binding(_))
+                                || local.remove(&current).is_none()
+                            {
+                                return Ok(false);
+                            }
+                        }
+                        // The counted loop can rebind its carry slots. Its
+                        // children can only rebind allocations in its body.
+                        if !self.plan_device_body(entry, body, sizes, plans, &mut BTreeMap::new(), plan)? {
+                            return Ok(false);
+                        }
+                    } else {
+                        return Ok(false);
+                    }
+                }
+                // A suppressed dispatch may not suppress a host-visible effect.
+                _ => return Ok(false),
             }
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn private_loop_index(
+        &self,
+        entry: &Entry,
+        repeated: &DispatchLoop,
+        index: ResourceId,
+    ) -> Result<bool, HostError> {
+        if entry.inputs.contains(&index)
+            || entry.results.contains(&index)
+            || !entry.allocations().any(|allocation| allocation.resource() == index)
+        {
+            return Ok(false);
+        }
+        for op in walk_operations(&entry.operations) {
+            if let Operation::Dispatch { pipeline, stage, .. }
+            | Operation::DispatchIndirect { pipeline, stage, .. } = op
+            {
+                if *pipeline == repeated.pipeline && repeated.body.contains(stage) {
+                    continue;
+                }
+            }
+            if self.directly_uses_resource(op, index)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn write_device_loop(
@@ -164,13 +339,12 @@ impl Program {
         out: &mut String,
         entry: &Entry,
         pipeline: usize,
-        region: usize,
-        test: &[Operation],
         body: &[Operation],
-    ) -> Result<bool, HostError> {
-        let Some(plan) = self.device_loop(pipeline, region, test, body)? else {
-            return Ok(false);
-        };
+        loops: &DeviceLoops,
+        plan: &DeviceLoop,
+        parent: Option<&DeviceLoop>,
+    ) -> Result<(), HostError> {
+        let region = plan.region;
         let repeated = &self.interface.dispatch_loops[region];
         self.write_buffer_bindings(
             out,
@@ -178,199 +352,191 @@ impl Program {
             pipeline,
             repeated.carried.iter().map(|c| (&c.binding, &c.initial)),
         )?;
-        for operation in body {
-            if let Operation::Allocate(allocation) = operation {
-                self.write_allocation(out, entry, allocation)?;
-            }
-        }
-        let bytes = 12 * (plan.dispatches.len() + 1);
-        writeln!(out, "    (let* (")?;
-        for (i, carry) in plan.carried.iter().enumerate() {
-            writeln!(out, "      (alternate-{i} (gpu-alloc (i64 {})))", carry.bytes)?;
-        }
-        for round in 1..=plan.maximum {
-            writeln!(out, "      (grid-{round} (gpu-alloc (i64 {bytes})))")?;
-        }
-        writeln!(out, "      (publish-grid (gpu-alloc (i64 12))))")?;
-        let mut primary = Vec::new();
-        let mut alternate = Vec::new();
-        for (i, carry) in plan.carried.iter().enumerate() {
-            primary.push(resource(carry.next));
-            alternate.push(format!("alternate-{i}"));
-        }
-        writeln!(out, "    (let* (")?;
-        self.write_views(out, pipeline)?;
-        writeln!(out, "    )")?;
-        for round in 0..plan.maximum {
-            let (prior, next) =
-                if round % 2 == 0 { (&alternate, &primary) } else { (&primary, &alternate) };
-            let mut remap = BTreeMap::new();
-            for (i, carry) in plan.carried.iter().enumerate() {
-                let current = resource(carry.current);
-                remap.insert(
-                    current.clone(),
-                    if round == 0 { current } else { prior[i].clone() },
-                );
-                remap.insert(resource(carry.next), next[i].clone());
-            }
-            for (slot, (stage, size)) in plan.dispatches.iter().enumerate() {
-                let args = self.arguments(pipeline, Some(*stage))?;
-                let args = args
-                    .split_whitespace()
-                    .map(|name| remap.get(name).map_or(name, String::as_str))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let launch = launch(round, slot, *size);
-                writeln!(
-                    out,
-                    "      (gpu-dispatch 'kernel-{pipeline}-{stage} {launch} :args (list {args}))"
-                )?;
-            }
-            let launch = launch(round, plan.dispatches.len(), [1, 1, 1]);
-            let parity = if round % 2 == 0 { "primary" } else { "alternate" };
-            writeln!(out, "      (gpu-dispatch 'device-loop-{region}-{parity} {launch} :args (list {} grid-{} publish-grid {}))",
-                next[plan.predicate], round+1, prior.join(" "))?;
-        }
-        let copy_arguments = alternate
+        writeln!(out, "    (dotimes (device-loop-iteration (i32 {}))", plan.maximum)?;
+        writeln!(
+            out,
+            "      (let ((loop-grid-{region} (gpu-alloc (i64 {}))))",
+            plan.copy_offset() + 12
+        )?;
+        let condition = resource(plan.predicate);
+        let (seed, inputs) = match parent {
+            Some(parent) => (
+                "nested",
+                format!("{condition} loop-grid-{region} loop-grid-{}", parent.region),
+            ),
+            None => ("seed", format!("{condition} loop-grid-{region}")),
+        };
+        writeln!(
+            out,
+            "      (gpu-dispatch 'device-loop-{region}-{seed} :groups (list 1 1 1) :args (list {inputs}))"
+        )?;
+        self.write_operations(out, entry, body, loops, Some(plan))?;
+        let copies = plan
+            .carries
             .iter()
-            .zip(&primary)
-            .flat_map(|(a, b)| [a.as_str(), b.as_str()])
+            .flat_map(|carry| [resource(carry.current), resource(carry.next)])
             .collect::<Vec<_>>()
             .join(" ");
-        writeln!(out, "      (gpu-dispatch 'device-loop-{region}-publish :indirect (list publish-grid (i64 0)) :args (list {copy_arguments}))")?;
-        writeln!(out, "    )")?;
+        writeln!(out, "      (gpu-dispatch 'device-loop-{region}-keep :indirect (list loop-grid-{region} (i64 {})) :args (list {copies}))", plan.copy_offset())?;
         self.write_buffer_bindings(
             out,
             entry,
             pipeline,
             repeated.carried.iter().map(|c| (&c.binding, &c.next)),
         )?;
-        for (i, _) in alternate.iter().enumerate() {
-            writeln!(out, "    (gpu-free alternate-{i})")?;
-        }
-        for round in 1..=plan.maximum {
-            writeln!(out, "    (gpu-free grid-{round})")?;
-        }
-        writeln!(out, "    (gpu-free publish-grid))")?;
-        Ok(true)
-    }
-}
-
-fn launch(round: u32, slot: usize, [x, y, z]: [u32; 3]) -> String {
-    if round == 0 {
-        format!(":groups (list (i64 {x}) (i64 {y}) (i64 {z}))")
-    } else {
-        format!(":indirect (list grid-{round} (i64 {}))", slot * 12)
+        writeln!(out, "      (gpu-free loop-grid-{region})))")?;
+        Ok(())
     }
 }
 
 impl DeviceLoop {
-    fn groups(&self) -> u32 {
-        // Grid-stride copies also cover large state with at most 65535 groups.
-        self.carried
-            .iter()
-            .map(|carry| (carry.bytes / 4).div_ceil(128).min(65535) as u32)
-            .max()
-            .unwrap_or(1)
+    fn copy_offset(&self) -> usize {
+        4 + self.grids.len() * 12
     }
 
-    fn write_kernels(&self, out: &mut String, region: usize) -> Result<(), HostError> {
-        let groups = self.groups();
-        let prefix = format!("device-loop-{region}");
-        let mut source = String::new();
-        for (i, name) in ["predicate", "grid", "selected"].iter().enumerate() {
-            let access = if i == 0 { "read" } else { "read_write" };
+    pub(super) fn direct(&self, groups: &[Expr; 3]) -> Result<String, HostError> {
+        let Some(slot) = dimensions(groups)?
+            .and_then(|dimensions| self.grids.iter().position(|size| *size == dimensions))
+        else {
+            return Err(HostError::Invalid("missing device loop dispatch grid".into()));
+        };
+        Ok(format!(
+            ":indirect (list loop-grid-{} (i64 {}))",
+            self.region,
+            4 + slot * 12
+        ))
+    }
+
+    pub(super) fn write_indirect(
+        &self,
+        out: &mut String,
+        arguments: ResourceId,
+        pipeline: usize,
+        stage: usize,
+        bindings: &str,
+    ) -> Result<(), HostError> {
+        let region = self.region;
+        let arguments = resource(arguments);
+        writeln!(out, "      (let ((loop-arguments (gpu-alloc (i64 12))))")?;
+        writeln!(out, "        (gpu-dispatch 'device-loop-{region}-mask :groups (list 1 1 1) :args (list {arguments} loop-arguments loop-grid-{region}))")?;
+        writeln!(out, "        (gpu-dispatch 'kernel-{pipeline}-{stage} :indirect (list loop-arguments (i64 0)) :args (list {bindings}))")?;
+        writeln!(out, "        (gpu-free loop-arguments))")?;
+        Ok(())
+    }
+
+    pub(super) fn write_kernels(&self, out: &mut String) -> Result<(), HostError> {
+        let region = self.region;
+        let groups = self.carries.iter().map(|carry| carry.words.div_ceil(128)).max().unwrap_or(1).min(256);
+        let mut source = String::from(
+            "
+@group(0) @binding(0) var<storage, read> incoming: array<u32>;
+@group(0) @binding(1) var<storage, read_write> outgoing: array<u32>;
+@group(0) @binding(2) var<storage, read> parent: array<u32>;
+fn grids(enabled: bool, keep: bool) {
+  outgoing[0] = select(0u, 1u, enabled);
+",
+        );
+        for (i, [x, y, z]) in self.grids.iter().enumerate() {
+            let slot = 1 + i * 3;
             writeln!(
                 source,
-                "@group(0) @binding({i}) var<storage, {access}> {name}: array<u32>;"
+                "  outgoing[{slot}] = select(0u, {x}u, enabled); outgoing[{}] = {y}u; outgoing[{}] = {z}u;",
+                slot + 1,
+                slot + 2
             )?;
         }
-        for i in 0..self.carried.len() * 2 {
-            // The same module contains the two disjoint kernel ABIs.
-            writeln!(
-                source,
-                "@group(1) @binding({i}) var<storage, read_write> carry_{i}: array<u32>;"
-            )?;
+        let slot = self.copy_offset() / 4;
+        writeln!(
+            source,
+            "  outgoing[{slot}] = select(0u, {groups}u, keep); outgoing[{}] = 1u; outgoing[{}] = 1u;\n}}",
+            slot + 1,
+            slot + 2
+        )?;
+        source.push_str(
+            "
+@compute @workgroup_size(1) fn seed() {
+  let enabled = incoming[0] != 0u;
+  grids(enabled, !enabled);
+}
+@compute @workgroup_size(1) fn nested() {
+  let enter = parent[0] != 0u;
+  let enabled = enter && incoming[0] != 0u;
+  grids(enabled, enter && !enabled);
+}
+",
+        );
+        if self.masks_indirect {
+            source.push_str(
+                "
+@compute @workgroup_size(1) fn mask() {
+  if (parent[0] != 0u) {
+    outgoing[0] = incoming[0]; outgoing[1] = incoming[1]; outgoing[2] = incoming[2];
+  }
+}
+",
+            );
         }
-        for (name, publish) in [("primary", 0), ("alternate", groups)] {
+        for i in 0..self.carries.len() {
             writeln!(
                 source,
-                "@compute @workgroup_size(128) fn {name}(@builtin(global_invocation_id) id: vec3<u32>) {{"
+                "@group(0) @binding({}) var<storage, read> old_{i}: array<u32>;",
+                3 + i * 2
             )?;
-            writeln!(source, "  let enabled = predicate[0] != 0u; if (id.x == 0u) {{")?;
             writeln!(
                 source,
-                "    selected[0] = {publish}u; selected[1] = 1u; selected[2] = 1u;"
+                "@group(0) @binding({}) var<storage, read_write> next_{i}: array<u32>;",
+                4 + i * 2
             )?;
-            writeln!(source, "    if (enabled) {{")?;
-            for (i, [x, y, z]) in
-                self.dispatches.iter().map(|(_, size)| *size).chain([[1, 1, 1]]).enumerate()
-            {
-                writeln!(
-                    source,
-                    "      grid[{}] = {x}u; grid[{}] = {y}u; grid[{}] = {z}u;",
-                    i * 3,
-                    i * 3 + 1,
-                    i * 3 + 2
-                )?;
-            }
-            writeln!(source, "    }} }}")?;
-            writeln!(source, "  if (enabled) {{")?;
-            for (i, carry) in self.carried.iter().enumerate() {
-                writeln!(
-                    source,
-                    "    for (var j = id.x; j < {}u; j += 128u) {{ carry_{i}[j] = 0u; }}",
-                    carry.bytes / 4
-                )?;
-            }
-            writeln!(source, "  }} }}")?;
         }
         writeln!(
             source,
-            "@compute @workgroup_size(128) fn publish(@builtin(global_invocation_id) id: vec3<u32>) {{"
+            "@compute @workgroup_size(128) fn keep(@builtin(global_invocation_id) id: vec3<u32>) {{"
         )?;
-        for (i, carry) in self.carried.iter().enumerate() {
+        for (i, carry) in self.carries.iter().enumerate() {
             writeln!(
                 source,
-                "  for (var j = id.x; j < {}u; j += {}u) {{ carry_{}[j] = carry_{}[j]; }}",
-                carry.bytes / 4,
-                groups * 128,
-                i * 2 + 1,
-                i * 2
+                "  for (var word = id.x; word < {}u; word += {}u) {{ next_{i}[word] = old_{i}[word]; }}",
+                carry.words,
+                groups * 128
             )?;
         }
         writeln!(source, "}}")?;
         writeln!(
             out,
-            "(define-gpu-module '{prefix} :format :wgsl :source {})",
+            "(define-gpu-module 'device-loop-{region} :format :wgsl :source {})",
             string(&source)
         )?;
-        for name in ["primary", "alternate", "publish"] {
-            let publishing = name == "publish";
-            let count = if publishing { self.carried.len() * 2 } else { 3 + self.carried.len() };
-            writeln!(
-                out,
-                "(define-gpu-kernel '{prefix}-{name} :module '{prefix} :entry {}",
-                string(name)
-            )?;
-            writeln!(out, "  :workgroup-size '(128 1 1) :parameters '(")?;
-            for i in 0..count {
-                let access = if i == 0 && !publishing { ":read" } else { ":read-write" };
-                writeln!(out, "    (arg-{i} :buffer {access})")?;
+        for (entry, count) in [("seed", 2), ("nested", 3), ("mask", 3)] {
+            if entry != "mask" || self.masks_indirect {
+                kernel(out, region, entry, 1, (0..count).map(|i| (i, i == 1)))?;
             }
-            writeln!(out, "  ) :abi '(")?;
-            for i in 0..count {
-                let (set, slot) = if publishing {
-                    (1, i)
-                } else if i < 3 {
-                    (0, i)
-                } else {
-                    (1, i - 3)
-                };
-                writeln!(out, "    (arg-{i} :storage {set} {slot})")?;
-            }
-            writeln!(out, "  ))")?;
         }
-        Ok(())
+        kernel(
+            out,
+            region,
+            "keep",
+            128,
+            (3..3 + self.carries.len() * 2).map(|i| (i, i % 2 == 0)),
+        )
     }
+}
+
+fn kernel(
+    out: &mut String,
+    region: usize,
+    name: &str,
+    width: u32,
+    bindings: impl Iterator<Item = (usize, bool)> + Clone,
+) -> Result<(), HostError> {
+    writeln!(out, "(define-gpu-kernel 'device-loop-{region}-{name} :module 'device-loop-{region} :entry \"{name}\"\n  :workgroup-size '({width} 1 1) :parameters '(")?;
+    for (slot, write) in bindings.clone() {
+        let access = if write { "read-write" } else { "read" };
+        writeln!(out, "    (arg-{slot} :buffer :{access})")?;
+    }
+    writeln!(out, "  ) :abi '(")?;
+    for (slot, _) in bindings {
+        writeln!(out, "    (arg-{slot} :storage 0 {slot})")?;
+    }
+    writeln!(out, "  ))")?;
+    Ok(())
 }
