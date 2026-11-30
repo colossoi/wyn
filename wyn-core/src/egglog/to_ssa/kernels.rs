@@ -1,5 +1,5 @@
 //! Parallel results share one domain traversal and one reducer calling convention.
-use super::body::{Collection, CollectionShape};
+use super::body::{Collection, CollectionShape, IndexTransform};
 use super::{domain_axes, error, Axis, Body, OptimizeError, Typed};
 use crate::builtins::catalog;
 use crate::egglog::dataflow::ir::Code;
@@ -53,6 +53,7 @@ pub(super) enum CollectivePhase<'a> {
         width: u32,
     },
     Apply {
+        epilogue: Option<Value>,
         range: (Typed, Typed),
         group: Typed,
         carries: &'a [(BindingRef, Type)],
@@ -306,6 +307,7 @@ impl Body<'_, '_, '_> {
             return Ok(vec![]);
         }
         if let Some(CollectivePhase::Apply {
+            epilogue,
             range,
             group,
             carries,
@@ -316,6 +318,7 @@ impl Body<'_, '_, '_> {
             };
             self.apply_carries(
                 &folds,
+                *epilogue,
                 carries,
                 group.clone(),
                 range.clone(),
@@ -1133,6 +1136,7 @@ impl Body<'_, '_, '_> {
                 self.pack_results(totals)
             }
             CollectivePhase::Apply {
+                epilogue: _,
                 range,
                 group,
                 carries,
@@ -1161,6 +1165,7 @@ impl Body<'_, '_, '_> {
     fn apply_carries(
         &mut self,
         folds: &[Fold],
+        epilogue: Option<Value>,
         carries: &[(BindingRef, Type)],
         group: Typed,
         range: (Typed, Typed),
@@ -1172,13 +1177,46 @@ impl Body<'_, '_, '_> {
             let buffer = super::entry::storage_view(self, *binding, element.clone(), groups.clone())?;
             state.push(self.index(buffer, group.clone())?);
         }
+        let mut offset = 0;
+        for fold in folds {
+            let mut defer = epilogue.is_some();
+            if let Some(consumer) = epilogue {
+                for &name in &fold.prefixes {
+                    defer &= self
+                        .query()
+                        .lookup("EpilogueReuse", (consumer, name))?
+                        .is_some_and(|flag| self.query().0.value_to_base::<bool>(flag));
+                }
+            }
+            let end = offset + fold.neutral.len();
+            if defer {
+                for (output, &name) in fold.prefixes.iter().enumerate() {
+                    self.index_transforms.insert(
+                        name,
+                        IndexTransform {
+                            function: fold.reducer,
+                            arguments: state[offset..end].to_vec(),
+                            arrays: fold.prefixes.clone(),
+                            output,
+                        },
+                    );
+                }
+            }
+            offset = end;
+        }
+        if folds
+            .iter()
+            .all(|fold| fold.prefixes.iter().all(|name| self.index_transforms.contains_key(name)))
+        {
+            return Ok(());
+        }
         let lane = self.local_id()?;
         let start = self.binary(BinaryOperator::Add, range.0, lane)?;
         self.counted(start, range.1, Self::number(width), vec![], |body, index, _| {
             let mut offset = 0;
             for fold in folds {
                 let end = offset + fold.neutral.len();
-                if !fold.prefixes.is_empty() {
+                if !fold.prefixes.is_empty() && !body.index_transforms.contains_key(&fold.prefixes[0]) {
                     let mut args = state[offset..end].to_vec();
                     for &name in &fold.prefixes {
                         let array = body.named(name)?;

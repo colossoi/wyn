@@ -129,6 +129,8 @@
 (rule ((RetiredIndex a0) (IndexArithmeticOperands a0 a1 a2 a3)) ((delete (IndexArithmeticOperands a0 a1 a2 a3))) :ruleset retire-shape)
 (rule ((RetiredOperation left) (EffectCompare left right)) ((delete (EffectCompare left right))) :ruleset retire-analysis)
 (rule ((RetiredOperation right) (EffectCompare left right)) ((delete (EffectCompare left right))) :ruleset retire-analysis)
+(rule ((RetiredOperation left) (MemoryConflict left right)) ((delete (MemoryConflict left right))) :ruleset retire-analysis)
+(rule ((RetiredOperation right) (MemoryConflict left right)) ((delete (MemoryConflict left right))) :ruleset retire-analysis)
 (rule ((RetiredOperation left) (OperationsConflict left right)) ((delete (OperationsConflict left right))) :ruleset retire-analysis)
 (rule ((RetiredOperation right) (OperationsConflict left right)) ((delete (OperationsConflict left right))) :ruleset retire-analysis)
 (rule ((RetiredValue a0) (RectangularRows a0)) ((delete (RectangularRows a0))) :ruleset retire-shape)

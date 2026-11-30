@@ -1051,7 +1051,7 @@ impl Execution {
                                 }
                                 let ready = self.collectives.get(&operation).is_some_and(|plan| plan.scan)
                                     || !query
-                                        .contains("EpilogueRequiresCompletedTotal", (operation, next))?;
+                                        .contains("EpilogueRequiresCompletedProducer", (operation, next))?;
                                 Ok((ready && !query.flag("WorkgroupMap", next)?).then_some(index))
                             })
                         })

@@ -105,10 +105,12 @@
 
 ; Transformation candidates request only the effect comparisons they need.
 (rule ((EffectCompare left right) (OperationWrite left root) (OperationRead right root))
-      ((OperationsConflict left right)) :ruleset dataflow-effects)
+      ((MemoryConflict left right)) :ruleset dataflow-effects)
 (rule ((EffectCompare left right) (OperationRead left root) (OperationWrite right root))
-      ((OperationsConflict left right)) :ruleset dataflow-effects)
+      ((MemoryConflict left right)) :ruleset dataflow-effects)
 (rule ((EffectCompare left right) (OperationWrite left root) (OperationWrite right root))
+      ((MemoryConflict left right)) :ruleset dataflow-effects)
+(rule ((MemoryConflict left right))
       ((OperationsConflict left right)) :ruleset dataflow-effects)
 (rule ((EffectCompare left right) (OperationTrap left) (OperationTrap right))
       ((OperationsConflict left right)) :ruleset dataflow-effects)

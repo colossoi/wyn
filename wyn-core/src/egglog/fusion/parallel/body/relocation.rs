@@ -144,6 +144,7 @@ impl Body {
         }
 
         let mut conflicts = Vec::new();
+        let mut memory_conflicts = Vec::new();
         if !self.reads_before_lift.is_empty() {
             Query(graph).for_each("OperationsConflict", |row| {
                 let (Some(&a), Some(&b)) = (
@@ -158,10 +159,13 @@ impl Body {
                     && left.reads.is_disjoint(&right.writes)
                     && left.writes.is_disjoint(&right.reads)
                     && left.writes.is_disjoint(&right.writes)
-                    && !(left.traps && (right.traps || !right.writes.is_empty()))
-                    && (!right.traps || left.writes.is_empty())
                 {
-                    conflicts.push((row[0], row[1]));
+                    memory_conflicts.push((row[0], row[1]));
+                    if !(left.traps && (right.traps || !right.writes.is_empty()))
+                        && (!right.traps || left.writes.is_empty())
+                    {
+                        conflicts.push((row[0], row[1]));
+                    }
                 }
                 Ok(())
             })?;
@@ -193,6 +197,9 @@ impl Body {
             }
             for key in conflicts {
                 sink.remove("OperationsConflict", key)?;
+            }
+            for key in memory_conflicts {
+                sink.remove("MemoryConflict", key)?;
             }
             Ok(())
         })?;

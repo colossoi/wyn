@@ -152,12 +152,14 @@ impl EntryEmission<'_, '_, '_> {
         self.flush(&inside, vec![], true)?;
 
         if plan.scan {
+            let saved_transforms = std::mem::take(&mut self.body.index_transforms);
             self.body.active_dispatch = Some(statement);
             let (group, _, range) = self.chunk_range(plan.extent)?;
             self.body.parallel_phase(
                 statement,
                 &pattern,
                 Some(CollectivePhase::Apply {
+                    epilogue,
                     range: range.clone(),
                     group,
                     carries: &carries,
@@ -167,6 +169,7 @@ impl EntryEmission<'_, '_, '_> {
                 self.body.statements(preparation)?;
                 self.scan_epilogue(epilogue, range, true, plan.extent)?;
             }
+            self.body.index_transforms = saved_transforms;
             self.pending = true;
             self.dispatch_override = Some((
                 dispatch.local_size,

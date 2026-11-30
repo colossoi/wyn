@@ -279,12 +279,16 @@ fn logical_values_and_storage_reads_have_distinct_effects() {
         (EffectCompare (OperationId 2) (OperationId 1))
         (EffectCompare (OperationId 2) (OperationId 4))
         (EffectCompare (OperationId 2) (OperationId 3))
+        (EffectCompare (OperationId 1) (OperationId 4))
         (run-schedule (saturate dataflow-resources) (saturate dataflow-total) (saturate dataflow-effects))
         (fail (check (OperationRead (OperationId 0) root)))
         (check (OperationRead (OperationId 1) (ExternalMemory)))
         (fail (check (OperationsConflict (OperationId 2) (OperationId 1))))
         (check (OperationsConflict (OperationId 2) (OperationId 4)))
         (check (OperationsConflict (OperationId 2) (OperationId 3)))
+        (fail (check (MemoryConflict (OperationId 2) (OperationId 4))))
+        (fail (check (MemoryConflict (OperationId 2) (OperationId 3))))
+        (check (MemoryConflict (OperationId 1) (OperationId 4)))
     "#).unwrap();
 }
 

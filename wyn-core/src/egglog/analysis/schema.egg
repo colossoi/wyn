@@ -80,6 +80,7 @@
 (relation RegionRead (RegionKey Resource))
 (relation RegionWrite (RegionKey Resource))
 (relation RegionTrap (RegionKey))
+(relation MemoryConflict (OperationKey OperationKey))
 (relation OperationsConflict (OperationKey OperationKey))
 (relation EffectCompare (OperationKey OperationKey))
 (function OperationTotal (OperationKey) bool :merge (or old new))

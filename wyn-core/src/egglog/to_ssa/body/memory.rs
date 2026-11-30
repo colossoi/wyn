@@ -323,6 +323,22 @@ impl Body<'_, '_, '_> {
                 }
             }
             Code::Index | Code::TraversalInput => {
+                if let Some(transform) = self.index_transforms.get(&inputs[0]).cloned() {
+                    let mut args = transform.arguments;
+                    for source in transform.arrays {
+                        let mut array = self.named(source)?;
+                        for &name in &inputs[1..] {
+                            let index = self.named(name)?;
+                            array = self.index(array, index)?;
+                        }
+                        args.push(array);
+                    }
+                    let values = self.lambda(transform.function, args)?;
+                    let Some(value) = values.get(transform.output) else {
+                        return Err(error("indexed transform result is missing"));
+                    };
+                    return self.bind(&pattern, vec![value.clone()]);
+                }
                 let mut array = self.named(inputs[0])?;
                 for &name in &inputs[1..] {
                     let index = self.named(name)?;

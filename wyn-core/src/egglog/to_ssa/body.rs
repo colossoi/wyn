@@ -55,6 +55,15 @@ impl Collection {
     }
 }
 
+/// A pure element transform, scoped to a consumer that owns every affected read.
+#[derive(Clone)]
+pub(super) struct IndexTransform {
+    pub function: Value,
+    pub arguments: Vec<Typed>,
+    pub arrays: Vec<Value>,
+    pub output: usize,
+}
+
 pub(super) struct Body<'a, 'p, 'source> {
     pub compiler: &'a mut Compiler<'p, 'source>,
     pub builder: FuncBuilder,
@@ -65,6 +74,7 @@ pub(super) struct Body<'a, 'p, 'source> {
     local_arrays: LookupMap<ValueRef, PlaceId>,
     next_workgroup_array: u32,
     pub subgroup: Option<subgroups::Subgroup>,
+    pub index_transforms: LookupMap<Value, IndexTransform>,
     pub storage_accesses: LookupMap<BindingRef, crate::ResourceAccess>,
     pub restored_reads: LookupMap<PlaceId, BindingRef>,
     pub active_dispatch: Option<Value>,
@@ -105,6 +115,7 @@ impl<'a, 'p, 'source> Body<'a, 'p, 'source> {
             local_arrays: LookupMap::default(),
             next_workgroup_array: 0,
             subgroup: None,
+            index_transforms: LookupMap::default(),
             storage_accesses: LookupMap::default(),
             restored_reads: LookupMap::default(),
             active_dispatch: None,

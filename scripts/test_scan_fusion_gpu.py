@@ -18,7 +18,10 @@ def main():
         directory = Path(temp)
         source = directory / 'scan.wyn'
         source.write_text((ROOT / 'tests/compiler/cases/repeated_read_fusion.wyn').read_text()
-                          .replace('[8193]', '[]'))
+                          .replace('[8193]', '[]') + '\n' +
+                          (ROOT / 'tests/compiler/cases/scan_scatter_completed_inputs.wyn').read_text()
+                          .replace('[8193]', '[]').replace('[17]', '[]')
+                          .replace('replicate(8193,-1)', 'replicate(length(ids),-1)'))
         cases = 0
         for target in ['wgsl', 'spirv']:
             shader = directory / ('scan.wgsl' if target == 'wgsl' else 'scan.spv')
@@ -45,6 +48,20 @@ def main():
                     assert result.returncode == 0, (target, entry, n, result.stderr)
                     assert flatten(json.loads(output.read_text())) == prefix, (target, entry, n)
                     assert flatten(json.loads(scalar.read_text())) == [reduction], (target, entry, n)
+                    cases += 1
+                (directory / 'keys.bin').write_bytes(struct.pack('<' + 'i' * (n + 1), *([1] * (n + 1))))
+                for entry in ['routed', 'initialized', 'small', 'retained']:
+                    output = directory / 'output.json'
+                    prefix_output = directory / 'prefix.json'
+                    outputs = ['--output', f'result_0:{prefix_output}', '--output', f'result_1:{output}'] if entry == 'retained' else ['--output', f'{entry}:{output}']
+                    result = subprocess.run([VIZ, 'pipeline', str(shader), '--entry', entry, '--headless', '--no-config',
+                                             '--input', f'keys:{directory / "keys.bin"}',
+                                             '--input', f'ids:{directory / "ids.bin"}', *outputs],
+                                            capture_output=True, text=True, timeout=60)
+                    assert result.returncode == 0, (target, entry, n, result.stderr)
+                    assert flatten(json.loads(output.read_text())) == ids, (target, entry, n)
+                    if entry == 'retained':
+                        assert flatten(json.loads(prefix_output.read_text())) == list(range(1, n + 1)), (target, entry, n)
                     cases += 1
         print(f'{cases} scan fusion GPU cases passed')
 
