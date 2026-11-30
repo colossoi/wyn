@@ -1,21 +1,65 @@
 -- Stable radix sorting with sixteen bins per pass. Elements may have any type.
 -- get_bit must return 0 or 1; bits are numbered from least significant to most.
-def radix_sort_step<[n], T>(xs: [n]T, get_bit: i32 -> T -> i32, digit_n: i32) [n]T =
-  let bins = map(|x| get_bit(digit_n,x) + 2*get_bit(digit_n+1,x)
-    + 4*get_bit(digit_n+2,x) + 8*get_bit(digit_n+3,x),xs) in
-  let flags = map(|bin| map(|b| if b == bin then 1i32 else 0i32,iota(16)),bins) in
-  let ranks = scan(|a,b| map(|(x,y)| x+y,zip(a,b)),replicate(16,0i32),flags) in
-  let totals = reduce_comm(|a,b| map(|(x,y)| x+y,zip(a,b)),replicate(16,0i32),flags) in
-  let destinations = map2(|bin,rank|
-    let start = loop start=0i32 for b<bin do start+totals[b] in
-    start+rank[bin]-1,bins,ranks) in
+
+def digit<T>(get_bit: i32 -> T -> i32, start: i32, x: T) i32 =
+  get_bit(start,x) + 2*get_bit(start+1,x)
+  + 4*get_bit(start+2,x) + 8*get_bit(start+3,x)
+
+-- A block has at most 32 items, so each bucket count fits in one byte.
+def flags(bin: i32) (u32,u32,u32,u32) =
+  let bit = 1u32 << u32(8*(bin%4)) in
+  (if bin/4 == 0 then bit else 0u32,
+   if bin/4 == 1 then bit else 0u32,
+   if bin/4 == 2 then bit else 0u32,
+   if bin/4 == 3 then bit else 0u32)
+
+def count_at(words: (u32,u32,u32,u32), bin: i32) i32 =
+  let (a,b,c,d) = words in
+  let counts = if bin < 8 then (if bin < 4 then a else b)
+               else (if bin < 12 then c else d) in
+  i32((counts >> u32(8*(bin%4))) & 255u32)
+
+def sort_digit<[n], T>(xs: [n]T, get_digit: T -> i32) [n]T =
+  let blocks = length(xs)/32 + (length(xs)%32+31)/32 in
+  let zero = (0u32,0u32,0u32,0u32) in
+  let (ranks, histograms) = unzip(map(|block|
+    let start = 32*block in
+    let count = min(32,length(xs)-start) in
+    let initial: [32]i32 = scratch(32) in
+    let (ranks,counts) = loop (ranks,counts) = (initial,zero) for lane<count do
+      let bin = get_digit(xs[start+lane]) in
+      let rank = count_at(counts,bin) in
+      let (a,b,c,d) = counts in
+      let (w,x,y,z) = flags(bin) in
+      (ranks with [lane] = rank*16+bin, (a+w,b+x,c+y,d+z)) in
+    let totals: [16]i32 = map(|bin| count_at(counts,bin),iota(16)) in
+    (ranks,totals),iota(blocks))) in
+  -- Bin-major order scans earlier bins before earlier blocks within each bin.
+  let totals = flatten(transpose(histograms)) in
+  let offsets = map2(( - ),scan((+),0i32,totals),totals) in
+  let destinations: [n]i32 = tabulate(length(xs), |i|
+    let block = i/32 in
+    let packed = ranks[block][i%32] in
+    offsets[(packed%16)*blocks+block] + packed/16) in
   scatter(duplicate_scratch(xs),destinations,xs)
+
+def radix_sort_step<[n], T>(xs: [n]T, get_bit: i32 -> T -> i32, digit_n: i32) [n]T =
+  sort_digit(xs,|x| digit(get_bit,digit_n,x))
+
+-- get_digit(start, x) returns the four-bit digit at start in [0, 15].
+-- The final pass ignores any bits past num_bits.
+def radix_sort_digits<[n], T>(num_bits: i32, get_digit: i32 -> T -> i32, xs: [n]T) [n]T =
+  let passes = if length(xs) == 0 || num_bits <= 0 then 0 else (num_bits-1)/4+1 in
+  loop xs=xs for pass<passes do
+    let start = pass*4 in
+    let mask = (1i32 << min(4,num_bits-start))-1 in
+    sort_digit(xs,|x| get_digit(start,x) & mask)
 
 -- Sort by exactly num_bits low bits. Empty arrays and nonpositive bit counts
 -- are unchanged; a partial final digit never calls get_bit beyond num_bits.
 def radix_sort<[n], T>(num_bits: i32, get_bit: i32 -> T -> i32, xs: [n]T) [n]T =
   let passes = if length(xs) == 0 || num_bits <= 0 then 0 else
-    num_bits / 4 + i32.bool(num_bits % 4 != 0) in
+    (num_bits - 1)/4 + 1 in
   let bit = |i,x| if i < num_bits then get_bit(i,x) else 0i32 in
   loop xs=xs for pass<passes do radix_sort_step(xs,bit,pass*4)
 

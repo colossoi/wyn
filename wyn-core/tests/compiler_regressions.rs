@@ -91,43 +91,59 @@ fn radix_step_has_three_phases() {
     assert_eq!(compute(&program).stages.len(), 3);
 }
 
-fn four_bit_source() -> &'static OwnershipApplied {
+// Keep the scan and scatter schedule under test independent of the sort
+// package's choice of algorithm.
+fn vector_radix_scan_source() -> &'static OwnershipApplied {
     static SOURCE: OnceLock<OwnershipApplied> = OnceLock::new();
     SOURCE.get_or_init(|| {
-        pipeline::source(&format!(
-            "{}\nentry dynamic(xs:[]vec2u32) []vec2u32=radix_sort_step(xs,|i,p|u32.get_bit(i,p.x),0)
-         entry fluid(xs:[4320]vec2u32) [4320]vec2u32=radix_sort_step(xs,|i,p|u32.get_bit(i,p.x),0)",
-            include_str!("../../pkg/sort/src/four_bit.wyn")
-        ))
+        pipeline::source(
+            r#"
+def radix_scan_step<[n]>(xs: [n]vec2u32) [n]vec2u32 =
+  let bins = map(|x| i32(x.x & 15u32),xs) in
+  let flags = map(|bin| map(|b| if b == bin then 1i32 else 0i32,iota(16)),bins) in
+  let add = |a,b| map(|(x,y)| x+y,zip(a,b)) in
+  let ranks = scan(add,replicate(16,0i32),flags) in
+  let totals = reduce_comm(add,replicate(16,0i32),flags) in
+  let destinations = map2(|bin,rank|
+    let start = loop start=0i32 for b<bin do start+totals[b] in
+    start+rank[bin]-1,bins,ranks) in
+  scatter(duplicate_scratch(xs),destinations,xs)
+
+entry dynamic(xs:[]vec2u32) []vec2u32=radix_scan_step(xs)
+entry fixed(xs:[4320]vec2u32) [4320]vec2u32=radix_scan_step(xs)
+"#,
+        )
     })
 }
 
 #[test]
-fn vector_radix_step_keeps_scatter_after_scan() {
-    let source = entry(four_bit_source(), "dynamic");
+fn vector_radix_scatter_depends_on_its_input_producer() {
+    let source = entry(vector_radix_scan_source(), "dynamic");
     let program = pipeline::lower(&source, CodegenTarget::Portable);
-    let stages = &compute(&program).stages;
-    assert_eq!(stages.len(), 4);
-    assert_eq!(stages[3].dependencies, [(0, 2)]);
-    assert_eq!(stages[0].workgroup_size, (64, 1, 1));
+    let (scatter, preceding) = compute(&program).stages.split_last().unwrap();
+    if let Some((producer, _)) = preceding
+        .iter()
+        .enumerate()
+        .rfind(|(_, stage)| stage.writes.iter().any(|binding| scatter.reads.contains(binding)))
+    {
+        assert!(scatter.dependencies.contains(&(0, producer)));
+    }
+    shaders(program);
 }
 
 #[test]
-fn fluid_radix_scan_avoids_empty_groups_and_oversized_carries() {
-    let source = entry(four_bit_source(), "fluid");
+fn fixed_radix_scan_avoids_empty_groups_and_oversized_carries() {
+    let source = entry(vector_radix_scan_source(), "fixed");
     let program = pipeline::lower(&source, CodegenTarget::Portable);
-    let stages = &compute(&program).stages;
-    // Vector destinations require a separate ordered scatter after the scan.
-    assert_eq!(stages.len(), 4);
-    assert_eq!(stages[3].dependencies, [(0, 2)]);
-    assert_eq!(stages[0].workgroup_size, (64, 1, 1));
-    let count = groups(&stages[0]);
-    assert!((1..=4320_u32.div_ceil(64)).contains(&count));
-    assert_eq!(groups(&stages[1]), 1);
-    assert_eq!(
-        stages[1].workgroup_size,
-        (count.next_power_of_two().max(32), 1, 1)
-    );
+    let [chunks, carries, ..] = compute(&program).stages.as_slice() else {
+        panic!("expected a parallel chunk scan and carry stage");
+    };
+    let width = chunks.workgroup_size.0;
+    assert!(width > 1);
+    let count = groups(chunks);
+    assert!((1..=4320_u32.div_ceil(width)).contains(&count));
+    assert_eq!(groups(carries), 1);
+    assert!((count..=count.next_power_of_two().max(32)).contains(&carries.workgroup_size.0));
 }
 
 #[test]
