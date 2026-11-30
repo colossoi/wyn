@@ -14,7 +14,7 @@ use std::hash::Hash;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct Expression<K> {
-    code: Code,
+    code: Definition<Code>,
     operands: SmallVec<[K; 2]>,
     index: Option<Value>,
     ty: Value,
@@ -65,22 +65,32 @@ impl Reuse<ValueRef> {
         body: &BodyGraph,
         operation: OperationId,
         replace: bool,
+        read_only: bool,
     ) -> Result<Option<Expression<ValueRef>>, OptimizeError> {
         let op = &body.ir.operations[operation];
-        let (Definition::Other(code), [ty]) = (&op.definition, op.result_types.as_slice()) else {
+        let [ty] = op.result_types.as_slice() else {
             return Ok(None);
         };
         let key = body.operations[operation];
         let output = ValueRef::Result(operation, 0);
-        if !code.has_expression_identity()
-            || !query.contains("RepeatableOperation", key)?
-            || query.value_name(body.names[&output])?.is_none()
-        {
+        let repeatable = match &op.definition {
+            Definition::Call(_) => {
+                read_only
+                    && query.flag("PureOperation", key)?
+                    && !query.contains("InvocationDependent", key)?
+            }
+            Definition::Other(code) => {
+                let stable_read = read_only && matches!(code, Code::Index | Code::TraversalInput);
+                stable_read
+                    || (code.has_expression_identity() && query.contains("RepeatableOperation", key)?)
+            }
+        };
+        if !repeatable || query.value_name(body.names[&output])?.is_none() {
             return Ok(None);
         }
         Ok(self.observe(
             Expression {
-                code: code.clone(),
+                code: op.definition.clone(),
                 operands: SmallVec::from_slice(&op.inputs),
                 index: query.0.formula_at(key, Formula::Index),
                 ty: *ty,
@@ -88,6 +98,35 @@ impl Reuse<ValueRef> {
             output,
             replace,
         ))
+    }
+
+    /// Prove that a second traversal cannot introduce a new trap. The caller
+    /// must establish unchanged memory and corresponding traversal parameters.
+    pub fn repeats_traps(
+        query: Query<'_>,
+        body: &BodyGraph,
+        first: RegionId,
+        second: RegionId,
+    ) -> Result<bool, OptimizeError> {
+        let mut reuse = Self::default();
+        if body.ir.regions[first].parameters.len() != body.ir.regions[second].parameters.len() {
+            return Ok(false);
+        }
+        for i in 0..body.ir.regions[first].parameters.len() {
+            reuse.replacements.insert(ValueRef::Parameter(second, i), ValueRef::Parameter(first, i));
+        }
+        for &op in &body.ir.regions[first].operations {
+            reuse.visit(query, body, op, true, true)?;
+        }
+        for &op in &body.ir.regions[second].operations {
+            reuse.visit(query, body, op, true, true)?;
+            if query.contains("OperationTrap", body.operations[op])?
+                && !reuse.replacements.contains_key(&ValueRef::Result(op, 0))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub fn scope(
@@ -99,7 +138,7 @@ impl Reuse<ValueRef> {
     ) -> Result<(), OptimizeError> {
         for &(ancestor, end) in prefixes {
             for &op in &body.ir.regions[ancestor].operations[..end] {
-                self.visit(query, body, op, false)?;
+                self.visit(query, body, op, false, false)?;
             }
         }
         self.region(query, body, region)?;
@@ -118,7 +157,7 @@ impl Reuse<ValueRef> {
             for edge in &body.ir.operations[op].bodies {
                 self.region(query, body, edge.region)?;
             }
-            definitions.extend(self.visit(query, body, op, true)?);
+            definitions.extend(self.visit(query, body, op, true, false)?);
         }
         for expression in definitions {
             self.visible.remove(&expression);
@@ -172,20 +211,20 @@ impl Reuse<Value> {
                 }
             }
             let expression = Expression {
-                code,
+                code: Definition::Other(code),
                 operands,
                 index: graph.formula_at(operation, Formula::Index),
                 ty,
             };
             if let Some(expression) = self.observe(expression, output, true) {
-                if expression.code == Code::Product {
+                if expression.code == Definition::Other(Code::Product) {
                     products.insert(output, expression.operands.clone());
                 }
                 definitions.push((output, expression));
             }
         }
         for (output, expression) in definitions {
-            if expression.code == Code::Product {
+            if expression.code == Definition::Other(Code::Product) {
                 products.remove(&output);
             }
             self.visible.remove(&expression);

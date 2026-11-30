@@ -1,5 +1,5 @@
 //! Keep parallel candidate discovery, splices and cleanup on the same Rust graph.
-use super::super::dataflow::ir::Code;
+use super::super::dataflow::{cse, ir::Code};
 use super::super::query::Query;
 use super::super::{analysis, timing, OptimizeError};
 use crate::egglog::graph::{Formula, Graph, Origin};
@@ -390,7 +390,16 @@ fn legal_at(
     {
         return Ok(Some(loads));
     }
-    Ok((!effects_conflict(graph, a, b, true)?).then_some(loads))
+    let mut repeats_traps = false;
+    if a.traps && b.traps && a.writes.is_empty() && b.writes.is_empty() {
+        repeats_traps = cse::Reuse::repeats_traps(Query(graph), &body.graph, first_lane, second_lane)?;
+        for &region in &second_regions {
+            if region != second_lane && Query(graph).contains("RegionTrap", body.graph.regions[region])? {
+                repeats_traps = false;
+            }
+        }
+    }
+    Ok((!effects_conflict(graph, a, b, !repeats_traps)?).then_some(loads))
 }
 
 #[derive(Clone, Default)]

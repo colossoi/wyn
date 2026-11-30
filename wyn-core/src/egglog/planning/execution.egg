@@ -319,6 +319,8 @@
 (rule ((NativeNeutralPrefix operation clause slot) (< slot (wyn-fold-seed-count operation clause))
        (= neutral (wyn-fold-seed operation clause slot)) (AdditionZero neutral))
       ((NativeNeutralPrefix operation clause (+ slot 1))) :ruleset execution-features)
+(rule ((NativeClausePrefix operation clause) (CollectedClause operation clause))
+      ((NativeClausePrefix operation (+ clause 1))) :ruleset execution-features)
 (rule ((NativeClausePrefix operation clause) (< clause (wyn-result-count operation))
        (= kind (wyn-result-kind operation clause)) (!= kind (Folded (Total)))
        (!= kind (Folded (InclusiveScan))) (!= kind (Folded (ExclusiveScan))))
