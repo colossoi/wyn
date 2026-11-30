@@ -13,6 +13,9 @@
 (relation Reuse (i64))
 (relation StorageCandidate (i64))
 (relation Indexed (i64))
+(relation SliceLayout (i64 i64 bool))
+(relation SliceLayoutBlocked (i64))
+(ruleset storage-slices)
 (function AllocationBoundary (SourceValue i64) bool :merge (or old new))
 (relation Allocation (i64))
 (relation PlaceIndex (i64 i64))
@@ -72,6 +75,17 @@
 (rule ((Reuse root) (OriginLoad v p after) (= root (Web v))
        (= false (MultipleOrigins root)) (= false (AccessedLater v)) (Allocation p))
       ((set (Existing root) p)) :ruleset storage-allocation)
+
+; A proposed slice layout shares more storage than the ordinary version webs.
+; Only writes to those additional aliases need another interference check.
+(rule ((SliceLayout v root is-slice) (Escape v))
+      ((SliceLayoutBlocked root)) :ruleset storage-slices)
+(rule ((Write after v) (SliceLayout v root false) (FlowLive after old)
+       (SliceLayout old root old-slice) (!= old v))
+      ((SliceLayoutBlocked root)) :ruleset storage-slices)
+(rule ((FlowParameter point a) (FlowParameter point b) (!= a b)
+       (FlowLive point a) (FlowLive point b) (SliceLayout a root a-slice) (SliceLayout b root b-slice))
+      ((SliceLayoutBlocked root)) :ruleset storage-slices)
 
 ; Initialization is proved on selected version webs before physical allocation.
 (relation StorageEntry (SourceValue i64))

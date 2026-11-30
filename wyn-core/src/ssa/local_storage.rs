@@ -11,13 +11,15 @@ use super::types::{
 use super::{eliminate_dead_pure_instructions, ownership, ValueUses};
 use crate::builtins::catalog;
 use crate::error::{CompilerError, Result};
-use crate::op::OpTag;
+use crate::op::{BinaryOperator, OpTag};
 use crate::timing;
 use crate::types::{Type, TypeExt, TypeName};
 use crate::{BindingRef, FunctionId, LookupMap, LookupSet};
 use egglog_engine::{Read, Write};
 use wyn_graph::DominatorTree;
 
+#[path = "local_slice.rs"]
+mod slices;
 #[path = "workgroup_storage.rs"]
 mod workgroup;
 
@@ -199,8 +201,12 @@ fn bufferize(name: &str, body: &mut FuncBody) -> Result<()> {
     let (places, reused) = timing::time("ssa storage / allocate", || allocate(body, &analysis))?;
     timing::time("ssa storage / verify", || verify(body, &analysis, &places))?;
     timing::time("ssa storage / rewrite", || {
-        rewrite(body, &analysis.roots, &places, &reused)
-    })
+        rewrite(body, &analysis, &places, &reused)
+    })?;
+    if !analysis.layouts.is_empty() {
+        remove_unused_loads(body);
+    }
+    Ok(())
 }
 
 fn remove_unused_loads(body: &mut FuncBody) {
@@ -253,6 +259,7 @@ struct Analysis {
     origins: LookupMap<ValueId, Vec<ValueId>>,
     candidates: Vec<ValueId>,
     existing: LookupMap<ValueId, PlaceId>,
+    layouts: LookupMap<ValueId, slices::Layout>,
 }
 
 const ANALYSIS_SCHEDULE: &str = "(run-schedule (saturate storage-webs) (saturate flow-live) (saturate storage-select) (saturate storage-existing) (saturate storage-allocation) (saturate storage-initialization) (saturate flow-initialization))";
@@ -352,12 +359,8 @@ fn analyze(body: &FuncBody) -> Result<Analysis> {
                 }
                 ValueDef::Inst { inst } => {
                     let data = &body.inner.insts[inst].data;
-                    let forwarded = match data {
-                        InstKind::Op { tag: OpTag::Materialize, operands } => Some(operands.as_slice()),
-                        _ => update(data),
-                    };
-                    if let Some(xs) = forwarded {
-                        if let Some(source) = xs[0].as_ssa().and_then(|v| indices.get(&v)) {
+                    if let Some((operand, _)) = slices::layout_source(data) {
+                        if let Some(source) = operand.as_ssa().and_then(|v| indices.get(&v)) {
                             sink.add("Link", (id, *source as i64))?;
                         } else { sink.add("Escape", (id,))?; }
                         if update(data).is_some() { sink.add("Updated", (id,))?; }
@@ -406,7 +409,7 @@ fn analyze(body: &FuncBody) -> Result<Analysis> {
                         let modeled = matches!(&node.data, InstKind::Op { tag: OpTag::Tuple, .. })
                             || matches!(&node.data,
                             InstKind::Op { tag: OpTag::Index | OpTag::DynamicExtract | OpTag::Materialize, .. } if i == 0)
-                            || update(&node.data).is_some_and(|_| i == 0)
+                            || (i == 0 && (update(&node.data).is_some() || slices::source(&node.data).is_some()))
                             || matches!(&node.data, InstKind::Op { tag: OpTag::Intrinsic { id, .. }, .. }
                                 if *id == catalog().known().length || *id == catalog().known().storage_len);
                         if !modeled { sink.add("Escape", (v as i64,))?; }
@@ -461,12 +464,60 @@ fn analyze(body: &FuncBody) -> Result<Analysis> {
     for v in origin_values {
         origins.entry(roots[&v]).or_default().push(v);
     }
-    Ok(Analysis {
+    let mut analysis = Analysis {
         roots,
         origins,
         candidates,
         existing,
-    })
+        layouts: LookupMap::default(),
+    };
+    let proposals = slices::plan(body, &analysis);
+    if proposals.is_empty() {
+        return Ok(analysis);
+    }
+    graph
+        .update(|mut sink| {
+            for (&root, proposal) in &proposals {
+                for &value in proposal.offsets.keys() {
+                    let is_slice = body
+                        .inner
+                        .inst_of_value(value)
+                        .is_some_and(|inst| slices::source(&body.inner.insts[inst].data).is_some());
+                    sink.add(
+                        "SliceLayout",
+                        (indices[&value] as i64, indices[&root] as i64, is_slice),
+                    )?;
+                }
+            }
+            Ok::<_, egglog_engine::Error>(())
+        })
+        .map_err(map_error)?;
+    graph.parse_and_run_program(None, "(run-schedule (run storage-slices))").map_err(map_error)?;
+    for (root, proposal) in proposals {
+        if graph.read(|r| r.contains("SliceLayoutBlocked", indices[&root] as i64)).map_err(map_error)? {
+            continue;
+        }
+        let ordinary_roots: LookupSet<_> = proposal.offsets.keys().map(|v| analysis.roots[v]).collect();
+        let mut initializers = Vec::new();
+        for ordinary in ordinary_roots {
+            initializers.extend(
+                analysis.origins.remove(&ordinary).into_iter().flatten().filter(|value| {
+                    body.inner
+                        .inst_of_value(*value)
+                        .is_some_and(|inst| slices::source(&body.inner.insts[inst].data).is_none())
+                }),
+            );
+        }
+        for &value in proposal.offsets.keys() {
+            analysis.roots.insert(value, root);
+        }
+        analysis.origins.insert(root, initializers);
+        if !analysis.candidates.contains(&root) {
+            analysis.candidates.push(root);
+        }
+        analysis.layouts.insert(root, proposal);
+    }
+    Ok(analysis)
 }
 
 fn allocate(
@@ -477,6 +528,7 @@ fn allocate(
         origins,
         candidates,
         existing,
+        layouts,
         ..
     } = analysis;
     let mut places = LookupMap::default();
@@ -513,7 +565,11 @@ fn allocate(
         };
         // Liveness permits destructive reuse, but the original place must also
         // exist on every path where the complete version web will access it.
+        let layout = layouts.get(&root);
         let existing = existing.get(&root).copied().filter(|place| {
+            if layout.is_some() {
+                return false;
+            }
             let Some(&(allocation, index)) = allocations.get(place) else {
                 return false;
             };
@@ -524,8 +580,10 @@ fn allocate(
             })
         });
         let place = existing.unwrap_or_else(|| {
+            let elem_ty =
+                layout.map_or_else(|| body.get_value_type(root).clone(), |layout| layout.ty.clone());
             let place = body.places.insert(PlaceInfo {
-                elem_ty: body.get_value_type(root).clone(),
+                elem_ty,
                 origin: PlaceOrigin::Instruction,
             });
             let entry = body.inner.entry;
@@ -534,7 +592,9 @@ fn allocate(
             body.inner.blocks[entry].insts.extend(tail);
             place
         });
-        if existing.is_some() {
+        if layout.is_some() {
+            reused.extend(sources.iter().copied());
+        } else if existing.is_some() {
             reused.insert(sources[0]);
         }
         places.insert(root, place);
@@ -544,24 +604,33 @@ fn allocate(
 
 fn rewrite(
     body: &mut FuncBody,
-    roots: &LookupMap<ValueId, ValueId>,
+    analysis: &Analysis,
     places: &LookupMap<ValueId, PlaceId>,
     reused: &LookupSet<ValueId>,
 ) -> Result<()> {
-    if places.is_empty() {
-        return Ok(());
-    }
+    let Analysis { roots, layouts, .. } = analysis;
     let blocks: Vec<_> = body.inner.blocks.keys().collect();
     let promoted: LookupMap<_, _> =
         roots.keys().filter_map(|v| places.get(&roots[v]).map(|p| (*v, *p))).collect();
+    let offset = |v: ValueId| layouts.get(&roots[&v]).map_or(0, |layout| layout.offsets[&v]);
     let mut removed = LookupSet::default();
     let mut substitutions = Substitutions::default();
+    let mut slice_copies = Vec::new();
     for &block in &blocks {
         let old = std::mem::take(&mut body.inner.blocks[block].insts);
         for inst in old {
             let node = body.inner.insts[inst].clone();
+            if let (Some(result), Some((source, start))) = (node.result, slices::source(&node.data)) {
+                if !layouts.contains_key(&roots[&result]) {
+                    let source_place = source.as_ssa().and_then(|v| promoted.get(&v).copied());
+                    let destination = promoted.get(&result).copied();
+                    slice_copies.push((inst, source_place, destination, start));
+                    body.inner.blocks[block].insts.push(inst);
+                    continue;
+                }
+            }
             if let Some(xs) = update(&node.data) {
-                if let Some(&place) = xs[0].as_ssa().and_then(|v| promoted.get(&v)) {
+                if let Some((v, &place)) = xs[0].as_ssa().and_then(|v| promoted.get(&v).map(|p| (v, p))) {
                     let Some(elem_ty) = body.places[place].elem_ty.elem_type().cloned() else {
                         return Err(invalid("array place has no element type"));
                     };
@@ -569,11 +638,12 @@ fn rewrite(
                         elem_ty,
                         origin: PlaceOrigin::Instruction,
                     });
+                    let index = array_index(body, block, xs[1], offset(v));
                     body.inner.append_void_inst(
                         block,
                         InstKind::PlaceIndex {
                             place,
-                            index: xs[1],
+                            index,
                             result: element,
                         },
                     );
@@ -593,7 +663,9 @@ fn rewrite(
                 operands,
             } = &node.data
             {
-                if let Some(&place) = operands[0].as_ssa().and_then(|v| promoted.get(&v)) {
+                if let Some((v, &place)) =
+                    operands[0].as_ssa().and_then(|v| promoted.get(&v).map(|p| (v, p)))
+                {
                     let Some(elem_ty) = body.places[place].elem_ty.elem_type().cloned() else {
                         return Err(invalid("array place has no element type"));
                     };
@@ -601,11 +673,12 @@ fn rewrite(
                         elem_ty,
                         origin: PlaceOrigin::Instruction,
                     });
+                    let index = array_index(body, block, operands[1], offset(v));
                     body.inner.append_void_inst(
                         block,
                         InstKind::PlaceIndex {
                             place,
-                            index: operands[1],
+                            index,
                             result: element,
                         },
                     );
@@ -621,7 +694,8 @@ fn rewrite(
                         tag: OpTag::Materialize,
                         ..
                     }
-                ) || reused.contains(&v)
+                ) || slices::source(&node.data).is_some()
+                    || reused.contains(&v)
                 {
                     removed.insert(inst);
                     continue;
@@ -709,6 +783,9 @@ fn rewrite(
         body.inner.insts.remove(id);
     }
     substitutions.finish(&mut body.inner);
+    for (slice, source, destination, start) in slice_copies {
+        super::array_copy::lower_local_slice(body, slice, source, destination, start)?;
+    }
     eliminate_dead_pure_instructions(body);
     // Retired versions have no remaining uses. Drop their metadata after DCE
     // has discarded now-unneeded aggregate reconstructions.
@@ -721,6 +798,24 @@ fn rewrite(
         ValueDef::FunctionParam { .. } => true,
     });
     Ok(())
+}
+
+fn array_index(body: &mut FuncBody, block: BlockId, index: ValueRef, offset: i32) -> ValueRef {
+    if offset == 0 {
+        return index;
+    }
+    let ty = body.value_ref_type(index);
+    let offset = match ty {
+        Type::Constructed(TypeName::UInt(32), _) => ConstantValue::U32(offset as u32),
+        _ => ConstantValue::I32(offset),
+    };
+    op(
+        body,
+        block,
+        OpTag::BinOp(BinaryOperator::Add),
+        vec![index, ValueRef::Const(offset)],
+        ty,
+    )
 }
 
 fn invalid(message: &str) -> CompilerError {

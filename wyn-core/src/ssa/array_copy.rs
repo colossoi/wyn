@@ -1,8 +1,10 @@
 //! Expand retained memory transfers after storage selection, for both backends.
+use super::ir::InstPlacement;
 use super::types::{
     BlockId, ConstantValue, ControlHeader, FuncBody, InstId, InstKind, PlaceId, PlaceInfo, PlaceOrigin,
     Terminator, ValueRef,
 };
+use crate::error::{CompilerError, Result};
 use crate::op::{BinaryOperator, OpTag};
 use crate::types::{self, Type, TypeExt, TypeName};
 
@@ -61,13 +63,103 @@ fn expand(body: &mut FuncBody, block: BlockId, copy: InstId) {
     let source_ty = body.value_ref_type(source);
     let destination_ty = body.value_ref_type(destination);
     let element = matching_view_element(&source_ty, &destination_ty).expect("copy element");
+    let end = split_at_transfer(body, block, copy).expect("copy in block");
+    body.inner.insts.remove(copy);
+    counted(body, block, end, start, length, step, |body, block, index| {
+        let source = view_place(body, block, source, index, element);
+        let destination = view_place(body, block, destination, index, element);
+        copy_place(body, block, source, destination, element)
+    });
+}
+
+/// Materialize a local slice whose layout could not share the source backing.
+pub(super) fn lower_local_slice(
+    body: &mut FuncBody,
+    slice: InstId,
+    source: Option<PlaceId>,
+    destination: Option<PlaceId>,
+    start: i32,
+) -> Result<()> {
+    let node = &body.inner.insts[slice];
+    let (Some(result), Some(block), InstKind::Op { operands, .. }) =
+        (node.result, node.placement.block(), &node.data)
+    else {
+        return Err(CompilerError::Internal(
+            "local slice is not a placed value".into(),
+        ));
+    };
+    let ty = body.get_value_type(result).clone();
+    let Some(Type::Constructed(TypeName::Size(count), _)) = ty.array_size() else {
+        return Err(CompilerError::Internal("local slice has no fixed size".into()));
+    };
+    let Some(element) = ty.elem_type().cloned() else {
+        return Err(CompilerError::Internal("local slice has no element type".into()));
+    };
+    let count = *count as i32;
+    let base = operands[0];
+    let Some(end) = split_at_transfer(body, block, slice) else {
+        return Err(CompilerError::Internal(
+            "local slice is missing from its block".into(),
+        ));
+    };
+    let source = source.unwrap_or_else(|| {
+        let place = allocate(body, block, body.value_ref_type(base));
+        body.inner.append_void_inst(block, InstKind::Store { place, value: base });
+        place
+    });
+    let output = destination.unwrap_or_else(|| allocate(body, block, ty));
+    if destination.is_some() {
+        body.inner.insts.remove(slice);
+    } else {
+        let node = &mut body.inner.insts[slice];
+        node.data = InstKind::Load { place: output };
+        node.placement = InstPlacement::Block(end);
+        body.inner.blocks[end].insts.insert(0, slice);
+    }
+    let index_const = |n| ValueRef::Const(ConstantValue::I32(n));
+    counted(
+        body,
+        block,
+        end,
+        index_const(0),
+        index_const(count),
+        index_const(1),
+        |body, block, index| {
+            let from = if start == 0 {
+                index
+            } else {
+                operation(
+                    body,
+                    block,
+                    OpTag::BinOp(BinaryOperator::Add),
+                    vec![index, index_const(start)],
+                    types::i32(),
+                )
+            };
+            let source = child(body, block, source, from, &element);
+            let destination = child(body, block, output, index, &element);
+            copy_place(body, block, source, destination, &element)
+        },
+    );
+    Ok(())
+}
+
+fn allocate(body: &mut FuncBody, block: BlockId, elem_ty: Type) -> PlaceId {
+    let result = body.places.insert(PlaceInfo {
+        elem_ty,
+        origin: PlaceOrigin::Instruction,
+    });
+    body.inner.append_void_inst(block, InstKind::Alloca { result });
+    result
+}
+
+fn split_at_transfer(body: &mut FuncBody, block: BlockId, transfer: InstId) -> Option<BlockId> {
+    let at = body.inner.blocks[block].insts.iter().position(|&id| id == transfer)?;
     let end = body.inner.create_block();
-    let at = body.inner.blocks[block].insts.iter().position(|&id| id == copy).expect("copy in block");
     let tail = body.inner.blocks[block].insts.split_off(at + 1);
     body.inner.blocks[block].insts.pop();
-    body.inner.insts.remove(copy);
     for &id in &tail {
-        body.inner.insts[id].placement = super::ir::InstPlacement::Block(end);
+        body.inner.insts[id].placement = InstPlacement::Block(end);
     }
     body.inner.blocks[end].insts = tail;
     body.inner.blocks[end].term =
@@ -80,11 +172,7 @@ fn expand(body: &mut FuncBody, block: BlockId, copy: InstId) {
     ) {
         body.inner.blocks[end].control_header = body.inner.blocks[block].control_header.take();
     }
-    counted(body, block, end, start, length, step, |body, block, index| {
-        let source = view_place(body, block, source, index, element);
-        let destination = view_place(body, block, destination, index, element);
-        copy_place(body, block, source, destination, element)
-    });
+    Some(end)
 }
 
 fn counted(

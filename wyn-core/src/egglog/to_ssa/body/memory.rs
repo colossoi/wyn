@@ -1183,6 +1183,39 @@ impl Body<'_, '_, '_> {
             .integer_literal(&count)
             .and_then(|size| usize::try_from(size).ok())
             .filter(|&size| size > 0 && size <= capacity);
+        if let (Some(size), Some(offset)) = (exact_size, self.integer_literal(&start)) {
+            if self.integer_literal(&stride) == Some(1)
+                && array.ty.array_rank() == Some(1)
+                && array.ty.array_variant().is_some_and(types::is_array_variant_composite)
+                && matches!(
+                    element,
+                    Type::Constructed(
+                        TypeName::Int(_)
+                            | TypeName::UInt(_)
+                            | TypeName::Float(_)
+                            | TypeName::Bool
+                            | TypeName::Vec,
+                        _
+                    )
+                )
+                && usize::try_from(offset)
+                    .ok()
+                    .and_then(|offset| offset.checked_add(size))
+                    .is_some_and(|end| end <= capacity && i32::try_from(end).is_ok())
+            {
+                let start = self.literal(offset, &types::i32())?;
+                let end = self.literal(offset + size as i64, &types::i32())?;
+                let array = self.snapshot(array)?;
+                return self.op(
+                    OpTag::Intrinsic {
+                        id: catalog().known().slice,
+                        overload_idx: 0,
+                    },
+                    vec![array, start, end],
+                    types::sized_array(size, element),
+                );
+            }
+        }
         let storage = self.local_array(types::sized_array(
             exact_size.unwrap_or(capacity),
             element.clone(),
