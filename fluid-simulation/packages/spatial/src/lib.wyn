@@ -49,23 +49,23 @@ def prepare<[n],[m],[k]>(positions: [n]vec4f32, velocities: [n]vec4f32,
   let neighborhoods = scatter_ranges(descriptors,
     |(row,(first,after,overflow))| (after-first,(first,row,overflow || !Segmented.fits(row))),
     |(first,row,overflow),j| (first+j,(row,overflow)),leaves) in
-  let parts: ([k][32][96]i32,[k]([32]i32,[32]bool)) =
-    unzip(map(|tile|
-      let split: ([32][96]i32,[32](i32,bool)) = unzip(map(|lane|
-        let slot = 32*tile+lane in
-        let (row,count,overflow) = if slot < length(ids) then
-          let i = ids[slot] in
-          Neighbors.linked_particle_neighbor_row(i,p,packed,neighborhoods[i],radius)
-        else ((#[scratch] replicate(96,-1i32)),0i32,false) in
-        let ordinals = iota(count) in
-        let values = map(|j| row[j],ordinals) in
-        let destination: [96]i32 = scratch(96) in
-        (scatter(destination,ordinals,values),(count,overflow)),iota(32))) in
-      let (rows,metadata) = split in (rows,unzip(metadata)),neighbor_tiles)) in
-  let (rows,metadata) = parts in
-  let (tile_counts,tile_overflow) = unzip(metadata) in
-  let tiled = flatten(flatten(map(|tile| transpose(tile),rows))) in
-  let padded_counts = flatten(tile_counts) in
-  let counts: [n]i32 = padded_counts[0..length(ids)] in
-  let overflow = tree_overflow || reduce(|a,b| a || b,false,flatten(tile_overflow)) in
+  let particle_count = length(ids) in
+  let neighbor_capacity = length(neighbor_tiles)*96*32 in
+  -- Use one destination for neighbors, counts, and overflow flags.
+  let destination: [k*96*32+n*2]i32 = scratch(neighbor_capacity + particle_count*2) in
+  let output = scatter_ranges(destination,
+    |slot: i32|
+      let i = ids[slot] in
+      let (row,count,overflow) = Neighbors.linked_particle_neighbor_row(
+        i,p,packed,neighborhoods[i],radius) in
+      (count+2,(slot,row,count,overflow)),
+    |(slot,row,count,overflow),j: i32|
+      if j < count then (neighbor_address(slot,j),row[j]) else
+      if j == count then (neighbor_capacity+slot,count) else
+      (neighbor_capacity+particle_count+slot,if overflow then 1i32 else 0i32),
+    iota(particle_count)) in
+  let tiled: [k*96*32]i32 = output[0..neighbor_capacity] in
+  let counts: [n]i32 = output[neighbor_capacity..neighbor_capacity+particle_count] in
+  let flags = output[neighbor_capacity+particle_count..length(output)] in
+  let overflow = tree_overflow || reduce(|a,b| a|b,0i32,flags) != 0i32 in
   (p,v,tree,tiled,counts,overflow)
