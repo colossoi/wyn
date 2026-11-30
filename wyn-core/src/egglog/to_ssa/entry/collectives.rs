@@ -53,6 +53,11 @@ impl EntryEmission<'_, '_, '_> {
                 }
             }
         }
+        // Compaction replays its pure body after scanning chunk counts.
+        if plan.compact {
+            carry_inputs.extend(self.body.compiler.execution.inputs(statement).iter().copied());
+            carry_inputs.extend(output_names.iter().copied());
+        }
         let mut inside = after.clone();
         inside.extend(output_names.iter().copied());
         inside.extend(carry_inputs.iter().copied());

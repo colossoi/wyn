@@ -1638,6 +1638,9 @@ fn retry_safety_allows_reads_but_rejects_writes_and_traps() {
         (check (= (RetrySafe (RegionId 0)) true))
         (check (= (RetrySafe (RegionId 1)) false))
         (check (= (RetrySafe (RegionId 2)) false))
+        (check (= (ReadOnlyRegion (RegionId 0)) true))
+        (check (= (ReadOnlyRegion (RegionId 1)) false))
+        (check (= (ReadOnlyRegion (RegionId 2)) true))
     "#,
     )
     .unwrap();
@@ -1646,7 +1649,8 @@ fn retry_safety_allows_reads_but_rejects_writes_and_traps() {
     let query = Query(&graph);
     let region = query.constructor("RegionId", 0_i64).unwrap().unwrap();
     assert!(
-        query.lookup("RetrySafe", region).unwrap().is_none(),
+        query.lookup("RetrySafe", region).unwrap().is_none()
+            && query.lookup("ReadOnlyRegion", region).unwrap().is_none(),
         "invalidated eligibility cannot survive analysis refresh"
     );
 }

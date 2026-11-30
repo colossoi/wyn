@@ -11,6 +11,10 @@
 --! [[shader]]
 --! entry = "compaction_0_kept"
 --! targets = ["wgsl"]
+--! entry_count = 3
+--! [[shader]]
+--! entry = "compaction_0_kept_compute_2"
+--! targets = ["wgsl"]
 --! entry_count = 1
 --! parameter_loads = { "0" = 1 }
 --! [[artifacts]]
@@ -19,6 +23,10 @@
 --! [[shader]]
 --! entry = "compaction_1_kept"
 --! targets = ["wgsl"]
+--! entry_count = 3
+--! [[shader]]
+--! entry = "compaction_1_kept_compute_2"
+--! targets = ["wgsl"]
 --! entry_count = 1
 --! parameter_loads = { "0" = 1 }
 --! [[artifacts]]
@@ -26,6 +34,10 @@
 --! contains = [":source-name \"compaction_2_kept\""]
 --! [[shader]]
 --! entry = "compaction_2_kept"
+--! targets = ["wgsl"]
+--! entry_count = 3
+--! [[shader]]
+--! entry = "compaction_2_kept_compute_2"
 --! targets = ["wgsl"]
 --! entry_count = 1
 --! parameter_loads = { "0" = 1 }

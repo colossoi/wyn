@@ -132,6 +132,7 @@
 (rule ((RetiredOperation left) (OperationsConflict left right)) ((delete (OperationsConflict left right))) :ruleset retire-analysis)
 (rule ((RetiredOperation right) (OperationsConflict left right)) ((delete (OperationsConflict left right))) :ruleset retire-analysis)
 (rule ((RetiredValue a0) (RectangularRows a0)) ((delete (RectangularRows a0))) :ruleset retire-shape)
+(rule ((RetiredRegion a0) (= out (ReadOnlyRegion a0))) ((delete (ReadOnlyRegion a0))) :ruleset retire-shape)
 (rule ((RetiredRegion a0) (= out (RetrySafe a0))) ((delete (RetrySafe a0))) :ruleset retire-shape)
 (rule ((RetiredOperation loop) (= out (LoopStateBytes loop slot))) ((delete (LoopStateBytes loop slot))) :ruleset retire-shape)
 (rule ((RetiredOperation loop) (LoopFieldType loop slot path type)) ((delete (LoopFieldType loop slot path type))) :ruleset retire-shape)

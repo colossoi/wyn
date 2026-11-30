@@ -281,6 +281,16 @@ impl Body<'_, '_, '_> {
         if !folds.is_empty() && axes.is_empty() {
             return Err(error("fold has no innermost axis"));
         }
+        if !compacts.is_empty() && folds.is_empty() {
+            if let Some(phase @ (CollectivePhase::Carries { .. } | CollectivePhase::Apply { .. })) = &phase
+            {
+                let Some(dispatch) = dispatch else {
+                    return Err(error("compaction dispatch missing"));
+                };
+                self.compact_phase(domain, region, &collects, &compacts, dispatch.width.get(), phase)?;
+                return Ok(vec![]);
+            }
+        }
         if let Some(CollectivePhase::Carries {
             partials,
             carries,
@@ -510,7 +520,9 @@ impl Body<'_, '_, '_> {
             let counts = if let Some(dispatch) = dispatch {
                 let (group, _) = self.workgroups(dispatch.grid)?;
                 let first_group = self.binary(BinaryOperator::Equal, group, Self::number(0))?;
-                if compact {
+                if let (true, Some(phase)) = (compact, &phase) {
+                    self.compact_phase(domain, region, &collects, &compacts, dispatch.width.get(), phase)?
+                } else if compact {
                     self.branch(
                         first_group,
                         |body| {
@@ -520,6 +532,8 @@ impl Body<'_, '_, '_> {
                                 &collects,
                                 &compacts,
                                 dispatch.width.get(),
+                                None,
+                                Some(initial.clone()),
                             )
                         },
                         |body| body.pack_results(initial.clone()),
@@ -534,6 +548,12 @@ impl Body<'_, '_, '_> {
                 run(self)?
             };
             let counts = self.unpack_results(counts, initial.len())?;
+            // Reserve full capacity until the carry stage publishes the global survivor count.
+            let counts = if matches!(phase, Some(CollectivePhase::Chunks { .. })) && compact {
+                vec![self.index_expression(axes[0].extent)?; compacts.len()]
+            } else {
+                counts
+            };
             for (i, (_, outputs)) in compacts.iter().enumerate() {
                 let count = counts[i].clone();
                 for &(name, _) in outputs {
@@ -970,13 +990,36 @@ impl Body<'_, '_, '_> {
         groups: Typed,
         width: u32,
     ) -> Result<(), OptimizeError> {
-        let lane = self.local_id()?;
         let neutral = folds.iter().flat_map(|fold| fold.neutral.clone()).collect::<Vec<_>>();
+        let totals =
+            self.scan_partials(partials, carries, groups, width, &neutral, |body, left, right| {
+                body.combine_folds(folds, left, right)
+            })?;
+        let mut totals = totals.into_iter();
+        for fold in folds {
+            let values = totals.by_ref().take(fold.neutral.len()).collect::<Vec<_>>();
+            for (&name, value) in fold.totals.iter().zip(values) {
+                self.values.insert(name, value);
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_partials(
+        &mut self,
+        partials: &[(BindingRef, Type)],
+        carries: &[(BindingRef, Type)],
+        groups: Typed,
+        width: u32,
+        neutral: &[Typed],
+        combine: impl Fn(&mut Self, &[Typed], &[Typed]) -> Result<Vec<Typed>, OptimizeError>,
+    ) -> Result<Vec<Typed>, OptimizeError> {
+        let lane = self.local_id()?;
         let totals = self.counted(
             Self::number(0),
             groups.clone(),
             Self::number(width),
-            neutral.clone(),
+            neutral.to_vec(),
             |body, tile, state| {
                 let index = body.binary(BinaryOperator::Add, tile, lane.clone())?;
                 let active = body.binary(BinaryOperator::Less, index.clone(), groups.clone())?;
@@ -984,7 +1027,7 @@ impl Body<'_, '_, '_> {
                     active.clone(),
                     |body| {
                         let mut values = Vec::new();
-                        for ((binding, element), initial) in partials.iter().zip(&neutral) {
+                        for ((binding, element), initial) in partials.iter().zip(neutral) {
                             let buffer = super::entry::storage_view(
                                 body,
                                 *binding,
@@ -996,11 +1039,16 @@ impl Body<'_, '_, '_> {
                         }
                         body.pack_results(values)
                     },
-                    |body| body.pack_results(neutral.clone()),
+                    |body| body.pack_results(neutral.to_vec()),
                 )?;
                 let values = body.unpack_results(values, neutral.len())?;
-                let (exclusive, totals) = body.workgroup_fold(folds, &values, lane.clone(), width)?;
-                let exclusive = body.combine_folds(folds, &state, &exclusive)?;
+                let (exclusive, totals) = if body.subgroup.is_some() {
+                    let (_, exclusive, totals) = body.subgroup_scan(values, width)?;
+                    (exclusive, totals)
+                } else {
+                    body.workgroup_scan(&values, neutral, lane.clone(), width, &combine)?
+                };
+                let exclusive = combine(body, &state, &exclusive)?;
                 body.when(active, |body| {
                     for ((binding, element), value) in carries.iter().zip(&exclusive) {
                         let buffer =
@@ -1009,17 +1057,104 @@ impl Body<'_, '_, '_> {
                     }
                     Ok(())
                 })?;
-                body.combine_folds(folds, &state, &totals)
+                combine(body, &state, &totals)
             },
         )?;
-        let mut totals = totals.into_iter();
-        for fold in folds {
-            let values = totals.by_ref().take(fold.neutral.len()).collect::<Vec<_>>();
-            for (&name, value) in fold.totals.iter().zip(values) {
-                self.values.insert(name, value);
+        Ok(totals)
+    }
+
+    fn compact_phase(
+        &mut self,
+        domain: Value,
+        statements: Value,
+        collects: &[(Value, Value)],
+        compacts: &[(Value, Vec<(Value, Value)>)],
+        width: u32,
+        phase: &CollectivePhase<'_>,
+    ) -> Result<Typed, OptimizeError> {
+        match phase {
+            CollectivePhase::Chunks {
+                range,
+                group,
+                partials,
+            } => {
+                let totals = self.compact_group(
+                    domain,
+                    statements,
+                    collects,
+                    compacts,
+                    width,
+                    Some(range.clone()),
+                    None,
+                )?;
+                let values = self.unpack_results(totals.clone(), compacts.len())?;
+                let lane = self.local_id()?;
+                let leader = self.binary(BinaryOperator::Equal, lane, Self::number(0))?;
+                self.when(leader, |body| {
+                    let (_, groups) = body.workgroups(None)?;
+                    for ((binding, element), value) in partials.iter().zip(values) {
+                        let storage =
+                            super::entry::storage_view(body, *binding, element.clone(), groups.clone())?;
+                        body.store(storage, group.clone(), value)?;
+                    }
+                    Ok(())
+                })?;
+                Ok(totals)
             }
+            CollectivePhase::Carries {
+                partials,
+                carries,
+                groups,
+                width,
+            } => {
+                let neutral = vec![Self::number(0); compacts.len()];
+                let totals = self.scan_partials(
+                    partials,
+                    carries,
+                    groups.clone(),
+                    *width,
+                    &neutral,
+                    |body, left, right| {
+                        left.iter()
+                            .zip(right)
+                            .map(|(a, b)| body.binary(BinaryOperator::Add, a.clone(), b.clone()))
+                            .collect()
+                    },
+                )?;
+                for ((_, outputs), total) in compacts.iter().zip(&totals) {
+                    for &(name, _) in outputs {
+                        let array = self.named(name)?;
+                        let view =
+                            self.slice_array(array, Self::number(0), total.clone(), Self::number(1))?;
+                        self.values.insert(name, view);
+                    }
+                }
+                self.pack_results(totals)
+            }
+            CollectivePhase::Apply {
+                range,
+                group,
+                carries,
+            } => {
+                let (_, groups) = self.workgroups(None)?;
+                let mut bases = Vec::new();
+                for (binding, element) in *carries {
+                    let storage =
+                        super::entry::storage_view(self, *binding, element.clone(), groups.clone())?;
+                    bases.push(self.index(storage, group.clone())?);
+                }
+                self.compact_group(
+                    domain,
+                    statements,
+                    &[],
+                    compacts,
+                    width,
+                    Some(range.clone()),
+                    Some(bases),
+                )
+            }
+            CollectivePhase::Epilogue { .. } => Err(error("compaction cannot use a scan epilogue")),
         }
-        Ok(())
     }
 
     fn apply_carries(
@@ -1460,18 +1595,22 @@ impl Body<'_, '_, '_> {
         collects: &[(Value, Value)],
         compacts: &[(Value, Vec<(Value, Value)>)],
         width: u32,
+        range: Option<(Typed, Typed)>,
+        bases: Option<Vec<Typed>>,
     ) -> Result<Typed, OptimizeError> {
         let axes = domain_axes(self.query(), domain)?;
         let ordinal_name = self.query().0.domain_ordinal(domain)?;
         let axis = axes[0];
         let count = self.index_expression(axis.extent)?;
+        let (start, count) = range.unwrap_or((Self::number(0), count));
         let lane = self.local_id()?;
         let neutral = vec![Self::number(0); compacts.len()];
+        let write = bases.is_some();
         let totals = self.counted(
-            Self::number(0),
+            start,
             count.clone(),
             Self::number(width),
-            neutral.clone(),
+            bases.unwrap_or_else(|| neutral.clone()),
             |body, tile, carried| {
                 let index = body.binary(BinaryOperator::Add, tile, lane.clone())?;
                 body.values.insert(ordinal_name, index.clone());
@@ -1497,6 +1636,10 @@ impl Body<'_, '_, '_> {
                             let Some(value) = body.operand(result)? else {
                                 return Err(error("compaction payload has no value"));
                             };
+                            if !write {
+                                body.array_destination(name, 1, &value.ty)?;
+                                continue;
+                            }
                             let temporary = body.local_place(value.ty.clone())?;
                             body.store_place(temporary, value)?;
                             fields.push((name, temporary));

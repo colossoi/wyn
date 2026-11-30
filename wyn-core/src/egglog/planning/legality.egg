@@ -19,10 +19,15 @@
 (rule ((SelectOutputPrefix operation slot) (ResultOrigin (AccNameRef token) operation slot))
       ((SelectOutputPrefix operation (+ slot 1))) :ruleset physical-legality)
 
-; Reads are permitted, but retries and chunking must not repeat writes or traps.
+; Replaying completed work with frozen inputs permits reads, including checked reads.
+(function ReadOnlyRegion (RegionKey) bool :merge (and old new))
+(rule ((LiveRegion region)) ((set (ReadOnlyRegion region) true)) :ruleset physical-legality)
+(rule ((RegionWrite region resource)) ((set (ReadOnlyRegion region) false)) :ruleset physical-legality)
+; Atomic retries additionally require totality.
+
 (function RetrySafe (RegionKey) bool :merge (and old new))
 (rule ((LiveRegion region)) ((set (RetrySafe region) true)) :ruleset physical-legality)
-(rule ((RegionWrite region resource)) ((set (RetrySafe region) false)) :ruleset physical-legality)
+(rule ((= (ReadOnlyRegion region) false)) ((set (RetrySafe region) false)) :ruleset physical-legality)
 (rule ((RegionTrap region)) ((set (RetrySafe region) false)) :ruleset physical-legality)
 
 (relation AtomicElement (LogicalType))

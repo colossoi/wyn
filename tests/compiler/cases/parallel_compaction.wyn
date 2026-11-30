@@ -1,0 +1,27 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["spirv", "wgsl"]
+--! [[host]]
+--! entry = "large"
+--! calls = { "gpu-dispatch" = 3 }
+--! [[host]]
+--! entry = "small"
+--! calls = { "gpu-dispatch" = 1 }
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = [":source-name \"large\"", ":source-name \"small\""]
+
+-- Large stable filters share the scan pipeline; a single tile needs no carries.
+entry large(xs:[8193]i32) []i32 = filter(|x|x>0,xs)
+entry small(xs:[31]i32) []i32 = filter(|x|x>0,xs)
+
+entry main(xs:[]i32,n:i32) (i32,[]i32) =
+  let ys=map(|x|x*2+1,filter(|x|x>0,xs[0..n])) in (length(ys),ys)
+
+entry captured(xs:[8193]i32) []i32 =
+  let limit=reduce(max,0,xs) in filter(|x|x<limit,xs)
+
+entry pair(xs:[]i32,n:i32) (i32,[]i32,i32,[]i32) =
+  let a=filter(|x|x>0,xs[0..n]) in
+  let b=filter(|x|x<0,xs[0..n]) in
+  (length(a),a,length(b),b)

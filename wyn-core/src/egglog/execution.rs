@@ -753,6 +753,7 @@ pub(super) struct Collective {
     pub group_limit: u32,
     pub carry_width: u32,
     pub scan: bool,
+    pub compact: bool,
 }
 
 fn collective(
@@ -775,12 +776,15 @@ fn collective(
     {
         return Ok(None);
     }
-    if !query.contains("CanChunkCollective", operation)? {
+    let compact = query.flag("KernelCanCompact", operation)?
+        && query.flag("KernelCompact", (operation, false))?
+        && query.flag("ReadOnlyRegion", query.0.control_region(operation, 0_i64)?)?;
+    if !compact && !query.contains("CanChunkCollective", operation)? {
         return Ok(None);
     }
     let mut work = CollectiveWork {
         map_ops: region_work(query, query.0.control_region(operation, 0_i64)?)?,
-        scan: query.flag("ChunkScan", operation)?,
+        scan: compact || query.flag("ChunkScan", operation)?,
         ..Default::default()
     };
     for (_, reducer) in query.0.reducers(operation) {
@@ -797,6 +801,16 @@ fn collective(
         work.state_bytes = work.state_bytes.saturating_add(u64::from(bytes));
         types.push(ty);
     }
+    if compact {
+        work.map_ops = work.map_ops.saturating_mul(2);
+        for clause in 0..query.0.result_count(operation) {
+            if query.enode("Compacted", query.0.result_kind(operation, clause)?)?.is_some() {
+                types.push(Type::Constructed(TypeName::UInt(32), vec![]));
+                work.state_bytes += 4;
+                work.combine_ops += 1;
+            }
+        }
+    }
     if types.is_empty() {
         return Ok(None);
     }
@@ -804,6 +818,8 @@ fn collective(
     // extents use the residency cap, clamped by the actual host extent.
     work.input_bytes = work.state_bytes;
     work.output_bytes = if work.scan { work.state_bytes } else { 0 };
+    // TODO: Compare single-group and three-stage compaction costs, including
+    // launches, replay, barriers, and payload traffic; this only selects group count.
     let selected_groups = if let Some(count) = query.lookup("StaticIndex", axis.extent)? {
         work.elements = query.0.value_to_base::<i64>(count).max(0) as u64;
         Some(costs.select(work, dispatch.width.get(), 256).map_err(error)?)
@@ -819,6 +835,7 @@ fn collective(
             .map(|groups| groups.next_power_of_two().max(32).min(dispatch.width.get()))
             .unwrap_or(dispatch.width.get()),
         scan: work.scan,
+        compact,
     }))
 }
 

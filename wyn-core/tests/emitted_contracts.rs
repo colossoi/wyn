@@ -840,8 +840,8 @@ fn indirect_draw_waits_for_both_count_epilogue_and_compacted_vertices() {
         let graph = &program.interface.frame_graph;
         assert_eq!(
             graph.passes.len(),
-            2,
-            "one compaction dispatch and one draw: {:?}",
+            4,
+            "three compaction dispatches and one draw: {:?}",
             graph.passes
         );
         let [indirect] = graph.indirect_draws.as_slice() else {

@@ -800,7 +800,7 @@ impl Body<'_, '_, '_> {
         Err(error("array value has no SSA representation"))
     }
 
-    fn array_destination(
+    pub(in crate::egglog::to_ssa) fn array_destination(
         &mut self,
         name: Value,
         axes: usize,

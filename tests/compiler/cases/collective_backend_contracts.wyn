@@ -9,7 +9,7 @@
 --! entry_count = 3
 --! [[shader]]
 --! entry = "compact_filter"
---! entry_count = 1
+--! entry_count = 3
 --! [[artifacts]]
 --! path = "output.wynhost"
 --! contains = [":source-name \"filters_of_tuples_with_boolean_fields_0_kept\""]

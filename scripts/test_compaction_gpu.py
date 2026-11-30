@@ -1,0 +1,58 @@
+"""Check stable compaction, count publication, and post-maps across chunk boundaries."""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+
+from test_collective_launch_gpu import flatten
+
+ROOT = Path(__file__).resolve().parents[1]
+EXE = '.exe' if os.name == 'nt' else ''
+WYN = os.environ.get('WYN', str(ROOT / f'target/release/wyn{EXE}'))
+VIZ = os.environ.get('VIZ', str(ROOT / f'extra/viz/target/release/viz{EXE}'))
+
+
+def main():
+    source = ROOT / 'tests/compiler/cases/parallel_compaction.wyn'
+    with tempfile.TemporaryDirectory(prefix='wyn_compaction_') as temporary:
+        directory = Path(temporary)
+        for target in ['wgsl', 'spirv']:
+            shader = directory / ('filter.wgsl' if target == 'wgsl' else 'filter.spv')
+            subprocess.run([WYN, 'build', str(source), '-t', target, '-o', str(shader)],
+                           check=True, timeout=120)
+            for n in [0, 1, 127, 128, 129, 257, 8193, 65537]:
+                for pattern in range(4):
+                    values = [i + 1 if pattern == 0 or (pattern == 2 and i % 2 == 0)
+                              or (pattern == 3 and (i * 17 + 11) % 101 < 7)
+                              else -(i + 1) for i in range(n)]
+                    expected = [x * 2 + 1 for x in values if x > 0]
+                    input_path = directory / 'input.bin'
+                    input_path.write_bytes(struct.pack('<' + 'i' * max(1, n), *(values or [0])))
+                    count_path, values_path = directory / 'count.json', directory / 'values.json'
+                    result = subprocess.run(
+                        [VIZ, 'pipeline', str(shader), '--entry', 'main', '--headless', '--no-config',
+                         '--input', f'xs:{input_path}', '--push-constant', f'n:i32={n}',
+                         '--output', f'result_0:{count_path}', '--output', f'result_1:{values_path}'],
+                        capture_output=True, text=True, timeout=60)
+                    assert result.returncode == 0, (target, n, pattern, result.stderr)
+                    actual = flatten(json.loads(values_path.read_text()))
+                    count = flatten(json.loads(count_path.read_text()))
+                    assert count == [len(expected)], (target, n, pattern, count, len(expected))
+                    assert actual[:len(expected)] == expected, (target, n, pattern)
+            outputs = [directory / f'pair{i}.json' for i in range(4)]
+            subprocess.run(
+                [VIZ, 'pipeline', str(shader), '--entry', 'pair', '--headless', '--no-config',
+                 '--input', f'xs:{input_path}', '--push-constant', f'n:i32={n}',
+                 *[arg for i, path in enumerate(outputs) for arg in ('--output', f'result_{i}:{path}')]],
+                check=True, capture_output=True, timeout=60)
+            for offset, expected in [(0, [x for x in values if x > 0]),
+                                     (2, [x for x in values if x < 0])]:
+                assert flatten(json.loads(outputs[offset].read_text())) == [len(expected)], target
+                assert flatten(json.loads(outputs[offset + 1].read_text()))[:len(expected)] == expected, target
+            print(f'{target}: 33 compaction GPU cases passed', flush=True)
+
+
+if __name__ == '__main__':
+    main()

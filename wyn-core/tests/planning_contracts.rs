@@ -282,7 +282,7 @@ fn capacity(length: &BufferLen) -> Option<u64> {
 #[test]
 fn fused_filter_postmap_retains_the_traversed_input_domain() {
     let artifact = compile("entry main(xs:[]i32) []i32=map(|x|x+3,filter(|x|x>0,xs))");
-    artifact.stages(1);
+    artifact.stages(3);
     let compute = artifact.compute();
     let input = compute
         .bindings
@@ -297,7 +297,7 @@ fn fused_filter_postmap_retains_the_traversed_input_domain() {
             _ => None,
         })
         .unwrap();
-    let DispatchSize::Computed { elements, .. } = &compute.stages[0].dispatch_size else {
+    let DispatchSize::Computed { elements, .. } = &compute.stages[2].dispatch_size else {
         panic!("runtime input domain");
     };
     let mut uses_input_length = false;
@@ -306,7 +306,8 @@ fn fused_filter_postmap_retains_the_traversed_input_domain() {
         uses_input_length,
         "filter traverses the original input, including rejected lanes"
     );
-    assert!(compute.stages[0].writes.contains(&artifact.result(0)));
+    assert_eq!(compute.stages[0].dispatch_size, compute.stages[2].dispatch_size);
+    assert!(compute.stages[2].writes.contains(&artifact.result(0)));
     assert_ne!(
         artifact.interface.source_results[0].shape.expressions(),
         &[elements.clone()],
@@ -501,7 +502,7 @@ fn scalar_epilogues_share_the_completed_collective_dispatch() {
         ("entry main(xs:[]i32) i32=reduce((+),0,xs)+1", 2),
         (
             "entry main(xs:[]i32) ([]i32,i32)=let ys=filter(|x|x>0,xs) in (ys,length(ys)*2)",
-            1,
+            3,
         ),
     ] {
         compile(source).stages(stages);
