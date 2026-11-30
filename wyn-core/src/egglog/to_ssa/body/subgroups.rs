@@ -56,15 +56,35 @@ impl Body<'_, '_, '_> {
         &mut self,
         values: Vec<Typed>,
         width: u32,
+        aliases: Option<&[usize]>,
     ) -> Result<ScanResults, OptimizeError> {
         let shapes = values.iter().map(|value| value.ty.clone()).collect::<Vec<_>>();
         let mut leaves = Vec::new();
         for value in values {
             self.subgroup_leaves(value, &mut leaves)?;
         }
+        if let Some(aliases) = aliases {
+            if aliases.len() != leaves.len() {
+                return Err(error("subgroup component alias arity"));
+            }
+            let mut unique = Vec::new();
+            for (value, &index) in leaves.into_iter().zip(aliases) {
+                if index == unique.len() {
+                    unique.push(value);
+                } else if index > unique.len() {
+                    return Err(error("subgroup component alias is not defined"));
+                }
+            }
+            leaves = unique;
+        }
         let (inclusive, exclusive, totals) = self.subgroup_scan_leaves(leaves, width)?;
         let mut results = Vec::new();
         for values in [inclusive, exclusive, totals] {
+            let values = if let Some(aliases) = aliases {
+                aliases.iter().map(|&index| values[index].clone()).collect()
+            } else {
+                values
+            };
             let mut values = values.into_iter();
             results.push(
                 shapes

@@ -2,8 +2,9 @@
 use super::body::{Collection, CollectionShape};
 use super::{domain_axes, error, Axis, Body, OptimizeError, Typed};
 use crate::builtins::catalog;
+use crate::egglog::dataflow::ir::Code;
 use crate::egglog::execution::{ColumnScan, Dispatch, KernelAlgorithm};
-use crate::egglog::graph::CollectiveInput;
+use crate::egglog::graph::{CollectiveInput, Origin};
 use crate::egglog::to_ssa::host;
 use crate::egglog::to_ssa::runtime_binding;
 use crate::host::{Expr, InitialContents};
@@ -13,7 +14,7 @@ use crate::ssa::layout::{storage_elem_stride, storage_value_type};
 use crate::ssa::types::{BlockId, InstKind};
 use crate::types::{self, Type, TypeExt, TypeName};
 use crate::BindingRef;
-use crate::LookupSet;
+use crate::{LookupMap, LookupSet};
 use egglog_engine::Value;
 
 enum FoldMode {
@@ -1043,7 +1044,7 @@ impl Body<'_, '_, '_> {
                 )?;
                 let values = body.unpack_results(values, neutral.len())?;
                 let (exclusive, totals) = if body.subgroup.is_some() {
-                    let (_, exclusive, totals) = body.subgroup_scan(values, width)?;
+                    let (_, exclusive, totals) = body.subgroup_scan(values, width, None)?;
                     (exclusive, totals)
                 } else {
                     body.workgroup_scan(&values, neutral, lane.clone(), width, &combine)?
@@ -1500,6 +1501,34 @@ impl Body<'_, '_, '_> {
         )
     }
 
+    fn fold_components(
+        &self,
+        name: Value,
+        ty: &Type,
+        path: Vec<usize>,
+        components: &mut Vec<(Value, Vec<usize>)>,
+    ) -> Result<(), OptimizeError> {
+        if let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) = ty {
+            for (index, field) in fields.iter().enumerate() {
+                if path.is_empty() {
+                    if let Some(Origin::Result(operation, 0)) = self.query().0.origin(name) {
+                        if self.query().0.code(operation)? == Code::Product {
+                            let value = self.query().0.input(operation, index as i64)?;
+                            self.fold_components(value, field, Vec::new(), components)?;
+                            continue;
+                        }
+                    }
+                }
+                let mut projection = path.clone();
+                projection.push(index);
+                self.fold_components(name, field, projection, components)?;
+            }
+        } else {
+            components.push((name, path));
+        }
+        Ok(())
+    }
+
     fn workgroup_fold(
         &mut self,
         folds: &[Fold],
@@ -1508,7 +1537,22 @@ impl Body<'_, '_, '_> {
         width: u32,
     ) -> Result<(Vec<Typed>, Vec<Typed>), OptimizeError> {
         if self.subgroup.is_some() {
-            let (_, exclusive, totals) = self.subgroup_scan(values.to_vec(), width)?;
+            // Native addition has the same zero and combiner for every scalar component.
+            let mut components = Vec::new();
+            for fold in folds {
+                for (&name, neutral) in fold.values.iter().zip(&fold.neutral) {
+                    self.fold_components(name, &neutral.ty, Vec::new(), &mut components)?;
+                }
+            }
+            let mut unique = LookupMap::new();
+            let aliases = components
+                .into_iter()
+                .map(|component| {
+                    let index = unique.len();
+                    *unique.entry(component).or_insert(index)
+                })
+                .collect::<Vec<_>>();
+            let (_, exclusive, totals) = self.subgroup_scan(values.to_vec(), width, Some(&aliases))?;
             return Ok((exclusive, totals));
         }
         let neutral = folds.iter().flat_map(|fold| fold.neutral.clone()).collect::<Vec<_>>();

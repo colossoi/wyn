@@ -22,6 +22,8 @@ entry pair(xs:[]i32) []i32=map(|(a,b)|a+b,scan(|(a,b),(c,d)|(a+c,b+d),(0,0),map(
 entry record(xs:[]i32) []i32=map(|p|p.a+p.b,scan(|a,b|{a=a.a+b.a,b=a.b+b.b},{a=0,b=0},map(|x|{a=x,b=2*x},xs)))
 entry nested(xs:[]i32) []i32=map(|(a,(b,c))|a+b+c,scan(|(a,(b,c)),(d,(e,f))|(a+d,(b+e,c+f)),(0,(0,0)),map(|x|(x,(x,x)),xs)))
 entry coupled(xs:[]i32) []i32=map(|(a,b)|b,scan(|(a,b),(c,d)|(a*c,b*c+d),(1,0),map(|x|(1,3*x),xs)))
+entry shared(xs:[]i32) []i32=let t=reduce((+),0,xs) in map(|(a,b)|a+b+t,scan(|(a,b),(c,d)|(a+c,b+d),(0,0),map(|x|(x,x),xs)))
+entry distinct(xs:[]i32) []i32=let t=reduce((+),0,xs) in map(|(a,b)|a+b+t,scan(|(a,b),(c,d)|(a+c,b+d),(0,0),map(|x|(x,2*x),xs)))
 ''')
         cases = 0
         for target in ['wgsl', 'spirv']:
@@ -35,13 +37,17 @@ entry coupled(xs:[]i32) []i32=map(|(a,b)|b,scan(|(a,b),(c,d)|(a*c,b*c+d),(1,0),m
                     expected.append(total)
                 input_path = directory / 'input.bin'
                 input_path.write_bytes(struct.pack('<' + 'i' * n, *values))
-                for entry in ['pair', 'record', 'nested', 'coupled']:
+                for entry in ['pair', 'record', 'nested', 'coupled', 'shared', 'distinct']:
                     output = directory / 'output.json'
                     result = subprocess.run([VIZ, 'pipeline', str(shader), '--entry', entry, '--headless', '--no-config',
                                              '--input', f'xs:{input_path}', '--output', f'{entry}:{output}'],
                                             capture_output=True, text=True, timeout=60)
                     assert result.returncode == 0, (target, entry, n, result.stderr)
-                    assert flatten(json.loads(output.read_text())) == expected, (target, entry, n)
+                    wanted = expected
+                    if entry in ['shared', 'distinct']:
+                        factor = 2 if entry == 'shared' else 3
+                        wanted = [value // 3 * factor + sum(values) for value in expected]
+                    assert flatten(json.loads(output.read_text())) == wanted, (target, entry, n)
                     cases += 1
         print(f'{cases} product scan GPU cases passed')
 

@@ -92,7 +92,7 @@ pub struct ForwardedValues {
 }
 
 /// A direct call carries the ID resolved at import, including through let bindings.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Definition<D> {
     Call(FunctionId),
     Other(D),
