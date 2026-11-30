@@ -3,6 +3,10 @@
 use super::{error, Body, OptimizeError, Typed};
 use crate::builtins::{catalog, BuiltinId};
 use crate::op::{BinaryOperator, OpTag};
+use crate::types::{Type, TypeName};
+
+// Inclusive prefixes, exclusive prefixes, and totals in component order.
+type ScanResults = (Vec<Typed>, Vec<Typed>, Vec<Typed>);
 
 #[derive(Clone)]
 pub(in crate::egglog::to_ssa) struct Subgroup {
@@ -52,7 +56,63 @@ impl Body<'_, '_, '_> {
         &mut self,
         values: Vec<Typed>,
         width: u32,
-    ) -> Result<(Vec<Typed>, Vec<Typed>, Vec<Typed>), OptimizeError> {
+    ) -> Result<ScanResults, OptimizeError> {
+        let shapes = values.iter().map(|value| value.ty.clone()).collect::<Vec<_>>();
+        let mut leaves = Vec::new();
+        for value in values {
+            self.subgroup_leaves(value, &mut leaves)?;
+        }
+        let (inclusive, exclusive, totals) = self.subgroup_scan_leaves(leaves, width)?;
+        let mut results = Vec::new();
+        for values in [inclusive, exclusive, totals] {
+            let mut values = values.into_iter();
+            results.push(
+                shapes
+                    .iter()
+                    .map(|ty| self.subgroup_product(ty, &mut values))
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+        }
+        let [inclusive, exclusive, totals]: [Vec<Typed>; 3] =
+            results.try_into().map_err(|_| error("subgroup scan result arity"))?;
+        Ok((inclusive, exclusive, totals))
+    }
+
+    fn subgroup_leaves(&mut self, value: Typed, leaves: &mut Vec<Typed>) -> Result<(), OptimizeError> {
+        if let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) = &value.ty {
+            for index in 0..fields.len() {
+                let field = self.field(value.clone(), index)?;
+                self.subgroup_leaves(field, leaves)?;
+            }
+        } else {
+            leaves.push(value);
+        }
+        Ok(())
+    }
+
+    fn subgroup_product(
+        &mut self,
+        ty: &Type,
+        leaves: &mut impl Iterator<Item = Typed>,
+    ) -> Result<Typed, OptimizeError> {
+        if let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) = ty {
+            let values = fields
+                .iter()
+                .map(|field| self.subgroup_product(field, leaves))
+                .collect::<Result<Vec<_>, _>>()?;
+            return self.op(OpTag::Tuple, values, ty.clone());
+        }
+        let Some(value) = leaves.next() else {
+            return Err(error("missing subgroup component"));
+        };
+        Ok(value)
+    }
+
+    fn subgroup_scan_leaves(
+        &mut self,
+        values: Vec<Typed>,
+        width: u32,
+    ) -> Result<ScanResults, OptimizeError> {
         let Some(subgroup) = self.subgroup.clone() else {
             return Err(error("subgroup scan has no lane assignment"));
         };
@@ -72,26 +132,38 @@ impl Body<'_, '_, '_> {
             buffers.push(buffer);
         }
         self.workgroup_barrier()?;
-        let mut totals = Vec::new();
-        for (i, buffer) in buffers.iter().enumerate() {
-            let zero = self.literal(0, &inclusive[i].ty)?;
-            let sums = self.counted(
-                Self::number(0),
-                subgroup.groups.clone(),
-                Self::number(1),
-                vec![zero.clone(), zero],
-                |body, group, state| {
+        let mut initial = Vec::new();
+        for value in &inclusive {
+            let zero = self.literal(0, &value.ty)?;
+            initial.extend([zero.clone(), zero]);
+        }
+        let sums = self.counted(
+            Self::number(0),
+            subgroup.groups.clone(),
+            Self::number(1),
+            initial,
+            |body, group, state| {
+                let before = body.binary(BinaryOperator::Less, group.clone(), subgroup.group.clone())?;
+                let mut next = Vec::new();
+                for (i, buffer) in buffers.iter().enumerate() {
                     let value = body.index(buffer.clone(), group.clone())?;
-                    let total = body.binary(BinaryOperator::Add, state[0].clone(), value.clone())?;
-                    let before = body.binary(BinaryOperator::Less, group, subgroup.group.clone())?;
-                    let offset = body.binary(BinaryOperator::Add, state[1].clone(), value)?;
-                    let offset = body.select(before, offset, state[1].clone())?;
-                    Ok(vec![total, offset])
-                },
-            )?;
-            inclusive[i] = self.binary(BinaryOperator::Add, sums[1].clone(), inclusive[i].clone())?;
-            exclusive[i] = self.binary(BinaryOperator::Add, sums[1].clone(), exclusive[i].clone())?;
-            totals.push(sums[0].clone());
+                    let total = body.binary(BinaryOperator::Add, state[2 * i].clone(), value.clone())?;
+                    let offset = body.binary(BinaryOperator::Add, state[2 * i + 1].clone(), value)?;
+                    next.extend([
+                        total,
+                        body.select(before.clone(), offset, state[2 * i + 1].clone())?,
+                    ]);
+                }
+                Ok(next)
+            },
+        )?;
+        let mut totals = Vec::new();
+        for i in 0..buffers.len() {
+            inclusive[i] =
+                self.binary(BinaryOperator::Add, sums[2 * i + 1].clone(), inclusive[i].clone())?;
+            exclusive[i] =
+                self.binary(BinaryOperator::Add, sums[2 * i + 1].clone(), exclusive[i].clone())?;
+            totals.push(sums[2 * i].clone());
         }
         self.workgroup_barrier()?;
         Ok((inclusive, exclusive, totals))

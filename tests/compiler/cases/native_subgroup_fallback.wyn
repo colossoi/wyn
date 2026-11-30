@@ -22,7 +22,29 @@
 --! targets = ["wgsl"]
 --! subgroup_inclusive_add = false
 
+--! [[shader]]
+--! entry = "tuple_scan"
+--! targets = ["wgsl"]
+--! subgroup_inclusive_add = true
+--! [[shader]]
+--! entry = "record_scan"
+--! targets = ["wgsl"]
+--! subgroup_inclusive_add = true
+--! [[shader]]
+--! entry = "nested_scan"
+--! targets = ["wgsl"]
+--! subgroup_inclusive_add = true
+--! [[shader]]
+--! entry = "coupled_scan"
+--! targets = ["wgsl"]
+--! subgroup_inclusive_add = false
+
 entry integer_scan(integer_scan_input:[3][65]i32) [3][65]i32=map(|r|scan((+),0i32,r),integer_scan_input)
 entry integer_reduce(integer_reduce_input:[3][65]i32) [3]i32=map(|r|reduce((+),0i32,r),integer_reduce_input)
 entry float_scan(float_scan_input:[3][17]f32) [3][17]f32=map(|r|scan((+),0.0,r),float_scan_input)
 entry max_scan(max_scan_input:[3][17]i32) [3][17]i32=map(|r|scan(|a,b|max(a,b),-2147483648,r),max_scan_input)
+
+entry tuple_scan(xs:[257](i32,i32)) [257](i32,i32)=scan(|(a,b),(c,d)|(a+c,b+d),(0,0),xs)
+entry record_scan(xs:[257]{x:u32,y:u32}) [257]{x:u32,y:u32}=scan(|a,b|{x=a.x+b.x,y=a.y+b.y},{x=0u32,y=0u32},xs)
+entry nested_scan(xs:[257](i32,(i32,i32))) [257](i32,(i32,i32))=scan(|(a,(b,c)),(d,(e,f))|(a+d,(b+e,c+f)),(0,(0,0)),xs)
+entry coupled_scan(xs:[257](i32,i32)) [257](i32,i32)=scan(|(a,b),(c,d)|(a*c,b*c+d),(1,0),xs)
