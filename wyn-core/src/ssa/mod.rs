@@ -21,6 +21,7 @@ pub mod backend_validation;
 pub mod builder;
 mod constant_folding;
 mod dataflow;
+mod destinations;
 mod if_conversion;
 pub mod ir;
 pub mod layout;
@@ -90,6 +91,7 @@ pub fn prepare_spirv(mut program: stage::Reachable) -> error::Result<stage::Spir
     timing::time("ssa / validate types", || {
         backend_validation::verify_no_abstract_types(&program)
     })?;
+    destinations::verify(&program)?;
     Ok(program.retag())
 }
 
@@ -106,6 +108,7 @@ pub fn prepare_wgsl(mut program: stage::Reachable) -> error::Result<stage::WgslR
     local_storage::apply(&mut program)?;
     texture_sampling::publish_texture_sampling(&mut program);
     backend_validation::verify_no_abstract_types(&program)?;
+    destinations::verify(&program)?;
     Ok(program.retag())
 }
 

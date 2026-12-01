@@ -8,7 +8,7 @@ use crate::constant_eval::{self, Constant};
 use crate::op::OpTag;
 use crate::scalar_eval::{self, Scalar};
 use crate::types::{bool_type, Type, TypeExt, TypeName};
-use crate::{BindingRef, FunctionId};
+use crate::BindingRef;
 use std::collections::HashMap;
 use wyn_graph::topo_sort_by_dependencies;
 
@@ -154,7 +154,7 @@ fn operand_type(function: &WynFunction, value: ValueRef) -> Type {
 
 fn evaluate(
     function: &WynFunction,
-    tag: &OpTag<BindingRef, FunctionId>,
+    tag: &OpTag<BindingRef>,
     operands: &[ValueRef],
     ty: &Type,
     constants: &HashMap<ValueId, Constant>,

@@ -171,9 +171,10 @@ fn test_linked_extern_call_uses_structural_function_identity() {
         crate::ssa::test_support::scalar_entry(vec![crate::types::i32()], crate::types::i32(), |builder| {
             builder
                 .push_inst(
-                    InstKind::Op {
-                        tag: crate::op::OpTag::Call(function.id),
-                        operands: vec![builder.get_param(0).into()],
+                    InstKind::Call {
+                        function: function.id,
+                        arguments: vec![builder.get_param(0).into()],
+                        destination: None,
                     },
                     crate::types::i32(),
                 )

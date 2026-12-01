@@ -15,7 +15,7 @@
 //! - `Index`: `[base, index]`
 //! - `Materialize`: `[value]`
 //! - `DynamicExtract`: `[base, index]`
-//! - `Call(function)` / `Intrinsic { .. }`: variable-arity arg list
+//! - `Intrinsic { .. }`: variable-arity arg list
 //! - `StorageImageLoad(resource)`: `[coord]`
 //! - `StorageImageStore(resource)`: `[coord, texel]`
 //! - `StorageView(Storage)`: `[offset, dimension_lengths...]`
@@ -188,9 +188,9 @@ impl std::fmt::Display for UnaryOperator {
     }
 }
 
-/// Operator identity with resource and call-target types selected by the IR.
+/// Operator identity with resource types selected by the IR.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum OpTag<R, C> {
+pub enum OpTag<R> {
     /// Signed integer literal (i8, i16, i32, i64).
     Int(String),
     /// Unsigned integer literal (u8, u16, u32, u64).
@@ -214,7 +214,6 @@ pub enum OpTag<R, C> {
     /// Operand-free reference to a module-level, addressable constant value.
     AddressableConstant(AddressableConstantId),
     DynamicExtract,
-    Call(C),
     Intrinsic {
         id: builtins::BuiltinId,
         overload_idx: usize,
@@ -265,7 +264,7 @@ impl<R> PureViewSource<R> {
     }
 }
 
-impl<R, C> OpTag<R, C> {
+impl<R> OpTag<R> {
     /// Resource identity carried directly by this operator, excluding
     /// resource handles represented by ordinary operands.
     pub fn referenced_resource(&self) -> Option<&R> {
@@ -277,7 +276,7 @@ impl<R, C> OpTag<R, C> {
         }
     }
 
-    pub fn try_map_resource<S, E>(self, map: &mut impl FnMut(R) -> Result<S, E>) -> Result<OpTag<S, C>, E> {
+    pub fn try_map_resource<S, E>(self, map: &mut impl FnMut(R) -> Result<S, E>) -> Result<OpTag<S>, E> {
         Ok(match self {
             OpTag::Int(value) => OpTag::Int(value),
             OpTag::Uint(value) => OpTag::Uint(value),
@@ -295,43 +294,11 @@ impl<R, C> OpTag<R, C> {
             OpTag::Materialize => OpTag::Materialize,
             OpTag::AddressableConstant(value) => OpTag::AddressableConstant(value),
             OpTag::DynamicExtract => OpTag::DynamicExtract,
-            OpTag::Call(value) => OpTag::Call(value),
             OpTag::Intrinsic { id, overload_idx } => OpTag::Intrinsic { id, overload_idx },
             OpTag::StorageImageLoad(resource) => OpTag::StorageImageLoad(map(resource)?),
             OpTag::StorageImageStore(resource) => OpTag::StorageImageStore(map(resource)?),
             OpTag::StorageView(source) => OpTag::StorageView(source.try_map_resource(map)?),
             OpTag::StorageViewLen => OpTag::StorageViewLen,
         })
-    }
-
-    pub fn try_map_call<D, E>(self, map: &mut impl FnMut(C) -> Result<D, E>) -> Result<OpTag<R, D>, E> {
-        Ok(match self {
-            OpTag::Int(value) => OpTag::Int(value),
-            OpTag::Uint(value) => OpTag::Uint(value),
-            OpTag::Float(value) => OpTag::Float(value),
-            OpTag::Bool(value) => OpTag::Bool(value),
-            OpTag::Unit => OpTag::Unit,
-            OpTag::BinOp(value) => OpTag::BinOp(value),
-            OpTag::UnaryOp(value) => OpTag::UnaryOp(value),
-            OpTag::Tuple => OpTag::Tuple,
-            OpTag::Vector => OpTag::Vector,
-            OpTag::ArrayLit => OpTag::ArrayLit,
-            OpTag::ArrayRange { has_step } => OpTag::ArrayRange { has_step },
-            OpTag::Project { index } => OpTag::Project { index },
-            OpTag::Index => OpTag::Index,
-            OpTag::Materialize => OpTag::Materialize,
-            OpTag::AddressableConstant(value) => OpTag::AddressableConstant(value),
-            OpTag::DynamicExtract => OpTag::DynamicExtract,
-            OpTag::Call(value) => OpTag::Call(map(value)?),
-            OpTag::Intrinsic { id, overload_idx } => OpTag::Intrinsic { id, overload_idx },
-            OpTag::StorageImageLoad(resource) => OpTag::StorageImageLoad(resource),
-            OpTag::StorageImageStore(resource) => OpTag::StorageImageStore(resource),
-            OpTag::StorageView(source) => OpTag::StorageView(source),
-            OpTag::StorageViewLen => OpTag::StorageViewLen,
-        })
-    }
-
-    pub fn map_call<D>(self, mut map: impl FnMut(C) -> D) -> OpTag<R, D> {
-        self.try_map_call(&mut |call| Ok::<_, std::convert::Infallible>(map(call))).unwrap()
     }
 }

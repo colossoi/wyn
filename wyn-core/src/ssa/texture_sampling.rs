@@ -102,15 +102,17 @@ fn sampled_parameters(
 ) -> LookupSet<usize> {
     let mut pending = Vec::new();
     for (_, inst) in &body.inner.insts {
-        let InstKind::Op { tag, operands } = &inst.data else {
-            continue;
-        };
-        match tag {
-            OpTag::Intrinsic { id, .. } if *id == builtins::catalog().known().texture_sample => {
+        match &inst.data {
+            InstKind::Op {
+                tag: OpTag::Intrinsic { id, .. },
+                operands,
+            } if *id == builtins::catalog().known().texture_sample => {
                 pending.extend(operands.first().copied().and_then(ValueRef::as_ssa));
             }
-            OpTag::Call(function) => {
-                for (index, operand) in operands.iter().enumerate() {
+            InstKind::Call {
+                function, arguments, ..
+            } => {
+                for (index, operand) in arguments.iter().enumerate() {
                     if functions.get(function).is_none_or(|parameters| parameters.contains(&index)) {
                         pending.extend(operand.as_ssa());
                     }

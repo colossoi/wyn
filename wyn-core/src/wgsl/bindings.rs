@@ -170,11 +170,7 @@ impl Analysis<'_> {
                 }
                 Node::Loop { body } => self.walk(body),
                 Node::BreakIf { cond, .. } => self.use_value(*cond, scope.id),
-                Node::Return(value) => {
-                    if let Some(value) = value {
-                        self.use_value(*value, scope.id);
-                    }
-                }
+                Node::Return => {}
             }
         }
     }

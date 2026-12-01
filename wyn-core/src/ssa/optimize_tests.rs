@@ -4,7 +4,7 @@ use crate::ssa::eliminate_dead_pure_instructions;
 use crate::ssa::ir::LoopScopes;
 use crate::ssa::types::{ConstantValue, Terminator};
 use crate::types::{i32, sized_array};
-use crate::{BindingRef, FunctionId};
+use crate::BindingRef;
 
 fn binary(op: BinaryOperator, a: ValueRef, b: ValueRef) -> InstKind {
     InstKind::Op {
@@ -54,7 +54,7 @@ fn scalar_projection_forwarding_preserves_snapshots_across_writes() {
                 i32(),
             )
             .unwrap();
-        builder.terminate(Terminator::Return(Some(result.into()))).unwrap();
+        builder.return_value(result.into()).unwrap();
         let mut body = builder.finish().unwrap();
         forward_aggregate_reads(&mut body, &LookupSet::new());
         let instruction = body.inner.inst_of_value(result).unwrap();
@@ -100,7 +100,7 @@ fn representation_lowering_makes_view_updates_explicit_without_selecting_local_r
                 ty,
             )
             .unwrap();
-        builder.terminate(Terminator::Return(Some(result.into()))).unwrap();
+        builder.return_value(result.into()).unwrap();
         let mut body = builder.finish().unwrap();
         prepare_values(&mut body, &LookupSet::new());
         let ValueDef::Inst { inst } = body.inner.values[result].def else {
@@ -256,7 +256,7 @@ fn dynamic_array_materialization_is_shared_outside_the_loop() {
     );
 }
 
-fn intrinsic(name: &str) -> OpTag<BindingRef, FunctionId> {
+fn intrinsic(name: &str) -> OpTag<BindingRef> {
     OpTag::Intrinsic {
         id: crate::builtins::catalog().lookup_by_any_name(name).unwrap().id,
         overload_idx: 0,
@@ -386,9 +386,9 @@ fn dead_instruction_worklist_removes_long_chains() {
         value =
             body.inner.append_inst(body.inner.entry, binary(BinaryOperator::Add, value, x), i32()).into();
     }
-    body.inner.blocks[body.inner.entry].term = Terminator::Return(Some(x));
+    body.return_value(body.inner.entry, x);
     eliminate_dead_pure_instructions(&mut body);
-    assert_eq!(body.num_insts(), 0);
+    assert_eq!(body.num_insts(), 1);
 }
 
 #[test]
@@ -424,10 +424,7 @@ fn reachable_bodies<'a>(
     while index < bodies.len() {
         let mut callees = Vec::new();
         for node in bodies[index].inner.insts.values() {
-            if let InstKind::Op {
-                tag: OpTag::Call(id), ..
-            } = &node.data
-            {
+            if let InstKind::Call { function: id, .. } = &node.data {
                 callees.push(*id);
             }
         }
@@ -441,7 +438,7 @@ fn reachable_bodies<'a>(
     bodies
 }
 
-fn assert_case_operations(sources: &[&str], tags: &[OpTag<BindingRef, FunctionId>], expected: usize) {
+fn assert_case_operations(sources: &[&str], tags: &[OpTag<BindingRef>], expected: usize) {
     let source = sources
         .iter()
         .enumerate()

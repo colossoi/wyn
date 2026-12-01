@@ -73,10 +73,6 @@ impl Dataflow {
                     )?;
                 }
             }
-            for (&block, &(before, _)) in &flow.terminators {
-                let source = sink.add("SsaReturn", memory_id(block))?;
-                sink.add("MemoryAt", (source, before))?;
-            }
             Ok::<_, egglog_engine::Error>(())
         })?;
         flow.graph.parse_and_run_program(None,

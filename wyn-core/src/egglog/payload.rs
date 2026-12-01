@@ -2,7 +2,7 @@
 use super::{output_error, OptimizeError};
 use crate::builtins::{by_id, catalog, BuiltinId};
 use crate::op::{BinaryOperator, OpTag, UnaryOperator};
-use crate::{BindingRef, FunctionId};
+use crate::BindingRef;
 use egglog_engine::ast::{Literal, Span};
 use egglog_engine::constraint::{SimpleTypeConstraint, TypeConstraint};
 use egglog_engine::prelude::{add_base_sort, BaseSort};
@@ -82,7 +82,7 @@ impl Payload {
         }
     }
 
-    pub fn instruction(self) -> Option<OpTag<BindingRef, FunctionId>> {
+    pub fn instruction(self) -> Option<OpTag<BindingRef>> {
         Some(match self {
             Self::Binary(op) => OpTag::BinOp(op),
             Self::Unary(op) => OpTag::UnaryOp(op),

@@ -20,7 +20,7 @@ fn number(value: i32) -> ValueRef {
 }
 
 #[test]
-fn forwarding_chains_rewrite_instructions_returns_and_edges_in_dominator_order() {
+fn forwarding_chains_rewrite_instructions_stores_and_edges_in_dominator_order() {
     let mut f = Function::new();
     let input = f.add_function_param(());
     // Deliberately create the consumer before its predecessor.
@@ -39,7 +39,8 @@ fn forwarding_chains_rewrite_instructions_returns_and_edges_in_dominator_order()
         args: vec![a.into(), negative_zero],
     };
     let used = f.append_inst(last, Instruction(vec![b.into(), bits.into()]), ());
-    f.blocks[last].term = Terminator::Return(Some(b.into()));
+    f.append_void_inst(last, Instruction(vec![b.into()]));
+    f.blocks[last].term = Terminator::Return(None);
 
     eliminate_single_input_params(&mut f);
 
@@ -58,7 +59,10 @@ fn forwarding_chains_rewrite_instructions_returns_and_edges_in_dominator_order()
         f.insts[f.inst_of_value(used).unwrap()].data.0,
         vec![input.into(), negative_zero]
     );
-    assert!(matches!(f.blocks[last].term, Terminator::Return(Some(value)) if value == input.into()));
+    assert_eq!(
+        f.insts[*f.blocks[last].insts.last().unwrap()].data.0,
+        vec![input.into()]
+    );
 }
 
 #[test]
@@ -96,7 +100,8 @@ fn single_input_continue_and_exit_params_disappear_but_loop_carried_values_remai
         target: header,
         args: vec![next.into()],
     };
-    f.blocks[merge].term = Terminator::Return(Some(result.into()));
+    f.append_void_inst(merge, Instruction(vec![result.into()]));
+    f.blocks[merge].term = Terminator::Return(None);
 
     eliminate_single_input_params(&mut f);
 
@@ -114,7 +119,10 @@ fn single_input_continue_and_exit_params_disappear_but_loop_carried_values_remai
     assert!(
         matches!(&f.blocks[header].term, Terminator::CondBranch { else_args, .. } if else_args.is_empty())
     );
-    assert!(matches!(f.blocks[merge].term, Terminator::Return(Some(value)) if value == carried.into()));
+    assert_eq!(
+        f.insts[*f.blocks[merge].insts.last().unwrap()].data.0,
+        vec![carried.into()]
+    );
     assert!(matches!(f.blocks[header].control_header,
         Some(ControlHeader::Loop { merge: m, continue_block: c }) if m == merge && c == continuing));
 }
@@ -143,7 +151,8 @@ fn distinct_merge_inputs_remain_while_branch_parameters_are_substituted() {
             args: vec![value.into()],
         };
     }
-    f.blocks[merge].term = Terminator::Return(Some(result.into()));
+    f.append_void_inst(merge, Instruction(vec![result.into()]));
+    f.blocks[merge].term = Terminator::Return(None);
 
     eliminate_single_input_params(&mut f);
 
@@ -156,7 +165,10 @@ fn distinct_merge_inputs_remain_while_branch_parameters_are_substituted() {
         assert!(matches!(&f.blocks[block].term, Terminator::Branch { args, .. } if args == &[expected]));
     }
     assert_eq!(f.blocks[merge].params, vec![result]);
-    assert!(matches!(f.blocks[merge].term, Terminator::Return(Some(value)) if value == result.into()));
+    assert_eq!(
+        f.insts[*f.blocks[merge].insts.last().unwrap()].data.0,
+        vec![result.into()]
+    );
     assert!(matches!(
         f.blocks[f.entry].control_header,
         Some(ControlHeader::Selection { .. })
@@ -176,7 +188,8 @@ fn two_edges_from_one_predecessor_do_not_count_as_one_input() {
         else_target: merge,
         else_args: vec![number(2)],
     };
-    f.blocks[merge].term = Terminator::Return(Some(result.into()));
+    f.append_void_inst(merge, Instruction(vec![result.into()]));
+    f.blocks[merge].term = Terminator::Return(None);
 
     eliminate_single_input_params(&mut f);
 

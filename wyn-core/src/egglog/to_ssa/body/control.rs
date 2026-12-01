@@ -52,6 +52,43 @@ fn joined_type(left: &Type, right: &Type) -> Result<Type, OptimizeError> {
 }
 
 impl Body<'_, '_, '_> {
+    pub(super) fn branch_into(
+        &mut self,
+        condition: Typed,
+        yes_region: super::Value,
+        no_region: super::Value,
+        places: &[super::PlaceId],
+    ) -> Result<(), OptimizeError> {
+        let start = self.current()?;
+        let yes = self.builder.create_block();
+        let no = self.builder.create_block();
+        let end = self.builder.create_block();
+        self.builder.set_control_header(start, ControlHeader::Selection { merge: end });
+        self.terminate(Terminator::CondBranch {
+            cond: condition.value,
+            then_target: yes,
+            then_args: vec![],
+            else_target: no,
+            else_args: vec![],
+        })
+        .map_err(builder_error)?;
+        let values = self.values.checkpoint();
+        let place_values = self.place_values.checkpoint();
+        for (block, region) in [(yes, yes_region), (no, no_region)] {
+            self.builder.switch_to_block_unchecked(block);
+            self.block_into(region, places)?;
+            self.terminate(Terminator::Branch {
+                target: end,
+                args: vec![],
+            })
+            .map_err(builder_error)?;
+            self.values.restore(values);
+            self.place_values.restore(place_values);
+        }
+        self.builder.switch_to_block_unchecked(end);
+        Ok(())
+    }
+
     pub(in crate::egglog::to_ssa) fn branch(
         &mut self,
         condition: Typed,
@@ -72,10 +109,12 @@ impl Body<'_, '_, '_> {
         })
         .map_err(builder_error)?;
         let outer_values = self.values.checkpoint();
+        let outer_places = self.place_values.checkpoint();
         self.builder.switch_to_block_unchecked(yes);
         let a = yes_value(self)?;
         let yes_end = self.current()?;
         self.values.restore(outer_values);
+        self.place_values.restore(outer_places);
         self.builder.switch_to_block_unchecked(no);
         let b = no_value(self)?;
         let ty = joined_type(&a.ty, &b.ty)?;
@@ -96,6 +135,7 @@ impl Body<'_, '_, '_> {
         .map_err(builder_error)?;
         let result = self.builder.add_block_param(end, ty.clone());
         self.values.restore(outer_values);
+        self.place_values.restore(outer_places);
         self.builder.switch_to_block_unchecked(end);
         Ok(Typed {
             value: result.into(),
@@ -172,6 +212,7 @@ impl Body<'_, '_, '_> {
             })
             .collect();
         let values = self.values.checkpoint();
+        let place_values = self.place_values.checkpoint();
         self.builder.switch_to_block_unchecked(condition_block);
         let condition = test(self, &state)?;
         self.terminate(Terminator::CondBranch {
@@ -205,6 +246,7 @@ impl Body<'_, '_, '_> {
         .map_err(builder_error)?;
         self.builder.switch_to_block_unchecked(done);
         self.values.restore(values);
+        self.place_values.restore(place_values);
         Ok(results
             .into_iter()
             .zip(types)

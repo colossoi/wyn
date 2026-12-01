@@ -5,8 +5,7 @@ use super::ir::{Substitutions, ValueDef};
 use super::stage::Reachable;
 use super::storage::{local_array, memory_id};
 use super::types::{
-    BlockId, ConstantValue, FuncBody, InstId, InstKind, PlaceId, PlaceInfo, PlaceOrigin, Terminator,
-    ValueId, ValueRef,
+    BlockId, ConstantValue, FuncBody, InstId, InstKind, PlaceId, PlaceInfo, PlaceOrigin, ValueId, ValueRef,
 };
 use super::{eliminate_dead_pure_instructions, ownership, ValueUses};
 use crate::builtins::catalog;
@@ -14,7 +13,7 @@ use crate::error::{CompilerError, Result};
 use crate::op::{BinaryOperator, OpTag};
 use crate::timing;
 use crate::types::{Type, TypeExt, TypeName};
-use crate::{BindingRef, FunctionId, LookupMap, LookupSet};
+use crate::{BindingRef, LookupMap, LookupSet};
 use egglog_engine::{Read, Write};
 use wyn_graph::DominatorTree;
 
@@ -58,7 +57,7 @@ fn contains_local_array(ty: &Type) -> bool {
 fn op(
     body: &mut FuncBody,
     block: BlockId,
-    tag: OpTag<BindingRef, FunctionId>,
+    tag: OpTag<BindingRef>,
     operands: Vec<ValueRef>,
     ty: Type,
 ) -> ValueRef {
@@ -382,9 +381,6 @@ fn analyze(body: &FuncBody) -> Result<Analysis> {
                         } else { sink.add("Escape", (param as i64,))?; }
                     }
                 }
-            }
-            if let Terminator::Return(Some(ValueRef::Ssa(v))) = block.term {
-                if let Some(&v) = indices.get(&v) { sink.add("Escape", (v as i64,))?; }
             }
             for event in &events[&b] {
                 for &inst in event {

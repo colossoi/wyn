@@ -74,8 +74,8 @@ pub enum Node {
         when_true: bool,
     },
 
-    /// `return expr;`
-    Return(Option<ValueRef>),
+    /// Result stores precede this void return.
+    Return,
 
     /// Read every source before overwriting any destination. SSA edge
     /// arguments are simultaneous, including loop-carried permutations.
@@ -151,8 +151,8 @@ impl<'a> StructCtx<'a> {
 
             // Handle terminator
             match &block.term {
-                Terminator::Return(val) => {
-                    nodes.push(Node::Return(*val));
+                Terminator::Return(_) => {
+                    nodes.push(Node::Return);
                     return nodes;
                 }
 
@@ -200,7 +200,7 @@ impl<'a> StructCtx<'a> {
                         continue;
                     }
                     // Can't find merge — shouldn't happen for structured code
-                    nodes.push(Node::Return(None));
+                    nodes.push(Node::Return);
                     return nodes;
                 }
 
@@ -333,8 +333,8 @@ impl<'a> StructCtx<'a> {
                     break (nodes, vec![]);
                 }
 
-                Terminator::Return(val) => {
-                    nodes.push(Node::Return(*val));
+                Terminator::Return(_) => {
+                    nodes.push(Node::Return);
                     break (nodes, vec![]);
                 }
 

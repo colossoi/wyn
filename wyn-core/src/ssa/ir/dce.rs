@@ -43,7 +43,7 @@ fn sweep_values<I: VisitValues, T>(function: &mut Function<I, T>, is_discardable
         match &block.term {
             // Loop conditions remain live even without used results: they determine termination.
             Terminator::CondBranch { cond, .. } => pending.push(*cond),
-            Terminator::Return(value) => pending.extend(value),
+            Terminator::Return(_) => {}
             Terminator::Branch { .. } | Terminator::Unreachable => {}
         }
     }

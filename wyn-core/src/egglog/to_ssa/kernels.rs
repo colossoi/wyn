@@ -773,8 +773,8 @@ impl Body<'_, '_, '_> {
         pattern: &[Value],
         plan: ColumnScan,
     ) -> Result<Vec<Typed>, OptimizeError> {
-        let query = self.query();
         let source = self.named(plan.source)?;
+        let query = self.query();
         let map = plan.map;
         let columns = query.0.operation_domain(map)?;
         let axis = query.0.domain_axis(columns, 0_i64)?;
@@ -783,12 +783,8 @@ impl Body<'_, '_, '_> {
         let result = query.0.collective_input(map, 0_i64, CollectiveInput::Contribution, 0_i64)?;
         let domain = query.0.operation_domain(operation)?;
         let rows = query.0.domain_extent(domain, 0_i64)?;
-        let neutral = self.named(query.name(query.0.collective_input(
-            operation,
-            0_i64,
-            CollectiveInput::Neutral,
-            0_i64,
-        )?)?)?;
+        let neutral_name =
+            query.name(query.0.collective_input(operation, 0_i64, CollectiveInput::Neutral, 0_i64)?)?;
         let [binding] = pattern else {
             return Err(error("column scan requires one result"));
         };
@@ -796,6 +792,7 @@ impl Body<'_, '_, '_> {
             return Err(error("column scan result cannot be a capability"));
         };
         let steps = query.operations(lane)?;
+        let neutral = self.named(neutral_name)?;
         let row_count = self.array_length(source.clone())?;
         let width = self.array_length(neutral.clone())?;
         let shape = [(rows, row_count.clone()), (plan.width, width.clone())]

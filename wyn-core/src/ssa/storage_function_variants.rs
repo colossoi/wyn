@@ -11,7 +11,6 @@ use crate::EntryId;
 use crate::FunctionId;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
-use crate::op::OpTag;
 use crate::ssa::types::{FuncBody, InstKind, Program};
 use crate::{BindingRef, LookupMap, ResourceAccess};
 
@@ -188,10 +187,7 @@ fn body_calls(body: &FuncBody, indices: &LookupMap<FunctionId, usize>) -> Vec<us
         .insts
         .iter()
         .filter_map(|(_, instruction)| match &instruction.data {
-            InstKind::Op {
-                tag: OpTag::Call(callee),
-                ..
-            } => indices.get(callee).copied(),
+            InstKind::Call { function: callee, .. } => indices.get(callee).copied(),
             _ => None,
         })
         .collect()

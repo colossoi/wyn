@@ -1,3 +1,4 @@
+use crate::ssa::types::Terminator;
 // End-to-end local-storage coverage lives in tests/compiler/cases/local_storage*.wyn.
 
 use super::*;
@@ -156,7 +157,7 @@ fn scalar_padding_is_contracted_but_later_alias_access_still_blocks_reuse() {
         if observe_alias {
             body.inner.append_inst(exit, InstKind::Load { place: element }, i32());
         }
-        body.inner.blocks[exit].term = Terminator::Return(Some(result.into()));
+        body.return_value(exit, result.into());
         let arrays = [(initial, 0), (snapshot, 1)].into_iter().collect();
         let flow = Dataflow::memory(&body).unwrap();
         let places = body
@@ -169,7 +170,10 @@ fn scalar_padding_is_contracted_but_later_alias_access_still_blocks_reuse() {
         assert!(events[&middle].is_empty());
         assert_eq!(events[&entry].len(), 5);
         for block in [entry, exit] {
-            assert_eq!(events[&block].concat(), body.inner.blocks[block].insts);
+            let relevant: Vec<_> = body.inner.blocks[block].insts.iter().copied().filter(|id| !matches!(
+                body.inner.insts[*id].data, InstKind::Store { place, .. } if Some(place) == body.destination
+            )).collect();
+            assert_eq!(events[&block].concat(), relevant);
         }
         let analysis = analyze(&body).unwrap();
         assert!(analysis.candidates.contains(&snapshot));

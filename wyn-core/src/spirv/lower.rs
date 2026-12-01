@@ -14,8 +14,6 @@ use crate::StableMap;
 pub(super) struct LowerCtx<'a, 'b> {
     pub(super) constructor: &'a mut Constructor,
     pub(super) body: &'b FuncBody,
-    /// True when lowering an entry point (void function — OpReturnValue is invalid).
-    pub(super) is_entry_point: bool,
     /// Function-local scalar mask used by fragment-output SSA. A zero value
     /// means the invocation must be discarded at ReturnUnit.
     pub(super) fragment_discard_mask: Option<spirv::Word>,
@@ -59,7 +57,7 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
     pub(super) fn new(
         constructor: &'a mut Constructor,
         body: &'b FuncBody,
-        is_entry_point: bool,
+        _is_entry_point: bool,
         fragment_discard_mask: Option<spirv::Word>,
         func_span: Span,
         param_ids: Vec<spirv::Word>,
@@ -75,7 +73,6 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
         LowerCtx {
             constructor,
             body,
-            is_entry_point,
             fragment_discard_mask,
             value_map: LookupMap::new(),
             block_map: LookupMap::new(),
@@ -379,24 +376,6 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
 
                 op::OpTag::Index => self.lower_index(operands[0], operands[1], result_ty)?,
 
-                op::OpTag::Call(func) => {
-                    let args: Vec<ValueRef> = operands.clone();
-                    let arg_ids: Vec<_> =
-                        args.iter().map(|v| self.get_value_ref(*v)).collect::<Result<_>>()?;
-                    // User-defined functions shadow same-named catalog
-                    // builtins. Most catalog names that flow through here
-                    // are specialized per-type ops (`f32.clamp`,
-                    // `_w_intrinsic_*` etc.) that can't collide with user
-                    // identifiers — but plain names like `step` can, and
-                    // checking the user table first lets the user's `def
-                    // step` win the resolution.
-                    if let Some(&func_id) = self.constructor.current_functions.get(func) {
-                        self.constructor.builder.function_call(result_ty, None, func_id, arg_ids)?
-                    } else {
-                        bail_spirv_at!(self.blame_span(), "Unknown function id: {:?}", func)
-                    }
-                }
-
                 op::OpTag::Intrinsic { id, overload_idx } => {
                     let args: Vec<ValueRef> = operands.clone();
                     let def = builtins::by_id(*id);
@@ -586,6 +565,42 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
                     self.constructor.builder.load(result_ty, None, elem_ptr, None, [])?
                 }
             },
+
+            InstKind::Call {
+                function,
+                arguments,
+                destination,
+            } => {
+                let mut args =
+                    arguments.iter().map(|value| self.get_value_ref(*value)).collect::<Result<Vec<_>>>()?;
+                let function_id = *self.constructor.current_functions.get(function).ok_or_else(|| {
+                    err_spirv_at!(self.blame_span(), "Unknown function id: {:?}", function)
+                })?;
+                if self.constructor.linked_functions.contains_key(function) {
+                    // External ABI adaptation is confined to emission, not represented in SSA.
+                    let ty = if let Some(place) = destination {
+                        self.constructor.polytype_to_spirv(self.body.place_elem_ty(*place))?
+                    } else {
+                        self.constructor.void_type
+                    };
+                    let value = self.constructor.builder.function_call(ty, None, function_id, args)?;
+                    if let Some(place) = destination {
+                        let pointer = self.place_ptr(*place)?;
+                        self.constructor.builder.store(pointer, value, None, [])?;
+                    }
+                } else {
+                    if let Some(place) = destination {
+                        args.push(self.place_ptr(*place)?);
+                    }
+                    self.constructor.builder.function_call(
+                        self.constructor.void_type,
+                        None,
+                        function_id,
+                        args,
+                    )?;
+                }
+                self.constructor.const_i32(0)
+            }
 
             InstKind::Alloca { result } => {
                 let elem_spirv_ty = self.constructor.polytype_to_spirv(self.body.place_elem_ty(*result))?;
@@ -926,18 +941,7 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
                 self.constructor.builder.branch_conditional(cond_id, then_label, else_label, [])?;
             }
 
-            Terminator::Return(Some(value)) => {
-                if self.is_entry_point {
-                    bail_spirv!(
-                        "Return(value) in entry point body — entry points are void functions \
-                         and must use OutputPtr+Store then ReturnUnit"
-                    );
-                }
-                let value_id = self.get_value_ref(*value)?;
-                self.constructor.builder.ret_value(value_id)?;
-            }
-
-            Terminator::Return(None) => {
+            Terminator::Return(_) => {
                 if let Some(mask_ptr) = self.fragment_discard_mask {
                     let mask = self.constructor.builder.load(
                         self.constructor.u32_type,

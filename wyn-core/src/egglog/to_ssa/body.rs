@@ -9,12 +9,13 @@ use crate::op::OpTag;
 use crate::ssa::builder::{BuilderError, FuncBuilder};
 use crate::ssa::types::{BlockId, FuncBody, InstKind, PlaceId, Terminator, ValueRef};
 use crate::types::{self, Type};
-use crate::{BindingRef, FunctionId, LookupMap, LookupSet};
+use crate::{BindingRef, LookupMap, LookupSet};
 use egglog_engine::Value;
 
 mod atomics;
 mod bucket;
 mod control;
+mod destinations;
 mod memory;
 mod reservation;
 mod subgroups;
@@ -70,6 +71,8 @@ pub(super) struct Body<'a, 'p, 'source> {
     pub function: Value,
     span: Option<Span>,
     pub values: Bindings<Value, Typed>,
+    destinations: Bindings<Value, PlaceId>,
+    place_values: Bindings<Value, PlaceId>,
     pub locations: LookupMap<ValueRef, Location>,
     local_arrays: LookupMap<ValueRef, PlaceId>,
     next_workgroup_array: u32,
@@ -111,6 +114,8 @@ impl<'a, 'p, 'source> Body<'a, 'p, 'source> {
             function,
             span: None,
             values,
+            destinations: Bindings::default(),
+            place_values: Bindings::default(),
             locations: LookupMap::default(),
             local_arrays: LookupMap::default(),
             next_workgroup_array: 0,
@@ -137,19 +142,17 @@ impl<'a, 'p, 'source> Body<'a, 'p, 'source> {
         self.collection_outputs.get(&name).cloned().unwrap_or(logical)
     }
 
-    pub fn finish(mut self, result: Typed) -> Result<FuncBody, OptimizeError> {
-        self.terminate(Terminator::Return(
-            (result.ty != types::unit()).then_some(result.value),
-        ))
-        .map_err(builder_error)?;
-        let mut body = self.builder.finish().map_err(builder_error)?;
-        body.return_ty = result.ty;
+    pub fn finish(mut self) -> Result<FuncBody, OptimizeError> {
+        self.terminate(Terminator::Return(None)).map_err(builder_error)?;
+        let body = self.builder.finish().map_err(builder_error)?;
         Ok(body)
     }
 
     pub fn reset_shader(&mut self) {
         self.builder = FuncBuilder::new(vec![], types::unit());
         self.values = Bindings::default();
+        self.destinations = Bindings::default();
+        self.place_values = Bindings::default();
         self.local_arrays.clear();
         self.locations.clear();
         self.collections.clear();
@@ -187,9 +190,20 @@ impl<'a, 'p, 'source> Body<'a, 'p, 'source> {
         self.builder.terminate(term)
     }
 
+    fn track_argument_accesses(&mut self, arguments: &[Typed], access: crate::ResourceAccess) {
+        for argument in arguments {
+            if let Some(binding) = crate::types::storage_image_buffer(&argument.ty) {
+                self.storage_accesses
+                    .entry(binding)
+                    .and_modify(|previous| *previous = previous.merge(access))
+                    .or_insert(access);
+            }
+        }
+    }
+
     pub fn op(
         &mut self,
-        tag: OpTag<BindingRef, FunctionId>,
+        tag: OpTag<BindingRef>,
         arguments: Vec<Typed>,
         ty: Type,
     ) -> Result<Typed, OptimizeError> {
@@ -202,14 +216,7 @@ impl<'a, 'p, 'source> Body<'a, 'p, 'source> {
         } else {
             crate::ResourceAccess::ReadWrite
         };
-        for argument in &arguments {
-            if let Some(binding) = crate::types::storage_image_buffer(&argument.ty) {
-                self.storage_accesses
-                    .entry(binding)
-                    .and_modify(|previous| *previous = previous.merge(access))
-                    .or_insert(access);
-            }
-        }
+        self.track_argument_accesses(&arguments, access);
         let operands = arguments.into_iter().map(|argument| argument.value).collect();
         let value = self
             .builder

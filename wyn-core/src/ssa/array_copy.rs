@@ -41,7 +41,7 @@ pub(super) fn lower(body: &mut FuncBody) {
 fn operation(
     body: &mut FuncBody,
     block: BlockId,
-    tag: OpTag<crate::BindingRef, crate::FunctionId>,
+    tag: OpTag<crate::BindingRef>,
     operands: Vec<ValueRef>,
     ty: Type,
 ) -> ValueRef {

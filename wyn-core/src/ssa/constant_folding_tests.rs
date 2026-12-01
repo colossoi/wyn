@@ -30,15 +30,15 @@ fn late_folding_preserves_signed_zero_and_leaves_overflow_residual() {
             },
             ty.clone(),
         );
-        body.inner.blocks[body.inner.entry].term = Terminator::Return(Some(second.into()));
+        body.return_value(body.inner.entry, second.into());
         fold(&mut body);
         if let Some(bits) = folded_bits {
-            assert_eq!(body.num_insts(), 0);
+            assert_eq!(body.num_insts(), 1);
             assert!(
-                matches!(body.inner.blocks[body.inner.entry].term, Terminator::Return(Some(ValueRef::Const(ConstantValue::F32(actual)))) if actual == bits)
+                matches!(crate::ssa::test_support::stored_result(&body, body.inner.entry), ValueRef::Const(ConstantValue::F32(actual)) if actual == bits)
             );
         } else {
-            assert_eq!(body.num_insts(), 2, "overflow must not be hidden by cancellation");
+            assert_eq!(body.num_insts(), 3, "overflow must not be hidden by cancellation");
         }
     }
 }
@@ -73,7 +73,7 @@ fn late_vector_conversions_preserve_unsigned_lane_values() {
             ty,
         );
     }
-    body.inner.blocks[body.inner.entry].term = Terminator::Return(Some(value.into()));
+    body.return_value(body.inner.entry, value.into());
     fold(&mut body);
     let result = body.inner.inst_of_value(value).unwrap();
     assert!(matches!(&body.inner.insts[result].data,
@@ -106,9 +106,13 @@ fn dead_view_cleanup_removes_its_length_query_but_retains_live_views() {
             },
             view_ty.clone(),
         );
-        body.inner.blocks[body.inner.entry].term = Terminator::Return(live.then_some(view.into()));
+        if live {
+            body.return_value(body.inner.entry, view.into());
+        } else {
+            body.inner.blocks[body.inner.entry].term = Terminator::Return(None);
+        }
         ssa::eliminate_dead_pure_instructions(&mut body);
-        assert_eq!(body.num_insts(), if live { 2 } else { 0 });
+        assert_eq!(body.num_insts(), if live { 3 } else { 0 });
     }
 }
 
@@ -156,7 +160,7 @@ fn view_metadata_folds_without_erasing_its_storage_identity() {
             result_ty,
         )
         .unwrap();
-    builder.terminate(Terminator::Return(Some(tuple.into()))).unwrap();
+    builder.return_value(tuple.into()).unwrap();
     let mut body = builder.finish().unwrap();
     fold(&mut body);
     let tuple = body.inner.inst_of_value(tuple).unwrap();

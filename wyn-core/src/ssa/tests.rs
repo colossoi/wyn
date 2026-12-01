@@ -3,7 +3,7 @@
 use crate::ast::TypeName;
 use crate::op;
 use crate::ssa::builder::FuncBuilder;
-use crate::ssa::types::{InstKind, Terminator, ValueId, ValueRef};
+use crate::ssa::types::{InstKind, ValueId, ValueRef};
 use crate::ssa::{eliminate_dead_pure_instructions, UseSite, ValueUses};
 use polytype::Type;
 
@@ -23,18 +23,18 @@ fn test_func_body_params() {
             i32_ty(),
         )
         .unwrap();
-    builder.terminate(Terminator::Return(Some(ValueRef::Ssa(sum)))).unwrap();
+    builder.return_value(ValueRef::Ssa(sum)).unwrap();
 
     let body = builder.finish().unwrap();
 
     assert_eq!(body.params().len(), 2);
     assert_ne!(body.param(0).unwrap().0, body.param(1).unwrap().0);
     assert_eq!(body.num_blocks(), 1);
-    assert_eq!(body.num_insts(), 1);
+    assert_eq!(body.num_insts(), 2);
 }
 
 #[test]
-fn value_uses_counts_instruction_and_terminator_operands() {
+fn value_uses_counts_arithmetic_and_destination_store_operands() {
     let i32_ty = || Type::Constructed(TypeName::Int(32), vec![]);
     let mut builder = FuncBuilder::new(vec![i32_ty()], i32_ty());
     let x = builder.get_param(0);
@@ -47,13 +47,16 @@ fn value_uses_counts_instruction_and_terminator_operands() {
             i32_ty(),
         )
         .unwrap();
-    builder.terminate(Terminator::Return(Some(sum.into()))).unwrap();
+    builder.return_value(sum.into()).unwrap();
     let body = builder.finish().unwrap();
 
     let uses = ValueUses::analyze(&body.inner);
     assert_eq!(uses.count(x), 2);
     assert_eq!(uses.count(sum), 1);
-    assert!(matches!(uses.users(sum), [UseSite::Terminator]));
+    assert!(matches!(
+        uses.users(sum),
+        [UseSite::Instruction { operand: 0, .. }]
+    ));
 }
 
 #[test]
@@ -85,11 +88,11 @@ fn dead_pure_elimination_removes_an_entire_unused_expression_tree() {
             i32_ty(),
         )
         .unwrap();
-    builder.terminate(Terminator::Return(Some(x.into()))).unwrap();
+    builder.return_value(x.into()).unwrap();
     let mut body = builder.finish().unwrap();
 
     eliminate_dead_pure_instructions(&mut body);
-    assert_eq!(body.num_insts(), 0);
+    assert_eq!(body.num_insts(), 1);
     assert_eq!(ValueUses::analyze(&body.inner).count(x), 1);
 }
 
@@ -116,10 +119,10 @@ fn dead_pure_elimination_removes_unused_intrinsic_chains() {
             )
             .unwrap();
     }
-    builder.terminate(Terminator::Return(Some(x.into()))).unwrap();
+    builder.return_value(x.into()).unwrap();
     let mut body = builder.finish().unwrap();
     eliminate_dead_pure_instructions(&mut body);
-    assert_eq!(body.num_insts(), 0);
+    assert_eq!(body.num_insts(), 1);
 }
 
 #[test]
@@ -161,14 +164,10 @@ fn dead_pure_elimination_removes_unused_texture_samples() {
             f32(),
         )
         .unwrap();
-    builder
-        .terminate(Terminator::Return(Some(ValueRef::Const(
-            ConstantValue::from_f32(1.0),
-        ))))
-        .unwrap();
+    builder.return_value(ValueRef::Const(ConstantValue::from_f32(1.0))).unwrap();
     let mut body = builder.finish().unwrap();
     eliminate_dead_pure_instructions(&mut body);
-    assert_eq!(body.num_insts(), 0);
+    assert_eq!(body.num_insts(), 1);
 }
 
 #[test]
@@ -207,7 +206,6 @@ fn dead_pure_elimination_preserves_storage_updates_and_opaque_calls() {
             id: known.array_with_in_place,
             overload_idx: 0,
         },
-        op::OpTag::Call(FunctionId::from(99)),
     ] {
         results.push(
             builder
@@ -221,10 +219,19 @@ fn dead_pure_elimination_preserves_storage_updates_and_opaque_calls() {
                 .unwrap(),
         );
     }
-    builder.terminate(Terminator::Return(Some(x.into()))).unwrap();
+    let place = builder.new_place(view_ty);
+    builder.push_void_inst(InstKind::Alloca { result: place }).unwrap();
+    builder
+        .call(
+            FunctionId::from(99),
+            vec![dest.into(), ValueRef::Const(ConstantValue::I32(0)), value.into()],
+            Some(place),
+        )
+        .unwrap();
+    builder.return_value(x.into()).unwrap();
     let mut body = builder.finish().unwrap();
     eliminate_dead_pure_instructions(&mut body);
-    assert_eq!(body.num_insts(), 4);
+    assert_eq!(body.num_insts(), 6);
     let uses = ValueUses::analyze(&body.inner);
     assert!(results
         .iter()

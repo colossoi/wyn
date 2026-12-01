@@ -3,7 +3,6 @@ use crate::ssa;
 
 use crate::ast::{Span, TypeName};
 use crate::flow::ExecutionModel;
-use crate::op::OpTag;
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::{EntryPoint, Function, InstKind, Program, Terminator};
 use crate::{EntryId, FunctionId, LookupMap};
@@ -17,13 +16,11 @@ fn body(references: &[FunctionId]) -> ssa::types::FuncBody {
     let mut builder = FuncBuilder::new(vec![], unit_ty());
     for reference in references {
         builder
-            .push_inst(
-                InstKind::Op {
-                    tag: OpTag::Call(*reference),
-                    operands: vec![],
-                },
-                unit_ty(),
-            )
+            .push_void_inst(InstKind::Call {
+                function: *reference,
+                arguments: vec![],
+                destination: None,
+            })
             .unwrap();
     }
     builder.terminate(Terminator::Return(None)).unwrap();
@@ -89,13 +86,11 @@ fn ignores_definition_references_in_disconnected_blocks() {
     let disconnected = builder.create_block();
     builder.switch_to_block(disconnected).unwrap();
     builder
-        .push_inst(
-            InstKind::Op {
-                tag: OpTag::Call(dead),
-                operands: vec![],
-            },
-            unit_ty(),
-        )
+        .push_void_inst(InstKind::Call {
+            function: dead,
+            arguments: vec![],
+            destination: None,
+        })
         .unwrap();
     builder.terminate(Terminator::Return(None)).unwrap();
 

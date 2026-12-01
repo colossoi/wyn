@@ -158,7 +158,38 @@ pub enum ValueDef {
     },
 }
 
-pub type Terminator = FlowTerminator<ValueRef, ValueRef, ValueRef>;
+pub type Terminator = FlowTerminator<ValueRef, ValueRef, std::convert::Infallible>;
+
+impl Terminator {
+    pub fn visit_nodes_mut(&mut self, mut visit: impl FnMut(&mut ValueRef)) {
+        match self {
+            Self::Branch { args, .. } => args.iter_mut().for_each(visit),
+            Self::CondBranch {
+                cond,
+                then_args,
+                else_args,
+                ..
+            } => {
+                visit(cond);
+                then_args.iter_mut().chain(else_args).for_each(visit);
+            }
+            Self::Return(_) | Self::Unreachable => {}
+        }
+    }
+
+    pub fn referenced_nodes(&self) -> smallvec::SmallVec<[ValueRef; 8]> {
+        match self {
+            Self::Branch { args, .. } => args.iter().copied().collect(),
+            Self::CondBranch {
+                cond,
+                then_args,
+                else_args,
+                ..
+            } => std::iter::once(*cond).chain(then_args.iter().chain(else_args).copied()).collect(),
+            Self::Return(_) | Self::Unreachable => smallvec::SmallVec::new(),
+        }
+    }
+}
 
 impl<I, T> Function<I, T> {
     pub fn new() -> Self {

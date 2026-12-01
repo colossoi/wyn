@@ -3,7 +3,7 @@
 //! This module provides a proper SSA representation with:
 //! - **SSA values** (ValueId) produced exactly once
 //! - **Explicit CFG** with block parameters (MLIR/Cranelift style, not phi nodes)
-//! - **Effect tokens** for ordering side effects
+//! - **Ordered instructions** for memory effects and destination-passing calls
 //!
 //! ## Block Parameters vs Phi Nodes
 //!
@@ -101,23 +101,28 @@ impl AtomicOp {
 
 /// The kind of operation an instruction performs.
 ///
-/// Pure operations (literals, arithmetic, calls, intrinsics, view ops,
-/// materialize/extract) all collapse into a single `Op { tag, operands }`
-/// variant carrying an `OpTag` from `crate::op`. The five effectful
-/// variants stay separate because they carry a `PlaceId`, which can't
-/// fold into an operand list.
+/// Register computations use `Op { tag, operands }`. Calls are statements
+/// with explicit result destinations, alongside loads, stores and place
+/// operations. Their memory effects keep them ordered within a block.
 #[derive(Debug, Clone)]
 pub enum InstKind<R = BindingRef> {
     /// A pure operation. Operand layout per tag is documented on
     /// `OpTag` in `crate::op`.
     Op {
-        tag: OpTag<R, FunctionId>,
+        tag: OpTag<R>,
         operands: Vec<ValueRef>,
     },
 
     // =========================================================================
-    // Effectful Operations (effects tracked on InstNode, not here)
+    // Memory and destination operations
     // =========================================================================
+    /// Invoke a function, writing its result into caller-owned storage.
+    Call {
+        function: FunctionId,
+        arguments: Vec<ValueRef>,
+        destination: Option<PlaceId>,
+    },
+
     /// Allocate a local place (function-scope variable).
     Alloca {
         result: PlaceId,
@@ -207,7 +212,10 @@ impl<R: Clone> InstKind<R> {
     /// Place operands (see `place_uses`) are traversed separately.
     pub fn value_uses(&self) -> Vec<ValueRef> {
         match self {
-            InstKind::Op { operands, .. } => operands.clone(),
+            InstKind::Op { operands, .. }
+            | InstKind::Call {
+                arguments: operands, ..
+            } => operands.clone(),
             InstKind::Alloca { .. }
             | InstKind::OutputSlot { .. }
             | InstKind::Load { .. }
@@ -236,6 +244,7 @@ impl<R: Clone> InstKind<R> {
     /// `place_result()` for the latter.
     pub fn place_uses(&self) -> Vec<PlaceId> {
         match self {
+            InstKind::Call { destination, .. } => destination.iter().copied().collect(),
             InstKind::Load { place } | InstKind::WorkgroupUniformLoad { place } => vec![*place],
             InstKind::Store { place, .. } | InstKind::Atomic { place, .. } => vec![*place],
             InstKind::PlaceIndex { place, .. } => vec![*place],
@@ -262,7 +271,10 @@ impl<R: Clone> InstKind<R> {
     /// Apply a substitution function to all ValueRef references in place.
     pub fn substitute_values(&mut self, sub: &mut (impl FnMut(&mut ValueRef) + ?Sized)) {
         match self {
-            InstKind::Op { operands, .. } => {
+            InstKind::Op { operands, .. }
+            | InstKind::Call {
+                arguments: operands, ..
+            } => {
                 for o in operands {
                     sub(o);
                 }
@@ -298,6 +310,11 @@ impl<R: Clone> InstKind<R> {
     /// instruction (both operand places and the `result` place, if any).
     pub fn substitute_places(&mut self, sub: &mut impl FnMut(&mut PlaceId)) {
         match self {
+            InstKind::Call { destination, .. } => {
+                if let Some(place) = destination {
+                    sub(place);
+                }
+            }
             InstKind::Load { place } | InstKind::WorkgroupUniformLoad { place } => sub(place),
             InstKind::Store { place, .. } | InstKind::Atomic { place, .. } => sub(place),
             InstKind::Alloca { result, .. }
@@ -338,6 +355,15 @@ impl<R> InstKind<R> {
                 tag: tag.try_map_resource(map)?,
                 operands,
             },
+            InstKind::Call {
+                function,
+                arguments,
+                destination,
+            } => InstKind::Call {
+                function,
+                arguments,
+                destination,
+            },
             InstKind::Alloca { result } => InstKind::Alloca { result },
             InstKind::Load { place } => InstKind::Load { place },
             InstKind::WorkgroupUniformLoad { place } => InstKind::WorkgroupUniformLoad { place },
@@ -370,14 +396,16 @@ impl<R> InstKind<R> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaceOrigin {
     Instruction,
+    /// Caller-owned function result storage.
+    Destination,
     Parameter {
         index: usize,
     },
 }
 
 /// Metadata for a `PlaceId` — addressable locations that `Load` reads
-/// from and `Store` writes to. Places are identity-based (distinct
-/// places never alias); they never flow through block params.
+/// from and `Store` writes to. Projections and parameters may alias; distinct
+/// IDs alone do not prove disjointness. Places never flow through block params.
 #[derive(Debug, Clone)]
 pub struct PlaceInfo {
     pub elem_ty: Type<TypeName>,
@@ -399,14 +427,30 @@ pub struct FuncBody {
     /// The underlying generic SSA function.
     pub inner: WynFunction,
 
-    /// Return type of the function.
-    pub return_ty: Type<TypeName>,
+    /// Caller-owned result storage; unit functions have no destination.
+    pub destination: Option<PlaceId>,
 
     /// Addressable places (`OutputSlot`, `ViewIndex`, `Alloca` results).
     pub places: SlotMap<PlaceId, PlaceInfo>,
 }
 
 impl FuncBody {
+    pub fn result_type(&self) -> Type<TypeName> {
+        self.destination.map_or_else(crate::types::unit, |place| self.place_elem_ty(place).clone())
+    }
+
+    /// Write the result and terminate in phase-local test fixtures.
+    #[cfg(test)]
+    pub fn return_value(&mut self, block: BlockId, value: ValueRef) {
+        if let Some(place) = self.destination {
+            assert_eq!(self.place_elem_ty(place), &self.value_ref_type(value));
+            self.inner.append_void_inst(block, InstKind::Store { place, value });
+        } else {
+            assert_eq!(self.value_ref_type(value), crate::types::unit());
+        }
+        self.inner.blocks[block].term = Terminator::Return(None);
+    }
+
     /// Get the type of a value.
     pub fn get_value_type(&self, value: ValueId) -> &Type<TypeName> {
         self.inner.value_type(value)
@@ -574,8 +618,11 @@ impl<Tag, GlobalContext> Program<Tag, GlobalContext> {
         for body in
             functions.iter_mut().map(|f| &mut f.body).chain(entry_points.iter_mut().map(|e| &mut e.body))
         {
-            for ty in std::iter::once(&mut body.return_ty)
-                .chain(body.inner.values.values_mut().map(|v| &mut v.ty))
+            for ty in body
+                .inner
+                .values
+                .values_mut()
+                .map(|v| &mut v.ty)
                 .chain(body.places.values_mut().map(|p| &mut p.elem_ty))
             {
                 normalize_type(ty);
@@ -625,6 +672,12 @@ fn normalize_type(ty: &mut Type<TypeName>) {
     if let Type::Constructed(name, args) = ty {
         if matches!(name, TypeName::Record(_)) {
             *name = TypeName::Tuple(args.len());
+        }
+        // Inline arrays have no backing descriptor; erase unresolved region variables.
+        if *name == TypeName::Array && args.get(1).is_some_and(crate::types::is_array_variant_composite) {
+            if let Some(region) = args.last_mut() {
+                *region = crate::types::no_buffer();
+            }
         }
         for arg in args {
             normalize_type(arg);

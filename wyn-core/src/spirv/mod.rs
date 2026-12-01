@@ -445,7 +445,7 @@ fn lower_ssa_program_impl(program: &ssa::stage::SpirvReady) -> Result<Vec<u32>> 
                 .params()
                 .map(|(_, ty)| constructor.polytype_to_spirv(ty))
                 .collect::<Result<Vec<_>>>()?;
-            let return_type = constructor.polytype_to_spirv(&body.return_ty)?;
+            let return_type = constructor.polytype_to_spirv(&body.result_type())?;
             let func_id =
                 constructor.forward_declare_linked_function(linkage_name, &param_types, return_type)?;
             constructor.linked_functions.insert(func.id, func_id);
@@ -671,16 +671,27 @@ fn lower_ssa_function(
     let body = &func.body;
 
     // Convert function parameter types to their SPIR-V representations.
-    let param_types =
+    let mut param_types =
         body.params().map(|(_, ty)| constructor.polytype_to_spirv(ty)).collect::<Result<Vec<_>>>()?;
-
-    let return_type = constructor.polytype_to_spirv(&body.return_ty)?;
-
-    let (_, param_ids, first_code_block) = constructor.begin_function(
+    if let Some(place) = body.destination {
+        let element = constructor.polytype_to_spirv(body.place_elem_ty(place))?;
+        param_types.push(constructor.get_or_create_ptr_type(spirv::StorageClass::Function, element));
+    }
+    let (_, mut param_ids, first_code_block) = constructor.begin_function(
         Some(constructor.emitted_functions[&emission]),
         &param_types,
-        return_type,
+        constructor.void_type,
     )?;
+    let mut parameter_places = LookupMap::new();
+    if let Some(place) = body.destination {
+        parameter_places.insert(
+            place,
+            (
+                param_ids.pop().expect("destination parameter"),
+                spirv::StorageClass::Function,
+            ),
+        );
+    }
     lower::LowerCtx::new(
         constructor,
         body,
@@ -688,7 +699,7 @@ fn lower_ssa_function(
         None,
         func.span,
         param_ids,
-        LookupMap::new(),
+        parameter_places,
         first_code_block,
     )
     .lower()

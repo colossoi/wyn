@@ -111,13 +111,8 @@ impl Compiler<'_, '_> {
             let Some(root) = root else {
                 return Err(error("function body is missing"));
             };
-            let values = body.block(root)?;
-            let result = if values.len() == 1 {
-                values.into_iter().next().ok_or_else(|| error("call result missing"))?
-            } else {
-                body.tuple(values)?
-            };
-            body.finish(result)?
+            body.function_block(root)?;
+            body.finish()?
         };
         self.functions.push(Function {
             id,

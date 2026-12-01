@@ -133,10 +133,16 @@ impl<Tag, GlobalContext> fmt::Display for ProgramDisplay<'_, Tag, GlobalContext>
 }
 
 fn format_function(out: &mut fmt::Formatter<'_>, name: &str, body: &FuncBody) -> fmt::Result {
-    let params: Vec<String> =
+    let mut params: Vec<String> =
         body.params().map(|(val, ty)| format!("{}: {}", fmt_val(val), format_type(ty))).collect();
-    let ret = format_type(&body.return_ty);
-    writeln!(out, "func @{name}({}) -> {ret} {{", params.join(", "))?;
+    if let Some(place) = body.destination {
+        params.push(format!(
+            "out {}: {}",
+            fmt_place(place),
+            format_type(body.place_elem_ty(place))
+        ));
+    }
+    writeln!(out, "func @{name}({}) {{", params.join(", "))?;
 
     for (bid, block) in &body.inner.blocks {
         // Skip dead blocks
@@ -258,9 +264,6 @@ fn format_inst_kind(out: &mut fmt::Formatter<'_>, kind: &InstKind) -> fmt::Resul
                     format_ref(&operands[1])
                 )?;
             }
-            OpTag::Call(function) => {
-                write!(out, "call @{function}({})", format_refs(operands))?;
-            }
 
             OpTag::Intrinsic { id, overload_idx } => {
                 let name = builtins::by_id(*id).dispatch_name();
@@ -319,6 +322,16 @@ fn format_inst_kind(out: &mut fmt::Formatter<'_>, kind: &InstKind) -> fmt::Resul
                 )?;
             }
         },
+        InstKind::Call {
+            function,
+            arguments,
+            destination,
+        } => {
+            write!(out, "call @{function}({})", format_refs(arguments))?;
+            if let Some(place) = destination {
+                write!(out, " into {}", fmt_place(*place))?;
+            }
+        }
         InstKind::Alloca { result } => {
             write!(out, "alloca {}", fmt_place(*result))?;
         }
@@ -409,10 +422,7 @@ fn format_terminator(out: &mut fmt::Formatter<'_>, term: &Terminator) -> fmt::Re
                 fmt_block(*else_target),
             )?;
         }
-        Terminator::Return(Some(val)) => {
-            write!(out, "return {}", format_ref(val))?;
-        }
-        Terminator::Return(None) => {
+        Terminator::Return(_) => {
             write!(out, "return ()")?;
         }
         Terminator::Unreachable => {

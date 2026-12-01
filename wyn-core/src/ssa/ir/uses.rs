@@ -46,8 +46,7 @@ impl ValueUses {
                         result.record(*value, UseSite::Terminator);
                     }
                 }
-                Terminator::Return(Some(value)) => result.record(*value, UseSite::Terminator),
-                Terminator::Return(None) | Terminator::Unreachable => {}
+                Terminator::Return(_) | Terminator::Unreachable => {}
             }
         }
         result

@@ -2,7 +2,7 @@
 
 use super::dataflow::Dataflow;
 use super::ir::ValueDef;
-use super::types::{FuncBody, InstKind, Terminator, ValueRef};
+use super::types::{FuncBody, InstKind, ValueRef};
 use crate::builtins::catalog;
 use crate::op::{OpTag, PureViewSource};
 use crate::types::{
@@ -105,7 +105,7 @@ impl InstKind {
 
 /// View updates already mean writes. Make that explicit when lowering concrete
 /// representations, before any optional local-storage reuse is considered.
-pub(super) fn lower_array_update<R, C>(tag: &mut OpTag<R, C>, source: &Type) {
+pub(super) fn lower_array_update<R>(tag: &mut OpTag<R>, source: &Type) {
     if let OpTag::Intrinsic { id, .. } = tag {
         if *id == catalog().known().array_with && source.array_variant().is_some_and(is_array_variant_view)
         {
@@ -198,9 +198,13 @@ impl Dataflow {
                     sink.add("MemoryOrigin", (value, root))?;
                 }
             }
-            for place in body.places.keys() {
+            for (place, info) in &body.places {
                 let value = sink.add("SsaPlace", memory_id(place))?;
                 sink.add("MemoryObject", value)?;
+                if info.origin == super::types::PlaceOrigin::Destination {
+                    let root = sink.add("MemoryFunction", memory_id(place))?;
+                    sink.add("MemoryOrigin", (value, root))?;
+                }
             }
             for node in body.inner.insts.values() {
                 if let InstKind::Load { place } = node.data {
@@ -297,10 +301,15 @@ impl Dataflow {
                             value_access(v, ResourceAccess::ReadWrite)?;
                         }
                     }
-                    InstKind::Op {
-                        tag: OpTag::Call(callee),
+                    InstKind::Call {
+                        function: callee,
+                        destination,
                         ..
                     } => {
+                        if let Some(place) = destination {
+                            let place = sink.add("SsaPlace", memory_id(*place))?;
+                            memory_use(&mut sink, point, place, ResourceAccess::Write)?;
+                        }
                         if let Some(access) =
                             calls.get(callee).copied().unwrap_or(Some(ResourceAccess::ReadWrite))
                         {
@@ -334,17 +343,9 @@ impl Dataflow {
                         if let Some(value) = value.as_ssa() {
                             let value = sink.add("SsaValue", memory_id(value))?;
                             sink.add("MemoryEscapes", value)?;
+                            // Publishing a descriptor also publishes the contents it exposes.
+                            memory_use(&mut sink, point, value, ResourceAccess::Read)?;
                         }
-                    }
-                }
-            }
-            for (block, data) in &body.inner.blocks {
-                if let Terminator::Return(Some(value)) = data.term {
-                    if let Some(value) = value.as_ssa() {
-                        let point = sink.add("SsaReturn", memory_id(block))?;
-                        let value = sink.add("SsaValue", memory_id(value))?;
-                        memory_use(&mut sink, point, value, ResourceAccess::Read)?;
-                        sink.add("MemoryEscapes", value)?;
                     }
                 }
             }
@@ -391,11 +392,7 @@ pub(super) fn workgroup_call_effects<Tag, Context>(
         let mut changed = false;
         for function in &program.functions {
             for node in function.body.inner.insts.values() {
-                if let InstKind::Op {
-                    tag: OpTag::Call(callee),
-                    ..
-                } = node.data
-                {
+                if let InstKind::Call { function: callee, .. } = node.data {
                     if let Some(effect) =
                         effects.get(&callee).copied().unwrap_or(Some(ResourceAccess::ReadWrite))
                     {

@@ -229,15 +229,7 @@ fn prepare_values(body: &mut FuncBody, stable: &LookupSet<BindingRef>) {
 fn forward_aggregate_reads(body: &mut FuncBody, stable: &LookupSet<BindingRef>) {
     let mut stable_reads = HashMap::new();
     if !stable.is_empty()
-        && !body.inner.insts.values().any(|node| {
-            matches!(
-                node.data,
-                InstKind::Op {
-                    tag: OpTag::Call(_),
-                    ..
-                }
-            )
-        })
+        && !body.inner.insts.values().any(|node| matches!(node.data, InstKind::Call { .. }))
     {
         let places: LookupSet<_> = body
             .inner

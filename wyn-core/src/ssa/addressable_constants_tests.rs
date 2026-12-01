@@ -31,7 +31,7 @@ fn promotion_precedes_dce_and_detaches_the_constructor_tree() {
             vec2_ty,
         )
         .unwrap();
-    builder.terminate(crate::ssa::types::Terminator::Return(Some(materialized.into()))).unwrap();
+    builder.return_value(materialized.into()).unwrap();
     let mut body = builder.finish().unwrap();
     let mut table = Vec::new();
 
@@ -41,8 +41,8 @@ fn promotion_precedes_dce_and_detaches_the_constructor_tree() {
     assert_eq!(table.len(), 1);
     assert_eq!(
         body.num_insts(),
-        1,
-        "the detached vector constructor should be dead"
+        2,
+        "only the addressable constant and destination store remain; the detached vector constructor should be dead"
     );
     assert!(body.inner.insts.values().any(|node| matches!(
         node.data,

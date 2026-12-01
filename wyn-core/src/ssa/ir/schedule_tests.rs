@@ -62,7 +62,8 @@ fn scoped_values_wait_for_use_without_crossing_their_branch() {
     let read = function.append_void_inst(arm, TestInstruction(vec![parameter.into()]));
     let consumer = function.append_void_inst(arm, TestInstruction(vec![value.into()]));
     function.blocks[arm].term = Terminator::Return(None);
-    function.blocks[other].term = Terminator::Return(Some(parameter.into()));
+    function.append_void_inst(other, TestInstruction(vec![parameter.into()]));
+    function.blocks[other].term = Terminator::Return(None);
 
     schedule_floating(&mut function).unwrap();
 

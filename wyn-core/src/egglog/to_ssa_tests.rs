@@ -183,7 +183,7 @@ fn external_functions_retain_their_declared_signatures() {
     let external = ssa.functions.iter().find(|f| f.linkage_name.as_deref() == Some("foreign_add")).unwrap();
     assert!(external.span.is_generated());
     assert_eq!(external.body.params().len(), 2);
-    assert_eq!(external.body.return_ty, crate::types::i32());
+    assert_eq!(external.body.result_type(), crate::types::i32());
     let host = crate::host::Program::new(ssa.global_context.pipeline).unwrap();
     assert!(host.entries[0]
         .operations

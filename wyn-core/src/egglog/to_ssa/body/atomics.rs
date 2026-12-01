@@ -26,8 +26,14 @@ impl Body<'_, '_, '_> {
         if !execution.atomic_arrays.contains(name) {
             return Ok(None);
         }
-        let array = self.named(*name)?;
-        if types::array_view_buffer(&array.ty).is_none() {
+        let ty = if let Some(&place) = self.place_values.get(name) {
+            self.builder.place_elem_ty(place)
+        } else if let Some(value) = self.values.get(name) {
+            &value.ty
+        } else {
+            return Err(error("atomic array has no emitted binding"));
+        };
+        if types::array_view_buffer(ty).is_none() {
             return Ok(None);
         }
         let Some(combine) = combine else {

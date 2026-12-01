@@ -31,7 +31,7 @@ fn constant_selections_preserve_chosen_arguments_and_remove_only_unreachable_def
             };
             (block, param, value, f.inst_of_value(value).unwrap(), effect)
         });
-        f.blocks[merge].term = Terminator::Return(Some(result.into()));
+        f.blocks[merge].term = Terminator::Return(None);
 
         fold_constant_selections(&mut f);
 

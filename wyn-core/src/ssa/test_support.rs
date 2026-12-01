@@ -272,3 +272,21 @@ pub(crate) fn indexed_constant(repeated: bool) -> super::stage::Elaborated {
         },
     )
 }
+
+/// Result write used by small phase tests.
+pub(crate) fn stored_result(
+    body: &super::types::FuncBody,
+    block: super::types::BlockId,
+) -> super::types::ValueRef {
+    body.inner.blocks[block]
+        .insts
+        .iter()
+        .rev()
+        .find_map(|id| match body.inner.insts[*id].data {
+            super::types::InstKind::Store { place, value } if Some(place) == body.destination => {
+                Some(value)
+            }
+            _ => None,
+        })
+        .expect("result store")
+}

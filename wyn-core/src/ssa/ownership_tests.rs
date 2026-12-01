@@ -52,7 +52,7 @@ fn chained_updates_reuse_a_dead_local_after_placement() {
     let xs = array(&mut builder);
     let ys = update(&mut builder, xs);
     let zs = update(&mut builder, ys);
-    builder.terminate(Terminator::Return(Some(zs.into()))).unwrap();
+    builder.return_value(zs.into()).unwrap();
     let mut body = builder.finish().unwrap();
     promote_updates(&mut body);
     assert_eq!(in_place(&body), 2);
@@ -72,7 +72,7 @@ fn later_reads_of_the_old_value_prevent_mutation() {
             i32(),
         )
         .unwrap();
-    builder.terminate(Terminator::Return(Some(old.into()))).unwrap();
+    builder.return_value(old.into()).unwrap();
     let mut body = builder.finish().unwrap();
     promote_updates(&mut body);
     assert_eq!(in_place(&body), 0);
@@ -101,7 +101,7 @@ fn materialize_alias_keeps_the_original_live() {
             i32(),
         )
         .unwrap();
-    builder.terminate(Terminator::Return(Some(old.into()))).unwrap();
+    builder.return_value(old.into()).unwrap();
     let mut body = builder.finish().unwrap();
     promote_updates(&mut body);
     assert_eq!(in_place(&body), 0);
@@ -121,7 +121,7 @@ fn earlier_scalar_reads_do_not_keep_a_local_live() {
         )
         .unwrap();
     let result = update(&mut builder, xs);
-    builder.terminate(Terminator::Return(Some(result.into()))).unwrap();
+    builder.return_value(result.into()).unwrap();
     let mut body = builder.finish().unwrap();
     promote_updates(&mut body);
     assert_eq!(in_place(&body), 1);
@@ -140,7 +140,7 @@ fn dead_donors_from_a_dominating_block_can_be_overwritten() {
         .unwrap();
     builder.switch_to_block(inner).unwrap();
     let result = update(&mut builder, xs);
-    builder.terminate(Terminator::Return(Some(result.into()))).unwrap();
+    builder.return_value(result.into()).unwrap();
     let mut body = builder.finish().unwrap();
     promote_updates(&mut body);
     assert_eq!(in_place(&body), 1);
@@ -159,7 +159,7 @@ fn an_escaping_local_is_not_overwritten() {
         })
         .unwrap();
     let result = update(&mut builder, xs);
-    builder.terminate(Terminator::Return(Some(result.into()))).unwrap();
+    builder.return_value(result.into()).unwrap();
     let mut body = builder.finish().unwrap();
     promote_updates(&mut body);
     assert_eq!(in_place(&body), 0);
@@ -203,7 +203,7 @@ fn later_length_through_a_materialize_alias_does_not_keep_contents_live() {
             i32(),
         )
         .unwrap();
-    builder.terminate(Terminator::Return(Some(length.into()))).unwrap();
+    builder.return_value(length.into()).unwrap();
     let mut body = builder.finish().unwrap();
     promote_updates(&mut body);
     assert_eq!(in_place(&body), 1);
@@ -223,7 +223,7 @@ fn a_later_read_in_a_successor_keeps_contents_live() {
         .unwrap();
     builder.switch_to_block(next).unwrap();
     let old = read(&mut builder, xs);
-    builder.terminate(Terminator::Return(Some(old.into()))).unwrap();
+    builder.return_value(old.into()).unwrap();
     let mut body = builder.finish().unwrap();
     promote_updates(&mut body);
     assert_eq!(in_place(&body), 0);
@@ -243,7 +243,7 @@ fn an_earlier_read_in_a_dominating_block_does_not_keep_contents_live() {
         .unwrap();
     builder.switch_to_block(next).unwrap();
     let result = update(&mut builder, xs);
-    builder.terminate(Terminator::Return(Some(result.into()))).unwrap();
+    builder.return_value(result.into()).unwrap();
     let mut body = builder.finish().unwrap();
     promote_updates(&mut body);
     assert_eq!(in_place(&body), 1);
@@ -265,7 +265,7 @@ fn an_old_alias_observed_after_a_chain_prevents_reusing_that_alias() {
         .unwrap();
     update(&mut builder, alias);
     let old = read(&mut builder, ys);
-    builder.terminate(Terminator::Return(Some(old.into()))).unwrap();
+    builder.return_value(old.into()).unwrap();
     let mut body = builder.finish().unwrap();
     promote_updates(&mut body);
     // xs can be consumed to produce ys; ys must survive the second update.
@@ -311,7 +311,7 @@ fn loop_reuse_requires_storage_recreated_in_the_same_iteration() {
             })
             .unwrap();
         builder.switch_to_block(exit).unwrap();
-        builder.terminate(Terminator::Return(Some(int(0)))).unwrap();
+        builder.return_value(int(0)).unwrap();
         let mut body = builder.finish().unwrap();
         promote_updates(&mut body);
         assert_eq!(
@@ -346,7 +346,7 @@ fn forwarded_arrays_keep_their_backing_storage_live() {
         )
         .unwrap();
     let old = read(&mut builder, projected);
-    builder.terminate(Terminator::Return(Some(old.into()))).unwrap();
+    builder.return_value(old.into()).unwrap();
     let mut body = builder.finish().unwrap();
     promote_updates(&mut body);
     assert_eq!(in_place(&body), 0);
@@ -382,7 +382,7 @@ fn function_parameters_are_invariant_even_when_entry_is_a_loop_header() {
         })
         .unwrap();
     builder.switch_to_block(exit).unwrap();
-    builder.terminate(Terminator::Return(Some(int(0)))).unwrap();
+    builder.return_value(int(0)).unwrap();
     let mut body = builder.finish().unwrap();
     promote_updates(&mut body);
     assert_eq!(in_place(&body), 0);
@@ -410,7 +410,7 @@ fn materializing_an_addressable_constant_does_not_grant_reuse() {
         )
         .unwrap();
     let result = update(&mut builder, alias);
-    builder.terminate(Terminator::Return(Some(result.into()))).unwrap();
+    builder.return_value(result.into()).unwrap();
     let mut body = builder.finish().unwrap();
     promote_updates(&mut body);
     assert_eq!(in_place(&body), 0);

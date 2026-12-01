@@ -200,7 +200,7 @@ fn program_boundary_normalizes_nested_body_and_interface_types() {
     let expected = types::tuple(vec![i32_ty()]);
     let entry = &program.entry_points[0];
     for body in [&entry.body, &program.functions[0].body] {
-        assert_eq!(body.return_ty, expected);
+        assert_eq!(body.result_type(), expected);
         assert_eq!(body.get_value_type(body.param(0).unwrap().0), &expected);
     }
     assert_eq!(entry.body.place_elem_ty(place), &expected);

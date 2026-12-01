@@ -27,7 +27,7 @@ fn diamond(ty: Type) -> (FuncBody, BlockId, BlockId, BlockId) {
             args: vec![body.inner.params[param].into()],
         };
     }
-    body.inner.blocks[merge].term = Terminator::Return(Some(result.into()));
+    body.return_value(merge, result.into());
     (body, yes, no, merge)
 }
 
@@ -75,21 +75,21 @@ fn if_conversion_leaves_unrelated_folding_and_dead_code_to_cleanup() {
     };
     let result = body.inner.append_inst(block, add.clone(), types::i32());
     body.inner.append_inst(block, add, types::i32());
-    body.inner.blocks[block].term = Terminator::Return(Some(result.into()));
+    body.return_value(block, result.into());
 
     run(&mut body);
-    assert_eq!(body.inner.insts.len(), 2);
+    assert_eq!(body.inner.insts.len(), 3);
     assert!(matches!(
-        body.inner.blocks[block].term,
-        Terminator::Return(Some(ValueRef::Ssa(_)))
+        crate::ssa::test_support::stored_result(&body, block),
+        ValueRef::Ssa(_)
     ));
 
     super::super::constant_folding::fold(&mut body);
     super::super::eliminate_dead_pure_instructions(&mut body);
-    assert!(body.inner.insts.is_empty());
+    assert_eq!(body.inner.insts.len(), 1);
     assert!(matches!(
-        body.inner.blocks[block].term,
-        Terminator::Return(Some(ValueRef::Const(ConstantValue::I32(3))))
+        crate::ssa::test_support::stored_result(&body, block),
+        ValueRef::Const(ConstantValue::I32(3))
     ));
 }
 
@@ -106,7 +106,9 @@ fn select_diamond_uses_existing_values_and_removes_merge_parameters() {
         assert_eq!(body.num_blocks(), 2);
         assert_eq!(select_count(&body), 1);
         assert!(body.inner.blocks[merge].params.is_empty());
-        let InstKind::Op { operands, .. } = &body.inner.insts.values().next().unwrap().data else {
+        let InstKind::Op { operands, .. } =
+            &body.inner.insts.values().find(|node| matches!(node.data, InstKind::Op { .. })).unwrap().data
+        else {
             panic!("select")
         };
         assert_eq!(operands, &expected);
@@ -233,7 +235,7 @@ fn select_folding_keeps_eager_nondiscardable_producers() {
         ),
         types::i32(),
     );
-    body.inner.blocks[h].term = Terminator::Return(Some(value.into()));
+    body.return_value(h, value.into());
     super::super::constant_folding::fold(&mut body);
     super::super::eliminate_dead_pure_instructions(&mut body);
     assert_eq!(select_count(&body), 0);
@@ -260,7 +262,7 @@ fn select_conversion_handles_multiple_results_and_identical_alternatives() {
         },
         types::i32(),
     );
-    body.inner.blocks[merge].term = Terminator::Return(Some(result.into()));
+    body.return_value(merge, result.into());
     run(&mut body);
     assert_eq!(select_count(&body), 1);
     assert!(body.inner.blocks[merge].params.is_empty());
@@ -297,7 +299,7 @@ fn select_conversion_stays_inside_possibly_empty_loop() {
         target: loop_header,
         args: vec![body.inner.blocks[merge].params[0].into()],
     };
-    body.inner.blocks[exit].term = Terminator::Return(Some(state.into()));
+    body.return_value(exit, state.into());
     run(&mut body);
     assert_eq!(select_count(&body), 1);
     assert_eq!(
@@ -326,8 +328,8 @@ fn select_fold_preserves_selected_float_bits() {
             ),
             types::f32(),
         );
-        body.inner.blocks[h].term = Terminator::Return(Some(result.into()));
+        body.return_value(h, result.into());
         super::super::constant_folding::fold(&mut body);
-        assert!(matches!(body.inner.blocks[h].term, Terminator::Return(Some(value)) if value == chosen));
+        assert_eq!(crate::ssa::test_support::stored_result(&body, h), chosen);
     }
 }

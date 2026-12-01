@@ -46,7 +46,7 @@ fn check_body(scope: &str, body: &FuncBody) -> Result<()> {
     for (i, (_, ty)) in body.params().enumerate() {
         check_ty(ty, &format!("{} param #{}", scope, i))?;
     }
-    check_ty(&body.return_ty, &format!("{} return type", scope))?;
+    check_ty(&body.result_type(), &format!("{} return type", scope))?;
     // Every SSA value's type.
     for (vid, info) in body.inner.values.iter() {
         check_ty(&info.ty, &format!("{} value {:?}", scope, vid))?;

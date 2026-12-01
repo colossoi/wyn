@@ -420,7 +420,7 @@ fn wgsl_scope_tree_owns_loop_exports_and_preserves_state_swaps() {
         })
         .unwrap();
     builder.switch_to_block(merge).unwrap();
-    builder.terminate(Terminator::Return(Some(result.into()))).unwrap();
+    builder.return_value(result.into()).unwrap();
     let mut body = builder.finish().unwrap();
     ssa::ir::eliminate_single_input_params(&mut body.inner);
     assert!(body.inner.blocks[continuing].params.is_empty());
@@ -467,12 +467,12 @@ fn wgsl_scope_tree_owns_loop_exports_and_preserves_state_swaps() {
     let mut ctx = super::LowerCtx::new(&program, Default::default());
     let mut emitter = super::BodyLowerCtx::new(&mut ctx, &body, Span::generated());
     let mut wgsl = format!(
-        "fn test({}: bool, {}: i32) -> i32 {{\n",
+        "fn test({}: bool, {}: i32, _result: ptr<function, i32>) {{\n",
         super::wgsl_var(body.param(0).unwrap().0),
         super::wgsl_var(body.param(1).unwrap().0)
     );
-    let returned = emitter.lower(&mut wgsl).unwrap();
-    wgsl.push_str(&format!("return {returned};\n}}\n"));
+    emitter.lower(&mut wgsl).unwrap();
+    wgsl.push_str("}\n");
     validate_wgsl(&wgsl);
     let save_b = wgsl.find(&format!("let _copy3: i32 = {};", super::wgsl_var(b))).unwrap();
     let save_a = wgsl.find(&format!("let _copy4: i32 = {};", super::wgsl_var(a))).unwrap();
@@ -906,7 +906,7 @@ fn helpers_with_identical_display_names_keep_distinct_identities() {
     use crate::op::{BinaryOperator, OpTag};
     use crate::ssa::{
         builder::FuncBuilder,
-        types::{ConstantValue, Function, InstKind, Terminator, ValueRef},
+        types::{ConstantValue, Function, InstKind, ValueRef},
     };
     let functions = [BinaryOperator::Add, BinaryOperator::Multiply]
         .into_iter()
@@ -925,7 +925,7 @@ fn helpers_with_identical_display_names_keep_distinct_identities() {
                     types::i32(),
                 )
                 .unwrap();
-            builder.terminate(Terminator::Return(Some(value.into()))).unwrap();
+            builder.return_value(value.into()).unwrap();
             Function {
                 id: crate::FunctionId::from_index(index as u32),
                 name: "same_name".into(),
@@ -938,16 +938,16 @@ fn helpers_with_identical_display_names_keep_distinct_identities() {
     let entry = ssa::test_support::scalar_entry(vec![types::i32()], types::i32(), |builder| {
         let values = (0..2)
             .map(|index| {
+                let place = builder.new_place(types::i32());
+                builder.push_void_inst(InstKind::Alloca { result: place }).unwrap();
                 builder
-                    .push_inst(
-                        InstKind::Op {
-                            tag: OpTag::Call(crate::FunctionId::from_index(index as u32)),
-                            operands: vec![builder.get_param(0).into()],
-                        },
-                        types::i32(),
+                    .call(
+                        crate::FunctionId::from_index(index as u32),
+                        vec![builder.get_param(0).into()],
+                        Some(place),
                     )
-                    .unwrap()
-                    .into()
+                    .unwrap();
+                builder.push_inst(InstKind::Load { place }, types::i32()).unwrap().into()
             })
             .collect();
         builder

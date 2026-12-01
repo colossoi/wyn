@@ -9,7 +9,6 @@
 use crate::ssa;
 use std::collections::VecDeque;
 
-use crate::op::OpTag;
 use crate::ssa::types::{FuncBody, InstKind, Program};
 use crate::{FunctionId, LookupMap, LookupSet};
 
@@ -67,10 +66,7 @@ fn body_references(body: &FuncBody) -> Vec<FunctionId> {
                 continue;
             };
             match &instruction.data {
-                InstKind::Op {
-                    tag: OpTag::Call(function),
-                    ..
-                } => references.push(*function),
+                InstKind::Call { function, .. } => references.push(*function),
                 _ => {}
             }
         }

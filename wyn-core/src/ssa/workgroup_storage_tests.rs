@@ -191,13 +191,13 @@ fn transitive_call_effects_distinguish_scalar_helpers_from_shared_memory() {
         let mut body = FuncBuilder::new(vec![], types::unit()).finish_unchecked();
         let entry = body.inner.entry;
         for &callee in calls {
-            body.inner.append_inst(
+            body.inner.append_void_inst(
                 entry,
-                InstKind::Op {
-                    tag: OpTag::Call(callee),
-                    operands: vec![],
+                InstKind::Call {
+                    function: callee,
+                    arguments: vec![],
+                    destination: None,
                 },
-                types::unit(),
             );
         }
         if shared {
@@ -236,13 +236,13 @@ fn transitive_call_effects_distinguish_scalar_helpers_from_shared_memory() {
         let a = buffer(&mut body, entry, 0, 65);
         access(&mut body, entry, a, true);
         body.inner.append_void_inst(entry, InstKind::ControlBarrier);
-        body.inner.append_inst(
+        body.inner.append_void_inst(
             entry,
-            InstKind::Op {
-                tag: OpTag::Call(callee),
-                operands: vec![],
+            InstKind::Call {
+                function: callee,
+                arguments: vec![],
+                destination: None,
             },
-            types::unit(),
         );
         body.inner.append_void_inst(entry, InstKind::ControlBarrier);
         access(&mut body, entry, a, false);
@@ -274,7 +274,7 @@ fn a_view_hidden_in_an_escaping_array_blocks_reuse() {
         },
         result_ty,
     );
-    body.inner.blocks[entry].term = Terminator::Return(Some(result.into()));
+    body.return_value(entry, result.into());
     apply(&mut body).unwrap();
     assert_eq!(allocations(&body).len(), 2);
     assert_eq!(

@@ -26,6 +26,22 @@ fn clean(function: &mut Function<Instruction, ()>) {
     eliminate_dead_values(function, |instruction| instruction.pure);
 }
 
+fn output(f: &mut Function<Instruction, ()>, block: crate::flow::BlockId, value: ValueRef) {
+    let prior = f.blocks[block].insts.last().copied().filter(|id| !f.insts[*id].data.pure);
+    if let Some(id) = prior {
+        f.insts[id].data.args = vec![value];
+    } else {
+        f.append_void_inst(
+            block,
+            Instruction {
+                args: vec![value],
+                pure: false,
+            },
+        );
+    }
+    f.blocks[block].term = Terminator::Return(None);
+}
+
 #[test]
 fn removes_dead_loop_carried_cycles_without_removing_loop_control() {
     let mut f = Function::new();
@@ -59,7 +75,7 @@ fn removes_dead_loop_carried_cycles_without_removing_loop_control() {
         target: header,
         args: vec![dead_next.into(), live_next.into()],
     };
-    f.blocks[merge].term = Terminator::Return(Some(result.into()));
+    output(&mut f, merge, result.into());
     clean(&mut f);
     for value in [seed, dead, dead_next] {
         assert!(!f.values.contains_key(value));
@@ -72,7 +88,7 @@ fn removes_dead_loop_carried_cycles_without_removing_loop_control() {
     assert_eq!(f.params, vec![input]);
     // Even when the loop has no live result, its termination condition and
     // the counter feeding it must remain.
-    f.blocks[merge].term = Terminator::Return(Some(number(7)));
+    output(&mut f, merge, number(7));
     clean(&mut f);
     assert!(f.blocks[merge].params.is_empty());
     assert_eq!(f.blocks[header].params, vec![live]);
@@ -122,7 +138,7 @@ fn selection(effect: bool, returned: bool) -> Function<Instruction, ()> {
         );
         assert!(f.values.contains_key(opaque));
     }
-    f.blocks[merge].term = Terminator::Return(Some(if returned { result.into() } else { number(7) }));
+    output(&mut f, merge, if returned { result.into() } else { number(7) });
     assert_ne!(dead, result);
     f
 }
@@ -132,7 +148,7 @@ fn removes_unused_phi_dependencies_and_the_empty_selection() {
     let mut f = selection(false, false);
     clean(&mut f);
     assert_eq!(f.blocks.len(), 2);
-    assert!(f.insts.is_empty());
+    assert_eq!(f.insts.len(), 1, "the output store remains");
     assert!(f.blocks.values().all(|block| block.params.is_empty()));
     assert!(f.blocks[f.entry].control_header.is_none());
     assert!(matches!(f.blocks[f.entry].term, Terminator::Branch { .. }));
@@ -146,7 +162,7 @@ fn keeps_effectful_arms_and_live_merge_arguments() {
         assert_eq!(f.blocks.len(), 4);
         assert!(matches!(f.blocks[f.entry].term, Terminator::CondBranch { .. }));
         if effect {
-            assert_eq!(f.insts.values().filter(|node| !node.data.pure).count(), 2);
+            assert_eq!(f.insts.values().filter(|node| !node.data.pure).count(), 3);
         }
         for (id, block) in &f.blocks {
             assert_eq!(

@@ -1364,7 +1364,6 @@ impl<'a> LowerCtx<'a> {
 
         let body = &func.body;
         let name = self.mangle_tracked(emitted_name)?;
-        let ret_ty = self.type_emitter.type_to_wgsl(&body.return_ty)?;
         // View-array params are runtime `(offset, len)` handles, emitted as
         // `vec2<u32>`. Their backing binding is static in the array type's
         // trailing region argument, so indexing resolves the module-scope
@@ -1376,12 +1375,15 @@ impl<'a> LowerCtx<'a> {
             params.push(format!("{}: {}", emitted_name, ty_str));
         }
 
-        writeln!(output, "fn {}({}) -> {} {{", name, params.join(", "), ret_ty)?;
+        if let Some(place) = body.destination {
+            let ty = self.type_emitter.type_to_wgsl(body.place_elem_ty(place))?;
+            params.push(format!("_result: ptr<function, {}>", ty));
+        }
+        writeln!(output, "fn {}({}) {{", name, params.join(", "))?;
         self.indent += 1;
 
         let mut body_ctx = BodyLowerCtx::new(self, body, func.span);
-        let result = body_ctx.lower(output)?;
-        writeln!(output, "{}return {};", self.indent_str(), result)?;
+        body_ctx.lower(output)?;
 
         self.indent -= 1;
         writeln!(output, "}}")?;
@@ -1782,27 +1784,16 @@ impl<'a> LowerCtx<'a> {
                 }
             }
         }
-        let result = body_ctx.lower(output)?;
-        let uses_output_ptrs = body_ctx.uses_output_ptrs;
-
-        if !is_compute_void {
-            if uses_output_ptrs {
-                // OutputPtr-based return: single output returns `_out0`;
-                // multi-output returns the packed `_out_struct`.
-                if multi_output_struct.is_some() {
-                    writeln!(output, "{}return _out_struct;", self.indent_str())?;
-                } else if output_locals.len() == 1 {
-                    writeln!(output, "{}return _out0;", self.indent_str())?;
-                } else {
-                    return Err(err_wgsl!(
-                        "multi-output entries with OutputPtr not yet implemented (entry '{}')",
-                        entry.name
-                    ));
-                }
-            } else {
-                writeln!(output, "{}return {};", self.indent_str(), result)?;
-            }
-        }
+        body_ctx.return_statement = if is_compute_void {
+            "return;".into()
+        } else if multi_output_struct.is_some() {
+            "return _out_struct;".into()
+        } else if output_locals.len() == 1 {
+            "return _out0;".into()
+        } else {
+            return Err(err_wgsl!("entry '{}' has no output destination", entry.name));
+        };
+        body_ctx.lower(output)?;
         self.indent -= 1;
         writeln!(output, "}}")?;
         writeln!(output)?;
@@ -1918,11 +1909,7 @@ struct BodyLowerCtx<'a, 'b> {
     /// `_alloca_N` for function-local `Alloca`s, or `buf[offset+idx]`
     /// for `ViewIndex`. Consumed by `Load` / `Store` in `emit_nodes`.
     place_targets: LookupMap<ssa::types::PlaceId, String>,
-    /// Set to `true` if at least one `OutputSlot` was lowered; the entry
-    /// wrapper then returns the declared `_out0` (or builds a return
-    /// struct for multi-output) instead of emitting a `return <expr>;`
-    /// from the body's terminator result.
-    uses_output_ptrs: bool,
+    return_statement: String,
     /// Override for the name each `OutputSlot { index }` resolves to. If
     /// an index is present here, that name is used as the store target;
     /// otherwise the default `_out{index}` is used. Populated by
@@ -1963,7 +1950,7 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
             needs_mutable_binding,
             workgroup_view_name: LookupMap::new(),
             place_targets: LookupMap::new(),
-            uses_output_ptrs: false,
+            return_statement: "return;".into(),
             output_target_names: LookupMap::new(),
             current_span: None,
             func_span,
@@ -2263,7 +2250,7 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
         })
     }
 
-    fn lower(&mut self, output: &mut String) -> Result<String> {
+    fn lower(&mut self, output: &mut String) -> Result<()> {
         // Parameters use SSA identifiers unless entry lowering has assigned
         // an interface alias, such as a push-constant block member.
         for (value_id, _) in self.body.params() {
@@ -2299,6 +2286,10 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
             self.place_targets.insert(place, target);
         }
 
+        if let Some(place) = self.body.destination {
+            self.place_targets.insert(place, "(*_result)".into());
+        }
+
         // Structured walk via the shared structurize pass.
         let mut tree = structured::structurize(self.body);
         self.inline_values = super::bindings::place_bindings(self.body, &mut tree);
@@ -2319,7 +2310,7 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
         self.emit_scope(&tree.root, output)
     }
 
-    fn emit_scope(&mut self, scope: &structured::Scope, output: &mut String) -> Result<String> {
+    fn emit_scope(&mut self, scope: &structured::Scope, output: &mut String) -> Result<()> {
         for &value in &scope.declarations {
             let var = wgsl_var(value);
             let ty = self.ctx.type_emitter.type_to_wgsl(self.body.get_value_type(value))?;
@@ -2331,9 +2322,8 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
         self.emit_nodes(&scope.nodes, output)
     }
 
-    fn emit_nodes(&mut self, nodes: &[structured::Node], output: &mut String) -> Result<String> {
+    fn emit_nodes(&mut self, nodes: &[structured::Node], output: &mut String) -> Result<()> {
         use crate::structured::Node;
-        let mut result_var = String::new();
 
         for node in nodes {
             match node {
@@ -2347,6 +2337,40 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
                     match &inst.data {
                         // Alloca: `var<function> x: T;` — register the
                         // local var's name as the place expression.
+                        InstKind::Call {
+                            function,
+                            arguments,
+                            destination,
+                        } => {
+                            let mut args = arguments
+                                .iter()
+                                .map(|arg| self.get_value(*arg))
+                                .collect::<Result<Vec<_>>>()?;
+                            if let Some(place) = destination {
+                                let target = self.place_targets.get(place).ok_or_else(|| {
+                                    err_wgsl_at!(self.blame_span(), "call destination has no target")
+                                })?;
+                                args.push(format!("&{}", target));
+                            }
+                            let callee = self
+                                .ctx
+                                .program
+                                .functions
+                                .iter()
+                                .find(|callee| callee.id == *function)
+                                .ok_or_else(|| {
+                                    err_wgsl_at!(self.blame_span(), "unknown function {}", function)
+                                })?;
+                            let emitted = self
+                                .ctx
+                                .current_function_names
+                                .get(function)
+                                .cloned()
+                                .unwrap_or_else(|| callee.name.clone());
+                            let name = self.ctx.mangle_tracked(&emitted)?;
+                            writeln!(output, "{}{}({});", self.ctx.indent_str(), name, args.join(", "))?;
+                            continue;
+                        }
                         InstKind::Alloca { .. } => continue,
 
                         // OutputSlot: bind the place to the entry's
@@ -2358,7 +2382,6 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
                                 .get(index)
                                 .cloned()
                                 .unwrap_or_else(|| format!("_out{}", index));
-                            self.uses_output_ptrs = true;
                             self.place_targets.insert(*result, out_name);
                             continue;
                         }
@@ -2900,16 +2923,13 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
                     )?;
                 }
 
-                Node::Return(value) => {
-                    result_var = match value {
-                        Some(v) => self.get_value(*v)?,
-                        None => String::new(),
-                    };
+                Node::Return => {
+                    writeln!(output, "{}{}", self.ctx.indent_str(), self.return_statement)?;
                 }
             }
         }
 
-        Ok(result_var)
+        Ok(())
     }
 
     fn lower_inst(&mut self, inst: &WynInstNode) -> Result<String> {
@@ -3149,28 +3169,6 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
                     Ok(format!("{}[{}]", base_val, index_val))
                 }
 
-                op::OpTag::Call(function_id) => {
-                    let args: &[ValueRef] = operands;
-                    let raw_strs: Result<Vec<_>> = args.iter().map(|a| self.get_value(*a)).collect();
-                    let raw_strs = raw_strs?;
-                    let callee = self
-                        .ctx
-                        .program
-                        .functions
-                        .iter()
-                        .find(|function| function.id == *function_id)
-                        .ok_or_else(|| {
-                            err_wgsl_at!(self.blame_span(), "unknown function {}", function_id)
-                        })?;
-                    let emitted = self
-                        .ctx
-                        .current_function_names
-                        .get(function_id)
-                        .cloned()
-                        .unwrap_or_else(|| callee.name.clone());
-                    let mangled = self.ctx.mangle_tracked(&emitted)?;
-                    Ok(format!("{}({})", mangled, raw_strs.join(", ")))
-                }
                 op::OpTag::Intrinsic { id, overload_idx } => {
                     let args: &[ValueRef] = operands;
                     let known = catalog().known();
@@ -3575,6 +3573,7 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
             InstKind::OutputSlot { .. }
             | InstKind::ViewIndex { .. }
             | InstKind::PlaceIndex { .. }
+            | InstKind::Call { .. }
             | InstKind::Alloca { .. }
             | InstKind::Load { .. }
             | InstKind::WorkgroupUniformLoad { .. }

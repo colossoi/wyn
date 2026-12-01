@@ -1,6 +1,6 @@
 //! SSA function builder.
 //!
-//! Thin wrapper around the generic SSA builder that adds Wyn return-type and
+//! Thin wrapper around the generic SSA builder that adds Wyn destination and
 //! place metadata and exposes exactly the surface the egglog elaborator needs.
 
 use crate::ast::{Span, TypeName};
@@ -10,19 +10,19 @@ use polytype::Type;
 pub use super::ir::BuilderError;
 use super::types::{
     BlockId, ControlHeader, FuncBody, InstId, InstKind, PlaceId, PlaceInfo, PlaceOrigin, Terminator,
-    ValueId,
+    ValueId, ValueRef,
 };
 use slotmap::SlotMap;
 
 /// Builder for constructing SSA functions.
 pub struct FuncBuilder {
     inner: ssa::ir::FuncBuilder<InstKind, Type<TypeName>>,
-    return_ty: Type<TypeName>,
+    destination: Option<PlaceId>,
     places: SlotMap<PlaceId, PlaceInfo>,
 }
 
 impl FuncBuilder {
-    /// Create a new function builder with the given parameters and return type.
+    /// Create a new function builder with input parameters and a caller-owned result destination.
     pub fn new(params: Vec<Type<TypeName>>, return_ty: Type<TypeName>) -> Self {
         let mut inner = ssa::ir::FuncBuilder::new();
 
@@ -30,10 +30,17 @@ impl FuncBuilder {
             inner.func_mut().add_function_param(ty);
         }
 
+        let mut places = SlotMap::with_key();
+        let destination = (return_ty != crate::types::unit()).then(|| {
+            places.insert(PlaceInfo {
+                elem_ty: return_ty,
+                origin: PlaceOrigin::Destination,
+            })
+        });
         FuncBuilder {
             inner,
-            return_ty,
-            places: SlotMap::with_key(),
+            destination,
+            places,
         }
     }
 
@@ -126,12 +133,39 @@ impl FuncBuilder {
         self.inner.terminate(term)
     }
 
+    pub fn destination(&self) -> Option<PlaceId> {
+        self.destination
+    }
+
+    #[cfg(test)]
+    pub fn return_value(&mut self, value: ValueRef) -> Result<(), BuilderError> {
+        if let Some(place) = self.destination {
+            self.push_void_inst(InstKind::Store { place, value })?;
+        }
+        self.terminate(Terminator::Return(None))
+    }
+
+    /// Calls write the destination selected by their consumer.
+    pub fn call(
+        &mut self,
+        function: crate::FunctionId,
+        arguments: Vec<ValueRef>,
+        destination: Option<PlaceId>,
+    ) -> Result<(), BuilderError> {
+        self.push_void_inst(InstKind::Call {
+            function,
+            arguments,
+            destination,
+        })?;
+        Ok(())
+    }
+
     /// Finish building and return the function body.
     pub fn finish(self) -> Result<FuncBody, BuilderError> {
         let func = self.inner.finish()?;
         Ok(FuncBody {
             inner: func,
-            return_ty: self.return_ty,
+            destination: self.destination,
             places: self.places,
         })
     }
@@ -140,7 +174,7 @@ impl FuncBuilder {
     pub fn finish_unchecked(self) -> FuncBody {
         FuncBody {
             inner: self.inner.finish_unchecked(),
-            return_ty: self.return_ty,
+            destination: self.destination,
             places: self.places,
         }
     }
