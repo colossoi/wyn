@@ -1,0 +1,14 @@
+-- Exercise packed candidate ranges, the 96-neighbor cap, and a partial final tile.
+module S = import "pkg:spatial"
+entry prepare_order() ([]vec4f32,[]vec4f32,[]u32,[]i32,[]i32,bool) =
+  let ids = iota(129) in
+  let positions = map(|i|
+    if i < 100 then @[1.0+0.1*f32(i%5),1.0+0.1*f32((i/5)%5),1.0+0.1*f32(i/25),0.1]
+    else @[2.0+3.0*f32(i%5),2.0+3.0*f32((i/5)%5),2.0+3.0*f32(i%4),0.1],ids) in
+  let velocities = map(|i| @[f32(i),0.0,0.0,0.0],ids) in
+  let slots = iota(1025) in
+  let tree = map(|i| if i == 0 then 0u32 else S.Octree.sentinel,slots) in
+  let (p,v,t,neighbors,counts,overflow) = S.prepare(
+    positions,velocities,ids,tree,slots,iota(5),16.0,32.0,4) in
+  let live = flatten(map(|i| map(|j| if j < counts[i] then neighbors[S.neighbor_address(i,j)] else -1i32,iota(96)),ids)) in
+  (p,v,t,live,counts,overflow)
