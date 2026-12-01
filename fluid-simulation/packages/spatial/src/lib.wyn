@@ -17,11 +17,12 @@ def neighbor_address(i: i32, ordinal: i32) i32 =
   (i/32)*96*32 + ordinal*32 + i%32
 
 -- Sort, retain/refine the cornerstone tree, build broad and narrow phases.
--- leaf_slots includes the sentinel slot; neighbor_slots includes padded tiles.
+-- leaf_slots includes the sentinel slot; neighbor_tiles includes padded tiles.
+-- Only the first counts[i] entries in each particle's column are initialized.
 def prepare<[n],[m],[k]>(positions: [n]vec4f32, velocities: [n]vec4f32,
       ids: [n]i32, previous_tree: [m]u32, leaf_slots: [m]i32,
-      neighbor_slots: [k]i32, world_size: f32, radius: f32, ncrit: i32)
-    ([n]vec4f32,[n]vec4f32,[m]u32,[k]i32,[n]i32,bool) =
+      neighbor_tiles: [k]i32, world_size: f32, radius: f32, ncrit: i32)
+    ([n]vec4f32,[n]vec4f32,[m]u32,[k*96*32]i32,[n]i32,bool) =
   let keys_by_id = map(|p| Hilbert.encode(p.xyz,world_size),positions) in
   -- Materialize a range seed in parallel before it enters the radix loop.
   let order = Sort.radix_sort(30,|bit,i| u32.get_bit(bit,keys_by_id[i]),copy(ids)) in
@@ -33,13 +34,24 @@ def prepare<[n],[m],[k]>(positions: [n]vec4f32, velocities: [n]vec4f32,
   let node_slots = iota(((length(leaf_slots)-2)/7)*8+1) in
   let (children,boxes,ranges,node_count) = Linked.build(tree,offsets,node_slots,world_size) in
   let leaves = map(|i| Neighbors.linked_leaf_neighbors(i,p,offsets,children,boxes,ranges,node_count,radius),iota(Octree.lower_bound(tree,Octree.sentinel))) in
-  let neighbors = map(|i|
-    let leaf = Octree.lower_bound(tree,keys[i]+1u32)-1 in
-    Neighbors.linked_particle_neighbors(i,p,ranges,leaves[leaf],radius),ids) in
-  let tiled = map(|address|
-    let i = (address/(96*32))*32 + address%32 in
-    let ordinal = (address%(96*32))/32 in
-    if i < length(p) then neighbors[i][ordinal] else -1i32,neighbor_slots) in
-  let counts = map(|row| row[96],neighbors) in
-  let overflow = tree_overflow || reduce(|a,b| a || b,false,map(|row| row[97] != 0,neighbors)) in
+  let particle_count = length(ids) in
+  let neighbor_capacity = length(neighbor_tiles)*96*32 in
+  -- Use one destination for neighbors, counts, and overflow flags.
+  let destination: [k*96*32+n*2]i32 = scratch(neighbor_capacity + particle_count*2) in
+  let output = scatter_ranges(destination,
+    |slot: i32|
+      let i = ids[slot] in
+      let leaf = Octree.lower_bound(tree,keys[i]+1u32)-1 in
+      let (row,count,overflow) = Neighbors.linked_particle_neighbor_row(
+        i,p,ranges,leaves[leaf],radius) in
+      (count+2,(slot,row,count,overflow)),
+    |(slot,row,count,overflow),j: i32|
+      if j < count then (neighbor_address(slot,j),row[j]) else
+      if j == count then (neighbor_capacity+slot,count) else
+      (neighbor_capacity+particle_count+slot,if overflow then 1i32 else 0i32),
+    iota(particle_count)) in
+  let tiled: [k*96*32]i32 = output[0..neighbor_capacity] in
+  let counts: [n]i32 = output[neighbor_capacity..neighbor_capacity+particle_count] in
+  let flags = output[neighbor_capacity+particle_count..length(output)] in
+  let overflow = tree_overflow || reduce(|a,b| a|b,0i32,flags) != 0i32 in
   (p,v,tree,tiled,counts,overflow)
