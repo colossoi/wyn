@@ -20,7 +20,8 @@ def command(shader):
             '--config', str(ROOT / 'fluid.viz.json'), '--size', '640x480',
             '--storage-bytes', f'previous_positions:{config["particles"] * 16}',
             '--storage-bytes', f'previous_velocities:{config["particles"] * 16}',
-            '--storage-bytes', f'previous_tree:{config["tree_capacity"] * 4}']
+            '--storage-bytes', f'previous_tree:{config["tree_capacity"] * 4}',
+            '--storage-bytes', 'previous_clock:16']
 
 
 if __name__ == '__main__':

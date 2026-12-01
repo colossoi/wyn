@@ -1,0 +1,5 @@
+module Clock = import "../src/clock"
+
+entry clock_cases() [4]i32 =
+  [Clock.schedule(true,false),Clock.schedule(false,false),
+   Clock.schedule(true,true),Clock.schedule(false,true)]

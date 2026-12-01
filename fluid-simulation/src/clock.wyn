@@ -1,0 +1,5 @@
+-- Run three fixed 1/90-second physics ticks per rendered frame. At the target
+-- 30 FPS this advances exactly one second of simulation per second of wall time.
+-- Reset and pause frames run no physics; overflow is latched separately.
+def schedule(active: bool, reset: bool) i32 =
+  if active && !reset then 3i32 else 0i32

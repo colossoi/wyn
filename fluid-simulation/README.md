@@ -37,12 +37,11 @@ orbit camera. Starts running; pass `--paused` to inspect the initial state. Pres
 - `packages/renderer`: culled, compacted sphere impostors using indexed
   indirect instancing, sphere depth, speed colors, and `wyn/gfx` camera math.
 - `packages/spatial`: Hilbert keys, cornerstone octree, and neighbor lists.
-- `../pkg/sort`: stable four-bit radix sorting (`Sort.FourBit`) for particles and live tree nodes.
+- `../pkg/sort`: stable radix sorting of 30-bit particle keys; linked nodes are partitioned by depth.
 - `src/main.wyn`: frame orchestration and position/velocity feedback.
 
-The solver takes equal-length position/velocity arrays and an index array
-`0i32..<count`. Positions store radius in `.w`; velocity `.w` is zero.
-The explicit index array preserves static intermediate buffer sizes.
+The solver takes equal-length position/velocity arrays and tiled neighbor lists.
+Positions store radius in `.w`; velocity `.w` is zero.
 
 ## Scope and differences
 
@@ -56,12 +55,13 @@ the feedback storage sizes in `launch.py` when changing the scene. Rendering
 uses four vertices per visible particle. No upstream performance claim applies.
 
 The pass ordering and default one iteration per pressure solve match upstream.
-The timestep is fixed at 1/90 second per rendered frame, so wall-clock playback
-speed depends on frame rate. Pausing preserves state but still evaluates the
-compute passes. Camera pan and wheel zoom are not implemented.
+Each running frame advances three fixed 1/90-second physics ticks. Simulation
+time matches wall time at 30 FPS; slower rendering slows simulation time.
+Pausing preserves state without running physics.
+Camera pan and wheel zoom are not implemented.
 
 `fluid.viz.json` refers to the authored `fluid` entry and its position, velocity,
-and tree results. Generated stage names are managed by the host program.
+tree, and clock results. Generated stage names are managed by the host program.
 Revisit the sidecar if changing the authored result order.
 
 ## Validation
@@ -90,10 +90,12 @@ Set `WYN_GPU_PROFILE=1` on a viewer invocation to inspect shader compilation,
 per-pass GPU timestamps and host readback waits directly.
 
 ```bash
+python3 fluid-simulation/test/check_clock.py
 python3 fluid-simulation/test/check.py
 python3 fluid-simulation/test/check_neighbors_step.py
 python3 fluid-simulation/test/spatial_check.py
 python3 fluid-simulation/test/check_linked_neighbors.py
+python3 fluid-simulation/test/check_prepare_order.py
 python3 fluid-simulation/test/check_renderer_path.py
 python3 fluid-simulation/test/check_build.py
 ```
