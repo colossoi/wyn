@@ -10,14 +10,21 @@ def square(x:i32) i32 = x*x
 def relay(x:i32) i32 = square(x)
 def pick(x:i32) i32 = if x>0 then relay(100/x) else square(100/(x-1))
 def choose(x:i32) i32 = pick(x)+1
-def pair(x:i32) (i32,i32) = (choose(x),square(x+1))
+def tuple_base(x:i32) (i32,i32) = if x>0 then (choose(x),square(x+1)) else (square(x-1),choose(0-x))
+def tuple_relay(x:i32) (i32,i32) = tuple_base(x)
+def pair(x:i32) (i32,i32) = tuple_relay(x)
 entry main(xs:[4]i32) [4]i32 = map(|x:i32|let (a,b)=pair(x) in a+b,xs)
 "#,
     );
     let program = pipeline::lower(&source, wyn_core::CodegenTarget::Portable);
     use wyn_core::ssa::types::InstKind;
     for (name, expected_calls) in [("relay", 1), ("pick", 2)] {
-        let function = program.functions.iter().find(|f| f.name.contains(name)).unwrap();
+        let function = program.functions.iter().find(|f| f.name == name).unwrap_or_else(|| {
+            panic!(
+                "missing {name}: {}",
+                wyn_core::ssa::print::format_program(&program)
+            )
+        });
         let body = &function.body;
         let mut calls = 0;
         for node in body.inner.insts.values() {

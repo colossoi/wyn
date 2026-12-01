@@ -39,7 +39,7 @@ pub(super) fn apply(program: &mut Reachable) -> Result<()> {
         .chain(program.entry_points.iter_mut().map(|e| &mut e.body))
     {
         super::array_copy::lower(body);
-        super::eliminate_dead_pure_instructions(body);
+        remove_dead_local_storage(body);
     }
     timing::time("ssa storage / ownership", || ownership::apply(program));
     Ok(())
@@ -195,7 +195,7 @@ fn bufferize(name: &str, body: &mut FuncBody) -> Result<()> {
     let label = timing::enabled().then(|| format!("ssa storage body / {name}"));
     let _body = label.as_deref().and_then(timing::span);
     timing::time("ssa storage / split parameters", || split_parameters(body));
-    timing::time("ssa storage / remove loads", || remove_unused_loads(body));
+    timing::time("ssa storage / dead locals", || remove_dead_local_storage(body));
     let analysis = timing::time("ssa storage / analysis", || analyze(body))?;
     let (places, reused) = timing::time("ssa storage / allocate", || allocate(body, &analysis))?;
     timing::time("ssa storage / verify", || verify(body, &analysis, &places))?;
@@ -203,53 +203,70 @@ fn bufferize(name: &str, body: &mut FuncBody) -> Result<()> {
         rewrite(body, &analysis, &places, &reused)
     })?;
     if !analysis.layouts.is_empty() {
-        remove_unused_loads(body);
+        remove_dead_local_storage(body);
     }
     Ok(())
 }
 
-fn remove_unused_loads(body: &mut FuncBody) {
-    let uses = ValueUses::analyze(&body.inner);
-    let mut unused: LookupSet<_> = body
+fn remove_dead_local_storage(body: &mut FuncBody) {
+    let mut roots: LookupMap<_, _> = body
         .inner
         .insts
-        .iter()
-        .filter_map(|(id, n)| {
-            if let (Some(v), InstKind::Load { place }) = (n.result, &n.data) {
-                if uses.count(v) == 0
-                    && local_array(&body.places[*place].elem_ty)
-                    && body
-                        .inner
-                        .insts
-                        .values()
-                        .any(|n| matches!(n.data, InstKind::Alloca { result, .. } if result == *place))
-                {
-                    return Some(id);
-                }
-            }
-            None
+        .values()
+        .filter_map(|node| match node.data {
+            InstKind::Alloca { result } => Some((result, result)),
+            _ => None,
         })
         .collect();
-    let used_places: LookupSet<_> = body
-        .inner
-        .insts
-        .iter()
-        .filter(|(id, _)| !unused.contains(id))
-        .flat_map(|(_, node)| node.data.place_uses())
-        .collect();
-    unused.extend(body.inner.insts.iter().filter_map(|(id, node)| match node.data {
-        InstKind::Alloca { result } if !used_places.contains(&result) => Some(id),
-        _ => None,
-    }));
-    for &id in &unused {
-        if let Some(n) = body.inner.insts.remove(id) {
-            if let Some(v) = n.result {
-                body.inner.values.remove(v);
+    loop {
+        let count = roots.len();
+        for node in body.inner.insts.values() {
+            if let InstKind::PlaceIndex { place, result, .. } = node.data {
+                if let Some(&root) = roots.get(&place) {
+                    roots.insert(result, root);
+                }
             }
         }
+        if roots.len() == count {
+            break;
+        }
     }
-    for b in body.inner.blocks.values_mut() {
-        b.insts.retain(|id| !unused.contains(id));
+    loop {
+        // Reads of function-local storage have no observable effect when their values are dead.
+        super::ir::eliminate_dead_values(&mut body.inner, |inst| {
+            super::uses::is_discardable(inst)
+                || matches!(inst, InstKind::Load { place } if roots.contains_key(place))
+        });
+        let live: LookupSet<_> = body
+            .inner
+            .insts
+            .values()
+            .filter(|node| !matches!(node.data, InstKind::Store { .. } | InstKind::PlaceIndex { .. }))
+            .flat_map(|node| node.data.place_uses())
+            .filter_map(|place| roots.get(&place).copied())
+            .collect();
+        let dead: LookupSet<_> = body
+            .inner
+            .insts
+            .iter()
+            .filter_map(|(id, node)| {
+                let place = match node.data {
+                    InstKind::Alloca { result } | InstKind::PlaceIndex { result, .. } => result,
+                    InstKind::Store { place, .. } => place,
+                    _ => return None,
+                };
+                roots.get(&place).filter(|root| !live.contains(root)).map(|_| id)
+            })
+            .collect();
+        if dead.is_empty() {
+            break;
+        }
+        for id in &dead {
+            body.inner.insts.remove(*id);
+        }
+        for block in body.inner.blocks.values_mut() {
+            block.insts.retain(|id| !dead.contains(id));
+        }
     }
 }
 
@@ -867,4 +884,57 @@ fn verify(body: &FuncBody, analysis: &Analysis, places: &LookupMap<ValueId, Plac
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+    use crate::ssa::builder::FuncBuilder;
+
+    #[test]
+    fn unread_local_aggregates_disappear_but_observable_stores_remain() {
+        for (read, called) in [(false, false), (true, false), (false, true)] {
+            let mut builder = FuncBuilder::new(vec![], crate::types::i32());
+            let destination = builder.destination().unwrap();
+            let aggregate = builder.new_place(crate::types::tuple(vec![crate::types::i32()]));
+            builder.push_void_inst(InstKind::Alloca { result: aggregate }).unwrap();
+            let field = builder.new_place(crate::types::i32());
+            builder
+                .push_void_inst(InstKind::PlaceIndex {
+                    place: aggregate,
+                    index: ValueRef::Const(ConstantValue::U32(0)),
+                    result: field,
+                })
+                .unwrap();
+            builder
+                .push_void_inst(InstKind::Store {
+                    place: field,
+                    value: ValueRef::Const(ConstantValue::I32(7)),
+                })
+                .unwrap();
+            let loaded = builder.push_inst(InstKind::Load { place: field }, crate::types::i32()).unwrap();
+            builder
+                .push_void_inst(InstKind::Store {
+                    place: destination,
+                    value: if read { loaded.into() } else { ValueRef::Const(ConstantValue::I32(9)) },
+                })
+                .unwrap();
+            if called {
+                builder.call(crate::FunctionId::from(9), vec![], Some(field)).unwrap();
+            }
+            builder.terminate(crate::ssa::types::Terminator::Return(None)).unwrap();
+            let mut body = builder.finish().unwrap();
+            remove_dead_local_storage(&mut body);
+            assert_eq!(
+                body.inner.insts.values().any(|n| matches!(n.data, InstKind::Alloca { .. })),
+                read || called
+            );
+            assert!(body
+                .inner
+                .insts
+                .values()
+                .any(|n| matches!(n.data, InstKind::Store { place, .. } if place == destination)));
+            assert_eq!(body.inner.values.contains_key(loaded), read);
+        }
+    }
 }

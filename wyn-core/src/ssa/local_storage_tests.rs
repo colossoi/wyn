@@ -18,7 +18,7 @@ fn unused_array_snapshots_do_not_keep_their_allocation() {
     });
     body.inner.append_void_inst(entry, InstKind::Alloca { result: place });
     body.inner.append_inst(entry, InstKind::Load { place }, ty);
-    remove_unused_loads(&mut body);
+    remove_dead_local_storage(&mut body);
     assert!(body.inner.insts.is_empty());
     assert!(body.inner.blocks[entry].insts.is_empty());
 }

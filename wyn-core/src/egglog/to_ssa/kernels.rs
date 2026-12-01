@@ -556,7 +556,7 @@ impl Body<'_, '_, '_> {
                 for &(name, _) in outputs {
                     let array = self.named(name)?;
                     let view = self.slice_array(array, Self::number(0), count.clone(), Self::number(1))?;
-                    self.values.insert(name, view);
+                    self.values.insert(name, view.into());
                 }
             }
             let mut offset = compacts.len();
@@ -570,13 +570,13 @@ impl Body<'_, '_, '_> {
                             counts[compact].clone(),
                             Self::number(1),
                         )?;
-                        self.values.insert(name, view);
+                        self.values.insert(name, view.into());
                     }
                 }
                 for (i, &name) in fold.totals.iter().enumerate() {
                     if !collected.contains(&name) {
                         let value = counts[offset + i].clone();
-                        self.values.insert(name, value);
+                        self.values.insert(name, value.into());
                     }
                 }
                 offset += fold.neutral.len();
@@ -633,8 +633,8 @@ impl Body<'_, '_, '_> {
                 Self::number(step),
                 vec![],
                 |body_lower, index, _| {
-                    body_lower.values.insert(axis.name, index.clone());
-                    body_lower.values.insert(ordinal_name, index);
+                    body_lower.values.insert(axis.name, index.clone().into());
+                    body_lower.values.insert(ordinal_name, index.into());
                     body_lower.parallel_lane(region, domain, &collects, &folds, vec![], None)
                 },
             )?
@@ -802,7 +802,7 @@ impl Body<'_, '_, '_> {
                     .map(|count| (size, count))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        self.values.insert(plan.count, width.clone());
+        self.values.insert(plan.count, width.clone().into());
         let output = self.collection_storage(
             &ty,
             &CollectionShape::Device(shape),
@@ -814,8 +814,8 @@ impl Body<'_, '_, '_> {
         let dispatch = *self.compiler.execution.dispatch(operation)?;
         let (start, step) = self.invocation_partition(dispatch)?;
         self.counted(start, width, step, vec![], |body, column, _| {
-            body.values.insert(axis, column.clone());
-            body.values.insert(ordinal, column.clone());
+            body.values.insert(axis, column.clone().into());
+            body.values.insert(ordinal, column.clone().into());
             let initial = body.index(neutral, column.clone())?;
             body.counted(
                 Self::number(0),
@@ -832,7 +832,7 @@ impl Body<'_, '_, '_> {
                             let input = inputs
                                 .get(slot)
                                 .ok_or_else(|| error("column scan input is out of bounds"))?;
-                            body.values.insert(name, input.clone());
+                            body.values.insert(name, input.clone().into());
                         } else {
                             body.statement(step)?;
                         }
@@ -993,7 +993,7 @@ impl Body<'_, '_, '_> {
         for fold in folds {
             let values = totals.by_ref().take(fold.neutral.len()).collect::<Vec<_>>();
             for (&name, value) in fold.totals.iter().zip(values) {
-                self.values.insert(name, value);
+                self.values.insert(name, value.into());
             }
         }
         Ok(())
@@ -1120,7 +1120,7 @@ impl Body<'_, '_, '_> {
                         let array = self.named(name)?;
                         let view =
                             self.slice_array(array, Self::number(0), total.clone(), Self::number(1))?;
-                        self.values.insert(name, view);
+                        self.values.insert(name, view.into());
                     }
                 }
                 self.pack_results(totals)
@@ -1339,10 +1339,10 @@ impl Body<'_, '_, '_> {
                     |body, index, state| {
                         let indices = body.coordinates(index.clone(), &shape)?;
                         for (axis, index) in axes.iter().zip(&indices) {
-                            body.values.insert(axis.name, index.clone());
+                            body.values.insert(axis.name, index.clone().into());
                         }
                         let ordinal = body.binary(BinaryOperator::Add, base, index)?;
-                        body.values.insert(flat, ordinal);
+                        body.values.insert(flat, ordinal.into());
                         let mut coordinates = coordinates;
                         coordinates.extend(indices);
                         emit(body, &coordinates, state)
@@ -1353,17 +1353,17 @@ impl Body<'_, '_, '_> {
         let Some(&axis) = axes.get(depth) else {
             if let Some((start, step)) = partition {
                 return self.counted(start, Self::number(1), step, initial, |body, _, state| {
-                    body.values.insert(flat, ordinal);
+                    body.values.insert(flat, ordinal.into());
                     emit(body, &coordinates, state)
                 });
             }
-            self.values.insert(flat, ordinal);
+            self.values.insert(flat, ordinal.into());
             return emit(self, &coordinates, initial);
         };
         let (name, base, count) = self.axis_bounds(axis, ordinal)?;
         let (start, step) = partition.unwrap_or_else(|| (Self::number(0), Self::number(1)));
         self.counted(start, count, step, initial, |body, index, state| {
-            body.values.insert(name, index.clone());
+            body.values.insert(name, index.clone().into());
             let ordinal = body.binary(BinaryOperator::Add, base, index.clone())?;
             let mut coordinates = coordinates;
             coordinates.push(index);
@@ -1480,9 +1480,9 @@ impl Body<'_, '_, '_> {
             |body, tile, carried| {
                 let index = body.binary(BinaryOperator::Add, tile, lane.clone())?;
                 let active = body.binary(BinaryOperator::Less, index.clone(), count)?;
-                body.values.insert(name, index.clone());
+                body.values.insert(name, index.clone().into());
                 let ordinal = body.binary(BinaryOperator::Add, base, index)?;
-                body.values.insert(flat, ordinal);
+                body.values.insert(flat, ordinal.into());
                 let coordinates = body.domain_coordinates(domain)?;
                 let values = body.branch(
                     active.clone(),
@@ -1686,8 +1686,8 @@ impl Body<'_, '_, '_> {
             bases.unwrap_or_else(|| neutral.clone()),
             |body, tile, carried| {
                 let index = body.binary(BinaryOperator::Add, tile, lane.clone())?;
-                body.values.insert(ordinal_name, index.clone());
-                body.values.insert(axis.name, index.clone());
+                body.values.insert(ordinal_name, index.clone().into());
+                body.values.insert(axis.name, index.clone().into());
                 let active = body.binary(BinaryOperator::Less, index, count)?;
                 let flags = compacts
                     .iter()

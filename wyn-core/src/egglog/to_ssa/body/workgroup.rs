@@ -103,7 +103,7 @@ impl Body<'_, '_, '_> {
         let install = |body: &mut Self, scalars: &[Typed]| -> Result<(), OptimizeError> {
             for (&name, carry) in params.iter().zip(&carries) {
                 let value = body.group_carry_value(carry, &shared, scalars)?;
-                body.values.insert(name, value);
+                body.values.insert(name, value.into());
             }
             Ok(())
         };
@@ -215,7 +215,6 @@ impl Body<'_, '_, '_> {
         region: Value,
     ) -> Result<Vec<Typed>, OptimizeError> {
         let checkpoint = self.values.checkpoint();
-        let places = self.place_values.checkpoint();
         let mut outputs = Vec::new();
         for group in 0..self.query().0.accumulator_group_count(statement) {
             for slot in 0..self.query().0.collective_input_count(statement, group, CollectiveInput::Backing)
@@ -225,7 +224,7 @@ impl Body<'_, '_, '_> {
                 let source = self.named(name)?;
                 let destination = self.shared_array_for(&source)?;
                 self.workgroup_copy(source, destination.clone())?;
-                self.values.insert(name, destination.clone());
+                self.values.insert(name, destination.clone().into());
                 outputs.push(destination);
             }
         }
@@ -234,7 +233,6 @@ impl Body<'_, '_, '_> {
         self.when(leader, |body| body.statements(&body.query().operations(region)?))?;
         self.workgroup_barrier()?;
         self.values.restore(checkpoint);
-        self.place_values.restore(places);
         Ok(outputs)
     }
 }

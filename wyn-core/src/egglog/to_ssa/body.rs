@@ -65,16 +65,38 @@ pub(super) struct IndexTransform {
     pub output: usize,
 }
 
+#[derive(Clone)]
+pub(super) enum Binding {
+    Register(Typed),
+    Place(PlaceId),
+}
+
+impl From<Typed> for Binding {
+    fn from(value: Typed) -> Self {
+        Self::Register(value)
+    }
+}
+
+impl Binding {
+    fn place(&self) -> Option<PlaceId> {
+        match self {
+            Self::Place(place) => Some(*place),
+            Self::Register(_) => None,
+        }
+    }
+}
+
 pub(super) struct Body<'a, 'p, 'source> {
     pub compiler: &'a mut Compiler<'p, 'source>,
     pub builder: FuncBuilder,
     pub function: Value,
     span: Option<Span>,
-    pub values: Bindings<Value, Typed>,
+    pub values: Bindings<Value, Binding>,
     destinations: Bindings<Value, PlaceId>,
-    place_values: Bindings<Value, PlaceId>,
     pub locations: LookupMap<ValueRef, Location>,
     local_arrays: LookupMap<ValueRef, PlaceId>,
+    // Initializers of fresh, immutable aggregate places; never function/branch destinations.
+    aggregate_contents: LookupMap<PlaceId, Vec<Typed>>,
     next_workgroup_array: u32,
     pub subgroup: Option<subgroups::Subgroup>,
     pub index_transforms: LookupMap<Value, IndexTransform>,
@@ -105,7 +127,8 @@ impl<'a, 'p, 'source> Body<'a, 'p, 'source> {
                 Typed {
                     value: builder.get_param(i).into(),
                     ty,
-                },
+                }
+                .into(),
             );
         }
         Self {
@@ -115,9 +138,9 @@ impl<'a, 'p, 'source> Body<'a, 'p, 'source> {
             span: None,
             values,
             destinations: Bindings::default(),
-            place_values: Bindings::default(),
             locations: LookupMap::default(),
             local_arrays: LookupMap::default(),
+            aggregate_contents: LookupMap::default(),
             next_workgroup_array: 0,
             subgroup: None,
             index_transforms: LookupMap::default(),
@@ -152,9 +175,9 @@ impl<'a, 'p, 'source> Body<'a, 'p, 'source> {
         self.builder = FuncBuilder::new(vec![], types::unit());
         self.values = Bindings::default();
         self.destinations = Bindings::default();
-        self.place_values = Bindings::default();
         self.local_arrays.clear();
         self.locations.clear();
+        self.aggregate_contents.clear();
         self.collections.clear();
         self.reused_buffers.clear();
         self.storage_accesses.clear();

@@ -26,12 +26,10 @@ impl Body<'_, '_, '_> {
         if !execution.atomic_arrays.contains(name) {
             return Ok(None);
         }
-        let ty = if let Some(&place) = self.place_values.get(name) {
-            self.builder.place_elem_ty(place)
-        } else if let Some(value) = self.values.get(name) {
-            &value.ty
-        } else {
-            return Err(error("atomic array has no emitted binding"));
+        let ty = match self.values.get(name) {
+            Some(super::Binding::Place(place)) => self.builder.place_elem_ty(*place),
+            Some(super::Binding::Register(value)) => &value.ty,
+            None => return Err(error("atomic array has no emitted binding")),
         };
         if types::array_view_buffer(ty).is_none() {
             return Ok(None);

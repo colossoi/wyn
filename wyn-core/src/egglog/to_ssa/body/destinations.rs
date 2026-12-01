@@ -2,9 +2,46 @@
 use super::{builder_error, error, Body, OptimizeError, PlaceId, Value};
 use crate::egglog::to_ssa::runtime_binding;
 use crate::ssa::types::{ConstantValue, InstKind, ValueRef};
-use crate::types::{Type, TypeName};
+use crate::types::{Type, TypeExt, TypeName};
 
 impl Body<'_, '_, '_> {
+    pub(super) fn bind_place(&mut self, name: Value, place: PlaceId) -> Result<(), OptimizeError> {
+        let target = self.destinations.get(&name).copied().unwrap_or(place);
+        if target != place {
+            let value = self.load_place(place)?;
+            self.store_place(target, value)?;
+        }
+        self.values.insert(name, super::Binding::Place(target));
+        Ok(())
+    }
+
+    pub(super) fn aggregate_place(&mut self, name: Value, ty: Type) -> Result<PlaceId, OptimizeError> {
+        if let Some(target) = self.destinations.get(&name) {
+            return Ok(*target);
+        }
+        self.local_place(ty)
+    }
+
+    pub(super) fn project_place(&mut self, place: PlaceId, index: usize) -> Result<PlaceId, OptimizeError> {
+        let ty = self.builder.place_elem_ty(place);
+        let ty = match ty {
+            Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) => {
+                fields.get(index).cloned()
+            }
+            _ => ty.elem_type().cloned(),
+        }
+        .ok_or_else(|| error("place projection has no element"))?;
+        let result = self.builder.new_place(ty);
+        self.builder
+            .push_void_inst(InstKind::PlaceIndex {
+                place,
+                index: ValueRef::Const(ConstantValue::U32(index as u32)),
+                result,
+            })
+            .map_err(builder_error)?;
+        Ok(result)
+    }
+
     pub(super) fn result_places(
         &mut self,
         place: PlaceId,
@@ -21,25 +58,12 @@ impl Body<'_, '_, '_> {
     }
 
     pub(super) fn tuple_places(&mut self, place: PlaceId) -> Result<Vec<PlaceId>, OptimizeError> {
-        let Type::Constructed(TypeName::Tuple(_), fields) = self.builder.place_elem_ty(place).clone()
+        let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) =
+            self.builder.place_elem_ty(place)
         else {
             return Err(error("multiple results require a tuple destination"));
         };
-        fields
-            .into_iter()
-            .enumerate()
-            .map(|(index, ty)| {
-                let result = self.builder.new_place(ty);
-                self.builder
-                    .push_void_inst(InstKind::PlaceIndex {
-                        place,
-                        index: ValueRef::Const(ConstantValue::U32(index as u32)),
-                        result,
-                    })
-                    .map_err(builder_error)?;
-                Ok(result)
-            })
-            .collect()
+        (0..fields.len()).map(|index| self.project_place(place, index)).collect()
     }
 
     pub(in crate::egglog::to_ssa) fn function_block(&mut self, region: Value) -> Result<(), OptimizeError> {
@@ -84,7 +108,7 @@ impl Body<'_, '_, '_> {
         }
         self.statements(&statements)?;
         for (name, &place) in names.into_iter().zip(places) {
-            if self.place_values.get(&name) != Some(&place) {
+            if self.values.get(&name).and_then(super::Binding::place) != Some(place) {
                 let value = self.named(name)?;
                 self.store_place(place, value)?;
             }

@@ -34,7 +34,7 @@ impl Body<'_, '_, '_> {
                     value: source.value,
                 })
                 .map_err(builder_error)?;
-            self.values.insert(destination_name, destination.clone());
+            self.values.insert(destination_name, destination.clone().into());
         }
         let buckets = self.array_length(destination.clone())?;
         let uint = Type::Constructed(TypeName::UInt(32), vec![]);

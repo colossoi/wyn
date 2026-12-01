@@ -59,34 +59,12 @@ impl Body<'_, '_, '_> {
         no_region: super::Value,
         places: &[super::PlaceId],
     ) -> Result<(), OptimizeError> {
-        let start = self.current()?;
-        let yes = self.builder.create_block();
-        let no = self.builder.create_block();
-        let end = self.builder.create_block();
-        self.builder.set_control_header(start, ControlHeader::Selection { merge: end });
-        self.terminate(Terminator::CondBranch {
-            cond: condition.value,
-            then_target: yes,
-            then_args: vec![],
-            else_target: no,
-            else_args: vec![],
-        })
-        .map_err(builder_error)?;
-        let values = self.values.checkpoint();
-        let place_values = self.place_values.checkpoint();
-        for (block, region) in [(yes, yes_region), (no, no_region)] {
-            self.builder.switch_to_block_unchecked(block);
-            self.block_into(region, places)?;
-            self.terminate(Terminator::Branch {
-                target: end,
-                args: vec![],
-            })
-            .map_err(builder_error)?;
-            self.values.restore(values);
-            self.place_values.restore(place_values);
-        }
-        self.builder.switch_to_block_unchecked(end);
-        Ok(())
+        self.branch_values(
+            condition,
+            |body| body.block_into(yes_region, places).map(|()| vec![]),
+            |body| body.block_into(no_region, places).map(|()| vec![]),
+        )
+        .map(|_| ())
     }
 
     pub(in crate::egglog::to_ssa) fn branch(
@@ -95,6 +73,20 @@ impl Body<'_, '_, '_> {
         yes_value: impl FnOnce(&mut Self) -> Result<Typed, OptimizeError>,
         no_value: impl FnOnce(&mut Self) -> Result<Typed, OptimizeError>,
     ) -> Result<Typed, OptimizeError> {
+        let mut values = self.branch_values(
+            condition,
+            |body| yes_value(body).map(|value| vec![value]),
+            |body| no_value(body).map(|value| vec![value]),
+        )?;
+        Ok(values.remove(0))
+    }
+
+    pub(super) fn branch_values(
+        &mut self,
+        condition: Typed,
+        yes_value: impl FnOnce(&mut Self) -> Result<Vec<Typed>, OptimizeError>,
+        no_value: impl FnOnce(&mut Self) -> Result<Vec<Typed>, OptimizeError>,
+    ) -> Result<Vec<Typed>, OptimizeError> {
         let start = self.current()?;
         let yes = self.builder.create_block();
         let no = self.builder.create_block();
@@ -108,39 +100,43 @@ impl Body<'_, '_, '_> {
             else_args: vec![],
         })
         .map_err(builder_error)?;
-        let outer_values = self.values.checkpoint();
-        let outer_places = self.place_values.checkpoint();
+        let checkpoint = self.values.checkpoint();
         self.builder.switch_to_block_unchecked(yes);
         let a = yes_value(self)?;
         let yes_end = self.current()?;
-        self.values.restore(outer_values);
-        self.place_values.restore(outer_places);
+        self.values.restore(checkpoint);
         self.builder.switch_to_block_unchecked(no);
         let b = no_value(self)?;
-        let ty = joined_type(&a.ty, &b.ty)?;
-        let b = self.cast(b, &ty)?;
         let no_end = self.current()?;
-        self.builder.switch_to_block_unchecked(yes_end);
-        let a = self.cast(a, &ty)?;
-        self.terminate(Terminator::Branch {
-            target: end,
-            args: vec![a.value],
-        })
-        .map_err(builder_error)?;
-        self.builder.switch_to_block_unchecked(no_end);
-        self.terminate(Terminator::Branch {
-            target: end,
-            args: vec![b.value],
-        })
-        .map_err(builder_error)?;
-        let result = self.builder.add_block_param(end, ty.clone());
-        self.values.restore(outer_values);
-        self.place_values.restore(outer_places);
+        self.values.restore(checkpoint);
+        let arms = [(yes_end, a), (no_end, b)];
+        if arms[0].1.len() != arms[1].1.len() {
+            return Err(error("branch result arity mismatch"));
+        }
+        let types = arms[0]
+            .1
+            .iter()
+            .zip(&arms[1].1)
+            .map(|(a, b)| joined_type(&a.ty, &b.ty))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (block, values) in arms {
+            self.builder.switch_to_block_unchecked(block);
+            let args = values
+                .into_iter()
+                .zip(&types)
+                .map(|(value, ty)| self.cast(value, ty).map(|value| value.value))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.terminate(Terminator::Branch { target: end, args }).map_err(builder_error)?;
+        }
+        let values = types
+            .into_iter()
+            .map(|ty| Typed {
+                value: self.builder.add_block_param(end, ty.clone()).into(),
+                ty,
+            })
+            .collect();
         self.builder.switch_to_block_unchecked(end);
-        Ok(Typed {
-            value: result.into(),
-            ty,
-        })
+        Ok(values)
     }
 }
 
@@ -212,7 +208,6 @@ impl Body<'_, '_, '_> {
             })
             .collect();
         let values = self.values.checkpoint();
-        let place_values = self.place_values.checkpoint();
         self.builder.switch_to_block_unchecked(condition_block);
         let condition = test(self, &state)?;
         self.terminate(Terminator::CondBranch {
@@ -246,7 +241,6 @@ impl Body<'_, '_, '_> {
         .map_err(builder_error)?;
         self.builder.switch_to_block_unchecked(done);
         self.values.restore(values);
-        self.place_values.restore(place_values);
         Ok(results
             .into_iter()
             .zip(types)

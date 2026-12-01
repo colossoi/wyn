@@ -188,8 +188,35 @@ impl Body<'_, '_, '_> {
         )
     }
 
+    fn aggregate_contents(&self, value: &Typed) -> Option<&[Typed]> {
+        let function = self.builder.func();
+        let instruction = function.inst_of_value(value.value.as_ssa()?)?;
+        let InstKind::Load { place } = function.insts[instruction].data else {
+            return None;
+        };
+        self.aggregate_contents.get(&place).map(Vec::as_slice)
+    }
+
+    fn known_field(&self, value: &Typed, index: usize) -> Option<ValueRef> {
+        if let Some(fields) = self.aggregate_contents(value) {
+            return fields.get(index).map(|field| field.value);
+        }
+        let function = self.builder.func();
+        let instruction = function.inst_of_value(value.value.as_ssa()?)?;
+        match &function.insts[instruction].data {
+            InstKind::Op {
+                tag: OpTag::Tuple,
+                operands,
+            } => operands.get(index).copied(),
+            _ => None,
+        }
+    }
+
     pub(in crate::egglog::to_ssa) fn constant_array(&self, array: &Typed) -> Option<Vec<i64>> {
         let element = array.ty.elem_type()?;
+        if let Some(elements) = self.aggregate_contents(array) {
+            return elements.iter().map(|element| self.literal_bits(element)).collect();
+        }
         if self.local_arrays.contains_key(&array.value) {
             return None;
         }
@@ -319,22 +346,11 @@ impl Body<'_, '_, '_> {
             return Ok(length.clone());
         }
         if let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) = &array.ty {
-            if let (Some(ty), ValueRef::Ssa(id)) = (fields.first(), array.value) {
-                let function = self.builder.func();
-                if let ValueDef::Inst { inst } = function.values[id].def {
-                    if let InstKind::Op {
-                        tag: OpTag::Tuple,
-                        operands,
-                    } = &function.insts[inst].data
-                    {
-                        if let Some(value) = operands.first() {
-                            return self.host_array_length(&Typed {
-                                value: *value,
-                                ty: ty.clone(),
-                            });
-                        }
-                    }
-                }
+            if let (Some(ty), Some(value)) = (fields.first(), self.known_field(array, 0)) {
+                return self.host_array_length(&Typed {
+                    value,
+                    ty: ty.clone(),
+                });
             }
         }
         if array.ty.array_variant().is_some_and(types::is_array_variant_bounded) {
@@ -410,17 +426,16 @@ impl Body<'_, '_, '_> {
         }) else {
             return Err(error(format!("invalid projection {index} of {:?}", value.ty)));
         };
+        if let Some(value) = self.known_field(&value, index) {
+            return Ok(Typed { value, ty });
+        }
         // Preserve resource identity in aggregates and fold descriptor dimensions.
         // Inherited views still need projection to compute their absolute offset.
         if let ValueRef::Ssa(id) = value.value {
             let function = self.builder.func();
             if let Some(inst) = function.inst_of_value(id) {
                 if let InstKind::Op { tag, operands } = &function.insts[inst].data {
-                    if matches!(tag, OpTag::Tuple) {
-                        if let Some(&value) = operands.get(index) {
-                            return Ok(Typed { value, ty });
-                        }
-                    } else if matches!(tag, OpTag::StorageView(_)) && index > 0 {
+                    if matches!(tag, OpTag::StorageView(_)) && index > 0 {
                         let Some(&value) = operands.get(index) else {
                             return Err(error("view descriptor dimension missing"));
                         };

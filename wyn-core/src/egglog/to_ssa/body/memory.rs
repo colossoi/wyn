@@ -72,15 +72,16 @@ fn collection_type(declared: &Type, element: &Type, axes: usize) -> Result<Type,
 
 impl Body<'_, '_, '_> {
     pub fn named(&mut self, name: Value) -> Result<Typed, OptimizeError> {
-        if let Some(&place) = self.place_values.get(&name) {
-            return self.load_place(place);
+        match self.values.get(&name).cloned() {
+            Some(super::Binding::Register(value)) => Ok(value),
+            Some(super::Binding::Place(place)) => self.load_place(place),
+            None => self
+                .collections
+                .get(&name)
+                .and_then(Collection::value)
+                .cloned()
+                .ok_or_else(|| error(format!("unbound emitted value {name:?}"))),
         }
-        let Some(value) =
-            self.values.get(&name).or_else(|| self.collections.get(&name).and_then(Collection::value))
-        else {
-            return Err(error(format!("unbound emitted value {name:?}")));
-        };
-        Ok(value.clone())
     }
 
     pub fn atom(&mut self, name: Value) -> Result<Typed, OptimizeError> {
@@ -182,9 +183,9 @@ impl Body<'_, '_, '_> {
                     if same_value_structure(&value.ty, &ty) { value } else { self.cast(value, &ty)? };
                 if let Some(&place) = self.destinations.get(&name) {
                     self.store_place(place, value)?;
-                    self.place_values.insert(name, place);
+                    self.values.insert(name, super::Binding::Place(place));
                 } else {
-                    self.values.insert(name, value);
+                    self.values.insert(name, value.into());
                 }
             }
         }
@@ -196,11 +197,9 @@ impl Body<'_, '_, '_> {
 
     pub fn lambda(&mut self, region: Value, arguments: Vec<Typed>) -> Result<Vec<Typed>, OptimizeError> {
         let checkpoint = self.values.checkpoint();
-        let places = self.place_values.checkpoint();
         self.bind(&self.query().0.parameters(region), arguments)?;
         let result = self.block(region);
         self.values.restore(checkpoint);
-        self.place_values.restore(places);
         result
     }
 
@@ -268,24 +267,32 @@ impl Body<'_, '_, '_> {
                 self.literal(bits, &ty)?
             }],
             Code::Product => {
-                if let [binding] = pattern.as_slice() {
-                    if let Some((name, _)) = runtime_binding(self.query(), *binding)? {
-                        if let Some(&place) = self.destinations.get(&name) {
-                            let fields = self.tuple_places(place)?;
-                            if fields.len() != inputs.len() {
-                                return Err(error("product destination arity mismatch"));
-                            }
-                            for (&input, field) in inputs.iter().zip(fields) {
-                                let value = self.named(input)?;
-                                self.store_place(field, value)?;
-                            }
-                            self.place_values.insert(name, place);
-                            return Ok(());
-                        }
-                    }
+                let [binding] = pattern.as_slice() else {
+                    return Err(error("product must bind one result"));
+                };
+                let Some((name, _)) = runtime_binding(self.query(), *binding)? else {
+                    return Err(error("product result has no value binding"));
+                };
+                let values = inputs
+                    .iter()
+                    .map(|&input| {
+                        let value = self.named(input)?;
+                        self.snapshot(value)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let ty = types::tuple(values.iter().map(|value| value.ty.clone()).collect());
+                let place = self.aggregate_place(name, ty)?;
+                let fields = self.tuple_places(place)?;
+                if fields.len() != inputs.len() {
+                    return Err(error("product destination arity mismatch"));
                 }
-                let values = inputs.iter().map(|&name| self.named(name)).collect::<Result<Vec<_>, _>>()?;
-                vec![self.tuple(values)?]
+                for (value, field) in values.iter().cloned().zip(fields) {
+                    self.store_place(field, value)?;
+                }
+                if !self.destinations.contains_key(&name) {
+                    self.aggregate_contents.insert(place, values);
+                }
+                return self.bind_place(name, place);
             }
             Code::Project { index } => {
                 let value = self.named(inputs[0])?;
@@ -409,13 +416,16 @@ impl Body<'_, '_, '_> {
                 let [binding] = pattern.as_slice() else {
                     return Err(error("array literal must bind one value"));
                 };
-                let Some((_, declared)) = runtime_binding(self.query(), *binding)? else {
+                let Some((name, declared)) = runtime_binding(self.query(), *binding)? else {
                     return Err(error("array literal has no value binding"));
                 };
                 if let Some(first) = elements.first() {
                     if first.ty.is_array() && elements.iter().any(|value| value.ty != first.ty) {
                         elements = self.coalesce_arrays(elements)?;
                     }
+                }
+                for element in &mut elements {
+                    *element = self.snapshot(element.clone())?;
                 }
                 let element = elements
                     .first()
@@ -425,7 +435,15 @@ impl Body<'_, '_, '_> {
                     return Err(error("array literal has no element type"));
                 };
                 let ty = types::sized_array(elements.len(), element);
-                vec![self.op(OpTag::ArrayLit, elements, ty)?]
+                let place = self.aggregate_place(name, ty)?;
+                for (index, value) in elements.iter().cloned().enumerate() {
+                    let element = self.project_place(place, index)?;
+                    self.store_place(element, value)?;
+                }
+                if !self.destinations.contains_key(&name) {
+                    self.aggregate_contents.insert(place, elements);
+                }
+                return self.bind_place(name, place);
             }
             Code::Scalar(payload) => {
                 let args = inputs.iter().map(|&name| self.named(name)).collect::<Result<Vec<_>, _>>()?;
@@ -471,27 +489,25 @@ impl Body<'_, '_, '_> {
                         });
                     }
                     self.branch_into(condition, yes, no, &places)?;
-                    for ((name, _), place) in bindings.into_iter().zip(places) {
-                        self.place_values.insert(name, place);
+                    for ((name, _), destination) in bindings.into_iter().zip(places) {
+                        self.values.insert(name, super::Binding::Place(destination));
                     }
                     return Ok(());
                 }
-                let ty = types::tuple(types);
-                let result = self.branch(
-                    condition,
-                    |body| {
-                        let values = body.block(yes)?;
-                        let value = body.tuple(values)?;
-                        body.canonical_value(value, &ty)
-                    },
-                    |body| {
-                        let values = body.block(no)?;
-                        let value = body.tuple(values)?;
-                        body.canonical_value(value, &ty)
-                    },
-                )?;
-                self.unpack(result)?
+                let emit = |body: &mut Self, region| {
+                    let values = body.block(region)?;
+                    if values.len() != types.len() {
+                        return Err(error("branch result arity mismatch"));
+                    }
+                    values
+                        .into_iter()
+                        .zip(&types)
+                        .map(|(value, ty)| body.canonical_value(value, ty))
+                        .collect::<Result<Vec<_>, _>>()
+                };
+                self.branch_values(condition, |body| emit(body, yes), |body| emit(body, no))?
             }
+
             Code::CountedLoop | Code::WhileLoop => {
                 let region = self.query().0.control_region(statement, 0_i64)?;
                 let mut params = Vec::new();
@@ -513,7 +529,7 @@ impl Body<'_, '_, '_> {
                 }
                 let install = |body: &mut Self, state: &[Typed]| {
                     for (&name, value) in params.iter().zip(state) {
-                        body.values.insert(name, value.clone());
+                        body.values.insert(name, value.clone().into());
                     }
                 };
                 if matches!(code, Code::CountedLoop) {
@@ -528,7 +544,7 @@ impl Body<'_, '_, '_> {
                         |body, ordinal, state| {
                             install(body, &state);
                             let value = body.cast(ordinal, &types::i32())?;
-                            body.values.insert(index, value);
+                            body.values.insert(index, value.into());
                             body.block(region)
                         },
                     )?
@@ -575,29 +591,17 @@ impl Body<'_, '_, '_> {
                 let destination = if ty == types::unit() {
                     None
                 } else if let [(name, _)] = bindings.as_slice() {
-                    Some(if let Some(&place) = self.destinations.get(name) {
-                        place
-                    } else {
-                        self.local_place(ty.clone())?
-                    })
+                    Some(self.aggregate_place(*name, ty)?)
                 } else {
-                    Some(self.local_place(ty.clone())?)
+                    Some(self.local_place(ty)?)
                 };
                 self.builder
                     .call(id, args.into_iter().map(|arg| arg.value).collect(), destination)
                     .map_err(builder_error)?;
-                if let Some(place) = destination {
-                    let places = self.result_places(place, bindings.len())?;
+                if let Some(destination) = destination {
+                    let places = self.result_places(destination, bindings.len())?;
                     for ((name, _), place) in bindings.into_iter().zip(places) {
-                        if let Some(&target) = self.destinations.get(&name) {
-                            if target != place {
-                                let value = self.load_place(place)?;
-                                self.store_place(target, value)?;
-                                self.place_values.insert(name, target);
-                                continue;
-                            }
-                        }
-                        self.place_values.insert(name, place);
+                        self.bind_place(name, place)?;
                     }
                 }
                 return Ok(());
@@ -858,24 +862,11 @@ impl Body<'_, '_, '_> {
     }
 
     pub fn read_array(&mut self, name: Value, indices: &[Typed]) -> Result<Typed, OptimizeError> {
-        if let Some(mut array) = self
-            .values
-            .get(&name)
-            .filter(|value| {
-                value.ty.is_array()
-                    || matches!(
-                        value.ty,
-                        Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)
-                    )
-            })
-            .cloned()
-        {
-            for index in indices {
-                array = self.index(array, index.clone())?;
-            }
-            return Ok(array);
+        let mut array = self.named(name)?;
+        for index in indices {
+            array = self.index(array, index.clone())?;
         }
-        Err(error("array value has no SSA representation"))
+        Ok(array)
     }
 
     pub(in crate::egglog::to_ssa) fn array_destination(
@@ -1018,26 +1009,26 @@ impl Body<'_, '_, '_> {
         let element = ty.elem_type().map(storage_value_type);
         match self.compiler.execution.storage_reuse(output) {
             Some(StorageReuse::Input { name, binding }) => {
-                let Some(array) = self.values.get(name).cloned() else {
-                    return Err(error("planned input backing is unavailable"));
-                };
-                if types::array_view_buffer(&array.ty) != Some(*binding)
+                let (name, binding) = (*name, *binding);
+                let array = self.named(name)?;
+                if types::array_view_buffer(&array.ty) != Some(binding)
                     || array.ty.elem_type().map(storage_value_type) != element
                 {
                     return Err(error(
                         "planned input backing has a different storage type or binding",
                     ));
                 }
-                if !self.reused_buffers.insert(*binding) {
+                if !self.reused_buffers.insert(binding) {
                     return Err(error("planned input backing was already claimed"));
                 }
                 Ok(Some(array))
             }
             Some(StorageReuse::Candidates(candidates)) => {
-                for input in candidates {
-                    let Some(array) = self.values.get(input).cloned() else {
+                for input in candidates.clone() {
+                    if !self.values.contains_key(&input) {
                         continue;
-                    };
+                    }
+                    let array = self.named(input)?;
                     let Some(binding) = types::array_view_buffer(&array.ty) else {
                         continue;
                     };
@@ -1423,9 +1414,8 @@ impl Body<'_, '_, '_> {
         let region = self.query().0.control_region(scatter.scope, 0)?;
         let operations = self.query().operations(region)?;
         let checkpoint = self.values.checkpoint();
-        let places = self.place_values.checkpoint();
         // The scoped contribution still uses the backing's shape for bounds and scheduling.
-        self.values.insert(scatter.backing, shape.clone());
+        self.values.insert(scatter.backing, shape.clone().into());
         let previous = self.collected_scatter.replace(CollectedScatter {
             scope: scatter.scope,
             output: scatter.output,
@@ -1435,7 +1425,6 @@ impl Body<'_, '_, '_> {
         let result = self.statements(&operations);
         self.collected_scatter = previous;
         self.values.restore(checkpoint);
-        self.place_values.restore(places);
         result
     }
 

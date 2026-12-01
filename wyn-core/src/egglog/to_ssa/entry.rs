@@ -1826,7 +1826,7 @@ impl EntryEmission<'_, '_, '_> {
         let slot = self.scalar_slot(&ty)?;
         let location = Location::Buffer(slot, ty);
         let loaded = restore_value(&mut self.body, &location)?;
-        self.body.values.insert(name, loaded);
+        self.body.values.insert(name, loaded.into());
         self.saved.insert(name, location);
         self.body.host_values.insert(name, value.clone());
         let Some(generated) = self.body.generated.as_mut() else {
@@ -1952,7 +1952,7 @@ impl EntryEmission<'_, '_, '_> {
             };
             let slot = self.scalar_slot(&types::i32())?;
             let zero = self.body.literal(0, &types::i32())?;
-            self.body.values.insert(loop_parameter, zero);
+            self.body.values.insert(loop_parameter, zero.into());
             before.insert(loop_parameter);
             DispatchLoopControl::Counted {
                 count,
@@ -3067,7 +3067,7 @@ fn restore(
             continue;
         }
         let value = restore_value(body, saved)?;
-        body.values.insert(name, value);
+        body.values.insert(name, value.into());
     }
     Ok(())
 }
@@ -3096,8 +3096,12 @@ fn save(
         .values
         .iter()
         .filter(|(name, _)| live.contains(name) && !parameters.contains(name))
-        .map(|(&name, value)| (name, value.clone()))
+        .map(|(&name, _)| name)
         .collect::<Vec<_>>();
+    let values = values
+        .into_iter()
+        .map(|name| body.named(name).map(|value| (name, value)))
+        .collect::<Result<Vec<_>, _>>()?;
     let leader = publication_leader(body)?;
     let publish = |body: &mut Body<'_, '_, '_>| {
         for (name, value) in values {
@@ -3105,7 +3109,7 @@ fn save(
                 if let Some(&parameter) = parameters.iter().find(|parameter| {
                     body.values
                         .get(*parameter)
-                        .is_some_and(|input| input.value == value.value && input.ty == value.ty)
+                        .is_some_and(|input| matches!(input, super::body::Binding::Register(input) if input.value == value.value && input.ty == value.ty))
                 }) {
                     saved.insert(name, Location::Parameter(parameter));
                     continue;
