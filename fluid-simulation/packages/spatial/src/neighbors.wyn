@@ -1,6 +1,16 @@
 module Tree = import "octree"
 module Hilbert = import "hilbert"
 
+-- Preserve upstream db25b179 breadth-first linked-octree candidate order: particle
+-- bounds expanded by radius, 128-entry parent queue, at most 256 candidate leaves.
+-- Narrow phase accepts squared distance < radius^2 (including self), retaining
+-- the first 96 matches in candidate/particle order; changing order changes caps.
+-- Keep 32-particle tiled output and consume only counts[i] initialized entries.
+-- Upstream traverses cooperatively; this port currently serializes its batches.
+-- Restoring cooperation must preserve ordered selection and overflow reporting.
+-- Reference: upstream db25b179, src/backends/vulkan/particles/physics/neighbors/
+-- build_leaf_neighbors.shader.slang and build_particle_to_particle_neighbors.shader.slang.
+
 -- A cornerstone leaf's containing spatial cube from its Hilbert interval.
 def cube(key: u32, span: u32, world_size: f32) (vec3f32,vec3f32) =
   let (cell,rest) = loop (cell,rest) = (1u32,span) while rest > 1u32 do (cell*2u32,rest/8u32) in

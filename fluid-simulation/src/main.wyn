@@ -6,6 +6,8 @@ import "config"
 
 -- Two 2,160-particle blocks; persistent Cornerstone octree and tiled neighbors.
 
+-- Preserve a complete spatial rebuild/refinement and DFSPH step per physics tick.
+-- Each tick reads frozen particle state and rebuilds neighbors before the solver.
 entry fluid(previous_positions: []vec4f32, previous_velocities: []vec4f32,
             previous_tree: []u32, frame: u32, preset: i32, running: i32,
             resolution: vec3f32, mouse: vec4f32,

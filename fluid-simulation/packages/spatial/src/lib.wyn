@@ -4,6 +4,14 @@ module Octree = import "octree"
 module Neighbors = import "neighbors"
 module Linked = import "linked_tree"
 
+-- Preserve the upstream pipeline: 30-bit Hilbert order, matching position/velocity
+-- permutation, persistent split-only Cornerstone tree, linked-node broad phase,
+-- then exact-radius particle neighbors. Rebuild neighbors on every physics tick.
+-- Stable equal-key order matters when the first 96 accepted neighbors fill a row.
+-- Radix width, allocation and fusion may change without changing that order.
+-- Reference: upstream db25b179, physics/solver.rs and algorithms/sorting/config.rs
+-- under src/backends/vulkan/particles/ and src/backends/vulkan/, respectively.
+
 -- Flat 32-particle tiled layout used by upstream DFSPH shaders.
 def neighbor_address(i: i32, ordinal: i32) i32 =
   (i/32)*96*32 + ordinal*32 + i%32
