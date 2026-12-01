@@ -43,5 +43,5 @@ entry fluid(previous_positions: []vec4f32, previous_velocities: []vec4f32,
       let next_v = map(|i| if failed then v[i] else stepped_v[i],0i32..<count) in
       (next_p,next_v,next_tree,failed,tick + (if failed then 0i32 else 1i32)) in
   let clock = [@[0.0,0.0,if overflow then 1.0 else 0.0,f32(completed)]] in
-  let image = Renderer.render(positions,velocities,0i32..<count,resolution,mouse,bounds,overflow,screen) in
+  let image = Renderer.render(positions,velocities,resolution,mouse,bounds,overflow,screen) in
   (positions,velocities,tree,overflow,clock,image)

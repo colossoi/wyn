@@ -1,0 +1,10 @@
+module Renderer = import "pkg:renderer"
+entry scene(mode: i32, resolution: vec3f32, screen: render_target<vec4f32>) render_target<vec4f32> =
+  let near = @[5.0,5.0,6.0,1.0] in
+  let far = @[5.0,5.0,4.0,0.5] in
+  let outside = @[10000.0,5.0,5.0,1.0] in
+  let behind = @[5.0,5.0,100.0,1.0] in
+  let positions = [if mode == 2 then outside else near,
+                   if mode == 1 then far else outside,behind] in
+  Renderer.render(positions,[@[0.0,0.0,0.0,0.0],@[14.5,0.0,0.0,0.0],@[0.0,0.0,0.0,0.0]],
+    resolution,@[resolution.x*0.5,resolution.y*0.5,1.0,0.0],@[10.0,10.0,10.0],false,screen)

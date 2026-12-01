@@ -34,7 +34,7 @@ orbit camera. Starts running; pass `--paused` to inspect the initial state. Pres
   pressure solves, gravity, wall repulsion, damping, integration and collision.
 - `packages/presets`: the three upstream initial conditions, with reproducible
   jitter from the repository's `wyn/rng` package.
-- `packages/renderer`: culled, compacted sphere impostors using indexed
+- `packages/renderer`: vertex-culled sphere impostors using indexed
   indirect instancing, sphere depth, speed colors, and `wyn/gfx` camera math.
 - `packages/spatial`: Hilbert keys, cornerstone octree, and neighbor lists.
 - `../pkg/sort`: stable radix sorting of 30-bit particle keys; linked nodes are partitioned by depth.
@@ -97,6 +97,7 @@ python3 fluid-simulation/test/spatial_check.py
 python3 fluid-simulation/test/check_linked_neighbors.py
 python3 fluid-simulation/test/check_prepare_order.py
 python3 fluid-simulation/test/check_renderer_path.py
+python3 fluid-simulation/test/check_renderer_production.py
 python3 fluid-simulation/test/check_build.py
 ```
 
