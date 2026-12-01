@@ -246,7 +246,7 @@ impl Body<'_, '_, '_> {
         let inputs = operands.iter().map(|&name| query.name(name)).collect::<Result<Vec<_>, _>>()?;
         let code = query.0.code(statement)?;
         if matches!(code, Code::Parallel)
-            && self.compiler.execution.is_device(statement)
+            && self.query().is_device(statement)?
             && self.active_dispatch != Some(statement)
         {
             return Err(error("device parallel region requires a dispatch entry"));
@@ -273,7 +273,7 @@ impl Body<'_, '_, '_> {
                 if source.ty.array_variant().is_some_and(types::is_array_variant_composite) {
                     if let [binding] = pattern.as_slice() {
                         if let Some((output, _)) = runtime_binding(self.query(), *binding)? {
-                            if self.compiler.execution.can_snapshot(output) {
+                            if self.query().can_snapshot(output)? {
                                 let value = self.snapshot(source)?;
                                 return self.bind(&pattern, vec![value]);
                             }
@@ -740,8 +740,8 @@ impl Body<'_, '_, '_> {
         let Some(element) = source.ty.elem_type().cloned() else {
             return Err(error("copy source has no element"));
         };
-        let known_count = self.compiler.execution.storage.static_count.get(&input);
-        let count = if let Some(&count) = known_count {
+        let known_count = self.query().static_count(input)?;
+        let count = if let Some(count) = known_count {
             self.literal(count, &types::i32())?
         } else {
             self.array_length(source.clone())?
@@ -769,13 +769,8 @@ impl Body<'_, '_, '_> {
                     Some(Type::Constructed(TypeName::Size(size), _)) => Some(*size),
                     _ => None,
                 });
-            let capacity = capacity.or(self
-                .compiler
-                .execution
-                .storage
-                .outer_capacity
-                .get(&input)
-                .and_then(|&value| usize::try_from(value).ok()));
+            let capacity = capacity
+                .or(self.query().outer_capacity(input)?.and_then(|value| usize::try_from(value).ok()));
             let Some(capacity) = capacity else {
                 return Err(error("local copy needs a capacity bound"));
             };
@@ -831,7 +826,7 @@ impl Body<'_, '_, '_> {
             let storage = if let Some(storage) = self.reuse_storage(name, &ty)? {
                 storage
             } else {
-                let capacity = self.compiler.execution.storage.outer_capacity.get(&name).copied();
+                let capacity = self.query().outer_capacity(name)?;
                 self.collection_storage(&ty, &shape, capacity, block, InitialContents::Zeroed)?
             };
             self.collections.insert(name, Collection::Allocated(storage));
@@ -922,15 +917,11 @@ impl Body<'_, '_, '_> {
             } else {
                 None
             };
-            let capacity = self
-                .compiler
-                .execution
-                .storage
-                .static_count
-                .get(&name)
-                .or_else(|| self.compiler.execution.storage.outer_capacity.get(&name))
-                .copied()
-                .filter(|size| *size >= 0);
+            let capacity = match self.query().static_count(name)? {
+                Some(count) => Some(count),
+                None => self.query().outer_capacity(name)?,
+            }
+            .filter(|size| *size >= 0);
             (ty, count, length, capacity)
         } else {
             let [source] = inputs else {
@@ -1383,7 +1374,7 @@ impl Body<'_, '_, '_> {
         let query = self.query();
         let operands = query.0.inputs(operation);
         let token = query.fields("AccNameRef", operands[0])?[0];
-        let (owner, group) = self.compiler.execution.token_binding(token)?;
+        let (owner, group) = self.query().token_binding(token)?;
         let arrays = query.0.collective_inputs(owner, group, CollectiveInput::Backing);
         let policy = query.0.accumulator_policy(owner, group)?;
         let combine = query.0.combiner_at(owner, group);

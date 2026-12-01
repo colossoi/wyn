@@ -2,7 +2,7 @@ use super::{ensure, liveness, run, structure};
 use crate::egglog::cost::CostModel;
 use crate::egglog::dataflow::edit;
 use crate::egglog::dataflow::ir::{operation, outputs, parameters, region, yields, Code, Name, Parameter};
-use crate::egglog::execution::Execution;
+use crate::egglog::execution::Planner;
 use crate::egglog::fusion;
 use crate::egglog::query::Query;
 use crate::egglog::{planning, test_graph, OptimizeError};
@@ -190,7 +190,9 @@ fn loop_and_reducer_metadata_is_computed_by_its_consumers() -> Result<(), Optimi
     planning::schedule(&mut graph)?;
     planning::epilogues(&mut graph)?;
     assert!(Query(&graph).first("ReducerState")?.is_none());
-    Execution::select(&mut graph)?;
+    let states = crate::egglog::execution::prepare_reducer_states(&mut graph)?;
+    let mut planner = Planner::default();
+    planner.plan_dispatches(Query(&graph), &states).map(|()| planner.into_inner())?;
     assert!(Query(&graph).first("ReducerState")?.is_some());
     assert!(Query(&graph).first("NativeAddition")?.is_some());
     Ok(())

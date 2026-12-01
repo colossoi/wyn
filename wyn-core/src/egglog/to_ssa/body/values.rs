@@ -38,8 +38,10 @@ impl Body<'_, '_, '_> {
         }
         if value.ty.array_variant().is_some_and(types::is_array_variant_view) {
             let exact = initial
-                .and_then(|value| self.compiler.execution.storage.static_count.get(&value))
-                .and_then(|&size| usize::try_from(size).ok());
+                .map(|value| self.query().static_count(value))
+                .transpose()?
+                .flatten()
+                .and_then(|size| usize::try_from(size).ok());
             let size = exact.or_else(|| match value.ty.array_size() {
                 Some(Type::Constructed(TypeName::Size(size), _)) => Some(*size),
                 _ => match self.host_array_length(&value) {

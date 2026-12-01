@@ -42,11 +42,14 @@ impl Body<'_, '_, '_> {
         let capacity = self.named(*capacity)?;
         let capacity = self.cast(capacity, unsigned)?;
         let lanes = self.array_length(source_value)?;
-        let lane_bound = self
-            .integer_literal(&lanes)
-            .or_else(|| self.compiler.execution.storage.static_count.get(source).copied())
-            .or_else(|| self.compiler.execution.storage.outer_capacity.get(source).copied())
-            .and_then(|n| u32::try_from(n).ok());
+        let lane_bound = match self.integer_literal(&lanes) {
+            Some(count) => Some(count),
+            None => match self.query().static_count(*source)? {
+                Some(count) => Some(count),
+                None => self.query().outer_capacity(*source)?,
+            },
+        }
+        .and_then(|n| u32::try_from(n).ok());
         let possible_count =
             row_bound.or_else(|| self.integer_literal(&capacity).and_then(|n| u32::try_from(n).ok()));
         let sum_fits =

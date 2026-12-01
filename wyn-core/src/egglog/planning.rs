@@ -372,9 +372,27 @@ pub(super) fn epilogues(graph: &mut Graph) -> Result<LookupSet<Value>, OptimizeE
     drop(features);
     let _reuse = super::timing::span("egglog reuse eligibility");
     graph.parse_and_run_program(None, "(run-schedule (saturate reuse-reads epilogue-index) (saturate dataflow-effects) (saturate reuse-legality epilogue-legality) (saturate reuse-select epilogue-select))")?;
-    let query = Query(graph);
+    Ok(speculate)
+}
+
+// Required structure must fail validation rather than silently miss execution rules.
+pub(super) fn validate_execution(query: Query<'_>) -> Result<(), OptimizeError> {
     query.for_each("LiveOperation", |row| {
+        if query.contains("WhileLoopOperation", row[0])? {
+            query.control_region(row[0], 0)?;
+        }
         if query.contains("ParallelOperation", row[0])? {
+            query.control_region(row[0], 0)?;
+            let domain = query.operation_domain(row[0])?;
+            for axis in 0..query.domain_rank(domain)? {
+                query.domain_extent(domain, axis)?;
+            }
+            for clause in 0..query.result_count(row[0]) {
+                query.result_kind(row[0], clause)?;
+            }
+            for slot in 0..query.output_count(row[0]) {
+                query.output_role(row[0], slot)?;
+            }
             let selected = query.required("OperationExecution", row[0])?;
             if query.enode("Unscheduled", selected)?.is_some() {
                 return Err(output_error("parallel operation has no selected execution"));
@@ -382,7 +400,7 @@ pub(super) fn epilogues(graph: &mut Graph) -> Result<LookupSet<Value>, OptimizeE
         }
         Ok(())
     })?;
-    Ok(speculate)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@
 (function ColumnScanSafe (OperationKey) bool :merge (and old new))
 (datatype ColumnScanPlan (ScanColumns ValueName IndexExp OperationKey ValueName))
 (function ColumnScan (OperationKey) ColumnScanPlan :no-merge)
-(rule ((EmittedDispatch scan) (= (OperationExecution scan) (DeviceKernel (AutomaticGrid)))
+(rule ((SelectedDispatch scan) (= (OperationExecution scan) (DeviceKernel (AutomaticGrid)))
        (= (wyn-result-count scan) 1) (= (wyn-output-count scan) 1) (FoldClause scan 0 (InclusiveScan))
        (= (wyn-fold-seed-count scan 0) 1) (FoldSeedUse scan (ValueNameRef neutral)) (= (wyn-fold-seed scan 0 0) (ValueNameRef neutral))
        (= width (LogicalOuterCount neutral)) (= (KnownIndex width) false)

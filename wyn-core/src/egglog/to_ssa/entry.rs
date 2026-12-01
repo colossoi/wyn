@@ -7,7 +7,7 @@ use crate::binding_layout::{
 };
 use crate::builtins::catalog;
 use crate::egglog::dataflow::ir::Code;
-use crate::egglog::execution::{Execution, LaunchGrouping, StepKind};
+use crate::egglog::execution::{ExecutionPlan, LaunchGrouping, StepKind};
 use crate::egglog::graph::Formula;
 use crate::egglog::graph::{CollectiveInput, Origin};
 use crate::egglog::query::Query;
@@ -189,7 +189,7 @@ pub(super) fn lower(
             .max()
             .unwrap_or(0)
             .max(next_generated);
-        let lane_dependent = compiler.execution.lane_dependent_functions.contains(&function);
+        let lane_dependent = query.lane_dependent(function)?;
         let invocation = if lane_dependent && declaration.entry_kind == EntryKind::Compute {
             let size = declaration.compute_dispatch.map_or(
                 DispatchSize::Fixed {
@@ -220,13 +220,9 @@ pub(super) fn lower(
         let mut body = Body::new(compiler, function, vec![], types::unit());
         if let [output] = declaration.outputs.as_slice() {
             if declaration.entry_kind == EntryKind::Compute {
-                if let Some((name, ty)) = packed_collection_output(
-                    body.query(),
-                    body.compiler.execution,
-                    region,
-                    &output.ty,
-                    &source_body.ty,
-                )? {
+                if let Some((name, ty)) =
+                    packed_collection_output(body.query(), region, &output.ty, &source_body.ty)?
+                {
                     body.collection_outputs.insert(name, ty);
                 }
             }
@@ -627,7 +623,7 @@ pub(super) fn lower(
             && declaration.compute_dispatch.is_none()
             && !emission.pending
         {
-            if let Some(&width) = emission.body.compiler.execution.output_copy_widths.get(&function) {
+            if let Some(width) = emission.body.query().output_copy_width(function)? {
                 let mut lengths = output_values.iter().zip(&outputs).filter_map(|(value, output)| {
                     let binding = output.storage_binding()?;
                     if types::array_view_buffer(&value.ty) == Some(binding) {
@@ -956,7 +952,6 @@ pub(super) fn lower(
 
 fn packed_collection_output(
     query: Query<'_>,
-    execution: &Execution,
     region: Value,
     declared: &Type,
     lowered: &Type,
@@ -983,7 +978,7 @@ fn packed_collection_output(
     let Some(name) = query.value_name(*result)? else {
         return Ok(None);
     };
-    Ok(execution.return_only_collections.contains(&name).then_some((name, ty)))
+    Ok(query.return_only_collection(name)?.then_some((name, ty)))
 }
 
 fn flatten_product_output(
@@ -1233,7 +1228,7 @@ impl EntryEmission<'_, '_, '_> {
             let (Some(source), Some(element)) = (input.storage_binding(), input.ty.elem_type()) else {
                 continue;
             };
-            if !self.body.compiler.execution.host_input_lengths.contains(&name)
+            if !self.body.query().host_input_length(name)?
                 || matches!(
                     input.ty.array_size(),
                     Some(Type::Constructed(TypeName::Size(_), _))
@@ -1914,14 +1909,7 @@ impl EntryEmission<'_, '_, '_> {
                 let Some((output, _)) = super::runtime_binding(self.body.query(), *output)? else {
                     return Err(error("loop output missing"));
                 };
-                let host_length = if self
-                    .body
-                    .compiler
-                    .execution
-                    .storage
-                    .loop_preserves_length
-                    .contains(&(expression, index as i64))
-                {
+                let host_length = if self.body.query().loop_preserves_length(expression, index as i64)? {
                     self.body.host_array_length(&value).ok()
                 } else {
                     None
@@ -2413,7 +2401,7 @@ fn joined_extent(condition: &ScalarExpr, a: &Extent, b: &Extent) -> Result<Optio
     })))
 }
 
-fn statement_names(execution: &Execution, statements: &[Value]) -> LookupSet<Value> {
+fn statement_names(execution: &ExecutionPlan, statements: &[Value]) -> LookupSet<Value> {
     statements.iter().flat_map(|&statement| execution.inputs(statement).iter().copied()).collect()
 }
 

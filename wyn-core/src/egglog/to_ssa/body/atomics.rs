@@ -36,10 +36,10 @@ impl Body<'_, '_, '_> {
                 .enode("IdenticalWrites", policy)?
                 .map(|_| AtomicUpdate::Native(AtomicOp::Exchange)));
         };
-        if !execution.retry_safe.contains(&combine) {
+        if !self.query().retry_safe(combine)? {
             return Ok(None);
         }
-        let Some(opcode) = execution.native_reducers.get(&combine) else {
+        let Some(opcode) = self.query().native_reducer(combine)? else {
             return Ok(Some(AtomicUpdate::CompareExchange(combine)));
         };
         let op = match opcode {
@@ -67,7 +67,7 @@ impl Body<'_, '_, '_> {
                 let name =
                     query.0.collective_input(operation, clause, CollectiveInput::Contribution, field)?;
                 let token = query.fields("AccNameRef", name)?[0];
-                let (owner, group) = self.compiler.execution.token_binding(token)?;
+                let (owner, group) = self.query().token_binding(token)?;
                 let arrays = query.0.collective_inputs(owner, group, CollectiveInput::Backing);
                 let policy = query.0.accumulator_policy(owner, group)?;
                 let combine = query.0.combiner_at(owner, group);

@@ -53,12 +53,9 @@ impl Body<'_, '_, '_> {
                     _ => None,
                 });
             let capacity = capacity.or(self
-                .compiler
-                .execution
-                .storage
-                .outer_capacity
-                .get(&destination_name)
-                .and_then(|&value| usize::try_from(value).ok()));
+                .query()
+                .outer_capacity(destination_name)?
+                .and_then(|value| usize::try_from(value).ok()));
             let Some(capacity) = capacity else {
                 return Err(error("local bucket counters require a capacity bound"));
             };

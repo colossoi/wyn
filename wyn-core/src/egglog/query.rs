@@ -1,4 +1,8 @@
-//! Borrowed access to native tables. No facts are retained outside the egraph.
+//! Borrowed read access to the compiler graph and egglog tables.
+//!
+//! Pass `Query` to read-only analysis and planning helpers. Pass `&mut Graph`
+//! when a phase changes the graph or runs rules. This wrapper adds read helpers;
+//! it does not snapshot or cache facts.
 use super::OptimizeError;
 use crate::egglog::graph::{Graph, Origin};
 use egglog_engine::ast::FunctionSubtype;
@@ -7,6 +11,14 @@ use egglog_engine::{IntoValues, Read, Value};
 
 #[derive(Clone, Copy)]
 pub(super) struct Query<'a>(pub &'a Graph);
+
+impl std::ops::Deref for Query<'_> {
+    type Target = Graph;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
 
 impl Query<'_> {
     pub fn live_origin(&self, name: Value) -> Result<Option<Origin>, OptimizeError> {

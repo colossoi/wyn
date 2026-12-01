@@ -102,10 +102,10 @@ impl Body<'_, '_, '_> {
         phase: Option<CollectivePhase<'_>>,
     ) -> Result<Vec<Typed>, OptimizeError> {
         let execution = self.compiler.execution;
-        if let Some(plan) = execution.column_scan(operation) {
+        if let Some(plan) = self.query().column_scan(operation)? {
             return self.scan_columns(operation, pattern, plan);
         }
-        let dispatch = if execution.is_device(operation) {
+        let dispatch = if self.query().is_device(operation)? {
             let Some(statement) = self.active_dispatch else {
                 return Err(error("device parallel region requires a dispatch entry"));
             };
@@ -249,13 +249,7 @@ impl Body<'_, '_, '_> {
                         Some(Type::Constructed(TypeName::Size(size), _)) => Some(*size),
                         _ => None,
                     };
-                    if !self
-                        .compiler
-                        .execution
-                        .storage
-                        .reducer_preserves_length
-                        .contains(&(reducer, i as i64))
-                    {
+                    if !self.query().reducer_preserves_length(reducer, i as i64)? {
                         return Err(error(
                             "array-valued collective has no proven fixed reducer state shape",
                         ));
@@ -383,9 +377,8 @@ impl Body<'_, '_, '_> {
                     continue;
                 }
                 let shape = if dispatch.is_some() {
-                    let ranked = rank > 1
-                        && (dimensions[1..].contains(&None)
-                            || self.compiler.execution.storage.ranked.contains(&name));
+                    let ranked =
+                        rank > 1 && (dimensions[1..].contains(&None) || self.query().ranked(name)?);
                     let rank = if ranked { rank } else { 1 };
                     let mut shape = Vec::new();
                     for &axis in &axes[..rank] {
@@ -401,7 +394,7 @@ impl Body<'_, '_, '_> {
                         )?;
                         shape.push((count, Expr::Max(Box::new(length), Box::new(Expr::Integer(0)))));
                     }
-                    if let Some(&row) = self.compiler.execution.storage.initial_rows.get(&name) {
+                    if let Some(row) = self.query().initial_row(name)? {
                         let row = self.named(row)?;
                         let length = self.host_array_length(&row)?;
                         let count = self.array_length(row)?;
@@ -422,7 +415,7 @@ impl Body<'_, '_, '_> {
         if contributes && !atomic_updates && matches!(phase, Some(CollectivePhase::Epilogue { .. })) {
             return Err(error("scan overwrite epilogue requires atomic storage"));
         }
-        let algorithm = self.compiler.execution.algorithm(operation, atomic_updates)?;
+        let algorithm = self.query().algorithm(operation, atomic_updates)?;
         let compact = matches!(algorithm, KernelAlgorithm::Compact);
         if compact || matches!(algorithm, KernelAlgorithm::Ordered) {
             let mut initial = vec![Self::number(0); compacts.len()];
@@ -597,7 +590,7 @@ impl Body<'_, '_, '_> {
             return Ok(values);
         }
         if let Some(dispatch) = dispatch {
-            if self.compiler.execution.use_subgroups(operation) {
+            if self.query().use_subgroups(operation)? {
                 self.prepare_subgroups(dispatch.width.get())?;
             }
         }
@@ -837,7 +830,7 @@ impl Body<'_, '_, '_> {
                     let inputs = [state[0].clone(), body.index(item, column.clone())?];
                     for &step in &steps {
                         let query = body.query();
-                        if let Some(slot) = body.compiler.execution.column_load(operation, step) {
+                        if let Some(slot) = body.query().column_load(operation, step)? {
                             let name = query.name(query.0.output(step, 0_i64)?)?;
                             let input = inputs
                                 .get(slot)
@@ -1258,12 +1251,13 @@ impl Body<'_, '_, '_> {
             operations.pop();
             operations.retain(|&op| Some(op) != scatter.copy);
         }
-        let (suffix, group_loop) = if let (Some(_), Some(active)) = (&leader, self.active_dispatch) {
-            let workgroup = self.compiler.execution.workgroup(active);
-            (workgroup.map_suffix, workgroup.map_loop)
-        } else {
-            (None, false)
-        };
+        let (suffix, barrier_after_publish) =
+            if let (Some(_), Some(active)) = (&leader, self.active_dispatch) {
+                let workgroup = self.compiler.execution.workgroup(active);
+                (workgroup.map_suffix, workgroup.barrier_after_publish)
+            } else {
+                (None, false)
+            };
         let split = if let Some(suffix) = suffix {
             operations
                 .iter()
@@ -1295,7 +1289,7 @@ impl Body<'_, '_, '_> {
         } else {
             publish(self)?;
         }
-        if suffix.is_some() || group_loop {
+        if suffix.is_some() || barrier_after_publish {
             self.workgroup_barrier()?;
         }
         let mut state = state.into_iter();

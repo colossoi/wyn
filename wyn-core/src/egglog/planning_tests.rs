@@ -268,11 +268,14 @@ fn top_level(graph: &Graph, function: Value, constructor: &str) -> Vec<Value> {
 
 fn dispatches(graph: &Graph, function: Value) -> Vec<super::super::execution::Dispatch> {
     let mut graph = graph.proof_snapshot();
-    let execution = super::super::execution::Execution::select(&mut graph).unwrap();
+    let states = super::super::execution::prepare_reducer_states(&mut graph).unwrap();
+    let mut planner = super::super::execution::Planner::default();
+    planner.plan_dispatches(Query(&graph), &states).unwrap();
+    let execution = planner.into_inner();
     let query = Query(&graph);
     fn collect(
         query: Query<'_>,
-        execution: &super::super::execution::Execution,
+        execution: &super::super::execution::ExecutionPlan,
         region: Value,
         stages: &mut Vec<super::super::execution::Dispatch>,
     ) {
@@ -1778,7 +1781,7 @@ fn kernel_policies_distinguish_compaction_atomics_and_native_scans() {
         super::load_execution(&mut graph).unwrap();
         let facts = format!(
             "{} {} {}",
-            if device { "(EmittedDispatch (OperationId 0))" } else { "" },
+            if device { "(SelectedDispatch (OperationId 0))" } else { "" },
             "",
             if predicated { "(set (FixtureResultPredicate (OperationId 0) 0) (ValueId 99))" } else { "" }
         );
@@ -1902,4 +1905,47 @@ fn retained_call_work_composes_and_unknown_work_stays_unknown() {
             .map(|value| u64::try_from(&*graph.value_to_base::<Z>(value)).unwrap());
         assert_eq!(work, expected, "{callee}");
     }
+}
+
+#[test]
+fn execution_validation_rejects_missing_required_structure() {
+    let fields = [
+        "(set (FixtureControlRegion (OperationId 0) 0) (RegionId 1))",
+        "(set (FixtureOperationDomain (OperationId 0)) (DomainId 0))",
+        "(set (FixtureDomainExtent (DomainId 0) 0) (IndexConstant 16))",
+        "(set (FixtureResultKindOf (OperationId 0) 0) (Collected))",
+        "(set (FixtureOutputRole (OperationId 0) 0) (CollectedOutput))",
+        "(set (OperationExecution (OperationId 0)) (InvocationLocal))",
+    ];
+    for missing in 0..=fields.len() {
+        let facts = fields
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != missing)
+            .map(|(_, field)| *field)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let graph = test_graph::fixture(
+            &[(0, Code::Parallel)],
+            &format!(
+                r#"
+            (LiveOperation (OperationId 0))
+            (set (FixtureRegion (OperationId 0)) (RegionId 0))
+            (set (FixtureOrder (OperationId 0)) 0)
+            (set (FixtureDomainRank (DomainId 0)) 1)
+            (set (FixtureResultCount (OperationId 0)) 1)
+            (set (FixtureOutput (OperationId 0) 0) (ValueNameRef (ValueId 0)))
+            {facts}
+        "#
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            super::validate_execution(Query(&graph)).is_ok(),
+            missing == fields.len(),
+            "missing field {missing}"
+        );
+    }
+    let graph = test_graph::fixture(&[(0, Code::WhileLoop)], "(LiveOperation (OperationId 0))").unwrap();
+    assert!(super::validate_execution(Query(&graph)).is_err());
 }

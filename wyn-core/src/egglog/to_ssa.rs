@@ -5,7 +5,7 @@ use super::representation::same_value_structure;
 pub(super) use super::representation::{
     domain_axes, reducer_state_type, runtime_binding, value_type, Axis,
 };
-use super::{execution::Execution, InterfacesPrepared, OptimizeError, Program};
+use super::{execution::ExecutionPlan, InterfacesPrepared, OptimizeError, Program};
 use crate::ast::Span;
 use crate::ssa::builder::BuilderError;
 use crate::ssa::stage::Elaborated;
@@ -23,7 +23,7 @@ use body::Body;
 
 pub(super) fn lower(
     program: &Program<'_, InterfacesPrepared>,
-    execution: &Execution,
+    execution: &ExecutionPlan,
     target: CodegenTarget,
 ) -> Result<Elaborated, OptimizeError> {
     let mut entries = program.graph.entries();
@@ -45,7 +45,7 @@ pub(super) fn lower(
 pub(super) struct Compiler<'a, 'source> {
     pub program: &'a Program<'source, InterfacesPrepared>,
     pub functions: Vec<Function>,
-    pub execution: &'a Execution,
+    pub execution: &'a ExecutionPlan,
     callable_ids: LookupMap<Value, (FunctionId, Vec<Type>, Type)>,
     function_ids: IdSource<FunctionId>,
 }

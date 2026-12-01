@@ -41,8 +41,11 @@ Device code performs the GPU computation; the host program manages resources and
 coordinates its execution. A single source entry can become several kernels,
 with the compiler determining their intermediate storage, dispatch dimensions,
 dependencies, and result handling.
-Supported counted loops over array state become host loops that repeat the
-scheduled GPU dispatches, with the iteration count computed on the CPU.
+Supported counted and while loops over array state repeat scheduled GPU
+dispatches, and supported branches select dispatch sequences. GPU-computed work
+sizes can drive indirect dispatches without a CPU readback. The WHL host path
+also keeps eligible bounded while-loop control on the GPU, including nested
+loops; other supported dispatch loops use host control.
 
 The primary application output is a SPIR-V shader (`.spv`) paired with a generated
 Rust/WGPU wrapper (`.rs`). The wrapper allocates resources, binds inputs, records
@@ -147,9 +150,12 @@ The passes below run in order. SOACs are second-order array combinators, such as
 
 Stage extraction needs unified helpers exposed before it selects entry interfaces.
 Those interfaces determine buffer bindings, which must be pinned before final
-specialization can distinguish helpers operating on different buffers. Array work
-is exposed once, before extraction; final specialization checks that it remains
-visible. Intrinsic specialization shares the definition-specialization traversal,
+specialization can distinguish helpers operating on different buffers. Extracted
+compute outputs also receive bindings here when they connect stages. Ordinary
+compiler-generated scratch remains logical through memory IR optimization; new
+device-buffer bindings are assigned during SSA emission when storage is needed.
+Array work is exposed once, before extraction; final specialization checks that
+it remains visible. Intrinsic specialization shares the definition-specialization traversal,
 after type substitution, instead of walking the program separately.
 
 Specialization and helper inlining retain the source array shapes. SoA lowering then runs once, with concrete element types
@@ -169,7 +175,9 @@ Ownership information lets fusion reuse an input buffer when its contents are no
 longer needed. Reuse must preserve other reads, captured values, aliases, and
 returned results. Observing an array's length alone does not prevent reuse of its
 contents. Both backends also use liveness and ownership analysis to share storage
-between local array values and eliminate unnecessary copies.
+between local array values and eliminate unnecessary copies. Eligible fixed-size
+slices share backing storage at constant offsets, including across branch joins
+whose incoming offsets agree; liveness checks preserve observable values.
 
 `--output-tlc` shows TLC after entry buffer bindings are resolved. Functions may
 be polymorphic and higher-order at this point; final specialization, array
@@ -263,8 +271,11 @@ reductions without first materializing a packed array when legality permits;
 [fusion/parallel/compact.rs](wyn-core/src/egglog/fusion/parallel/compact.rs) applies these stream
 rewrites. Accumulator scopes support indexed writes and reductions. Captures,
 scan dependencies, control boundaries, and conflicting reads/writes constrain
-fusion. Conditional factoring and nested traversal distribution use the same
-availability and effect proofs.
+fusion. Completed scan carries can feed pointwise consumers in the final prefix
+dispatch without another traversal. Read-only traversals can also fuse when
+equivalent potentially trapping expressions preserve their evaluation semantics.
+Conditional factoring and nested traversal distribution use the same availability
+and effect proofs; read and call reuse require current memory-effect information.
 
 #### Scheduling and publication
 
@@ -278,26 +289,32 @@ aliases, snapshots, live ranges, and source result grouping.
 | --- | --- |
 | Maps | Parallel elementwise traversal, including fused map chains. |
 | Reductions | Workgroup reduction trees within chunks and a combine pass; fused array outputs can be written during chunk processing. |
-| Scans | Workgroup chunk prefixes, scanned chunk totals, and offset application, including eligible post-map work and retained totals. |
+| Scans | Workgroup chunk prefixes, scanned chunk totals, and offset application, including eligible pointwise consumers and retained totals. Native subgroup scans support eligible independent product components, with portable fallback. |
 | Filters | Stable predicate-prefix compaction when a packed result is required; eligible guarded consumers can avoid the intermediate packed array. |
 | Eligible indexed reductions | Parallel atomic updates, including compare/exchange where needed. |
 | Eligible bucket scatter | Count initialization followed by parallel slot reservation and writes. |
 | Eligible scatter | Parallel indexed writes, with separate initialization when needed; effect and destination-access proofs constrain eligibility. |
 | Work without a parallel-safe recipe | Ordered device loops. |
-| Supported counted and while array loops | Host-controlled repetition of body dispatches, carrying buffers and scalar/shape witnesses through setup, test, and completion phases. |
+| Supported counted and while array loops | Repeat body dispatches while carrying buffers and scalar/shape witnesses. The WHL path can use GPU control for eligible bounded while loops, including nested loops; other supported cases use host control. |
 | Nested array work | Local device loops or distributed ranked traversals, according to legality and cost. |
 
 Collective kernels preserve operand order, and empty inputs still publish identities
 and logical lengths. Host-known scalar expressions and control can run on the CPU;
 GPU-dependent values remain on the device until an orchestration decision requires
-a readback after their writer. Supported branches can select dispatch sequences.
+a readback after their writer. Eligible GPU-sized work uses indirect dispatch
+without reading the size back. Supported branches can select dispatch sequences.
+WHL GPU-controlled while loops currently require a static maximum of 1–16
+iterations and compatible body operations and carried storage.
 Direct mode retains authored shader invocations and keeps array work local.
 
 [Host emission](wyn-core/src/egglog/to_ssa/entry.rs) publishes rectangular dimensions
 or segmented offset buffers alongside the flat payload. Logical lengths remain
 separate from allocation capacities. Shifted result copies run after their producer
 dispatch, and host allocations/readbacks are ordered around the stages supplying
-their sizes. Both WHL and Rust/WGPU hosts consume this published program.
+their sizes. Scratch scatter writes can feed collection storage directly, and
+uninitialized scratch can be reused without copying or clearing unwritten
+elements when the access proofs permit it. Both WHL and Rust/WGPU hosts consume
+this published program.
 
 ### SSA passes
 
@@ -324,7 +341,7 @@ qualified.
 | `prepare_*` → `simplify_values` | `constant_folding::fold` | Fold generated constants and simplify constant selections. |
 | `prepare_*` → `simplify_values` | `eliminate_dead_pure_instructions` | Remove computations made unused by conversion and folding. |
 | `prepare_*` → `simplify_values` | `ir::eliminate_single_input_params` | Replace single-input block parameters with their dominating incoming values. |
-| `prepare_*` → `local_storage::apply` | `bufferize` | For bodies with eligible local array updates: split aggregate block parameters, remove unused local loads, analyze liveness, allocate/reuse storage, validate the assignment, rewrite to explicit storage operations, and remove dead instructions/value metadata. |
+| `prepare_*` → `local_storage::apply` | `bufferize` | For bodies containing local arrays: split aggregate block parameters, remove unused local loads, analyze liveness and fixed-slice offsets, allocate/reuse storage across eligible updates and joins, validate the assignment, rewrite to explicit storage operations, and remove dead instructions/value metadata. |
 | `prepare_*` → `local_storage::apply` | `ownership::apply` | Use placed SSA aliases, uses, dominance, and loop scopes to elide remaining local value-update copies. Runs for both SPIR-V and WGSL. |
 | `prepare_*` | `texture_sampling::publish_texture_sampling` | Publish texture-sampling requirements. |
 | `prepare_*` | `backend_validation::verify_no_abstract_types` | Reject unresolved type representations. |
@@ -476,10 +493,12 @@ in detail.
   Record destructuring and guards on `match` cases are not implemented.
 - Modules: parameterized modules are supported, but explicit functor-type
   signatures are not. Module-type declarations must be at file scope.
-- Host control flow: dispatch loops are supported for eligible counted loops over
-  array state with CPU-computable bounds. General conditional dispatches and
-  arbitrary host dispatch loops are not supported. Branches and loops within
-  shaders remain available.
+- Host control flow: supported branches and counted/while loops can orchestrate
+  dispatches, but arbitrary source control flow is not guaranteed to lower to a
+  dispatch plan. GPU-controlled bounded while loops are currently a WHL-path
+  optimization with the eligibility constraints described above; other supported
+  cases can require CPU control and readbacks. Branches and loops within shaders
+  remain available.
 - Device-local storage: temporary arrays allocated within a shader invocation
   need statically known capacities; arbitrary dynamic local allocation is not
   supported.

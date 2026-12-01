@@ -186,7 +186,7 @@ pub fn prepare_host(
         .collect::<Result<Vec<_>, _>>()?;
     let live = analysis::liveness(&mut program.graph, &roots)?;
     let speculate = planning::epilogues(&mut program.graph)?;
-    let execution = execution::Execution::prepare(&mut program, &live, speculate)?;
+    let execution = execution::Planner::build(&mut program, &live, speculate)?;
     Ok(HostPrepared { program, execution })
 }
 
@@ -231,7 +231,7 @@ pub struct Optimized;
 
 pub struct HostPrepared<'source> {
     program: Program<'source, InterfacesPrepared>,
-    execution: execution::Execution,
+    execution: execution::ExecutionPlan,
 }
 
 #[cfg(test)]

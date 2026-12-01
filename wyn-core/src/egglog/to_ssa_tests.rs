@@ -132,7 +132,8 @@ fn reuse_requires_ownership_pointwise_access_and_no_live_alias() {
 
 #[test]
 fn selected_grid_dimensions_are_positive() {
-    use crate::egglog::execution::Execution;
+    use crate::egglog::execution::Planner;
+    use crate::egglog::query::Query;
     for x in [0, 1, 32] {
         let mut graph=crate::egglog::test_graph::fixture(&[(0,crate::egglog::dataflow::ir::Code::Parallel)],&format!(r#"
             (let name (FunctionId 0 "grid"))
@@ -142,7 +143,9 @@ fn selected_grid_dimensions_are_positive() {
             (set (FixtureRegion (OperationId 0)) (RegionId 0)) (set (FixtureOrder (OperationId 0)) 0)
             (set (OperationExecution (OperationId 0)) (DeviceKernel grid)) (set (OperationWidth (OperationId 0)) {x})
         "#)).unwrap();
-        let result = Execution::select(&mut graph);
+        let states = crate::egglog::execution::prepare_reducer_states(&mut graph).unwrap();
+        let mut planner = Planner::default();
+        let result = planner.plan_dispatches(Query(&graph), &states).map(|()| planner.into_inner());
         if x == 0 {
             assert!(result.is_err());
         } else {
