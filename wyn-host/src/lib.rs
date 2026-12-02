@@ -25,4 +25,4 @@ pub use interface::{
 };
 pub use program::{Allocation, Entry, Expr, HostError, Operation, Program, ResourceId, ShaderFormat};
 pub use results::{ResultField, ResultKind, ResultLayout, ResultScalar};
-pub use scalar::{ScalarExpr, ScalarSource, ScalarTask, ScalarType};
+pub use scalar::{ScalarExpr, ScalarTask, ScalarType};

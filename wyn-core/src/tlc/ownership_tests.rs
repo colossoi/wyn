@@ -5,6 +5,7 @@ use crate::builtins;
 use crate::compile_thru_frontend;
 use crate::compile_thru_tlc;
 use crate::error;
+use crate::tlc::Producer;
 use crate::tlc::{self, Program, Term, TermKind};
 use crate::types;
 
@@ -162,10 +163,13 @@ fn synth_program_with_alias_let() -> (tlc::stage::PartialEvaled, SymbolId, Symbo
     };
 
     let lam_body_id = let_term.id;
-    let lambda = Lambda {
-        params: vec![(a_sym, unique_arr_ty.clone())],
-        body: Box::new(let_term),
-        ret_ty: i32_ty.clone(),
+    let lambda = {
+        let destination = ids.destinations.alloc((i32_ty.clone()).clone());
+        Lambda {
+            params: vec![(a_sym, unique_arr_ty.clone())],
+            body: Box::new(let_term),
+            destination,
+        }
     };
     let lambda_term = Term {
         id: ids.next_id(),
@@ -337,7 +341,11 @@ fn find_app_call_to<'a>(
         }
     }
     fn walk<'a>(t: &'a Term, names: &[&str], program: &tlc::stage::PartialEvaled) -> Option<&'a Term> {
-        if let TermKind::App { func, args } = &t.kind {
+        if let TermKind::Produce {
+            operation: Producer::Call { func, args },
+            ..
+        } = &t.kind
+        {
             if func_matches(func, names, program) {
                 return Some(t);
             }
@@ -1117,7 +1125,10 @@ fn binder_origin(
                 found =
                     find_let_sym(rhs, var_name, program).or_else(|| find_let_sym(body, var_name, program));
             }
-            TermKind::App { func, args } => {
+            TermKind::Produce {
+                operation: Producer::Call { func, args },
+                ..
+            } => {
                 found = find_let_sym(func, var_name, program);
                 for a in args {
                     if found.is_some() {
@@ -1270,7 +1281,11 @@ def main(arr: *[3][4]i32) [3][4]i32 = map(|row| row, arr)
     let model = build(&program);
     let main_def = find_def(&program, "main");
     fn first_map_elem_param(t: &Term) -> Option<SymbolId> {
-        if let TermKind::Soac(SoacOp::Map { lam, .. }) = &t.kind {
+        if let TermKind::Produce {
+            operation: Producer::Soac(SoacOp::Map { lam, .. }),
+            ..
+        } = &t.kind
+        {
             return Some(lam.lam.params[0].0);
         }
         let mut found = None;
@@ -1307,7 +1322,11 @@ def main(arr: [3][4]i32) [3][4]i32 = map(|row| row, arr)
     // Walk main's body looking for a Soac::Map and inspect its
     // first lambda param's owner.
     fn first_map_elem_param(t: &Term) -> Option<SymbolId> {
-        if let TermKind::Soac(SoacOp::Map { lam, .. }) = &t.kind {
+        if let TermKind::Produce {
+            operation: Producer::Soac(SoacOp::Map { lam, .. }),
+            ..
+        } = &t.kind
+        {
             return Some(lam.lam.params[0].0);
         }
         let mut found = None;
@@ -1394,10 +1413,13 @@ fn synth_program_with_populated_soac_captures() -> tlc::stage::GeneratedLambdasF
         span: Span::generated(),
         kind: TermKind::IntLit("0".to_string()),
     };
-    let consume_lam = Lambda {
-        params: vec![(consume_arg_sym, unique_arr_ty.clone())],
-        body: Box::new(consume_body),
-        ret_ty: i32_ty.clone(),
+    let consume_lam = {
+        let destination = ids.destinations.alloc((i32_ty.clone()).clone());
+        Lambda {
+            params: vec![(consume_arg_sym, unique_arr_ty.clone())],
+            body: Box::new(consume_body),
+            destination,
+        }
     };
     let consume_lam_term = Term {
         id: ids.next_id(),
@@ -1429,14 +1451,20 @@ fn synth_program_with_populated_soac_captures() -> tlc::stage::GeneratedLambdasF
         span: Span::generated(),
         kind: TermKind::Var(VarRef::Symbol(cap_sym)),
     };
-    let consume_call = Term {
-        id: ids.next_id(),
-        ty: i32_ty.clone(),
-        span: Span::generated(),
-        kind: TermKind::App {
-            func: Box::new(var_consume),
-            args: vec![var_cap],
-        },
+    let consume_call = {
+        let destination = ids.destinations.alloc((i32_ty.clone()).clone());
+        Term {
+            id: ids.next_id(),
+            ty: i32_ty.clone(),
+            span: Span::generated(),
+            kind: TermKind::Produce {
+                destination,
+                operation: Producer::Call {
+                    func: Box::new(var_consume),
+                    args: vec![var_cap],
+                },
+            },
+        }
     };
 
     let var_outer = Term {
@@ -1446,10 +1474,13 @@ fn synth_program_with_populated_soac_captures() -> tlc::stage::GeneratedLambdasF
         kind: TermKind::Var(VarRef::Symbol(outer_sym)),
     };
 
-    let lambda = Lambda {
-        params: vec![(lambda_param_sym, i32_ty.clone())],
-        body: Box::new(consume_call),
-        ret_ty: i32_ty.clone(),
+    let lambda = {
+        let destination = ids.destinations.alloc((i32_ty.clone()).clone());
+        Lambda {
+            params: vec![(lambda_param_sym, i32_ty.clone())],
+            body: Box::new(consume_call),
+            destination,
+        }
     };
 
     let zero_lit = Term {
@@ -1472,27 +1503,44 @@ fn synth_program_with_populated_soac_captures() -> tlc::stage::GeneratedLambdasF
 
     // SoacBody carries (cap_sym, *[4]i32, Var(outer_sym)) — the capture
     // local plus the outer term that supplies its value at SOAC creation.
-    let map_term = Term {
-        id: ids.next_id(),
-        ty: Type::Constructed(
-            TypeName::Array,
-            vec![
-                i32_ty.clone(),
-                Type::Constructed(TypeName::ArrayVariantComposite, vec![]),
-                Type::Variable(0),
-                types::no_buffer(),
-            ],
-        ),
-        span: Span::generated(),
-        kind: TermKind::Soac(SoacOp::Map {
-            lam: SoacBody {
-                lam: lambda,
-                data: ExplicitCaptures {
-                    captures: vec![(cap_sym, unique_arr_ty.clone(), var_outer)],
-                },
+    let map_term = {
+        let destination = ids.destinations.alloc(
+            (Type::Constructed(
+                TypeName::Array,
+                vec![
+                    i32_ty.clone(),
+                    Type::Constructed(TypeName::ArrayVariantComposite, vec![]),
+                    Type::Variable(0),
+                    types::no_buffer(),
+                ],
+            ))
+            .clone(),
+        );
+        Term {
+            id: ids.next_id(),
+            ty: Type::Constructed(
+                TypeName::Array,
+                vec![
+                    i32_ty.clone(),
+                    Type::Constructed(TypeName::ArrayVariantComposite, vec![]),
+                    Type::Variable(0),
+                    types::no_buffer(),
+                ],
+            ),
+            span: Span::generated(),
+            kind: TermKind::Produce {
+                destination,
+                operation: Producer::Soac(SoacOp::Map {
+                    lam: SoacBody {
+                        lam: lambda,
+                        data: ExplicitCaptures {
+                            captures: vec![(cap_sym, unique_arr_ty.clone(), var_outer)],
+                        },
+                    },
+                    inputs: vec![range_input],
+                }),
             },
-            inputs: vec![range_input],
-        }),
+        }
     };
 
     let inner_let_body = Term {
@@ -1528,16 +1576,22 @@ fn synth_program_with_populated_soac_captures() -> tlc::stage::GeneratedLambdasF
             kind: TermKind::IntLit(n.to_string()),
         }
     }
-    let arr_lit = Term {
-        id: ids.next_id(),
-        ty: unique_arr_ty.clone(),
-        span: Span::generated(),
-        kind: TermKind::ArrayExpr(tlc::ArrayExpr::Literal(vec![
-            int_lit(&mut ids, "1"),
-            int_lit(&mut ids, "2"),
-            int_lit(&mut ids, "3"),
-            int_lit(&mut ids, "4"),
-        ])),
+    let arr_lit = {
+        let destination = ids.destinations.alloc((unique_arr_ty.clone()).clone());
+        Term {
+            id: ids.next_id(),
+            ty: unique_arr_ty.clone(),
+            span: Span::generated(),
+            kind: TermKind::Produce {
+                destination,
+                operation: Producer::Array(tlc::ArrayExpr::Literal(vec![
+                    int_lit(&mut ids, "1"),
+                    int_lit(&mut ids, "2"),
+                    int_lit(&mut ids, "3"),
+                    int_lit(&mut ids, "4"),
+                ])),
+            },
+        }
     };
     let outer_let = Term {
         id: ids.next_id(),
@@ -1641,10 +1695,13 @@ fn soac_capture_term_is_analyzed_for_liveness() {
         kind: TermKind::IntLit("0".to_string()),
     };
 
-    let lambda = Lambda {
-        params: vec![(lambda_param_sym, i32_ty.clone())],
-        body: Box::new(body_zero),
-        ret_ty: i32_ty.clone(),
+    let lambda = {
+        let destination = ids.destinations.alloc((i32_ty.clone()).clone());
+        Lambda {
+            params: vec![(lambda_param_sym, i32_ty.clone())],
+            body: Box::new(body_zero),
+            destination,
+        }
     };
 
     let zero_lit = Term {
@@ -1665,19 +1722,25 @@ fn soac_capture_term_is_analyzed_for_liveness() {
         step: None,
     };
 
-    let map_term = Term {
-        id: ids.next_id(),
-        ty: arr_ty.clone(),
-        span: Span::generated(),
-        kind: TermKind::Soac(SoacOp::Map {
-            lam: SoacBody {
-                lam: lambda,
-                data: ExplicitCaptures {
-                    captures: vec![(cap_sym, arr_ty.clone(), var_outer)],
-                },
+    let map_term = {
+        let destination = ids.destinations.alloc((arr_ty.clone()).clone());
+        Term {
+            id: ids.next_id(),
+            ty: arr_ty.clone(),
+            span: Span::generated(),
+            kind: TermKind::Produce {
+                destination,
+                operation: Producer::Soac(SoacOp::Map {
+                    lam: SoacBody {
+                        lam: lambda,
+                        data: ExplicitCaptures {
+                            captures: vec![(cap_sym, arr_ty.clone(), var_outer)],
+                        },
+                    },
+                    inputs: vec![range_input],
+                }),
             },
-            inputs: vec![range_input],
-        }),
+        }
     };
 
     let zero_body = Term {
@@ -1706,16 +1769,22 @@ fn soac_capture_term_is_analyzed_for_liveness() {
             kind: TermKind::IntLit(n.to_string()),
         }
     }
-    let arr_lit = Term {
-        id: ids.next_id(),
-        ty: arr_ty.clone(),
-        span: Span::generated(),
-        kind: TermKind::ArrayExpr(tlc::ArrayExpr::Literal(vec![
-            int_lit(&mut ids, "1"),
-            int_lit(&mut ids, "2"),
-            int_lit(&mut ids, "3"),
-            int_lit(&mut ids, "4"),
-        ])),
+    let arr_lit = {
+        let destination = ids.destinations.alloc((arr_ty.clone()).clone());
+        Term {
+            id: ids.next_id(),
+            ty: arr_ty.clone(),
+            span: Span::generated(),
+            kind: TermKind::Produce {
+                destination,
+                operation: Producer::Array(tlc::ArrayExpr::Literal(vec![
+                    int_lit(&mut ids, "1"),
+                    int_lit(&mut ids, "2"),
+                    int_lit(&mut ids, "3"),
+                    int_lit(&mut ids, "4"),
+                ])),
+            },
+        }
     };
     let outer_let = Term {
         id: ids.next_id(),

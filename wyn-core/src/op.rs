@@ -23,7 +23,7 @@
 //! - `StorageViewLen`: `[view]`
 
 use crate::builtins;
-use crate::BindingRef;
+use wyn_host::ResourceId;
 
 /// Index into the SSA program's table of promoted addressable constants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -229,13 +229,14 @@ pub enum OpTag<R> {
     /// with the same backing source hash-cons together.
     StorageView(PureViewSource<R>),
     StorageViewLen,
+    StorageLength(R),
 }
 
 /// Hashable variant of `ViewSource` for use inside an `OpTag`. Drops the
 /// `ValueId` from `Inherited` — that parent is stored as an operand in the
 /// containing `ValueKind::Pure` or `InstKind::Op`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum PureViewSource<R = BindingRef> {
+pub enum PureViewSource<R = ResourceId> {
     Storage(R),
     Inherited,
     /// Workgroup-shared array, `id`-th in the entry, of `count` elements.
@@ -269,7 +270,8 @@ impl<R> OpTag<R> {
     /// resource handles represented by ordinary operands.
     pub fn referenced_resource(&self) -> Option<&R> {
         match self {
-            OpTag::StorageImageLoad(resource)
+            OpTag::StorageLength(resource)
+            | OpTag::StorageImageLoad(resource)
             | OpTag::StorageImageStore(resource)
             | OpTag::StorageView(PureViewSource::Storage(resource)) => Some(resource),
             _ => None,
@@ -299,6 +301,7 @@ impl<R> OpTag<R> {
             OpTag::StorageImageStore(resource) => OpTag::StorageImageStore(map(resource)?),
             OpTag::StorageView(source) => OpTag::StorageView(source.try_map_resource(map)?),
             OpTag::StorageViewLen => OpTag::StorageViewLen,
+            OpTag::StorageLength(resource) => OpTag::StorageLength(map(resource)?),
         })
     }
 }

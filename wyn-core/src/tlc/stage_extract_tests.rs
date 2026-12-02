@@ -1,6 +1,7 @@
 //! Source-level alias regressions stop at the stage-extraction boundary.
 use super::*;
 use crate::test_pipeline::compile_thru_stage_extraction;
+use crate::BindingRef;
 
 // Each spelling must capture the same buffer in both vertex and fragment stages.
 const ALIASES: &[(&str, &str, &str)] = &[

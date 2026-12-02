@@ -16,6 +16,7 @@ use crate::builtins::{by_id, Purity};
 use crate::constant_eval::{self, Constant};
 use crate::op::BinaryOperator;
 use crate::scalar_eval::{self, Scalar};
+use crate::tlc::Producer;
 use crate::types::TypeExt;
 use crate::LookupMap;
 use crate::LookupSet;
@@ -306,6 +307,55 @@ impl<'a> PartialEvaluator<'a> {
                 }
             }
 
+            TermKind::Produce {
+                destination,
+                operation:
+                    Producer::Branch {
+                        cond,
+                        then_branch,
+                        else_branch,
+                    },
+            } => {
+                let condition = self.eval(cond);
+                let (yes, no) = match condition {
+                    Value::Bool(true) => {
+                        let yes = self.eval(then_branch);
+                        (
+                            self.reify(yes, &term.ty, then_branch.span),
+                            (**else_branch).clone(),
+                        )
+                    }
+                    Value::Bool(false) => {
+                        let no = self.eval(else_branch);
+                        (
+                            (**then_branch).clone(),
+                            self.reify(no, &term.ty, else_branch.span),
+                        )
+                    }
+                    _ => {
+                        let yes = self.eval(then_branch);
+                        let no = self.eval(else_branch);
+                        (
+                            self.reify(yes, &term.ty, then_branch.span),
+                            self.reify(no, &term.ty, else_branch.span),
+                        )
+                    }
+                };
+                let cond = self.reify(condition, &cond.ty, cond.span);
+                Value::Unknown(self.mk_term(
+                    term.ty.clone(),
+                    term.span,
+                    TermKind::Produce {
+                        destination: destination.clone(),
+                        operation: Producer::Branch {
+                            cond: Box::new(cond),
+                            then_branch: Box::new(yes),
+                            else_branch: Box::new(no),
+                        },
+                    },
+                ))
+            }
+
             // If expression
             TermKind::If {
                 cond,
@@ -329,7 +379,10 @@ impl<'a> PartialEvaluator<'a> {
             // term type) and apply. Carrying types alongside values lets
             // downstream reification rebuild the App without re-deriving
             // types from the def.
-            TermKind::App { func, args } => {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Call { func, args },
+            } => {
                 let arg_vals: Vec<(Value, Type<TypeName>)> =
                     args.iter().map(|a| (self.eval(a), a.ty.clone())).collect();
                 self.apply(func, arg_vals, term)
@@ -350,7 +403,7 @@ impl<'a> PartialEvaluator<'a> {
                     TermKind::Lambda(Lambda {
                         params: lam.params.clone(),
                         body: Box::new(body),
-                        ret_ty: lam.ret_ty.clone(),
+                        destination: lam.destination.clone(),
                     }),
                 ))
             }
@@ -372,18 +425,28 @@ impl<'a> PartialEvaluator<'a> {
             // map(f, m)` — the SOAC consumes `m`). Substitute those refs
             // through the SOAC's children so the dissolved `Let` doesn't
             // leave dangling free vars downstream.
-            TermKind::Soac(_) | TermKind::ArrayExpr(_) => self.residualize_unreduced(term),
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Soac(_),
+            }
+            | TermKind::Produce {
+                destination: _,
+                operation: Producer::Array(_),
+            } => self.residualize_unreduced(term),
 
             // Structural ops: evaluate children so let-bound `Var`s
             // get substituted through, then rebuild the variant. Without
             // this an enclosing `Let` whose body references one of these
             // would leave a dangling `Var(name)` after the let is
             // dissolved by the eval pass.
-            TermKind::Tuple(parts) => {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Product(parts),
+            } => {
                 let part_vals: Vec<Value> = parts.iter().map(|p| self.eval(p)).collect();
                 let part_terms: Vec<Term<Empty, Empty>> =
                     parts.iter().zip(part_vals).map(|(p, v)| self.reify(v, &p.ty, p.span)).collect();
-                Value::Unknown(self.mk_term(term.ty.clone(), term.span, TermKind::Tuple(part_terms)))
+                Value::Unknown(self.mk_producer(term.ty.clone(), term.span, Producer::Product(part_terms)))
             }
             TermKind::TupleProj { tuple, idx } => {
                 let tuple_val = self.eval(tuple);
@@ -502,10 +565,10 @@ impl<'a> PartialEvaluator<'a> {
     ) -> Value {
         let arg_terms: Vec<Term<Empty, Empty>> =
             args.into_iter().map(|(arg, ty)| self.reify(arg, &ty, original.span)).collect();
-        let result = self.mk_term(
+        let result = self.mk_producer(
             original.ty.clone(),
             original.span,
-            TermKind::App {
+            Producer::Call {
                 func: Box::new(func),
                 args: arg_terms,
             },
@@ -881,10 +944,10 @@ impl<'a> PartialEvaluator<'a> {
         }
         let arg_terms: Vec<Term<Empty, Empty>> =
             args.into_iter().map(|(arg, arg_ty)| self.reify(arg, &arg_ty, span)).collect();
-        self.mk_term(
+        self.mk_producer(
             ty.clone(),
             span,
-            TermKind::App {
+            Producer::Call {
                 func: Box::new(func_term),
                 args: arg_terms,
             },
@@ -904,10 +967,10 @@ impl<'a> PartialEvaluator<'a> {
         );
         let arg_terms: Vec<Term<Empty, Empty>> =
             args.into_iter().map(|(arg, arg_ty)| self.reify(arg, &arg_ty, original.span)).collect();
-        let result = self.mk_term(
+        let result = self.mk_producer(
             original.ty.clone(),
             original.span,
-            TermKind::App {
+            Producer::Call {
                 func: Box::new(func_term),
                 args: arg_terms,
             },
@@ -935,6 +998,15 @@ impl<'a> PartialEvaluator<'a> {
                 else_branch: Box::new(else_term),
             },
         ))
+    }
+
+    fn mk_producer(
+        &mut self,
+        ty: Type<TypeName>,
+        span: Span,
+        operation: Producer<Empty, Empty>,
+    ) -> Term<Empty, Empty> {
+        Term::produce(self.term_ids, ty, span, operation)
     }
 
     fn mk_term(
@@ -1008,7 +1080,11 @@ impl TermRewriter<Empty, Empty> for ResidualConstantFolder<'_, '_> {
         }
         let ty = term.ty.clone();
         let folded = {
-            let TermKind::App { func, args } = &term.kind else {
+            let TermKind::Produce {
+                destination: _,
+                operation: Producer::Call { func, args },
+            } = &term.kind
+            else {
                 return RewriteDecision::Unchanged;
             };
             let Some(args) = args

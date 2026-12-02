@@ -31,7 +31,7 @@ fn whole_row_fusion_preserves_conflicting_callback_effects() {
                         bits: 0,
                     },
                 ),
-                (0, Code::ArrayLiteral),
+                (0, Code::Scratch),
                 (1, Code::Parallel),
                 (2, Code::Scalar(crate::egglog::payload::Payload::Unit)),
                 (3, Code::Parallel),
@@ -1566,7 +1566,7 @@ fn element_update_snapshots_require_no_escaping_copy() {
                     },
                 ),
                 (2, Code::Index),
-                (3, Code::Product),
+                (3, Code::Scalar(crate::egglog::payload::Payload::Unit)),
             ],
             &facts,
         )
@@ -1671,7 +1671,7 @@ fn atomic_candidates_require_one_fresh_32_bit_scalar_array() {
         let fact = if fresh { "(FreshArray (ValueId 0))" } else { "" };
         let extra =
             if count == 2 { "(set (FixtureAccumulatorArray (OperationId 0) 0 1) (ValueId 1))" } else { "" };
-        let graph = test_graph::fixture(&[], &format!(r#"
+        let graph = test_graph::fixture(&[(0, Code::WithAcc)], &format!(r#"
             (set (FixtureAccumulatorArray (OperationId 0) 0 0) (ValueId 0))
             {extra}
             (set (ValueType (ValueId 0)) (LogicalValue (ArrayType (ValueArray) (vec-of (FixedExtent 4)) (ElementValue {element}))))

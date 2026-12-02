@@ -21,6 +21,7 @@ use crate::egglog::dataflow::{Action, Dataflow};
 use crate::egglog::OptimizeError;
 use crate::tlc;
 use crate::tlc::var_term_builtin_id;
+use crate::tlc::Producer;
 use crate::tlc::VarRef;
 use crate::{LookupMap, LookupSet};
 
@@ -459,7 +460,10 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
     /// producers are observing over their own type.
     fn producer_shape(&self, rhs: &Term<C, S>) -> (Type<TypeName>, Diet) {
         match &rhs.kind {
-            TermKind::App { func, args } => (
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Call { func, args },
+            } => (
                 callee_return_type(&func.ty, args.len()),
                 self.callee_return_diet(func, args.len()),
             ),
@@ -488,7 +492,7 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
             let is_entry = matches!(meta, DefMeta::EntryPoint(_));
             self.bind_params(lam, param_diets, is_entry);
             self.visit_term(&lam.body);
-            let returns_raster = is_raster_type(&lam.ret_ty);
+            let returns_raster = is_raster_type(&lam.body.ty);
             if returns_raster {
                 let returned_owners = self.alias_value(&lam.body).flattened();
                 self.model.escaped_raster_owners.extend(returned_owners);
@@ -496,7 +500,7 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
             if !is_entry {
                 let effective_return_diet =
                     if returns_raster { Diet::Leaf(true) } else { return_diet.clone() };
-                self.check_alias_free_return(&lam.ret_ty, &effective_return_diet, &lam.body);
+                self.check_alias_free_return(&lam.body.ty, &effective_return_diet, &lam.body);
             }
         } else {
             self.visit_term(body);
@@ -553,7 +557,10 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
         match ret_ty {
             Type::Constructed(TypeName::Tuple(_), args) | Type::Constructed(TypeName::Record(_), args) => {
                 let parts = match term.map(|t| &t.kind) {
-                    Some(TermKind::Tuple(parts)) if parts.len() == args.len() => Some(parts.as_slice()),
+                    Some(TermKind::Produce {
+                        destination,
+                        operation: Producer::Product(parts),
+                    }) if parts.len() == args.len() => Some(parts.as_slice()),
                     _ => None,
                 };
                 args.iter().enumerate().all(|(i, arg_ty)| {
@@ -622,7 +629,10 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
                 }
                 self.visit_term(body);
             }
-            TermKind::App { func, args } => {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Call { func, args },
+            } => {
                 self.visit_term(func);
                 if var_term_builtin_id(func, self.symbols) == Some(catalog().known().image_with)
                     && self.soac_body_depth > 0
@@ -686,8 +696,14 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
                 }
             }
             TermKind::Lambda(lam) => self.visit_lambda(lam),
-            TermKind::Soac(op) => self.visit_soac(op, term.id),
-            TermKind::ArrayExpr(ae) => self.visit_array_expr(ae),
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Soac(op),
+            } => self.visit_soac(op, term.id),
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Array(ae),
+            } => self.visit_array_expr(ae),
             TermKind::TupleProj { tuple, .. }
                 if matches!(&tuple.kind, TermKind::Var(VarRef::Symbol(_))) =>
             {
@@ -1024,13 +1040,23 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
             TermKind::Coerce { inner, .. } => self.alias_value(inner),
             TermKind::Index { array, .. } => AliasValue::leaf(self.alias_targets(array)),
             TermKind::TupleProj { tuple, idx } => self.alias_value(tuple).project(*idx),
-            TermKind::Tuple(parts) => {
-                AliasValue::aggregate(parts.iter().map(|part| self.alias_value(part)).collect())
-            }
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Product(parts),
+            } => AliasValue::aggregate(parts.iter().map(|part| self.alias_value(part)).collect()),
             TermKind::VecLit(parts) => AliasValue::leaf(self.aliases_of_terms(parts.iter())),
             TermKind::If {
                 then_branch,
                 else_branch,
+                ..
+            }
+            | TermKind::Produce {
+                operation:
+                    Producer::Branch {
+                        then_branch,
+                        else_branch,
+                        ..
+                    },
                 ..
             } => {
                 // A branch yielding a storage image yields *the* handle: one
@@ -1055,7 +1081,10 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
                 value
             }
             TermKind::Let { body, .. } => self.alias_value(body),
-            TermKind::App { func, args } => {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Call { func, args },
+            } => {
                 let known = catalog().known();
                 if let Some((record, index, replacement)) = crate::tlc::record_update_parts(term) {
                     let Type::Constructed(TypeName::Record(_), fields) = &record.ty else {
@@ -1098,8 +1127,14 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
                 }
                 Self::observing_alias_value_for_type(&return_ty, &return_diet, &aliases)
             }
-            TermKind::ArrayExpr(ae) => AliasValue::leaf(self.array_expr_aliases(ae)),
-            TermKind::Soac(op) => {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Array(ae),
+            } => AliasValue::leaf(self.array_expr_aliases(ae)),
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Soac(op),
+            } => {
                 // A SOAC result carries no `*`; it is observing over the
                 // aliases its inputs/accumulators contribute.
                 let aliases = self.soac_result_aliases(op, &term.ty);
@@ -1189,7 +1224,10 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
                 }
                 if let Some(components) = value.components.as_mut() {
                     let term_parts = match &term.kind {
-                        TermKind::Tuple(parts) if parts.len() == components.len() => Some(parts.as_slice()),
+                        TermKind::Produce {
+                            destination,
+                            operation: Producer::Product(parts),
+                        } if parts.len() == components.len() => Some(parts.as_slice()),
                         _ => None,
                     };
                     for (index, (component, component_ty)) in components.iter_mut().zip(args).enumerate() {
@@ -1251,11 +1289,18 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
     /// `is_definitely_alias_free`.
     fn allocates_fresh_outer(&self, term: &Term<C, S>, _ty: &Type<TypeName>) -> bool {
         match &term.kind {
-            TermKind::ArrayExpr(ArrayExpr::Literal(_) | ArrayExpr::Range { .. }) => true,
-            TermKind::Soac(SoacOp::Map { .. } | SoacOp::Scan { .. } | SoacOp::Filter { .. }) => true,
-            TermKind::App { func, .. } => {
-                var_term_builtin_id(func, self.symbols) == Some(catalog().known().array_with)
-            }
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Array(ArrayExpr::Literal(_) | ArrayExpr::Range { .. }),
+            } => true,
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Soac(SoacOp::Map { .. } | SoacOp::Scan { .. } | SoacOp::Filter { .. }),
+            } => true,
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Call { func, .. },
+            } => var_term_builtin_id(func, self.symbols) == Some(catalog().known().array_with),
             _ => false,
         }
     }
@@ -1346,12 +1391,25 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
         }
         match &term.kind {
             _ if self.allocates_fresh_outer(term, &term.ty) => true,
-            TermKind::Tuple(parts) | TermKind::VecLit(parts) => {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Product(parts),
+            }
+            | TermKind::VecLit(parts) => {
                 parts.iter().all(|part| types::is_copy(&part.ty) || self.is_definitely_alias_free(part))
             }
             TermKind::If {
                 then_branch,
                 else_branch,
+                ..
+            }
+            | TermKind::Produce {
+                operation:
+                    Producer::Branch {
+                        then_branch,
+                        else_branch,
+                        ..
+                    },
                 ..
             } => self.is_definitely_alias_free(then_branch) && self.is_definitely_alias_free(else_branch),
             // A zero-trip loop returns init unchanged, so the result is
@@ -1366,7 +1424,10 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
             // `*` return; otherwise it may alias storage reachable through
             // the callee (top-level constants, captured state) that no
             // argument-derived alias set can see.
-            TermKind::App { func, args } => self.callee_return_diet(func, args.len()).is_consuming(),
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Call { func, args },
+            } => self.callee_return_diet(func, args.len()).is_consuming(),
             TermKind::Let { body, .. } => self.is_definitely_alias_free(body),
             TermKind::Coerce { inner, .. } => self.is_definitely_alias_free(inner),
             _ => false,
@@ -1423,7 +1484,10 @@ pub(super) fn alias_target_of<C: Payload, S: Payload>(
         TermKind::Index { array, .. } => alias_target_of(array, model, symbols),
         TermKind::TupleProj { tuple, .. } => alias_target_of(tuple, model, symbols),
         // In-place `array_with` returns the buffer it consumed.
-        TermKind::App { func, args } => {
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Call { func, args },
+        } => {
             if var_term_builtin_id(func, symbols) == Some(catalog().known().array_with_in_place) {
                 return alias_target_of(args.first()?, model, symbols);
             }

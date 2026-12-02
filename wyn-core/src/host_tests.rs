@@ -186,7 +186,7 @@ fn map_program(input: &str, alias: bool, push_constant: bool) -> Program {
     }
     let output = u32::from(!alias);
     let elements = Expr::BufferLength {
-        source: ScalarSource::Binding { set: 0, binding: 0 },
+        source: ResourceId(0),
         stride: 4,
     };
     let pipelines = vec![Pipeline::Compute(ComputePipeline {

@@ -38,6 +38,7 @@ use crate::FunctionId;
 use crate::{LookupMap, ResourceAccess};
 use polytype::Type;
 use slotmap::SlotMap;
+use wyn_host::ResourceId;
 
 // Re-export shared and SSA-specific ID types.
 pub use crate::flow::{BlockId, ControlHeader, ExecutionModel};
@@ -105,7 +106,7 @@ impl AtomicOp {
 /// with explicit result destinations, alongside loads, stores and place
 /// operations. Their memory effects keep them ordered within a block.
 #[derive(Debug, Clone)]
-pub enum InstKind<R = BindingRef> {
+pub enum InstKind<R = ResourceId> {
     /// A pure operation. Operand layout per tag is documented on
     /// `OpTag` in `crate::op`.
     Op {
@@ -159,6 +160,12 @@ pub enum InstKind<R = BindingRef> {
         place: PlaceId,
         op: AtomicOp,
         values: Vec<ValueRef>,
+    },
+
+    /// Borrow local array storage without reading its elements. The view cannot escape its place.
+    PlaceView {
+        place: PlaceId,
+        length: ValueRef,
     },
 
     /// Index into a storage view. Produces an addressable place
@@ -221,6 +228,7 @@ impl<R: Clone> InstKind<R> {
             | InstKind::Load { .. }
             | InstKind::WorkgroupUniformLoad { .. }
             | InstKind::ControlBarrier => vec![],
+            InstKind::PlaceView { length, .. } => vec![*length],
             InstKind::Store { value, .. } => vec![*value],
             InstKind::Copy {
                 destination,
@@ -247,7 +255,7 @@ impl<R: Clone> InstKind<R> {
             InstKind::Call { destination, .. } => destination.iter().copied().collect(),
             InstKind::Load { place } | InstKind::WorkgroupUniformLoad { place } => vec![*place],
             InstKind::Store { place, .. } | InstKind::Atomic { place, .. } => vec![*place],
-            InstKind::PlaceIndex { place, .. } => vec![*place],
+            InstKind::PlaceIndex { place, .. } | InstKind::PlaceView { place, .. } => vec![*place],
             _ => vec![],
         }
     }
@@ -279,6 +287,7 @@ impl<R: Clone> InstKind<R> {
                     sub(o);
                 }
             }
+            InstKind::PlaceView { length, .. } => sub(length),
             InstKind::Store { value, .. } => sub(value),
             InstKind::Copy {
                 destination,
@@ -316,7 +325,9 @@ impl<R: Clone> InstKind<R> {
                 }
             }
             InstKind::Load { place } | InstKind::WorkgroupUniformLoad { place } => sub(place),
-            InstKind::Store { place, .. } | InstKind::Atomic { place, .. } => sub(place),
+            InstKind::Store { place, .. }
+            | InstKind::Atomic { place, .. }
+            | InstKind::PlaceView { place, .. } => sub(place),
             InstKind::Alloca { result, .. }
             | InstKind::OutputSlot { result, .. }
             | InstKind::ViewIndex { result, .. } => sub(result),
@@ -366,6 +377,7 @@ impl<R> InstKind<R> {
             },
             InstKind::Alloca { result } => InstKind::Alloca { result },
             InstKind::Load { place } => InstKind::Load { place },
+            InstKind::PlaceView { place, length } => InstKind::PlaceView { place, length },
             InstKind::WorkgroupUniformLoad { place } => InstKind::WorkgroupUniformLoad { place },
             InstKind::Store { place, value } => InstKind::Store { place, value },
             InstKind::Copy {
@@ -714,6 +726,7 @@ pub struct EntryPoint<InputHost = (), OutputHost = (), StorageHost = ()> {
     pub inputs: Vec<interface::EntryInput<InputHost>>,
     /// Structural source-parameter to ABI-input-slot association.
     pub parameter_inputs: Vec<Vec<usize>>,
+    pub resource_bindings: LookupMap<ResourceId, BindingRef>,
     pub outputs: Vec<interface::EntryOutput<OutputHost>>,
     /// Compiler-introduced storage bindings the entry touches beyond its
     /// declared inputs/outputs (e.g. partials/intermediate buffers emitted

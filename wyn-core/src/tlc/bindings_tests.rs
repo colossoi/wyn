@@ -1,4 +1,5 @@
 use super::*;
+use crate::tlc::Producer;
 use crate::tlc::{clone_term_with_fresh_ids, Lambda, LoopKind};
 
 fn term(ids: &mut TermIdSource, kind: TermKind) -> Term {
@@ -86,9 +87,11 @@ fn naming_a_value_twice_retains_one_evaluation() {
     let mut symbols = SymbolTable::new();
     let callee = symbols.alloc("opaque_call".into());
     let func = var(&mut ids, callee);
-    let call = term(
+    let call = Term::produce(
         &mut ids,
-        TermKind::App {
+        crate::types::i32(),
+        Span::generated(),
+        Producer::Call {
             func: Box::new(func),
             args: vec![],
         },
@@ -100,12 +103,21 @@ fn naming_a_value_twice_retains_one_evaluation() {
     let second_id = second.id;
     let second = bindings.name(second, "alias", &mut symbols, &mut ids);
     assert_eq!(second.id, second_id);
-    let tuple = term(&mut ids, TermKind::Tuple(vec![first, second]));
+    let tuple = Term::produce(
+        &mut ids,
+        crate::types::tuple(vec![crate::types::i32(); 2]),
+        Span::generated(),
+        Producer::Product(vec![first, second]),
+    );
     let built = bindings.finish(tuple, &mut ids);
     let (prefix, tail) = prefix(&built);
     assert_eq!(prefix.len(), 1);
     assert_eq!(prefix[0].1.id, call_id);
-    let TermKind::Tuple(values) = &tail.kind else {
+    let TermKind::Produce {
+        operation: Producer::Product(values),
+        ..
+    } = &tail.kind
+    else {
         panic!("tuple result")
     };
     for value in values {
@@ -142,14 +154,17 @@ fn bindings_stay_inside_branches_callbacks_and_loops() {
         },
     );
     let callback_body = clone_term_with_fresh_ids(&inner, &mut ids);
+    let destination = ids.destinations.alloc(ty.clone());
     let callback = Term::fresh(
         &mut ids,
         Type::Constructed(TypeName::Arrow, vec![ty.clone(), ty.clone()]),
         Span::generated(),
-        TermKind::Lambda(Lambda {
-            params: vec![(param, ty.clone())],
-            body: Box::new(callback_body),
-            ret_ty: ty.clone(),
+        TermKind::Lambda({
+            Lambda {
+                params: vec![(param, ty.clone())],
+                body: Box::new(callback_body),
+                destination,
+            }
         }),
     );
     let init = int(&mut ids, 0);
@@ -214,23 +229,18 @@ fn soac_inputs_retain_atoms_and_name_computed_values() {
     let element = int(&mut ids, 1);
     let array = ArrayExpr::Literal(vec![element]);
     let ty = array.array_type();
-    let literal = Term::fresh(
-        &mut ids,
-        ty.clone(),
-        Span::generated(),
-        TermKind::ArrayExpr(array),
-    );
+    let literal = Term::produce(&mut ids, ty.clone(), Span::generated(), Producer::Array(array));
     assert!(matches!(
         bindings.input(literal, &mut symbols, &mut ids),
         ArrayExpr::Literal(_)
     ));
     let callee = symbols.alloc("array_helper".into());
     let func = var(&mut ids, callee);
-    let call = Term::fresh(
+    let call = Term::produce(
         &mut ids,
         ty,
         Span::generated(),
-        TermKind::App {
+        Producer::Call {
             func: Box::new(func),
             args: vec![],
         },

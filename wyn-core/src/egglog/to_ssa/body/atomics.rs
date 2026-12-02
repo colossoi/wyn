@@ -135,18 +135,16 @@ impl Body<'_, '_, '_> {
             vec![previous, pending.clone()],
             |body, state| body.binary(BinaryOperator::Equal, state[1].clone(), pending),
             |body, state| {
-                let combined = body.lambda(reducer, vec![state[0].clone(), value.clone()])?;
-                let [next] = combined.as_slice() else {
-                    return Err(error("atomic reducer must return one scalar"));
-                };
-                let next = body.cast(next.clone(), &element)?;
+                let result = body.lambda(reducer, vec![state[0].clone(), value.clone()])?;
+                let next = body.load_place(result)?;
+                let next = body.cast(next, &element)?;
                 let observed = body.atomic(
                     place,
                     AtomicOp::CompareExchange,
                     vec![state[0].clone(), next],
                     &element,
                 )?;
-                body.unpack(observed)
+                Ok(vec![body.field(observed.clone(), 0)?, body.field(observed, 1)?])
             },
         )?;
         Ok(())

@@ -508,6 +508,7 @@ fn unrelated_entries_preserve_storage_buffer_element_types() {
                 },
                 inputs: vec![],
                 parameter_inputs: vec![],
+                resource_bindings: Default::default(),
                 outputs: vec![],
                 storage_bindings: vec![StorageBindingDecl {
                     binding,

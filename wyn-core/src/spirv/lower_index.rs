@@ -258,9 +258,7 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
         let Some(buffer) = self.constructor.storage_buffer(br) else {
             bail_spirv_at!(
                 self.blame_span(),
-                "view buffer (set={}, binding={}) has no storage declaration in this entry",
-                br.set,
-                br.binding
+                "view resource {br} has no storage declaration in this entry"
             );
         };
         Ok((buffer.variable, buffer.element_type))

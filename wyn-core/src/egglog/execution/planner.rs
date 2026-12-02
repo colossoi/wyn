@@ -1,6 +1,5 @@
 //! Incrementally build the physical execution plan, including graph feedback.
 use super::*;
-use crate::binding_layout::extract_storage_binding;
 use crate::egglog::analysis::Liveness;
 use crate::egglog::bindings::Bindings;
 use crate::egglog::cost::{CollectiveWork, CostModel};
@@ -265,27 +264,14 @@ impl Planner {
                 return Err(error("entry source metadata missing"));
             };
             let declarations = &entry.declaration.params;
-            let mut input_backings = LookupMap::new();
             let mut host_values = Bindings::default();
             for (i, parameter) in query.parameters(root).into_iter().enumerate() {
-                if let Some((name, ty)) = representation::runtime_binding(query, parameter)? {
+                if let Some((name, ty)) = query.0.value_binding(parameter)? {
                     if !declarations.get(i).is_some_and(|param| param.device_produced) {
                         host_values.insert(name, ScalarExpr::Local(format!("parameter_{i}")));
                     }
                     if ty.is_array() {
                         self.plan.host_shapes.insert(name);
-                        if let Some(element) = ty.elem_type() {
-                            let binding = entry
-                                .data
-                                .param_bindings
-                                .get(i)
-                                .and_then(Option::as_ref)
-                                .map(|binding| binding.first_buffer().0)
-                                .or_else(|| declarations.get(i).and_then(extract_storage_binding));
-                            if let Some(binding) = binding {
-                                input_backings.insert(name, (binding, storage_value_type(element)));
-                            }
-                        }
                     }
                 }
             }
@@ -300,59 +286,57 @@ impl Planner {
                 generated && !invocation,
                 host_values,
             )?;
-            self.assign_input_backings(query, root, &input_backings)?;
+            self.select_input_storage(query, root)?;
         }
         Ok(())
     }
 
-    fn assign_input_backings(
-        &mut self,
-        query: Query<'_>,
-        root: Value,
-        inputs: &LookupMap<Value, (BindingRef, Type)>,
-    ) -> Result<()> {
-        if self.plan.reuse.is_empty() || inputs.is_empty() {
-            return Ok(());
-        }
-        let backings: LookupSet<_> = inputs.values().map(|(binding, _)| *binding).collect();
-        if backings.len() != inputs.len() {
-            return Ok(());
+    fn select_input_storage(&mut self, query: Query<'_>, root: Value) -> Result<()> {
+        let mut inputs = LookupMap::new();
+        let mut resources = LookupSet::new();
+        for parameter in query.0.parameters(root) {
+            let Some((name, ty)) = query.0.value_binding(parameter)? else {
+                continue;
+            };
+            let (Some(resource), Some(element)) = (types::array_view_buffer(&ty), ty.elem_type()) else {
+                continue;
+            };
+            if !resources.insert(resource) {
+                return Ok(());
+            }
+            inputs.insert(name, (resource, storage_value_type(element)));
         }
         let mut claimed = LookupSet::new();
         for step in self.plan.regions.get(&root).into_iter().flatten() {
             let operation = step.operation;
-            let dense_dispatch = matches!(step.kind, StepKind::Dispatch { epilogue: None, .. })
+            let dense = matches!(step.kind, StepKind::Dispatch { epilogue: None, .. })
                 && !self.plan.collectives.contains_key(&operation);
-            if !dense_dispatch && query.code(operation)? != Code::Copy {
+            if !dense && query.0.code(operation)? != Code::Copy {
                 continue;
             }
-            for output in query.outputs(operation) {
-                let Some(output_name) = query.value_name(output)? else {
+            for output in query.0.outputs(operation) {
+                let Some((name, ty)) = query.0.value_binding(output)? else {
                     continue;
                 };
-                let Some(choice) = self.plan.reuse.get_mut(&output_name) else {
-                    continue;
-                };
-                let StorageReuse::Candidates(candidates) = choice else {
+                let Some(StorageReuse::Candidates(candidates)) = self.plan.reuse.get_mut(&name) else {
                     continue;
                 };
                 if !candidates.iter().all(|input| inputs.contains_key(input)) {
                     continue;
                 }
-                let Some((_, ty)) = representation::runtime_binding(query, output)? else {
-                    continue;
-                };
                 let Some(element) = ty.elem_type().map(storage_value_type) else {
                     continue;
                 };
-                let backing = candidates.iter().find_map(|&name| {
-                    let (binding, input_element) = inputs.get(&name)?;
-                    (&element == input_element && claimed.insert(*binding)).then_some(StorageReuse::Input {
-                        name,
-                        binding: *binding,
-                    })
+                let choice = candidates.iter().find_map(|name| {
+                    let (resource, input_element) = inputs.get(name)?;
+                    (element == *input_element && claimed.insert(*resource)).then_some(
+                        StorageReuse::Input {
+                            name: *name,
+                            resource: *resource,
+                        },
+                    )
                 });
-                *choice = backing.unwrap_or(StorageReuse::Fresh);
+                self.plan.reuse.insert(name, choice.unwrap_or(StorageReuse::Fresh));
             }
         }
         Ok(())
@@ -451,7 +435,9 @@ impl Planner {
                 let buffer_result = generated
                     && interface.iter().try_fold(false, |any, &binding| {
                         Ok::<_, OptimizeError>(
-                            any || representation::runtime_binding(query, binding)?
+                            any || query
+                                .0
+                                .value_binding(binding)?
                                 .is_some_and(|(_, ty)| contains_array_descriptor(&ty)),
                         )
                     })?;
@@ -468,7 +454,9 @@ impl Planner {
                     && !pattern.is_empty()
                     && pattern.iter().try_fold(true, |all, &binding| {
                         Ok::<_, OptimizeError>(
-                            all && representation::runtime_binding(query, binding)?
+                            all && query
+                                .0
+                                .value_binding(binding)?
                                 .is_some_and(|(_, ty)| host::scalar_type(&ty).is_some()),
                         )
                     })?
@@ -582,7 +570,7 @@ impl Planner {
                 }
             }
             for &binding in &pattern {
-                if let Some((name, ty)) = representation::runtime_binding(query, binding)? {
+                if let Some((name, ty)) = query.0.value_binding(binding)? {
                     if ty.is_array() {
                         let known = if let Some(count) = query.lookup("LogicalOuterCount", name)? {
                             host::scalar_index(query, &host_values, count)?.is_some()
@@ -676,7 +664,7 @@ impl Planner {
             let clause = query.value_to_base::<i64>(row[1]);
             let slot = usize::try_from(query.value_to_base::<i64>(row[2]))
                 .map_err(|_| error("negative reducer state slot"))?;
-            let Some((_, ty)) = representation::runtime_binding(query, row[5])? else {
+            let Some((_, ty)) = query.0.value_binding(row[5])? else {
                 return Err(error("reducer state has no runtime type"));
             };
             let ty = representation::reducer_state_type(query, row[3], slot, row[4], ty)?;
@@ -860,7 +848,7 @@ fn index_reducer_states(query: Query<'_>) -> Result<LookupMap<Value, Vec<Reducer
 fn reducer_state_bytes(query: Query<'_>, states: &[ReducerState]) -> Result<u64> {
     let mut state_bytes = 0u64;
     for state in states {
-        let Some((_, ty)) = representation::runtime_binding(query, state.parameter)? else {
+        let Some((_, ty)) = query.0.value_binding(state.parameter)? else {
             return Err(error("collective state has no runtime type"));
         };
         let slot = usize::try_from(query.value_to_base::<i64>(state.slot))

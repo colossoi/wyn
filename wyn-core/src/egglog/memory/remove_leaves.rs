@@ -16,23 +16,15 @@ pub(super) fn apply(
     let mut uses = Vec::new();
     for &key in dead {
         let code = graph.code(key)?;
-        if !matches!(
-            code,
-            Code::Scalar(_)
-                | Code::Constant { .. }
-                | Code::Product
-                | Code::Project { .. }
-                | Code::IndexValue
-        ) || graph.output_count(key) != 1
+        if !matches!(code, Code::Scalar(_) | Code::Constant { .. } | Code::IndexValue)
+            || graph.output_count(key) != 1
             || !query.flag("PureOperation", key)?
             || query.contains("LaneDependentOperation", key)?
         {
             return Ok(false);
         }
         let output = graph.output(key, 0)?;
-        if query.lookup("ValuePrimitive", output)?.is_none()
-            || matches!(code, Code::Product | Code::Project { .. } | Code::IndexValue)
-        {
+        if query.lookup("ValuePrimitive", output)?.is_none() || matches!(code, Code::IndexValue) {
             let Some(name) = query.value_name(output)? else {
                 return Ok(false);
             };
@@ -92,7 +84,6 @@ pub(super) fn apply(
             }
             for table in [
                 "ConstantValue",
-                "ProjectionAlias",
                 "IntegerLower",
                 "IntegerUpper",
                 "TrackedI32",

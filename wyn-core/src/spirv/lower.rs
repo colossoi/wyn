@@ -26,10 +26,8 @@ pub(super) struct LowerCtx<'a, 'b> {
     /// Phi node info: (target_block, param_idx, value, source_block)
     /// Collected during terminator lowering, inserted after all blocks processed.
     pub(super) phi_inputs: Vec<(BlockId, usize, spirv::Word, spirv::Word)>,
-    /// Map from a `StorageView(Workgroup)` result ValueId to its workgroup
-    /// array id (key into `Constructor::workgroup_vars`), so `ViewIndex` can
-    /// access-chain into the workgroup variable instead of a storage buffer.
-    pub(super) workgroup_view: LookupMap<ValueId, u32>,
+    /// Backing pointers for views of function-local or workgroup arrays.
+    pub(super) local_views: LookupMap<ValueId, (spirv::Word, spirv::Word, spirv::StorageClass)>,
     /// Map from a `PlaceId` to the SPIR-V pointer word that addresses it.
     /// Populated by place-producing instructions (`OutputSlot`,
     /// `ViewIndex`, `Alloca`) and read by `Load` / `Store`.
@@ -78,7 +76,7 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
             block_map: LookupMap::new(),
             block_indices: LookupMap::new(),
             phi_inputs: Vec::new(),
-            workgroup_view: LookupMap::new(),
+            local_views: LookupMap::new(),
             place_ptr_id,
             place_storage_class,
             current_span: None,
@@ -392,7 +390,6 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
                             | BuiltinLowering::ExtInstSplat { .. }
                     ) || (matches!(lowering, BuiltinLowering::ByBuiltinId)
                         && (*id == known.slice
-                            || *id == known.storage_len
                             || *id == known.thread_id
                             || *id == known.thread_id_y
                             || *id == known.thread_id_z
@@ -454,8 +451,8 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
                         }
                         op::PureViewSource::Inherited => {
                             if let (Some(result), Some(parent)) = (inst.result, operands[count].as_ssa()) {
-                                if let Some(&id) = self.workgroup_view.get(&parent) {
-                                    self.workgroup_view.insert(result, id);
+                                if let Some(&id) = self.local_views.get(&parent) {
+                                    self.local_views.insert(result, id);
                                 }
                             }
                             let parent = self.get_value_ref(operands[count])?;
@@ -474,7 +471,12 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
                         }
                         op::PureViewSource::Workgroup { id, .. } => {
                             if let Some(result) = inst.result {
-                                self.workgroup_view.insert(result, *id);
+                                let Some(&(pointer, element)) = self.constructor.workgroup_vars.get(id)
+                                else {
+                                    bail_spirv_at!(self.blame_span(), "workgroup array {id} is undeclared");
+                                };
+                                self.local_views
+                                    .insert(result, (pointer, element, spirv::StorageClass::Workgroup));
                             }
                         }
                     }
@@ -483,6 +485,22 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
                     self.constructor.builder.composite_construct(ty, None, fields)?
                 }
 
+                op::OpTag::StorageLength(resource) => {
+                    let Some(buffer) = self.constructor.storage_buffer(*resource) else {
+                        bail_spirv_at!(self.blame_span(), "resource {resource} has no storage interface");
+                    };
+                    let length = self.constructor.builder.array_length(
+                        self.constructor.u32_type,
+                        None,
+                        buffer.variable,
+                        0,
+                    )?;
+                    if result_ty == self.constructor.u32_type {
+                        length
+                    } else {
+                        self.constructor.builder.bitcast(result_ty, None, length)?
+                    }
+                }
                 op::OpTag::StorageViewLen => {
                     let view = operands[0];
                     let view_id = self.get_value_ref(view)?;
@@ -611,6 +629,21 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
                 self.constructor.const_i32(0)
             }
 
+            InstKind::PlaceView { place, length } => {
+                let pointer = self.place_ptr(*place)?;
+                let storage_class = self.place_storage_class[place];
+                let Some(element) = self.body.place_elem_ty(*place).elem_type() else {
+                    bail_spirv_at!(self.blame_span(), "local view requires array storage");
+                };
+                let element = self.constructor.polytype_to_spirv(element)?;
+                let Some(result) = inst.result else {
+                    bail_spirv_at!(self.blame_span(), "local view requires a result");
+                };
+                self.local_views.insert(result, (pointer, element, storage_class));
+                let count = self.integer_ref_as_u32(*length)?;
+                let zero = self.constructor.const_u32(0);
+                self.constructor.builder.composite_construct(result_ty, None, [zero, count])?
+            }
             InstKind::WorkgroupUniformLoad { place } => {
                 let ptr = self.place_ptr(*place)?;
                 let scope = self.constructor.const_u32(spirv::Scope::Workgroup as u32);
@@ -747,15 +780,10 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
                 // Workgroup-shared view: access-chain into the module-scope
                 // `array<T, count>` in Workgroup storage (no wrapping block
                 // struct, so the chain is just `[offset + index]`).
-                if let Some(&wg_id) = self.workgroup_view.get(&view_ssa) {
-                    let (wg_var, elem_ty_id) =
-                        *self.constructor.workgroup_vars.get(&wg_id).ok_or_else(|| {
-                            err_spirv_at!(self.blame_span(), "ViewIndex: unknown workgroup id {}", wg_id)
-                        })?;
+                if let Some(&(wg_var, elem_ty_id, storage_class)) = self.local_views.get(&view_ssa) {
                     let actual_index =
                         self.constructor.builder.i_add(u32_ty, None, base_offset, index_id)?;
-                    let elem_ptr_type =
-                        self.constructor.get_or_create_ptr_type(spirv::StorageClass::Workgroup, elem_ty_id);
+                    let elem_ptr_type = self.constructor.get_or_create_ptr_type(storage_class, elem_ty_id);
                     let ptr = self.constructor.builder.access_chain(
                         elem_ptr_type,
                         None,
@@ -763,7 +791,7 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
                         [actual_index],
                     )?;
                     self.place_ptr_id.insert(*result, ptr);
-                    self.place_storage_class.insert(*result, spirv::StorageClass::Workgroup);
+                    self.place_storage_class.insert(*result, storage_class);
                     return Ok(());
                 }
 

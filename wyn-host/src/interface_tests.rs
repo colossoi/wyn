@@ -5,7 +5,7 @@ use super::{
     ModuleInterface, Pipeline, ShaderStage, StageBindingUses, StorageImageFormat, StorageTextureSize,
     TextureSampleType, TextureViewDimension,
 };
-use crate::{Expr, ScalarExpr, ScalarSource};
+use crate::{Expr, ResourceId, ScalarExpr};
 
 #[test]
 fn selected_loops_stay_contiguous_and_wait_for_outer_dependencies() {
@@ -34,12 +34,12 @@ fn selected_loops_stay_contiguous_and_wait_for_outer_dependencies() {
         completion: 2,
         control: DispatchLoopControl::Counted {
             count: ScalarExpr::I32(8),
-            index: ScalarSource::Binding { set: 0, binding: 0 },
+            index: ResourceId(0),
         },
         carried: vec![LoopCarry {
-            binding: ScalarSource::Binding { set: 0, binding: 1 },
-            initial: BufferSource::Binding(ScalarSource::Binding { set: 0, binding: 1 }),
-            next: BufferSource::Binding(ScalarSource::Binding { set: 0, binding: 2 }),
+            binding: ResourceId(1),
+            initial: BufferSource::Binding(ResourceId(1)),
+            next: BufferSource::Binding(ResourceId(2)),
         }],
     };
     assert_eq!(graph.topological_order().unwrap(), [0, 3, 4, 1, 2, 5]);
@@ -112,11 +112,11 @@ fn nested_dispatch_loops_keep_inner_and_outer_dependencies() {
 #[test]
 fn frame_graph_aliases_storage_texture_views_and_orders_consumers() {
     let width = Expr::TextureDimension {
-        source: ScalarSource::Binding { set: 1, binding: 0 },
+        source: ResourceId(0),
         axis: 0,
     };
     let height = Expr::TextureDimension {
-        source: ScalarSource::Binding { set: 1, binding: 0 },
+        source: ResourceId(0),
         axis: 1,
     };
     let mut descriptor = ModuleInterface {
@@ -611,7 +611,7 @@ fn device_sized_storage_descriptor() -> ModuleInterface {
     *resource = Some("data".into());
     *length = Some(super::BufferLen::Computed {
         bytes: Expr::Scalar(ScalarExpr::Read {
-            source: ScalarSource::Binding { set: 0, binding: 0 },
+            source: ResourceId(0),
             offset: 0,
             ty: crate::ScalarType::I32,
         })

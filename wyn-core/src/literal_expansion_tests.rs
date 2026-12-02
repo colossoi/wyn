@@ -1,5 +1,6 @@
 //! Small source rejection cases and literal-expansion invariants.
 //! Broader acceptance and backend scenarios live in tests/compiler/cases/.
+use crate::tlc::Producer;
 use crate::tlc::{ArrayExpr, TermKind};
 use crate::{compile_thru_frontend, compile_thru_tlc};
 
@@ -49,7 +50,13 @@ fn literal_expansion_is_only_valid_in_literals() {
 fn literal_expansion_evaluates_its_producer_once() {
     use crate::tlc::{Payload, SoacOp, Term, TermKind};
     fn count_reduces<C: Payload, S: Payload>(t: &Term<C, S>) -> usize {
-        let mut count = usize::from(matches!(&t.kind, TermKind::Soac(SoacOp::Reduce { .. })));
+        let mut count = usize::from(matches!(
+            &t.kind,
+            TermKind::Produce {
+                operation: Producer::Soac(SoacOp::Reduce { .. }),
+                ..
+            }
+        ));
         t.for_each_child(&mut |child| count += count_reduces(child));
         count
     }
@@ -77,9 +84,11 @@ fn literal_expansion_preserves_component_order() {
     ) -> Vec<i32> {
         match &term.kind {
             TermKind::IntLit(value) => vec![value.parse().unwrap()],
-            TermKind::VecLit(parts) | TermKind::ArrayExpr(ArrayExpr::Literal(parts)) => {
-                parts.iter().flat_map(|part| values(part, env)).collect()
-            }
+            TermKind::VecLit(parts)
+            | TermKind::Produce {
+                operation: Producer::Array(ArrayExpr::Literal(parts)),
+                ..
+            } => parts.iter().flat_map(|part| values(part, env)).collect(),
             TermKind::Var(VarRef::Symbol(name)) => env[name].clone(),
             TermKind::Let { name, rhs, body, .. } => {
                 let value = values(rhs, env);
@@ -122,7 +131,11 @@ fn inclusive_stepped_ranges_count_the_endpoint_after_dividing() {
     for (range, count) in [("0..2..=4", 3), ("0..2..=5", 3), ("1..3..=10", 4), ("2..=2", 1)] {
         let source = format!("entry main() [{count}]i32 = {range}");
         let tlc = compile_thru_tlc(&source).unwrap();
-        let TermKind::ArrayExpr(ArrayExpr::Range { len, .. }) = &tlc.defs[0].body.kind else {
+        let TermKind::Produce {
+            operation: Producer::Array(ArrayExpr::Range { len, .. }),
+            ..
+        } = &tlc.defs[0].body.kind
+        else {
             panic!("expected a virtual range: {source}");
         };
         let TermKind::IntLit(length) = &len.kind else {

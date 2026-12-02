@@ -2,7 +2,7 @@
 use super::dataflow::edit;
 use super::query::Query;
 use super::{analysis, scalar, timing, OptimizeError};
-use crate::egglog::graph::Graph;
+use crate::egglog::graph::{DestinationSite, Graph};
 use egglog_engine::Value;
 
 mod demand;
@@ -30,6 +30,8 @@ pub(super) fn inline(graph: &mut Graph, all: bool) -> Result<(), OptimizeError> 
         for (call, callee) in calls {
             inline_call(graph, call, callee)?;
         }
+        let roots = analysis::calls::Reachability::read(graph)?.roots(graph);
+        forward::destinations(graph, roots)?;
     }
     Ok(())
 }
@@ -37,16 +39,9 @@ pub(super) fn inline(graph: &mut Graph, all: bool) -> Result<(), OptimizeError> 
 fn inline_call(graph: &mut Graph, call: Value, callee: Value) -> Result<(), OptimizeError> {
     let cloning = timing::span("egglog inline cloning");
     let arguments = Query(graph).0.inputs(call);
-    let outputs = Query(graph).0.outputs(call);
-    let region = edit::clone_region(graph, call, callee, &arguments)?.region;
+    let destination = graph.destination(DestinationSite::Operation(call))?;
+    let region = edit::clone_region(graph, call, callee, &arguments, Some(&destination))?.region;
     drop(cloning);
-    let substitution = timing::span("egglog inline substitution");
-    let results = Query(graph).0.yield_values(region);
-    if outputs.len() != results.len() {
-        return Err(super::output_error("inlined result signature differs from call"));
-    }
-    edit::replace(graph, &outputs.into_iter().zip(results).collect::<Vec<_>>())?;
-    drop(substitution);
     let _splicing = timing::span("egglog inline splicing");
     let operations = Query(graph).operations(region)?;
     edit::splice(graph, call, &operations)

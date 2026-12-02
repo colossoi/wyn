@@ -1,15 +1,77 @@
 //! Apply scalar-only substitutions without discarding unaffected proofs.
 use super::remove_leaves;
+use crate::destination::Destination;
 use crate::egglog::dataflow::{cse, edit, ir::Code};
-use crate::egglog::graph::{Graph, Origin};
+use crate::egglog::graph::{DestinationSite, Graph, Origin};
 use crate::egglog::scalar::ScalarInputs;
 use crate::egglog::{analysis, output_error, query::Query, timing, OptimizeError};
+use crate::types::{Type, TypeExt, TypeName};
 use crate::{LookupMap, LookupSet};
 use egglog_engine::{Value, Write};
+
+/// Forward scalar reads from a preceding initializer in the same straight-line region.
+pub(super) fn destinations(graph: &mut Graph, mut regions: Vec<Value>) -> Result<(), OptimizeError> {
+    let mut seen = LookupSet::new();
+    let mut replacements = Vec::new();
+    let mut removed = Vec::new();
+    while let Some(region) = regions.pop() {
+        if !seen.insert(region) {
+            continue;
+        }
+        let mut initialized = LookupMap::new();
+        for operation in Query(graph).operations(region)? {
+            let children = graph.attached_regions(operation);
+            if !children.is_empty() {
+                initialized.clear();
+                regions.extend(children);
+            }
+            let code = graph.code(operation)?;
+            if !matches!(code, Code::Read | Code::Initialize) {
+                let roots = graph
+                    .inputs(operation)
+                    .into_iter()
+                    .filter_map(|input| graph.referenced_destination(input).map(|place| place.root()))
+                    .collect::<LookupSet<_>>();
+                initialized.retain(|place: &Destination, _| !roots.contains(&place.root()));
+            }
+            let Some(destination) = graph.destination_at(DestinationSite::Operation(operation)) else {
+                continue;
+            };
+            if code == Code::Read {
+                if let Some(&source) = initialized.get(&destination) {
+                    replacements.push((graph.output(operation, 0)?, source));
+                    removed.push(operation);
+                }
+                continue;
+            }
+            initialized.retain(|place: &Destination, _| {
+                place.root() != destination.root()
+                    || !(place.fields().starts_with(destination.fields())
+                        || destination.fields().starts_with(place.fields()))
+            });
+            if code == Code::Initialize {
+                let source = graph.input(operation, 0)?;
+                let ty = graph.value_type(source)?;
+                if ty == graph.destination_type(&destination)?
+                    && !ty.is_array()
+                    && !matches!(ty, Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _))
+                {
+                    initialized.insert(destination, source);
+                }
+            }
+        }
+    }
+    if !replacements.is_empty() {
+        edit::replace(graph, &replacements)?;
+        edit::remove(graph, &removed)?;
+    }
+    Ok(())
+}
 
 /// Resolve structural identities before creating dataflow and effect proofs.
 pub(super) fn before_analysis(graph: &mut Graph, roots: Vec<Value>) -> Result<(), OptimizeError> {
     let _timing = timing::span("Rust structural value forwarding");
+    destinations(graph, roots.clone())?;
     let replacements: Vec<_> = cse::find(graph, roots)?.into_iter().collect();
     if replacements.is_empty() {
         return Ok(());
@@ -181,3 +243,7 @@ fn scalar_uses(query: Query<'_>, operation: Value) -> Result<Vec<Value>, Optimiz
     }
     Ok(uses.into_iter().collect())
 }
+
+#[cfg(test)]
+#[path = "forward_tests.rs"]
+mod tests;

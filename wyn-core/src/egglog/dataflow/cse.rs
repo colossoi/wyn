@@ -15,7 +15,6 @@ use std::hash::Hash;
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct Expression<K> {
     code: Code,
-    callee: Option<Value>,
     operands: SmallVec<[K; 2]>,
     index: Option<Value>,
     ty: Value,
@@ -74,31 +73,18 @@ impl Reuse<ValueRef> {
         };
         let key = body.operations[operation];
         let output = ValueRef::Result(operation, 0);
-        let repeatable = match &op.definition {
-            Definition::Call(_) => {
-                read_only
-                    && query.flag("PureOperation", key)?
-                    && !query.contains("InvocationDependent", key)?
-            }
-            Definition::Other(code) => {
-                let stable_read = read_only && matches!(code, Code::Index | Code::TraversalInput);
-                stable_read
-                    || (code.has_expression_identity() && query.contains("RepeatableOperation", key)?)
-            }
+        let Definition::Other(code) = &op.definition else {
+            return Ok(None);
         };
+        let stable_read = read_only && matches!(code, Code::Index | Code::TraversalInput);
+        let repeatable = stable_read
+            || (code.has_expression_identity() && query.contains("RepeatableOperation", key)?);
         if !repeatable || query.value_name(body.names[&output])?.is_none() {
             return Ok(None);
         }
         Ok(self.observe(
             Expression {
-                code: match &op.definition {
-                    Definition::Call(_) => Code::Call,
-                    Definition::Other(code) => code.clone(),
-                },
-                callee: match op.definition {
-                    Definition::Call(_) => Some(query.0.call_target(key)?),
-                    Definition::Other(_) => None,
-                },
+                code: code.clone(),
                 operands: SmallVec::from_slice(&op.inputs),
                 index: query.0.formula_at(key, Formula::Index),
                 ty: *ty,
@@ -174,13 +160,18 @@ impl Reuse<ValueRef> {
     }
 }
 
+#[derive(Default)]
+struct MemoryEffects {
+    writes: LookupMap<Value, LookupSet<Value>>,
+    reads: LookupMap<Value, LookupSet<Value>>,
+}
+
 impl Reuse<Value> {
     fn execution_region(
         &mut self,
         query: Query<'_>,
         region: Value,
-        products: &mut LookupMap<Value, SmallVec<[Value; 2]>>,
-        writes: Option<&LookupSet<Value>>,
+        effects: Option<&MemoryEffects>,
     ) -> Result<(), OptimizeError> {
         let mut definitions = Vec::new();
         let graph = query.0;
@@ -188,35 +179,24 @@ impl Reuse<Value> {
             Some(ordered) if !graph.dirty_orders.contains(&region) => Cow::Borrowed(ordered.as_slice()),
             _ => Cow::Owned(query.operations(region)?),
         };
-        // Missing effects are unknown, not evidence that reads are stable.
-        let mut read_only = writes.is_some_and(|writes| !writes.contains(&region));
-        if read_only {
-            for &operation in operations.iter() {
-                if query.lookup("PureOperation", operation)?.is_none() {
-                    read_only = false;
-                    break;
-                }
-            }
-        }
         for &operation in operations.iter() {
             for child in query.0.attached_regions(operation) {
-                self.execution_region(query, child, products, writes)?;
+                self.execution_region(query, child, effects)?;
             }
             let code = graph.code(operation)?;
-            let stable_read = read_only && matches!(code, Code::Index | Code::TraversalInput);
-            let pure_call = code == Code::Call
-                && writes.is_some()
-                && query
-                    .lookup("PureOperation", operation)?
-                    .is_some_and(|flag| graph.value_to_base::<bool>(flag))
-                && !query.contains("InvocationDependent", operation)?;
-            if !code.has_expression_identity() && !stable_read && !pure_call {
+            let stable_read = matches!(code, Code::Index | Code::TraversalInput)
+                && effects.is_some_and(|effects| {
+                    effects.reads.get(&operation).is_some_and(|reads| {
+                        effects.writes.get(&region).is_none_or(|writes| reads.is_disjoint(writes))
+                    })
+                });
+            if !code.has_expression_identity() && !stable_read {
                 continue;
             }
             let (output, ty) = if let Some(ty) = graph.interned_scalar_type(operation) {
                 (graph.output(operation, 0)?, ty)
             } else {
-                if (!query.contains("RepeatableOperation", operation)? && !stable_read && !pure_call)
+                if (!query.contains("RepeatableOperation", operation)? && !stable_read)
                     || graph.output_count(operation) != 1
                 {
                     continue;
@@ -227,37 +207,18 @@ impl Reuse<Value> {
                 }
                 (output, typed(query, output)?)
             };
-            if pure_call && query.enode("ScalarInfo", ty)?.is_none() {
-                continue;
-            }
             let operands = graph.expression_inputs(operation);
-            if let (Code::Project { index }, [input]) = (&code, operands.as_slice()) {
-                let product = self.replacements.get(input).copied().unwrap_or(*input);
-                if let Some(field) = products.get(&product).and_then(|fields| fields.get(*index)) {
-                    if query.value_name(*field)?.is_some() && typed(query, *field)? == ty {
-                        self.replacements.insert(output, *field);
-                        continue;
-                    }
-                }
-            }
             let expression = Expression {
-                callee: if pure_call { Some(graph.call_target(operation)?) } else { None },
                 code,
                 operands,
                 index: graph.formula_at(operation, Formula::Index),
                 ty,
             };
             if let Some(expression) = self.observe(expression, output, true) {
-                if expression.code == Code::Product {
-                    products.insert(output, expression.operands.clone());
-                }
-                definitions.push((output, expression));
+                definitions.push(expression);
             }
         }
-        for (output, expression) in definitions {
-            if expression.code == Code::Product {
-                products.remove(&output);
-            }
+        for expression in definitions {
             self.visible.remove(&expression);
         }
         Ok(())
@@ -295,22 +256,27 @@ pub(in crate::egglog) fn find(
     let _timing = timing::span("Rust expression reuse");
     invalidate(graph);
     let mut reuse = Reuse::<Value>::default();
-    let mut products = LookupMap::new();
     let effects_current = analysis::current(graph)?;
-    let mut writes = LookupSet::new();
+    let mut effects = MemoryEffects::default();
     if effects_current {
         Query(graph).for_each("RegionWrite", |row| {
-            writes.insert(row[0]);
+            effects.writes.entry(row[0]).or_default().insert(row[1]);
             Ok(())
         })?;
     }
-    let writes = effects_current.then_some(&writes);
+    if effects_current {
+        Query(graph).for_each("OperationRead", |row| {
+            effects.reads.entry(row[0]).or_default().insert(row[1]);
+            Ok(())
+        })?;
+    }
+    let effects = effects_current.then_some(&effects);
     for region in roots {
         if graph.clean_expression_roots.contains(&region) {
             continue;
         }
         let previous = reuse.replacements.len();
-        reuse.execution_region(Query(graph), region, &mut products, writes)?;
+        reuse.execution_region(Query(graph), region, effects)?;
         // A structural-only search must leave the effect-aware search eligible.
         if effects_current && reuse.replacements.len() == previous {
             graph.clean_expression_roots.insert(region);

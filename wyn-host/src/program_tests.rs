@@ -22,9 +22,9 @@ fn loop_carry_consumers_wait_for_handle_publication() {
     use crate::{
         Access, Binding, BufferLen, BufferSource, BufferUsage, ComputePipeline, ComputeStage, DispatchLoop,
         DispatchLoopControl, DispatchSize, FrameGraph, InitialContents, LoopCarry, ModuleInterface,
-        Pipeline, Program, ScalarExpr, ScalarSource, ShaderFormat, StageBindingUses,
+        Pipeline, Program, ResourceId, ScalarExpr, ShaderFormat, StageBindingUses,
     };
-    let source = |binding| ScalarSource::Binding { set: 0, binding };
+    let source = ResourceId;
     let bindings = (0..5)
         .map(|binding| Binding::StorageBuffer {
             set: 0,

@@ -2,13 +2,13 @@
 use super::{output_error, OptimizeError};
 use crate::builtins::{by_id, catalog, BuiltinId};
 use crate::op::{BinaryOperator, OpTag, UnaryOperator};
-use crate::BindingRef;
 use egglog_engine::ast::{Literal, Span};
 use egglog_engine::constraint::{SimpleTypeConstraint, TypeConstraint};
 use egglog_engine::prelude::{add_base_sort, BaseSort};
 use egglog_engine::sort::{BaseValues, Boxed, I64Sort, StringSort, S};
 use egglog_engine::{Core, EGraph, Primitive, PurePrim, PureState, TermDag, TermId, Value, Write};
 use std::borrow::Cow;
+use wyn_host::ResourceId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Payload {
@@ -20,7 +20,6 @@ pub(super) enum Payload {
     },
     Unit,
     Vector,
-    Tuple,
     Project(u32),
     Index,
     IndexCast,
@@ -34,7 +33,6 @@ impl Payload {
         Some(match name {
             "unit" => Self::Unit,
             "vector" => Self::Vector,
-            "tuple" => Self::Tuple,
             "vector-index" => Self::Index,
             "index-cast" => Self::IndexCast,
             "select" => Self::Select,
@@ -74,7 +72,6 @@ impl Payload {
             }
             Self::Unit => "unit".into(),
             Self::Vector => "vector".into(),
-            Self::Tuple => "tuple".into(),
             Self::Project(index) => format!("project:{index}").into(),
             Self::Index => "vector-index".into(),
             Self::IndexCast => "index-cast".into(),
@@ -82,7 +79,7 @@ impl Payload {
         }
     }
 
-    pub fn instruction(self) -> Option<OpTag<BindingRef>> {
+    pub fn instruction(self) -> Option<OpTag<ResourceId>> {
         Some(match self {
             Self::Binary(op) => OpTag::BinOp(op),
             Self::Unary(op) => OpTag::UnaryOp(op),
@@ -92,7 +89,6 @@ impl Payload {
             },
             Self::Unit => OpTag::Unit,
             Self::Vector => OpTag::Vector,
-            Self::Tuple => OpTag::Tuple,
             Self::Project(index) => OpTag::Project { index },
             Self::Index => OpTag::Index,
             Self::IndexCast | Self::Select => return None,

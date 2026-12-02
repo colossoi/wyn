@@ -8,6 +8,7 @@ use super::{RewriteDecision, Term, TermIdSource, TermKind, VarRef};
 use crate::ast;
 use crate::builtins::catalog;
 use crate::op;
+use crate::tlc::Producer;
 use crate::types::TypeExt;
 use polytype::Type;
 
@@ -15,7 +16,11 @@ pub(super) fn specialize_intrinsic(
     term: &mut Term<Empty, Empty>,
     term_ids: &mut TermIdSource,
 ) -> RewriteDecision {
-    let TermKind::App { func, args } = &mut term.kind else {
+    let TermKind::Produce {
+        destination: _,
+        operation: Producer::Call { func, args },
+    } = &mut term.kind
+    else {
         return RewriteDecision::Unchanged;
     };
     let Some(first_arg) = args.first() else {

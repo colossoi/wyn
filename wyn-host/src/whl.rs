@@ -9,8 +9,8 @@ use crate::{
     Access, Allocation, Binding, BlendMode, BufferLen, BufferSource, CullMode, DepthTest, DrawCall,
     DrawCount, Entry, Expr, FillMode, FrameResourceKind, FrontFace, HostError, IndexFormat, Operation,
     Pipeline, PrimitiveTopology, Program, ResourceId, ResultLayout, ResultScalar, SamplerBindingType,
-    ScalarSource, Scissor, ShaderFormat, ShaderStage, StorageImageFormat, TextureSampleType,
-    TextureViewDimension, UniformMember, VertexFormat, Viewport,
+    Scissor, ShaderFormat, ShaderStage, StorageImageFormat, TextureSampleType, TextureViewDimension,
+    UniformMember, VertexFormat, Viewport,
 };
 
 pub(crate) fn symbol(name: &str) -> String {
@@ -100,14 +100,10 @@ fn vertex_type(v: &VertexFormat) -> String {
 impl Expr {
     pub fn to_whl(&self) -> Result<String, HostError> {
         Ok(match self {
-            Self::Scalar(value) => format!(
-                "(i64 {})",
-                crate::scalar_emit::whl_scalar(value, &crate::ScalarSource::resource)?
-            ),
-            Self::BufferLength { source, stride } => format!(
-                "(floor (i64 (gpu-buffer-size {})) {stride})",
-                resource(source.resource()?)
-            ),
+            Self::Scalar(value) => format!("(i64 {})", crate::scalar_emit::whl_scalar(value)?),
+            Self::BufferLength { source, stride } => {
+                format!("(floor (i64 (gpu-buffer-size {})) {stride})", resource(*source))
+            }
             Self::Integer(n) => format!("(i64 {n})"),
             Self::Input(n) => format!("(i64 {n})"),
             Self::BufferSize(r) => format!("(i64 (gpu-buffer-size {}))", resource(*r)),
@@ -122,7 +118,7 @@ impl Expr {
             ),
             Self::TextureDimension { source, axis } => format!(
                 "(i64 (gpu-texture-dimension {} 0 '{}))",
-                resource(source.resource()?),
+                resource(*source),
                 match axis {
                     0 => "width",
                     1 => "height",
@@ -489,27 +485,20 @@ impl Program {
         &self,
         out: &mut String,
         entry: &Entry,
-        pipeline: usize,
-        bindings: impl Iterator<Item = (&'a ScalarSource, &'a BufferSource)>,
+        bindings: impl Iterator<Item = (&'a ResourceId, &'a BufferSource)>,
     ) -> Result<(), HostError> {
         let mut assignments = Vec::new();
         for (i, (current, next)) in bindings.enumerate() {
-            let target = self.scalar_resource(pipeline, current)?;
-            if matches!(next, BufferSource::Binding(source) if self.scalar_resource(pipeline, source)? == target)
-            {
+            let target = *current;
+            if matches!(next, BufferSource::Binding(source) if *source == target) {
                 continue;
             }
             let value = match next {
-                BufferSource::Binding(binding) => resource(self.scalar_resource(pipeline, binding)?),
+                BufferSource::Binding(binding) => resource(*binding),
                 BufferSource::Select { tag, cases } => {
-                    let mut value =
-                        format!("(let ((memory-tag {})) (cond", self.whl_scalar(pipeline, tag)?);
+                    let mut value = format!("(let ((memory-tag {})) (cond", self.whl_scalar(tag)?);
                     for (key, source) in cases {
-                        write!(
-                            value,
-                            " ((= memory-tag (i32 {key})) {})",
-                            resource(self.scalar_resource(pipeline, source)?)
-                        )?;
+                        write!(value, " ((= memory-tag (i32 {key})) {})", resource(*source))?;
                     }
                     value.push_str(" (t (error \"invalid memory tag\"))))");
                     value
@@ -564,46 +553,29 @@ impl Program {
                 Operation::Bind { name, value } => writeln!(
                     out,
                     "    (setq {name} {})",
-                    crate::scalar_emit::whl_scalar(value, &ScalarSource::resource)?
+                    crate::scalar_emit::whl_scalar(value)?
                 )?,
                 Operation::Allocate(allocation) => self.write_allocation(out, entry, allocation)?,
-                Operation::JoinBuffer {
-                    pipeline,
-                    target,
-                    source,
-                } => {
-                    self.write_buffer_bindings(
-                        out,
-                        entry,
-                        *pipeline,
-                        std::iter::once((&ScalarSource::Resource(*target), source)),
-                    )?;
+                Operation::JoinBuffer { target, source, .. } => {
+                    self.write_buffer_bindings(out, entry, std::iter::once((&(*target), source)))?;
                 }
                 Operation::Loop {
-                    pipeline,
-                    region,
-                    test,
-                    body,
+                    region, test, body, ..
                 } => {
                     if let Some(plan) = loops.get(region) {
-                        self.write_device_loop(out, entry, *pipeline, body, loops, plan, guard)?;
+                        self.write_device_loop(out, entry, body, loops, plan, guard)?;
                         continue;
                     }
                     let repeated = &self.interface.dispatch_loops[*region];
                     self.write_buffer_bindings(
                         out,
                         entry,
-                        *pipeline,
                         repeated.carried.iter().map(|carry| (&carry.binding, &carry.initial)),
                     )?;
                     match &repeated.control {
                         crate::DispatchLoopControl::Counted { count, index } => {
-                            let index = resource(self.scalar_resource(*pipeline, index)?);
-                            writeln!(
-                                out,
-                                "    (dotimes (iteration {})",
-                                self.whl_scalar(*pipeline, count)?
-                            )?;
+                            let index = resource(*index);
+                            writeln!(out, "    (dotimes (iteration {})", self.whl_scalar(count)?)?;
                             writeln!(out, "      (gpu-write-scalar {index} 0 'i32 (i32 iteration))")?;
                         }
                         crate::DispatchLoopControl::While {
@@ -611,7 +583,7 @@ impl Program {
                             condition,
                             ..
                         } => {
-                            let condition = self.whl_scalar(*pipeline, condition)?;
+                            let condition = self.whl_scalar(condition)?;
                             let (bindings, condition) = if let Some(initial) = initial_condition {
                                 let initial = if *initial { "t" } else { "nil" };
                                 (
@@ -630,19 +602,14 @@ impl Program {
                     self.write_buffer_bindings(
                         out,
                         entry,
-                        *pipeline,
                         repeated.carried.iter().map(|carry| (&carry.binding, &carry.next)),
                     )?;
                     writeln!(out, "    )")?;
                 }
-                Operation::Scalar {
-                    pipeline,
-                    task,
-                    value,
-                } => {
+                Operation::Scalar { task, value, .. } => {
                     let mut task = self.interface.scalar_tasks[*task].clone();
                     task.value = value.clone();
-                    writeln!(out, "    {}", self.whl_scalar_task(*pipeline, &task)?)?;
+                    writeln!(out, "    {}", self.whl_scalar_task(&task)?)?;
                 }
                 Operation::Dispatch {
                     pipeline: p,
@@ -791,12 +758,7 @@ impl Program {
                 resource(id)
             };
             let value = if let Some(result) = source_results.get(i) {
-                let offsets = result
-                    .shape
-                    .offsets()
-                    .iter()
-                    .map(|s| s.resource().map(resource))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let offsets = result.shape.offsets().iter().map(|s| resource(*s)).collect::<Vec<_>>();
                 if offsets.is_empty() {
                     value
                 } else {
@@ -811,10 +773,7 @@ impl Program {
         }
         writeln!(out, "    )")?;
         for id in entry.owned_resources() {
-            if source_results
-                .iter()
-                .any(|r| r.shape.offsets().iter().any(|s| s.resource().is_ok_and(|r| r == id)))
-            {
+            if source_results.iter().any(|r| r.shape.offsets().iter().any(|s| *s == id)) {
                 continue;
             }
             if !entry.results.iter().enumerate().any(|(i, result)| {

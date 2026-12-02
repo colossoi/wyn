@@ -1,11 +1,12 @@
 use super::{operation, outputs, parameters, region, yields, Code, Name, Parameter};
-use crate::egglog::graph::Graph;
+use crate::egglog::graph::{DestinationSite, Graph};
 use crate::egglog::memory::load;
 use crate::egglog::payload::Payload;
 use crate::egglog::query::Query;
 use crate::egglog::test_graph;
 use crate::egglog::OptimizeError;
 use crate::op::BinaryOperator;
+use crate::types;
 use egglog_engine::{RawValues, Write};
 
 #[test]
@@ -33,7 +34,8 @@ fn cloned_parameters_preserve_the_callers_value_type() {
     let context = query.constructor("OperationId", 0_i64).unwrap().unwrap();
     let argument = query.constructor("ValueId", 2_i64).unwrap().unwrap();
     let argument_ref = query.constructor("ValueNameRef", argument).unwrap().unwrap();
-    let cloned = super::super::edit::clone_region(&mut graph, context, body, &[argument_ref]).unwrap();
+    let cloned =
+        super::super::edit::clone_region(&mut graph, context, body, &[argument_ref], None).unwrap();
     assert_eq!(graph.yield_at(cloned.region, 0), Some(argument_ref));
     graph
         .parse_and_run_program(
@@ -73,9 +75,25 @@ fn operations_share_connectivity_without_sharing_occurrences_or_payloads() {
                 )?;
                 outputs(&mut sink, add, &[Name::Value(x)])?;
                 outputs(&mut sink, sub, &[Name::Value(y)])?;
-                sink.set("ValueType", x, scalar)?;
-                sink.set("ValueType", y, scalar)?;
-                let body = region(&mut sink, 0, &[add, sub])?;
+                for value in [a, b, x, y] {
+                    sink.set_value_type(value, scalar, types::i32())?;
+                }
+                let destination = sink.allocate_destination(types::tuple(vec![types::i32(); 2]));
+                let mut operations = vec![add, sub];
+                for (index, value) in [x, y].into_iter().enumerate() {
+                    let initialize = operation(
+                        &mut sink,
+                        index as i64 + 2,
+                        Code::Initialize,
+                        &[Name::Value(value)],
+                    )?;
+                    let field = sink.project_destination(&destination, index)?;
+                    sink.set_destination(DestinationSite::Operation(initialize.0), field)?;
+                    outputs(&mut sink, initialize, &[])?;
+                    operations.push(initialize);
+                }
+                let body = region(&mut sink, 0, &operations)?;
+                sink.set_destination(DestinationSite::Region(body.0), destination)?;
                 parameters(
                     &mut sink,
                     body,
@@ -92,17 +110,9 @@ fn operations_share_connectivity_without_sharing_occurrences_or_payloads() {
                         },
                     ],
                 )?;
-                yields(&mut sink, body, &[Name::Value(x), Name::Value(y)])?;
-                let element = sink.add("I32", RawValues(Vec::new()))?;
-                let element = sink.add("ScalarElement", element)?;
-                let returns = sink.add("ReturnScalar", element)?;
-                sink.set("RegionReturnType", (body.0, 0_i64), returns)?;
-                sink.set("RegionReturnType", (body.0, 1_i64), returns)?;
+                yields(&mut sink, body, &[])?;
                 let function = sink.add("FunctionId", (0_i64, "example"))?;
                 sink.set_function_root(function, body.0);
-                sink.set("FunctionResultCount", function, 2_i64)?;
-                sink.set("FunctionResultType", (function, 0_i64), returns)?;
-                sink.set("FunctionResultType", (function, 1_i64), returns)?;
                 sink.set_entry(function, 0_i64);
                 Ok::<_, OptimizeError>((add, sub))
             })())
@@ -144,4 +154,69 @@ fn operations_share_connectivity_without_sharing_occurrences_or_payloads() {
             "flat graph registered {obsolete}"
         );
     }
+}
+
+#[test]
+fn cloned_aggregate_parameter_projects_the_callers_destination() {
+    use egglog_engine::sort::VecContainer;
+    use egglog_engine::Core;
+
+    let mut graph = test_graph::fixture(&[], "").unwrap();
+    let (body, context, argument, expected) = graph
+        .update(|mut sink| {
+            Ok((|| -> Result<_, OptimizeError> {
+                let element = sink.add("I32", RawValues(vec![]))?;
+                let scalar = sink.add("ScalarElement", element)?;
+                let info = sink.add("ScalarInfo", scalar)?;
+                let element = sink.add("ElementValue", scalar)?;
+                let fields = sink.container_to_value(VecContainer {
+                    data: vec![element],
+                    do_rebuild: true,
+                });
+                let product = sink.add("ProductType", fields)?;
+                let product_info = sink.add("LogicalValue", product)?;
+                let formal = sink.allocate_destination(types::tuple(vec![types::i32()]));
+                let caller = sink.allocate_destination(types::tuple(vec![
+                    types::tuple(vec![types::i32()]),
+                    types::i32(),
+                ]));
+                let actual = sink.project_destination(&caller, 0)?;
+                let expected = sink.project_destination(&actual, 0)?;
+                let parameter = sink.add("ValueId", 0_i64)?;
+                let argument = sink.add("ValueId", 1_i64)?;
+                let field = sink.add("ValueId", 2_i64)?;
+                sink.set_value_destination(parameter, product_info, formal.clone())?;
+                sink.set_value_destination(argument, product_info, actual)?;
+                let projection = sink.project_destination(&formal, 0)?;
+                sink.set_value_destination(field, info, projection.clone())?;
+                let read = operation(&mut sink, 0, Code::Read, &[])?;
+                sink.set_destination(DestinationSite::Operation(read.0), projection)?;
+                outputs(&mut sink, read, &[Name::Value(field)])?;
+                let body = region(&mut sink, 0, &[read])?;
+                let observe = sink.add("Observe", RawValues(vec![]))?;
+                parameters(
+                    &mut sink,
+                    body,
+                    &[Parameter {
+                        name: Name::Value(parameter),
+                        info: product_info,
+                        diet: observe,
+                    }],
+                )?;
+                let argument = sink.add("ValueNameRef", argument)?;
+                let context = sink.add("OperationId", 1_i64)?;
+                Ok((body.0, context, argument, expected))
+            })())
+        })
+        .unwrap()
+        .unwrap();
+    let cloned = super::super::edit::clone_region(&mut graph, context, body, &[argument], None).unwrap();
+    let operations = Query(&graph).operations(cloned.region).unwrap();
+    assert_eq!(operations.len(), 1);
+    assert_eq!(
+        graph.destination(DestinationSite::Operation(operations[0])).unwrap(),
+        expected
+    );
+    let output = graph.outputs(operations[0])[0];
+    assert_eq!(graph.referenced_destination(output), Some(expected));
 }

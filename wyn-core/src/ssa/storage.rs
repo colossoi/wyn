@@ -84,10 +84,7 @@ impl InstKind {
                 OpTag::Index | OpTag::DynamicExtract | OpTag::Project { .. } | OpTag::ArrayLit => {
                     StorageUse::Read
                 }
-                OpTag::Intrinsic { id, .. }
-                    if operand == 0
-                        && (*id == catalog().known().length || *id == catalog().known().storage_len) =>
-                {
+                OpTag::Intrinsic { id, .. } if operand == 0 && (*id == catalog().known().length) => {
                     StorageUse::Metadata
                 }
                 OpTag::Intrinsic { id, .. }
@@ -223,6 +220,13 @@ impl Dataflow {
                         };
                         sink.add("MemoryOrigin", (place, root))?;
                     }
+                    InstKind::PlaceView { place, .. } => {
+                        if let Some(result) = node.result {
+                            let value = sink.add("SsaValue", memory_id(result))?;
+                            let parent = sink.add("SsaPlace", memory_id(place))?;
+                            sink.add("FlowFrom", (value, parent))?;
+                        }
+                    }
                     InstKind::ViewIndex { view, result, .. } => {
                         if let Some(view) = view.as_ssa() {
                             let parent = sink.add("SsaValue", memory_id(view))?;
@@ -293,10 +297,7 @@ impl Dataflow {
                     InstKind::Op {
                         tag: OpTag::Intrinsic { id, .. },
                         operands,
-                    } if *id != catalog().known().length
-                        && *id != catalog().known().storage_len
-                        && *id != catalog().known().slice =>
-                    {
+                    } if *id != catalog().known().length && *id != catalog().known().slice => {
                         for &v in operands {
                             value_access(v, ResourceAccess::ReadWrite)?;
                         }

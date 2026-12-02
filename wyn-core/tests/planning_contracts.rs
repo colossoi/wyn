@@ -290,7 +290,7 @@ fn fused_filter_postmap_retains_the_traversed_input_domain() {
         .find_map(|binding| match binding {
             Binding::StorageBuffer {
                 name, set, binding, ..
-            } if name == "xs" => Some(host::ScalarSource::Binding {
+            } if name == "xs" => Some(host::ResourceId::Binding {
                 set: *set,
                 binding: *binding,
             }),

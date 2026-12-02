@@ -780,7 +780,7 @@ mod source_host {
     }
     #[test]
     fn host_sized_outputs_publish_uniform_dependencies_and_storage_stride() {
-        use host::{Binding, BufferLen, Expr, ScalarSource};
+        use host::{Binding, BufferLen, Expr, ResourceId};
         let source = include_str!("../../../testfiles/regressions/uniform_output_size.wyn")
             .replace("{ resolution: vec3f32 }", "{ padding: f32, resolution: vec3f32 }")
             .replace("([]f32,", "([]vec3f32,")
@@ -816,7 +816,7 @@ mod source_host {
         assert_eq!(**stride, Expr::Integer(16));
         let mut reads = Vec::new();
         bytes.clone().reads_mut(&mut |source, offset| {
-            assert!(matches!(source, ScalarSource::Binding { .. }));
+            assert!(matches!(source, ResourceId::Binding { .. }));
             reads.push(*offset);
         });
         // Project the two needed components before emitting parameter reads. Keep

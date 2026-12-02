@@ -6,6 +6,7 @@
 
 use super::{ArrayExpr, Payload, Term, TermIdSource, TermKind, VarRef};
 use crate::ast::{Span, TypeName};
+use crate::tlc::Producer;
 use crate::{SymbolId, SymbolTable};
 use polytype::Type;
 
@@ -87,7 +88,11 @@ impl<C: Payload, S: Payload> Bindings<C, S> {
         ids: &mut TermIdSource,
     ) -> ArrayExpr<C, S> {
         let term = self.append(term);
-        if let TermKind::ArrayExpr(array) = term.kind {
+        if let TermKind::Produce {
+            destination: _,
+            operation: Producer::Array(array),
+        } = term.kind
+        {
             return array;
         }
         let value = self.name(term, "_anf", symbols, ids);

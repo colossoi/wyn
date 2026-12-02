@@ -16,6 +16,7 @@ use crate::ast::{Span, TypeName};
 use crate::builtins;
 use crate::map_in_place;
 use crate::timing;
+use crate::tlc::Producer;
 use crate::{LookupMap, LookupSet};
 use crate::{SymbolId, SymbolTable};
 use polytype::Type;
@@ -84,7 +85,11 @@ fn collect_called_array_work_helpers(
     array_work_bearing: &LookupSet<SymbolId>,
     out: &mut Vec<CalledArrayWorkHelper>,
 ) {
-    if let TermKind::App { func, .. } = &term.kind {
+    if let TermKind::Produce {
+        destination: _,
+        operation: Producer::Call { func, .. },
+    } = &term.kind
+    {
         if let TermKind::Var(VarRef::Symbol(callee)) = &func.kind {
             if array_work_bearing.contains(callee) {
                 out.push(CalledArrayWorkHelper {
@@ -188,7 +193,10 @@ fn collect_function_values(term: &Term, out: &mut LookupSet<SymbolId>) {
         TermKind::Var(VarRef::Symbol(symbol)) => {
             out.insert(*symbol);
         }
-        TermKind::App { func, args } => {
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Call { func, args },
+        } => {
             if !matches!(func.kind, TermKind::Var(_)) {
                 collect_function_values(func, out);
             }
@@ -198,7 +206,11 @@ fn collect_function_values(term: &Term, out: &mut LookupSet<SymbolId>) {
         }
         TermKind::Lambda(lambda) => {
             // Expose forwarding callbacks without expanding their scalar call trees.
-            if let TermKind::App { func, .. } = &lambda.body.kind {
+            if let TermKind::Produce {
+                destination: _,
+                operation: Producer::Call { func, .. },
+            } = &lambda.body.kind
+            {
                 collect_function_values(func, out);
             }
             collect_function_values(&lambda.body, out);
@@ -212,7 +224,16 @@ fn collect_function_values(term: &Term, out: &mut LookupSet<SymbolId>) {
 /// producer/use edges and derive dispatch extents without interprocedural
 /// summaries.
 pub(super) fn contains_array_work<C: Payload, S: Payload>(term: &Term<C, S>) -> bool {
-    if matches!(&term.kind, TermKind::Soac(_) | TermKind::ArrayExpr(_)) {
+    if matches!(
+        &term.kind,
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Soac(_)
+        } | TermKind::Produce {
+            destination: _,
+            operation: Producer::Array(_)
+        }
+    ) {
         return true;
     }
     if is_array_shape_intrinsic_call(term) {
@@ -228,7 +249,11 @@ pub(super) fn contains_array_work<C: Payload, S: Payload>(term: &Term<C, S>) -> 
 }
 
 fn is_array_shape_intrinsic_call<C: Payload, S: Payload>(term: &Term<C, S>) -> bool {
-    let TermKind::App { func, args } = &term.kind else {
+    let TermKind::Produce {
+        destination: _,
+        operation: Producer::Call { func, args },
+    } = &term.kind
+    else {
         return false;
     };
     if args.len() != 1 {
@@ -392,7 +417,7 @@ impl<C: Payload, S: Payload> TermRewriter<C, S> for FunctionInliner<'_, '_, C, S
                         Term {
                             kind: TermKind::Lambda(super::Lambda {
                                 params: candidate.params.clone(),
-                                ret_ty: body.ty.clone(),
+                                destination: self.term_ids.destinations.alloc(body.ty.clone()),
                                 body: Box::new(body),
                             }),
                             ..term
@@ -403,7 +428,10 @@ impl<C: Payload, S: Payload> TermRewriter<C, S> for FunctionInliner<'_, '_, C, S
             }
         }
         let (params, body) = match &term.kind {
-            TermKind::App { func, args } => match &func.kind {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Call { func, args },
+            } => match &func.kind {
                 TermKind::Var(VarRef::Symbol(symbol)) => {
                     let Some(candidate) = self
                         .candidates
@@ -432,7 +460,11 @@ impl<C: Payload, S: Payload> TermRewriter<C, S> for FunctionInliner<'_, '_, C, S
             span,
             kind,
         } = term;
-        let TermKind::App { args, .. } = kind else {
+        let TermKind::Produce {
+            destination: _,
+            operation: Producer::Call { args, .. },
+        } = kind
+        else {
             unreachable!()
         };
         let mut replacement = build_inline_lets(&params, args, body, span, self.term_ids);
@@ -564,7 +596,12 @@ impl TermRewriter<Empty, Empty> for ValueNormalizer<'_> {
             } if is_structural_value(&rhs)
                 && (matches!(
                     &rhs.kind,
-                    TermKind::Var(_) | TermKind::Tuple(_) | TermKind::Lambda(_)
+                    TermKind::Var(_)
+                        | TermKind::Produce {
+                            destination: _,
+                            operation: Producer::Product(_)
+                        }
+                        | TermKind::Lambda(_)
                 ) || (!is_static_resource_type(&name_ty)
                     && contains_static_resource_type(&name_ty))) =>
             {
@@ -581,9 +618,13 @@ impl TermRewriter<Empty, Empty> for ValueNormalizer<'_> {
                 );
                 (body, RewriteDecision::Changed)
             }
-            TermKind::TupleProj { tuple, idx } if matches!(&tuple.kind, TermKind::Tuple(values) if values.iter().all(is_structural_value)) =>
+            TermKind::TupleProj { tuple, idx } if matches!(&tuple.kind, TermKind::Produce { destination, operation: Producer::Product(values) } if values.iter().all(is_structural_value)) =>
             {
-                let TermKind::Tuple(mut values) = tuple.kind else {
+                let TermKind::Produce {
+                    destination: _,
+                    operation: Producer::Product(mut values),
+                } = tuple.kind
+                else {
                     unreachable!()
                 };
                 (values.remove(idx), RewriteDecision::Changed)
@@ -592,7 +633,11 @@ impl TermRewriter<Empty, Empty> for ValueNormalizer<'_> {
                 if is_structural_value(&tuple) && super::record_update_parts(&tuple).is_some() =>
             {
                 let (_, updated, _) = super::record_update_parts(&tuple).unwrap();
-                let TermKind::App { mut args, .. } = tuple.kind else {
+                let TermKind::Produce {
+                    destination: _,
+                    operation: Producer::Call { mut args, .. },
+                } = tuple.kind
+                else {
                     unreachable!()
                 };
                 if idx == updated {
@@ -649,10 +694,17 @@ fn is_structural_value(term: &Term) -> bool {
         | TermKind::UnitLit => true,
         TermKind::Lambda(_) => true,
         TermKind::Coerce { inner, .. } => is_structural_value(inner),
-        TermKind::Tuple(values) | TermKind::VecLit(values) => values.iter().all(is_structural_value),
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Product(values),
+        }
+        | TermKind::VecLit(values) => values.iter().all(is_structural_value),
         TermKind::TupleProj { tuple, .. } => is_structural_value(tuple),
         TermKind::Let { rhs, body, .. } => is_structural_value(rhs) && is_structural_value(body),
-        TermKind::App { .. } => super::record_update_parts(term).is_some_and(|(record, _, replacement)| {
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Call { .. },
+        } => super::record_update_parts(term).is_some_and(|(record, _, replacement)| {
             is_structural_value(record) && is_structural_value(replacement)
         }),
         _ => false,

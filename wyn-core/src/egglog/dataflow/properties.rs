@@ -105,8 +105,8 @@ pub(super) fn visit(
     }
     let (table, keys) = match code {
         Code::Constant { .. } => ("ConstantOperation", Keys::Operation),
-        Code::Product => ("ProductOperation", Keys::Operation),
-        Code::Project { index } => ("ProjectionOperation", Keys::Slot(*index as i64)),
+        Code::Initialize => ("InitializeOperation", Keys::Operation),
+        Code::Read => ("ReadOperation", Keys::Operation),
         Code::Length { axis } => ("LengthOperation", Keys::Slot(*axis as i64)),
         Code::Index | Code::TraversalInput => ("IndexOperation", Keys::Operation),
         Code::IndexValue => ("IndexCalculationOperation", Keys::Operation),
@@ -119,7 +119,6 @@ pub(super) fn visit(
         Code::WithAcc => ("AccumulatorOperation", Keys::Operation),
         Code::Copy => ("MaterializedCopyOperation", Keys::Operation),
         Code::View => ("ViewOperation", Keys::Operation),
-        Code::ArrayLiteral => ("ArrayLiteralOperation", Keys::Operation),
         Code::Range => ("RangeOperation", Keys::Operation),
         _ => ("", Keys::Operation),
     };
@@ -147,13 +146,6 @@ pub(super) fn visit(
     }
     for slot in 0..outputs {
         let keys = Keys::Slot(slot);
-        if *code == Code::Call {
-            each(Property {
-                table: "CallReturnType",
-                keys,
-                relation: false,
-            })?;
-        }
         each(Property {
             table: "FreshOutput",
             keys,

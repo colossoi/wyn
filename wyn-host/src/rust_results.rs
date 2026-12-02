@@ -48,8 +48,8 @@ impl Program {
                         .shape
                         .offsets()
                         .iter()
-                        .map(|source| source.resource().map(resource))
-                        .collect::<Result<Vec<_>, _>>()?;
+                        .map(|source| resource(*source))
+                        .collect::<Vec<_>>();
                     let offsets = quote!(Vec::from([#(Buffer::clone(&#offsets)),*]));
                     let layout = rust_layout(&descriptor.layout);
                     let layout = if descriptor.shape.is_static() {

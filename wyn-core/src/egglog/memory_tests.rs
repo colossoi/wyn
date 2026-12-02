@@ -2,13 +2,13 @@ use crate::egglog::dataflow::{
     cse, edit,
     ir::{self, Bounds, Code, Name},
 };
-use crate::egglog::graph::Formula;
 use crate::egglog::graph::{ArgumentSite, Graph};
+use crate::egglog::graph::{DestinationSite, Formula};
 use crate::egglog::payload::Payload;
 use crate::egglog::query::Query;
 use crate::egglog::{analysis, planning, test_graph, OptimizeError};
 use crate::op::BinaryOperator;
-use crate::types;
+use crate::types::{self, Type, TypeName};
 use egglog_engine::{RawValues, Write};
 
 #[test]
@@ -113,6 +113,22 @@ fn stable_read_reuse_waits_for_current_effects() -> Result<(), OptimizeError> {
         cse::find(&mut graph, vec![root])?.get(&second_value),
         Some(&first_value)
     );
+    let mut resources = Vec::new();
+    Query(&graph).for_each("OperationRead", |row| {
+        if row[0] == first {
+            resources.push(row[1]);
+        }
+        Ok(())
+    })?;
+    assert!(!resources.is_empty());
+    graph.update(|mut sink| {
+        for resource in resources {
+            sink.add("RegionWrite", (root, resource))?;
+        }
+        Ok(())
+    })?;
+    graph.clean_expression_roots.clear();
+    assert!(!cse::find(&mut graph, vec![root])?.contains_key(&second_value));
     Ok(())
 }
 
@@ -125,6 +141,94 @@ fn inlining_does_not_run_scalar_candidate_discovery() -> Result<(), OptimizeErro
     Ok(())
 }
 
+fn inline_arguments(codes: &[(i64, Code)]) -> Result<Graph, OptimizeError> {
+    let mut graph = test_graph::fixture(codes, include_str!("tests/inline_arguments.egg"))?;
+    let query = Query(&graph);
+    let declarations = [0, 1, 2, 3, 4, 100, 101, 200]
+        .map(|id| {
+            let name = query.constructor("ValueId", id)?.unwrap();
+            Ok((id, name, query.required("ValueType", name)?))
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>, OptimizeError>>()?;
+    graph.update(|mut sink| {
+        Ok((|| -> Result<(), OptimizeError> {
+            let extent = Type::Constructed(TypeName::SizePlaceholder, vec![]);
+            let range = types::make_array1(
+                types::i32(),
+                Type::Constructed(TypeName::ArrayVariantVirtual, vec![]),
+                extent.clone(),
+                types::no_buffer(),
+            );
+            let storage = types::view_array_with_size(&types::i32(), extent, types::no_buffer());
+            let main = sink.allocate_destination(types::tuple(vec![range, storage]));
+            let forward = sink.allocate_destination(types::i32());
+            let identity = sink.allocate_destination(types::i32());
+            let first = sink.allocate_destination(types::i32());
+            let second = sink.allocate_destination(types::i32());
+            for (id, name, info) in declarations {
+                let destination = match id {
+                    1 => Some(first.clone()),
+                    2 => Some(second.clone()),
+                    3 => Some(sink.project_destination(&main, 0)?),
+                    4 => Some(sink.project_destination(&main, 1)?),
+                    101 => Some(forward.clone()),
+                    _ => None,
+                };
+                if let Some(destination) = destination {
+                    sink.set_value_destination(name, info, destination)?;
+                } else {
+                    sink.set_value_type(name, info, types::i32())?;
+                }
+            }
+            for (id, destination) in [(0, main.clone()), (1, forward.clone()), (2, identity.clone())] {
+                let region = sink.add("RegionId", id as i64)?;
+                sink.set_destination(DestinationSite::Region(region), destination)?;
+            }
+            for (id, destination) in [
+                (1, first.clone()),
+                (2, second.clone()),
+                (3, forward.clone()),
+                (4, sink.project_destination(&main, 0)?),
+                (5, sink.project_destination(&main, 1)?),
+            ] {
+                let operation = sink.add("OperationId", id as i64)?;
+                sink.set_destination(DestinationSite::Operation(operation), destination)?;
+            }
+            for (id, value, destination, region, order) in [
+                (10, 1, first, 0, 1),
+                (11, 2, second, 0, 3),
+                (12, 101, forward, 1, 1),
+            ] {
+                let operation = sink.add("OperationId", id as i64)?;
+                ir::properties(&mut sink, operation, Code::Read)?;
+                sink.set_destination(DestinationSite::Operation(operation), destination)?;
+                let value = sink.add("ValueId", value as i64)?;
+                let name = sink.add("ValueNameRef", value)?;
+                sink.set_outputs(operation, vec![name])?;
+                let region = sink.add("RegionId", region as i64)?;
+                sink.set_region(operation, region);
+                sink.set_order(operation, order);
+            }
+            for (id, order) in [(2, 2), (4, 4), (5, 5)] {
+                let operation = sink.add("OperationId", id as i64)?;
+                sink.set_order(operation, order);
+            }
+            let operation = sink.add("OperationId", 13_i64)?;
+            ir::properties(&mut sink, operation, Code::Initialize)?;
+            sink.set_destination(DestinationSite::Operation(operation), identity)?;
+            let value = sink.add("ValueId", 200_i64)?;
+            let name = sink.add("ValueNameRef", value)?;
+            sink.set_inputs(operation, vec![name])?;
+            let region = sink.add("RegionId", 2_i64)?;
+            sink.set_region(operation, region);
+            sink.set_order(operation, 0);
+            Ok(())
+        })())
+    })??;
+    Ok(graph)
+}
+
 #[test]
 fn inlining_preserves_dependent_calls_and_shape_arguments() -> Result<(), OptimizeError> {
     for reverse in [false, true] {
@@ -134,7 +238,7 @@ fn inlining_preserves_dependent_calls_and_shape_arguments() -> Result<(), Optimi
         }
         calls.push((4, Code::Range));
         calls.push((5, Code::Scratch));
-        let mut graph = test_graph::fixture(&calls, include_str!("tests/inline_arguments.egg"))?;
+        let mut graph = inline_arguments(&calls)?;
         super::inline(&mut graph, true)?;
         assert!(
             Query(&graph).first("FlowLive")?.is_none(),
@@ -148,7 +252,7 @@ fn inlining_preserves_dependent_calls_and_shape_arguments() -> Result<(), Optimi
             (fail (check (LiveOperation call) (CallOperation call)))
             (check (= (wyn-index-expression (OperationId 4)) (IndexValue (ValueId 0))))
             (check (= (wyn-operation-extents (OperationId 5)) (vec-of (IndexValue (ValueId 0)))))
-            (check (= (wyn-yield (RegionId 0) 0) (ValueNameRef (ValueId 3))))
+            (check (= (wyn-yield-count (RegionId 0)) 0))
             (check (= (ValueType (ValueId 0)) (ScalarInfo (ScalarElement (I32)))))
         "#,
         )?;
@@ -159,17 +263,14 @@ fn inlining_preserves_dependent_calls_and_shape_arguments() -> Result<(), Optimi
 #[test]
 fn inlining_exposes_parallel_work_through_scalar_helpers_before_copying_them() -> Result<(), OptimizeError>
 {
-    let mut graph = test_graph::fixture(
-        &[
-            (1, Code::Call),
-            (2, Code::Call),
-            (3, Code::Call),
-            (4, Code::Range),
-            (5, Code::Scratch),
-            (6, Code::Parallel),
-        ],
-        include_str!("tests/inline_arguments.egg"),
-    )?;
+    let mut graph = inline_arguments(&[
+        (1, Code::Call),
+        (2, Code::Call),
+        (3, Code::Call),
+        (4, Code::Range),
+        (5, Code::Scratch),
+        (6, Code::Parallel),
+    ])?;
     test_graph::facts_with_positions(
         &mut graph,
         r#"
@@ -194,17 +295,14 @@ fn inlining_exposes_parallel_work_through_scalar_helpers_before_copying_them() -
 
 #[test]
 fn nested_calls_mark_only_the_reachable_cycle_recursive() -> Result<(), OptimizeError> {
-    let mut graph = test_graph::fixture(
-        &[
-            (1, Code::Call),
-            (2, Code::Call),
-            (3, Code::Call),
-            (4, Code::Range),
-            (5, Code::Scratch),
-            (6, Code::Call),
-        ],
-        include_str!("tests/inline_arguments.egg"),
-    )?;
+    let mut graph = inline_arguments(&[
+        (1, Code::Call),
+        (2, Code::Call),
+        (3, Code::Call),
+        (4, Code::Range),
+        (5, Code::Scratch),
+        (6, Code::Call),
+    ])?;
     test_graph::facts_with_positions(
         &mut graph,
         r#"
@@ -246,16 +344,13 @@ fn nested_calls_mark_only_the_reachable_cycle_recursive() -> Result<(), Optimize
 
 #[test]
 fn inline_all_leaves_recursive_calls_intact() -> Result<(), OptimizeError> {
-    let mut graph = test_graph::fixture(
-        &[
-            (1, Code::Call),
-            (2, Code::Call),
-            (3, Code::Call),
-            (4, Code::Range),
-            (5, Code::Scratch),
-        ],
-        include_str!("tests/inline_arguments.egg"),
-    )?;
+    let mut graph = inline_arguments(&[
+        (1, Code::Call),
+        (2, Code::Call),
+        (3, Code::Call),
+        (4, Code::Range),
+        (5, Code::Scratch),
+    ])?;
     test_graph::facts_with_positions(
         &mut graph,
         r#"
@@ -270,23 +365,20 @@ fn inline_all_leaves_recursive_calls_intact() -> Result<(), OptimizeError> {
 
 #[test]
 fn structural_cloning_renames_storage_shapes_without_analysis() -> Result<(), OptimizeError> {
-    let mut graph = test_graph::fixture(
-        &[
-            (1, Code::Call),
-            (2, Code::Call),
-            (3, Code::Call),
-            (4, Code::Range),
-            (5, Code::Scratch),
-        ],
-        include_str!("tests/inline_arguments.egg"),
-    )?;
+    let mut graph = inline_arguments(&[
+        (1, Code::Call),
+        (2, Code::Call),
+        (3, Code::Call),
+        (4, Code::Range),
+        (5, Code::Scratch),
+    ])?;
     let query = Query(&graph);
     assert!(query.first("FlowScopeAncestor")?.is_none());
     let root = query.constructor("RegionId", 0_i64)?.unwrap();
     let context = query.constructor("OperationId", 1_i64)?.unwrap();
     let storage = query.constructor("OperationId", 5_i64)?.unwrap();
     let arguments = query.0.parameters(root);
-    edit::clone_region(&mut graph, context, root, &arguments)?;
+    edit::clone_region(&mut graph, context, root, &arguments, None)?;
     let query = Query(&graph);
     let cloned = query.constructor("ClonedOperation", (context, storage))?.unwrap();
     let shape = query.vector(query.0.formula(cloned, Formula::Extents)?)?;
@@ -316,7 +408,7 @@ fn structural_cloning_follows_nested_regions_without_analysis() -> Result<(), Op
     let returns = query.0.yield_values(root);
     let mut arguments = query.0.parameters(root);
     arguments[1] = arguments[2];
-    let cloned_root = edit::clone_region(&mut graph, branch, root, &arguments)?.region;
+    let cloned_root = edit::clone_region(&mut graph, branch, root, &arguments, None)?.region;
     let query = Query(&graph);
     let copied_branch = query.constructor("ClonedOperation", (branch, branch))?.unwrap();
     let original_arm = query.0.control_region(branch, 0_i64)?;
@@ -381,18 +473,20 @@ fn keyed_positions_keep_multi_result_occurrences_distinct() -> Result<(), Optimi
 fn unused_values_follow_complete_uses_and_the_current_program() -> Result<(), OptimizeError> {
     let mut graph = test_graph::import("entry main(x:i32) i32=x+7")?;
     super::validate(&mut graph)?;
-    let function = test_graph::entry(&graph);
     let root = test_graph::root(&graph);
-    let outputs = Query(&graph).0.yield_values(root);
+    let destination = graph.destination(DestinationSite::Region(root))?;
     super::simplify(&mut graph, false)?;
-    assert_eq!(Query(&graph).0.yield_values(root), outputs);
-    assert!(!Query(&graph).operations(root)?.is_empty());
+    assert_eq!(graph.destination(DestinationSite::Region(root))?, destination);
+    let initializers = Query(&graph)
+        .operations(root)?
+        .into_iter()
+        .filter(|&op| matches!(graph.code(op).unwrap(), Code::Initialize))
+        .collect::<Vec<_>>();
+    assert_eq!(initializers.len(), 1);
+    edit::remove(&mut graph, &initializers)?;
     graph.update(|mut sink| {
-        sink.set_yields(root, Vec::new())?;
-        sink.remove("RegionReturnType", (root, 0_i64))?;
-        sink.remove("FunctionResultCount", function)?;
-        sink.set("FunctionResultCount", function, 0_i64)?;
-        sink.remove("FunctionResultType", (function, 0_i64))?;
+        let destination = sink.allocate_destination(types::unit());
+        sink.set_destination(DestinationSite::Region(root), destination)?;
         Ok(())
     })?;
     super::simplify(&mut graph, false)?;
@@ -409,9 +503,6 @@ fn substitution_renames_accumulator_shapes_without_analysis() -> Result<(), Opti
         (let replacement (ValueNameRef (ValueId 1)))
         (let info (AccumulatorInfo (vec-of (IndexValue (ValueId 0))) (vec-of (ScalarElement (I32)))))
         (set (AccumulatorType (AccumulatorId 0)) info)
-        (set (RegionReturnType (RegionId 0) 0) (ReturnAccumulator info))
-        (set (FunctionResultType (FunctionId 0 "main") 0) (ReturnAccumulator info))
-        (set (CallReturnType (OperationId 0) 0) (ReturnAccumulator info))
         "#,
     )?;
     let query = Query(&graph);
@@ -428,9 +519,6 @@ fn substitution_renames_accumulator_shapes_without_analysis() -> Result<(), Opti
         r#"
         (let expected (AccumulatorInfo (vec-of (IndexValue (ValueId 1))) (vec-of (ScalarElement (I32)))))
         (check (= (AccumulatorType (AccumulatorId 0)) expected))
-        (check (= (RegionReturnType (RegionId 0) 0) (ReturnAccumulator expected)))
-        (check (= (FunctionResultType (FunctionId 0 "main") 0) (ReturnAccumulator expected)))
-        (check (= (CallReturnType (OperationId 0) 0) (ReturnAccumulator expected)))
         "#,
     )?;
     assert!(Query(&graph).first("FlowLive")?.is_none());
@@ -488,9 +576,10 @@ fn reduction_combiner_cannot_capture_a_lane_index() -> Result<(), OptimizeError>
     let domain = query.0.operation_domain(parallel)?;
     let index = query.0.domain_axis(domain, 0_i64)?;
     let reducer = query.0.reducer(parallel, 0_i64)?;
+    let completion = test_graph::initializer(&graph, reducer);
     graph.update(|mut sink| {
         let value = sink.add("ValueNameRef", index)?;
-        sink.set_yield(reducer, 0_i64, value)
+        sink.set_input(completion, 0_i64, value)
     })?;
     assert!(super::validate(&mut graph).is_err());
     Ok(())
@@ -714,7 +803,8 @@ fn allocation_bounds_do_not_assume_integer_sums_cannot_overflow() -> Result<(), 
         crate::egglog::fusion::run(&mut graph)?;
         planning::analyze(&mut graph)?;
         let query = Query(&graph);
-        let output = query.name(query.0.yield_value(test_graph::root(&graph), 0_i64)?)?;
+        let output =
+            query.name(query.0.input(test_graph::initializer(&graph, test_graph::root(&graph)), 0_i64)?)?;
         let index = graph.update(|mut sink| sink.add("IndexValue", output))?;
         let bound =
             Query(&graph).lookup("IndexUpper", index)?.map(|value| graph.value_to_base::<i64>(value));
@@ -728,7 +818,7 @@ fn range_lengths_clamp_negative_counts_before_shape_planning() -> Result<(), Opt
     let mut graph = test_graph::import("entry main() i32=length(iota(-3))")?;
     super::simplify(&mut graph, false)?;
     let query = Query(&graph);
-    let result = query.0.yield_value(test_graph::root(&graph), 0_i64)?;
+    let result = query.0.input(test_graph::initializer(&graph, test_graph::root(&graph)), 0_i64)?;
     assert_eq!(
         graph.value_to_base::<i64>(query.required("ConstantValue", result)?),
         0
@@ -777,9 +867,14 @@ fn consumed_tokens_cannot_be_reused() -> Result<(), OptimizeError> {
         (set (FixtureRegion (OperationId 0)) (RegionId 0)) (set (FixtureOrder (OperationId 0)) 0)
         (set (FixtureRegion (OperationId 1)) (RegionId 0)) (set (FixtureOrder (OperationId 1)) 1)
          (set (FixtureFunctionRoot (FunctionId 0 "invalid")) (RegionId 0))
-        (set (FunctionResultCount (FunctionId 0 "invalid")) 0) (set (FixtureEntryOrder (FunctionId 0 "invalid")) 0)
+        (set (FixtureEntryOrder (FunctionId 0 "invalid")) 0)
     "#,
     )?;
+    let root = test_graph::root(&graph);
+    graph.update(|mut sink| {
+        let destination = sink.allocate_destination(types::unit());
+        sink.set_destination(DestinationSite::Region(root), destination)
+    })?;
     let error = super::validate(&mut graph).expect_err("consumed capability reuse");
     assert!(error.to_string().contains("consumed"), "{error}");
     Ok(())
@@ -843,10 +938,11 @@ fn accumulator_name_filter_preserves_only_capabilities() -> Result<(), OptimizeE
 fn invariant_auditing_is_enabled_only_in_debug_builds() -> Result<(), OptimizeError> {
     let mut graph = test_graph::import("entry main(x:i32) i32=x")?;
     let root = test_graph::root(&graph);
+    let completion = test_graph::initializer(&graph, root);
     graph.update(|mut sink| {
         let value = sink.add("ValueId", 999_i64)?;
         let name = sink.add("ValueNameRef", value)?;
-        sink.set_yield(root, 0_i64, name)
+        sink.set_input(completion, 0_i64, name)
     })?;
     assert_eq!(super::validate(&mut graph).is_err(), cfg!(debug_assertions));
     Ok(())

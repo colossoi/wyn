@@ -52,21 +52,6 @@ fn joined_type(left: &Type, right: &Type) -> Result<Type, OptimizeError> {
 }
 
 impl Body<'_, '_, '_> {
-    pub(super) fn branch_into(
-        &mut self,
-        condition: Typed,
-        yes_region: super::Value,
-        no_region: super::Value,
-        places: &[super::PlaceId],
-    ) -> Result<(), OptimizeError> {
-        self.branch_values(
-            condition,
-            |body| body.block_into(yes_region, places).map(|()| vec![]),
-            |body| body.block_into(no_region, places).map(|()| vec![]),
-        )
-        .map(|_| ())
-    }
-
     pub(in crate::egglog::to_ssa) fn branch(
         &mut self,
         condition: Typed,
@@ -81,7 +66,7 @@ impl Body<'_, '_, '_> {
         Ok(values.remove(0))
     }
 
-    pub(super) fn branch_values(
+    pub(in crate::egglog::to_ssa) fn branch_values(
         &mut self,
         condition: Typed,
         yes_value: impl FnOnce(&mut Self) -> Result<Vec<Typed>, OptimizeError>,
@@ -100,15 +85,15 @@ impl Body<'_, '_, '_> {
             else_args: vec![],
         })
         .map_err(builder_error)?;
-        let checkpoint = self.values.checkpoint();
+        let checkpoint = self.checkpoint();
         self.builder.switch_to_block_unchecked(yes);
         let a = yes_value(self)?;
         let yes_end = self.current()?;
-        self.values.restore(checkpoint);
+        self.restore(checkpoint);
         self.builder.switch_to_block_unchecked(no);
         let b = no_value(self)?;
         let no_end = self.current()?;
-        self.values.restore(checkpoint);
+        self.restore(checkpoint);
         let arms = [(yes_end, a), (no_end, b)];
         if arms[0].1.len() != arms[1].1.len() {
             return Err(error("branch result arity mismatch"));
@@ -207,7 +192,7 @@ impl Body<'_, '_, '_> {
                 ty: ty.clone(),
             })
             .collect();
-        let values = self.values.checkpoint();
+        let values = self.checkpoint();
         self.builder.switch_to_block_unchecked(condition_block);
         let condition = test(self, &state)?;
         self.terminate(Terminator::CondBranch {
@@ -240,7 +225,7 @@ impl Body<'_, '_, '_> {
         })
         .map_err(builder_error)?;
         self.builder.switch_to_block_unchecked(done);
-        self.values.restore(values);
+        self.restore(values);
         Ok(results
             .into_iter()
             .zip(types)

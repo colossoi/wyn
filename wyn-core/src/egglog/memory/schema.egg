@@ -32,7 +32,7 @@
 (sort Indices (Vec IndexExp))
 (sort Slices (Vec DimIndex))
 
-(datatype ResourceType (TextureType) (SamplerType) (ImageType i64 i64))
+(datatype ResourceType (TextureType) (SamplerType) (ImageType i64))
 (datatype Extent (FixedExtent i64) (UnspecifiedExtent))
 (sort Extents (Vec Extent))
 (datatype ArrayOwnership (ValueArray) (StorageArray))
@@ -49,9 +49,6 @@
 (datatype*
   (Diet (Observe) (Consume) (ProductDiet Diets))
   (sort Diets (Vec Diet)))
-(datatype ReturnInfo
-  (LogicalReturn LogicalType) (ReturnScalar ElementType)
-  (ReturnAccumulator AccInfo) (ReturnResource ResourceType))
 (datatype CallBehavior (TotalCall) (MayTrapCall))
 (datatype ResourceAccess (ReadResource i64) (WriteResource i64))
 
@@ -80,7 +77,6 @@
 (function AccumulatorType (AccName) AccInfo :no-merge)
 
 (function ParameterDiet (RegionKey i64) Diet :no-merge)
-(function RegionReturnType (RegionKey i64) ReturnInfo :no-merge)
 
 (sort LayoutOrder (Vec i64))
 (datatype ArrayLayout (AxisLayout i64 LayoutOrder))
@@ -92,11 +88,8 @@
 
 (function RetainAllFunctions () bool :merge (or old new))
 (set (RetainAllFunctions) false)
-(function FunctionResultType (FunctionName i64) ReturnInfo :no-merge)
-(function FunctionResultCount (FunctionName) i64 :no-merge)
 (function FunctionBehavior (FunctionName) CallBehavior :no-merge)
 (function FunctionResourceAccess (FunctionName i64) ResourceAccess :no-merge)
-(function CallReturnType (OperationKey i64) ReturnInfo :no-merge)
 (function InvocationEntry (FunctionName) bool :merge (or old new))
 (function EntryGrid (FunctionName) Grid :no-merge)
 (function GeneratedDispatches () bool :no-merge)
@@ -119,8 +112,9 @@
 (relation SelectPayload (InstructionPayload))
 (relation NativeIntegerOpcode (InstructionPayload))
 (relation ConstantOperation (OperationKey))
-(relation ProductOperation (OperationKey))
-(relation ProjectionOperation (OperationKey i64))
+
+(relation InitializeOperation (OperationKey))
+(relation ReadOperation (OperationKey))
 (relation LengthOperation (OperationKey i64))
 (relation IndexCalculationOperation (OperationKey))
 (relation IndexOperation (OperationKey))
@@ -145,7 +139,6 @@
 
 (relation ViewOperation (OperationKey))
 
-(relation ArrayLiteralOperation (OperationKey))
 
 (relation RangeOperation (OperationKey))
 

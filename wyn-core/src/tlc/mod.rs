@@ -30,7 +30,9 @@ mod traversal;
 
 use crate::ast::{self, Span, TypeName};
 use crate::builtins::BuiltinId;
-use crate::types;
+use crate::destination::{Destination, DestinationId, Destinations};
+use crate::resources::Resources;
+use crate::types::{self, strip_existentials, TypeExt};
 use crate::{interface, LookupMap, LookupSet, SymbolId, SymbolTable};
 use polytype::Type;
 use std::num::NonZeroU32;
@@ -435,6 +437,7 @@ pub fn rebuild_nested_lam<C: Payload, S: Payload>(
 ) -> Term<C, S> {
     let ret_ty = body.ty.clone();
     let lam_ty = curried_function_type(params.iter().map(|(_, ty)| ty), &ret_ty);
+    let destination = term_ids.destinations.alloc(ret_ty);
     Term::fresh(
         term_ids,
         lam_ty,
@@ -442,7 +445,7 @@ pub fn rebuild_nested_lam<C: Payload, S: Payload>(
         TermKind::Lambda(Lambda {
             params: params.to_vec(),
             body: Box::new(body),
-            ret_ty,
+            destination,
         }),
     )
 }
@@ -466,11 +469,11 @@ pub fn build_app_call<C: Payload, S: Payload>(
         };
     }
 
-    Term::fresh(
+    Term::produce(
         term_ids,
         result_ty,
         span,
-        TermKind::App {
+        Producer::Call {
             func: Box::new(func_term),
             args,
         },
@@ -486,12 +489,19 @@ pub fn clone_term_with_fresh_ids<C: Payload, S: Payload>(
     term: &Term<C, S>,
     term_ids: &mut TermIdSource,
 ) -> Term<C, S> {
-    fn refresh<C: Payload, S: Payload>(term: Term<C, S>, term_ids: &mut TermIdSource) -> Term<C, S> {
+    fn refresh<C: Payload, S: Payload>(
+        mut term: Term<C, S>,
+        term_ids: &mut TermIdSource,
+        roots: &mut LookupMap<DestinationId, DestinationId>,
+    ) -> Term<C, S> {
+        term.for_each_destination_mut(&mut |destination| {
+            *destination = term_ids.destinations.clone_local(destination, roots);
+        });
         let fresh_id = term_ids.next_id();
-        term.map_children(fresh_id, &mut |child| refresh(child, term_ids))
+        term.map_children(fresh_id, &mut |child| refresh(child, term_ids, roots))
     }
 
-    refresh(term.clone(), term_ids)
+    refresh(term.clone(), term_ids, &mut LookupMap::new())
 }
 
 /// Borrowed, all-levels counterpart to [`extract_lambda_params`]: walk through
@@ -554,6 +564,8 @@ impl std::fmt::Debug for TermId {
 /// are available IDs and `None` means that the finite ID space is exhausted.
 #[derive(Debug, Clone)]
 pub struct TermIdSource {
+    pub destinations: Destinations,
+    pub resources: Resources,
     next: Option<NonZeroU32>,
 }
 
@@ -561,6 +573,8 @@ impl TermIdSource {
     pub fn new() -> Self {
         Self {
             next: Some(NonZeroU32::MIN),
+            destinations: Destinations::default(),
+            resources: Resources::default(),
         }
     }
 
@@ -586,6 +600,118 @@ pub struct Term<C: Payload = data::Empty, S: Payload = data::Empty> {
     pub kind: TermKind<C, S>,
 }
 impl<C: Payload, S: Payload> Term<C, S> {
+    pub fn branch(
+        term_ids: &mut TermIdSource,
+        ty: Type<TypeName>,
+        span: Span,
+        cond: Term<C, S>,
+        then_branch: Term<C, S>,
+        else_branch: Term<C, S>,
+    ) -> Self {
+        let cond = Box::new(cond);
+        let then_branch = Box::new(then_branch);
+        let else_branch = Box::new(else_branch);
+        if ty.is_array()
+            || matches!(
+                strip_existentials(&ty),
+                Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)
+            )
+        {
+            Self::produce(
+                term_ids,
+                ty,
+                span,
+                Producer::Branch {
+                    cond,
+                    then_branch,
+                    else_branch,
+                },
+            )
+        } else {
+            Self::fresh(
+                term_ids,
+                ty,
+                span,
+                TermKind::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                },
+            )
+        }
+    }
+
+    pub fn produce(
+        term_ids: &mut TermIdSource,
+        ty: Type<TypeName>,
+        span: Span,
+        operation: Producer<C, S>,
+    ) -> Self {
+        let destination = term_ids.destinations.alloc(ty.clone());
+        let mut term = Self::fresh(
+            term_ids,
+            ty,
+            span,
+            TermKind::Produce {
+                destination: destination.clone(),
+                operation,
+            },
+        );
+        term.write_to(term_ids, destination);
+        term
+    }
+
+    /// Supply the result place without changing the evaluation of inputs or let RHSs.
+    pub fn write_to(&mut self, term_ids: &mut TermIdSource, target: Destination) {
+        let Ok(expected) = term_ids.destinations.ty(&target).cloned() else {
+            panic!("TLC result destination is invalid: {target:?}");
+        };
+        if self.ty != expected {
+            let mut substitution = TypeSubstitution::new();
+            extend_type_substitution(&self.ty, &expected, &mut substitution);
+            assert_eq!(
+                apply_type_substitution(&self.ty, &substitution),
+                expected,
+                "TLC producer cannot initialize its result destination",
+            );
+            self.rewrite_types(term_ids, &mut |ty| apply_type_substitution(ty, &substitution));
+        }
+        match &mut self.kind {
+            TermKind::Let { body, .. } => body.write_to(term_ids, target),
+            TermKind::Coerce { inner, target_ty } if inner.ty == *target_ty => {
+                inner.write_to(term_ids, target);
+            }
+            TermKind::Produce {
+                destination,
+                operation,
+            } => {
+                *destination = target.clone();
+                match operation {
+                    Producer::Product(fields) | Producer::Array(ArrayExpr::Literal(fields)) => {
+                        for (index, field) in fields.iter_mut().enumerate() {
+                            let Ok(projection) = term_ids.destinations.project(&target, index as u32)
+                            else {
+                                panic!("TLC constructor field {index} has no result projection");
+                            };
+                            field.write_to(term_ids, projection);
+                        }
+                    }
+                    Producer::Branch {
+                        then_branch,
+                        else_branch,
+                        ..
+                    } => {
+                        then_branch.write_to(term_ids, target.clone());
+                        else_branch.write_to(term_ids, target);
+                    }
+                    Producer::Call { .. } | Producer::Array(_) | Producer::Soac(_) => {}
+                }
+            }
+            // Scalars and existing aggregate views initialize the enclosing destination.
+            _ => {}
+        }
+    }
+
     /// Construct a newly synthesized term with an ID from the owning program.
     pub fn fresh(
         term_ids: &mut TermIdSource,
@@ -653,7 +779,11 @@ pub fn var_term_builtin_id<C: Payload, S: Payload>(
 pub(crate) fn record_update_parts<C: Payload, S: Payload>(
     term: &Term<C, S>,
 ) -> Option<(&Term<C, S>, usize, &Term<C, S>)> {
-    let TermKind::App { func, args } = &term.kind else {
+    let TermKind::Produce {
+        destination: _,
+        operation: Producer::Call { func, args },
+    } = &term.kind
+    else {
         return None;
     };
     if !matches!(func.kind, TermKind::Var(VarRef::Builtin { id, .. })
@@ -689,10 +819,10 @@ pub enum TermKind<C: Payload = data::Empty, S: Payload = data::Empty> {
     /// at the value's tree position rather than in a symbol-keyed side table.
     Closure(C::With<Term<C, S>>),
 
-    /// Application: f(a, b, c) — always fully applied.
-    App {
-        func: Box<Term<C, S>>,
-        args: Vec<Term<C, S>>,
+    /// Compute a result into the supplied logical destination.
+    Produce {
+        destination: Destination,
+        operation: Producer<C, S>,
     },
 
     /// Let binding: let x:T = rhs in body
@@ -750,15 +880,6 @@ pub enum TermKind<C: Payload = data::Empty, S: Payload = data::Empty> {
         body: Box<Term<C, S>>,
     },
 
-    /// First-class SOAC (second-order array combinator).
-    Soac(SoacOp<C, S>),
-
-    /// Array producer expression.
-    ArrayExpr(ArrayExpr<C, S>),
-
-    /// Tuple constructor: `(a, b, c)` or record literal in tuple form.
-    Tuple(Vec<Term<C, S>>),
-
     /// Tuple projection: `t.idx`. `idx` is the structural field index.
     TupleProj {
         tuple: Box<Term<C, S>>,
@@ -774,6 +895,23 @@ pub enum TermKind<C: Payload = data::Empty, S: Payload = data::Empty> {
 
     /// Vector literal: `@[x, y, z, w]`.
     VecLit(Vec<Term<C, S>>),
+}
+
+/// Operations whose result is initialized in a caller-supplied destination.
+#[derive(Debug, Clone)]
+pub enum Producer<C: Payload = data::Empty, S: Payload = data::Empty> {
+    Call {
+        func: Box<Term<C, S>>,
+        args: Vec<Term<C, S>>,
+    },
+    Product(Vec<Term<C, S>>),
+    Array(ArrayExpr<C, S>),
+    Soac(SoacOp<C, S>),
+    Branch {
+        cond: Box<Term<C, S>>,
+        then_branch: Box<Term<C, S>>,
+        else_branch: Box<Term<C, S>>,
+    },
 }
 
 /// The kind of loop (mirrors MIR::LoopKind).
@@ -801,12 +939,28 @@ pub enum LoopKind<C: Payload = data::Empty, S: Payload = data::Empty> {
 // SOAC Types
 // =============================================================================
 
-/// A structured lambda with explicit parameters and return type.
+/// A structured lambda with ordinary inputs and a caller-supplied result destination.
 #[derive(Debug, Clone)]
 pub struct Lambda<C: Payload = data::Empty, S: Payload = data::Empty> {
     pub params: Vec<(SymbolId, Type<TypeName>)>,
     pub body: Box<Term<C, S>>,
-    pub ret_ty: Type<TypeName>,
+    pub destination: Destination,
+}
+
+impl<C: Payload, S: Payload> Lambda<C, S> {
+    pub fn new(
+        term_ids: &mut TermIdSource,
+        params: Vec<(SymbolId, Type<TypeName>)>,
+        mut body: Term<C, S>,
+    ) -> Self {
+        let destination = term_ids.destinations.alloc(body.ty.clone());
+        body.write_to(term_ids, destination.clone());
+        Self {
+            params,
+            destination,
+            body: Box::new(body),
+        }
+    }
 }
 
 /// Lambda plus phase-varying SOAC-body data.
@@ -1056,6 +1210,14 @@ impl<Tag, F: Family, GlobalContext> Program<Tag, F, GlobalContext> {
         }
     }
 
+    pub fn resources(&self) -> &Resources {
+        &self.term_ids.resources
+    }
+
+    pub fn destinations(&self) -> &Destinations {
+        &self.term_ids.destinations
+    }
+
     /// Allocate a term ID from this program's unique ID domain.
     pub fn next_term_id(&mut self) -> TermId {
         self.term_ids.next_id()
@@ -1192,8 +1354,14 @@ pub(crate) fn synthetic_atom_var_term<C: Payload, S: Payload>(
 pub fn term_as_input_atom<C: Payload, S: Payload>(t: Term<C, S>) -> ArrayExpr<C, S> {
     match t.kind {
         TermKind::Var(vr) => ArrayExpr::Var(vr, t.ty),
-        TermKind::ArrayExpr(ae) => ae,
-        TermKind::Tuple(elems) => ArrayExpr::Zip(elems.into_iter().map(term_as_input_atom).collect()),
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Array(ae),
+        } => ae,
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Product(elems),
+        } => ArrayExpr::Zip(elems.into_iter().map(term_as_input_atom).collect()),
         other => panic!("ANF: cannot use a non-atom term as a SOAC input: {other:?}"),
     }
 }
@@ -1205,3 +1373,7 @@ mod mod_tests;
 #[cfg(test)]
 #[path = "term_rewriter_tests.rs"]
 mod term_rewriter_tests;
+
+#[cfg(test)]
+#[path = "destination_tests.rs"]
+mod destination_tests;

@@ -1,6 +1,6 @@
 //! Published shader interfaces, resource identities, and execution domains.
 
-use crate::{Expr, HostError, ResultKind, ResultLayout, ScalarExpr, ScalarSource, ScalarTask};
+use crate::{Expr, HostError, ResourceId, ResultKind, ResultLayout, ScalarExpr, ScalarTask};
 use std::collections::{BTreeMap, VecDeque};
 
 /// Published shader declarations and physical resource interfaces for one module.
@@ -44,7 +44,7 @@ pub struct SourceResultBinding {
 pub enum ResultShape {
     Rectangular(Vec<Expr>),
     Segmented {
-        offsets: Vec<ScalarSource>,
+        offsets: Vec<ResourceId>,
         elements: Expr,
     },
 }
@@ -71,7 +71,7 @@ impl ResultShape {
     pub fn is_static(&self) -> bool {
         self.expressions().is_empty()
     }
-    pub fn offsets(&self) -> &[ScalarSource] {
+    pub fn offsets(&self) -> &[ResourceId] {
         match self {
             Self::Rectangular(_) => &[],
             Self::Segmented { offsets, .. } => offsets,
@@ -98,7 +98,7 @@ pub struct DispatchLoop {
 
 #[derive(Debug, Clone)]
 pub struct LoopCarry {
-    pub binding: ScalarSource,
+    pub binding: ResourceId,
     pub initial: BufferSource,
     pub next: BufferSource,
 }
@@ -108,22 +108,22 @@ pub struct BufferJoin {
     pub pipeline: usize,
     /// Install the selected backing after this stage, including when it is skipped.
     pub stage: usize,
-    pub binding: ScalarSource,
+    pub binding: ResourceId,
     pub source: BufferSource,
 }
 
 #[derive(Debug, Clone)]
 pub enum BufferSource {
-    Binding(ScalarSource),
+    Binding(ResourceId),
     /// Select an existing buffer using the memory block tag produced by a stage.
     Select {
         tag: ScalarExpr,
-        cases: Vec<(i32, ScalarSource)>,
+        cases: Vec<(i32, ResourceId)>,
     },
 }
 
 impl BufferSource {
-    pub fn bindings(&self) -> impl Iterator<Item = &ScalarSource> {
+    pub fn bindings(&self) -> impl Iterator<Item = &ResourceId> {
         let (direct, cases) = match self {
             Self::Binding(binding) => (Some(binding), &[][..]),
             Self::Select { cases, .. } => (None, cases.as_slice()),
@@ -136,7 +136,7 @@ impl BufferSource {
 pub enum DispatchLoopControl {
     Counted {
         count: ScalarExpr,
-        index: ScalarSource,
+        index: ResourceId,
     },
     While {
         /// Compile-time value of the predicate before the first iteration.
@@ -1022,7 +1022,7 @@ impl DispatchSize {
         })
     }
 
-    pub fn reads_mut(&mut self, visit: &mut impl FnMut(&mut ScalarSource, &mut u32)) {
+    pub fn reads_mut(&mut self, visit: &mut impl FnMut(&mut ResourceId, &mut u32)) {
         match self {
             Self::Computed { elements, groups } => {
                 elements.reads_mut(visit);
@@ -1653,7 +1653,7 @@ pub enum BufferLen {
 }
 
 impl BufferLen {
-    pub fn reads_mut(&mut self, visit: &mut impl FnMut(&mut ScalarSource, &mut u32)) {
+    pub fn reads_mut(&mut self, visit: &mut impl FnMut(&mut ResourceId, &mut u32)) {
         if let Self::Computed { bytes } = self {
             bytes.reads_mut(visit);
         }

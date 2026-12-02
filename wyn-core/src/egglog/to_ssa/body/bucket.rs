@@ -1,7 +1,6 @@
-use super::{builder_error, error, Body, OptimizeError, Typed};
+use super::{error, Body, OptimizeError, Typed};
 use crate::host::Expr;
 use crate::op::BinaryOperator;
-use crate::ssa::types::InstKind;
 use crate::types::{self, Type, TypeExt, TypeName};
 use egglog_engine::Value;
 
@@ -23,17 +22,10 @@ impl Body<'_, '_, '_> {
         let callback = self.query().0.control_region(operation, 0_i64)?;
         let mut destination = self.named(destination_name)?;
         if destination.ty.array_variant().is_some_and(types::is_array_variant_composite) {
-            let source = self.snapshot(destination)?;
+            let source = destination;
             destination = self.local_array(source.ty.clone())?;
-            let Some(&place) = self.local_arrays.get(&destination.value) else {
-                return Err(error("bucket destination place missing"));
-            };
-            self.builder
-                .push_void_inst(InstKind::Store {
-                    place,
-                    value: source.value,
-                })
-                .map_err(builder_error)?;
+            let count = self.array_length(source.clone())?;
+            self.copy_elements(source, destination.clone(), count)?;
             self.values.insert(destination_name, destination.clone().into());
         }
         let buckets = self.array_length(destination.clone())?;
@@ -96,13 +88,11 @@ impl Body<'_, '_, '_> {
                     }
                     inputs.push(value);
                 }
-                let mut emission = body.lambda(callback, inputs)?;
-                if emission.len() == 1 {
-                    emission = body.unpack(emission.remove(0))?;
-                }
-                let [active, key, value]: [Typed; 3] = emission
+                let emission = body.lambda(callback, inputs)?;
+                let [active, key, value]: [Typed; 3] = body
+                    .result_registers(emission, 3)?
                     .try_into()
-                    .map_err(|_| error("bucket callback must return active, key, value"))?;
+                    .map_err(|_| error("bucket callback requires active, key, and value"))?;
                 body.branch(
                     active,
                     |body| {
@@ -135,8 +125,6 @@ impl Body<'_, '_, '_> {
                 )
             },
         )?;
-        let destination = self.snapshot(destination)?;
-        let counts = self.snapshot(counts)?;
         self.tuple(vec![destination, counts, overflow])
     }
 

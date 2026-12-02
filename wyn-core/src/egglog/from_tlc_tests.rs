@@ -1,7 +1,7 @@
 use super::import;
 use crate::compile_thru_tlc;
 use crate::egglog::dataflow::{edit, ir::Code};
-use crate::egglog::graph::Graph;
+use crate::egglog::graph::{DestinationSite, Graph};
 use crate::egglog::query::Query;
 use crate::tlc::{self, DefMeta, TermKind};
 use egglog_engine::Value;
@@ -70,11 +70,31 @@ fn scalar_expressions_share_identity_at_import_and_after_an_operand_edit() {
     let [first, second] = additions[..] else {
         unreachable!()
     };
-    let product = *body.last().unwrap();
-    let fields = graph.inputs(product);
-    assert_eq!(fields[0], fields[1]);
-    assert_ne!(fields[0], fields[2]);
-    assert_eq!(fields[4], fields[5]);
+    let initializers = body
+        .iter()
+        .copied()
+        .filter(|&op| matches!(graph.code(op).unwrap(), Code::Initialize))
+        .collect::<Vec<_>>();
+    assert_eq!(initializers.len(), 7);
+    let initializers = initializers
+        .into_iter()
+        .map(|op| {
+            let destination = graph.destination(DestinationSite::Operation(op)).unwrap();
+            assert_eq!(destination.fields().len(), 1);
+            (destination.fields()[0], op)
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert!(
+        !initializers.contains_key(&3),
+        "the branch writes field 3 in its arms"
+    );
+    let fields = initializers
+        .iter()
+        .map(|(&field, &op)| (field, graph.inputs(op)[0]))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(fields[&0], fields[&1]);
+    assert_ne!(fields[&0], fields[&2]);
+    assert_eq!(fields[&4], fields[&5]);
 
     let nested = graph
         .codes()
@@ -108,7 +128,7 @@ fn scalar_expressions_share_identity_at_import_and_after_an_operand_edit() {
     let revision = edit::revision(&graph).unwrap();
     edit::intern_scalars(&mut graph).unwrap();
     assert_eq!(edit::revision(&graph).unwrap(), revision);
-    assert_eq!(graph.inputs(right)[0], fields[2]);
+    assert_eq!(graph.inputs(right)[0], fields[&2]);
     assert_ne!(graph.scalar_expression(second).unwrap(), child_before);
     assert_ne!(graph.scalar_expression(right).unwrap(), before);
     assert_eq!(graph.scalar_expression(left), Some(left_before));
@@ -122,10 +142,13 @@ fn scalar_expressions_share_identity_at_import_and_after_an_operand_edit() {
     graph.update(|mut sink| sink.set_input(second, 1, y)).unwrap();
     crate::egglog::analysis::ensure(&mut graph).unwrap();
     assert!(!graph.has_operation(second));
-    assert_eq!(graph.inputs(product)[2], fields[0]);
+    assert_eq!(graph.inputs(initializers[&2])[0], fields[&0]);
     assert!(graph.has_operation(nested));
     assert!(!graph.has_operation(right));
-    assert_eq!(graph.inputs(product)[6], graph.inputs(product)[7]);
+    assert_eq!(
+        graph.inputs(initializers[&6])[0],
+        graph.inputs(initializers[&7])[0]
+    );
 }
 
 #[test]

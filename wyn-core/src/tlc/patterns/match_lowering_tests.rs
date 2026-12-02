@@ -7,6 +7,7 @@
 use crate::ast_type_holes;
 use crate::compile_thru_frontend;
 use crate::op::BinaryOperator;
+use crate::tlc::Producer;
 use crate::tlc::{self, Term, TermKind};
 
 fn compile_to_tlc_raw(source: &str) -> tlc::stage::Transformed {
@@ -92,7 +93,13 @@ def f(n: i32) i32 =
     };
     // cond is `scrut == 0`: an App over BinOp(==).
     assert!(
-        matches!(&cond.kind, TermKind::App { .. }),
+        matches!(
+            &cond.kind,
+            TermKind::Produce {
+                operation: Producer::Call { .. },
+                ..
+            }
+        ),
         "cond shape: {:?}",
         cond.kind
     );
@@ -268,7 +275,13 @@ def f(n: i32) i32 =
     match &else_b.kind {
         TermKind::Let { body, .. } => {
             assert!(
-                matches!(&body.kind, TermKind::App { .. }),
+                matches!(
+                    &body.kind,
+                    TermKind::Produce {
+                        operation: Producer::Call { .. },
+                        ..
+                    }
+                ),
                 "Let body should be App, got {:?}",
                 body.kind
             );
@@ -349,7 +362,10 @@ def f(t: #yes | #no) i32 =
         other => panic!("expected If, got {:?}", other),
     };
     match &cond.kind {
-        TermKind::App { func, args } => {
+        TermKind::Produce {
+            operation: Producer::Call { func, args },
+            ..
+        } => {
             assert!(
                 matches!(&func.kind, TermKind::BinOp(_)),
                 "func should be BinOp, got {:?}",
@@ -406,7 +422,10 @@ def go(t: #pair(#left(i32) | #right(i32)) | #solo(i32)) i32 =
         _ => unreachable!(),
     };
     match &first_cond.kind {
-        TermKind::App { func, .. } => {
+        TermKind::Produce {
+            operation: Producer::Call { func, .. },
+            ..
+        } => {
             assert!(
                 matches!(&func.kind, TermKind::BinOp(op) if op.op == BinaryOperator::LogicalAnd),
                 "first-arm cond should be `outer_tag == ... && inner_tag == ...`, got {:?}",

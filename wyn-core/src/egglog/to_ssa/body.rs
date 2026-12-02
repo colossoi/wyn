@@ -2,21 +2,23 @@
 use super::entry::{GeneratedBuffers, Location};
 use super::{builder_error, error, Compiler, OptimizeError, Typed};
 use crate::ast::Span;
+use crate::destination::DestinationId;
 use crate::egglog::bindings::Bindings;
 use crate::egglog::query::Query;
+use crate::host::ResourceId;
 use crate::host::{Expr, ScalarExpr};
 use crate::op::OpTag;
 use crate::ssa::builder::{BuilderError, FuncBuilder};
 use crate::ssa::types::{BlockId, FuncBody, InstKind, PlaceId, Terminator, ValueRef};
 use crate::types::{self, Type};
-use crate::{BindingRef, LookupMap, LookupSet};
+use crate::{LookupMap, LookupSet};
 use egglog_engine::Value;
 
 mod atomics;
 mod bucket;
 mod control;
-mod destinations;
 mod memory;
+mod places;
 mod reservation;
 mod subgroups;
 mod values;
@@ -77,37 +79,25 @@ impl From<Typed> for Binding {
     }
 }
 
-impl Binding {
-    fn place(&self) -> Option<PlaceId> {
-        match self {
-            Self::Place(place) => Some(*place),
-            Self::Register(_) => None,
-        }
-    }
-}
-
 pub(super) struct Body<'a, 'p, 'source> {
     pub compiler: &'a mut Compiler<'p, 'source>,
     pub builder: FuncBuilder,
     pub function: Value,
     span: Option<Span>,
     pub values: Bindings<Value, Binding>,
-    destinations: Bindings<Value, PlaceId>,
+    places: Bindings<DestinationId, PlaceId>,
     pub locations: LookupMap<ValueRef, Location>,
-    local_arrays: LookupMap<ValueRef, PlaceId>,
-    // Initializers of fresh, immutable aggregate places; never function/branch destinations.
-    aggregate_contents: LookupMap<PlaceId, Vec<Typed>>,
     next_workgroup_array: u32,
     pub subgroup: Option<subgroups::Subgroup>,
     pub index_transforms: LookupMap<Value, IndexTransform>,
-    pub storage_accesses: LookupMap<BindingRef, crate::ResourceAccess>,
-    pub restored_reads: LookupMap<PlaceId, BindingRef>,
+    pub storage_accesses: LookupMap<ResourceId, crate::ResourceAccess>,
+    pub restored_reads: LookupMap<PlaceId, ResourceId>,
     pub active_dispatch: Option<Value>,
     pub host_values: Bindings<Value, ScalarExpr>,
     pub collections: LookupMap<Value, Collection>,
     pub collection_outputs: LookupMap<Value, Type>,
     collected_scatter: Option<CollectedScatter>,
-    pub reused_buffers: LookupSet<BindingRef>,
+    pub reused_buffers: LookupSet<ResourceId>,
     pub guard: Option<ScalarExpr>,
     pub generated: Option<GeneratedBuffers>,
 }
@@ -118,29 +108,39 @@ impl<'a, 'p, 'source> Body<'a, 'p, 'source> {
         function: Value,
         parameters: Vec<(Value, Type)>,
         result: Type,
-    ) -> Self {
-        let builder = FuncBuilder::new(parameters.iter().map(|(_, ty)| ty.clone()).collect(), result);
+    ) -> Result<Self, OptimizeError> {
+        let mut builder = FuncBuilder::new(parameters.iter().map(|(_, ty)| ty.clone()).collect(), result);
         let mut values = Bindings::default();
+        let mut places = Bindings::default();
+        let query = Query(&compiler.program.graph);
         for (i, (name, ty)) in parameters.into_iter().enumerate() {
-            values.insert(
-                name,
+            let Some(reference) = query.constructor("ValueNameRef", name)? else {
+                return Err(error("function parameter has no declared reference"));
+            };
+            let binding = if let Some(destination) = query.0.referenced_destination(reference) {
+                if !destination.fields().is_empty() {
+                    return Err(error("function input parameter must be a whole destination"));
+                }
+                let place = builder.new_parameter_place(i, ty);
+                places.insert(destination.root(), place);
+                Binding::Place(place)
+            } else {
                 Typed {
                     value: builder.get_param(i).into(),
                     ty,
                 }
-                .into(),
-            );
+                .into()
+            };
+            values.insert(name, binding);
         }
-        Self {
+        Ok(Self {
             compiler,
             builder,
             function,
             span: None,
             values,
-            destinations: Bindings::default(),
+            places,
             locations: LookupMap::default(),
-            local_arrays: LookupMap::default(),
-            aggregate_contents: LookupMap::default(),
             next_workgroup_array: 0,
             subgroup: None,
             index_transforms: LookupMap::default(),
@@ -154,7 +154,7 @@ impl<'a, 'p, 'source> Body<'a, 'p, 'source> {
             reused_buffers: LookupSet::default(),
             guard: None,
             generated: None,
-        }
+        })
     }
 
     pub fn query(&self) -> Query<'_> {
@@ -171,13 +171,20 @@ impl<'a, 'p, 'source> Body<'a, 'p, 'source> {
         Ok(body)
     }
 
+    fn checkpoint(&self) -> (usize, usize) {
+        (self.values.checkpoint(), self.places.checkpoint())
+    }
+
+    fn restore(&mut self, checkpoint: (usize, usize)) {
+        self.values.restore(checkpoint.0);
+        self.places.restore(checkpoint.1);
+    }
+
     pub fn reset_shader(&mut self) {
         self.builder = FuncBuilder::new(vec![], types::unit());
         self.values = Bindings::default();
-        self.destinations = Bindings::default();
-        self.local_arrays.clear();
+        self.places = Bindings::default();
         self.locations.clear();
-        self.aggregate_contents.clear();
         self.collections.clear();
         self.reused_buffers.clear();
         self.storage_accesses.clear();
@@ -226,7 +233,7 @@ impl<'a, 'p, 'source> Body<'a, 'p, 'source> {
 
     pub fn op(
         &mut self,
-        tag: OpTag<BindingRef>,
+        tag: OpTag<ResourceId>,
         arguments: Vec<Typed>,
         ty: Type,
     ) -> Result<Typed, OptimizeError> {

@@ -14,6 +14,7 @@ fn empty_compute_entry(index: usize) -> crate::ssa::types::EntryPoint {
         },
         inputs: vec![],
         parameter_inputs: vec![],
+        resource_bindings: Default::default(),
         outputs: vec![],
         storage_bindings: vec![],
         stage_descriptor_storage_accesses: Default::default(),
@@ -147,7 +148,7 @@ fn unrelated_entries_preserve_storage_buffer_element_types() {
         );
         for (entry, variable, element) in created {
             constructor.select_storage_accesses(&accesses, Some(entry));
-            let buffer = constructor.storage_buffer(binding).unwrap();
+            let buffer = constructor.descriptor_buffer(binding).unwrap();
             assert_eq!(buffer.variable, variable);
             assert_eq!(buffer.element_type, element);
         }

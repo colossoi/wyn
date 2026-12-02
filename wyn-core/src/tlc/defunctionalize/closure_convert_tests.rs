@@ -3,6 +3,7 @@
 use super::*;
 use crate::ast::{Span, TypeName};
 use crate::tlc;
+use crate::tlc::Producer;
 use crate::tlc::{
     data::{Empty, ExplicitCapturesPayload, ExplicitClosurePayload},
     Def, DefMeta, Lambda, Payload, Program, SoacBody, SoacOp, Term, TermIdSource, TermKind,
@@ -18,7 +19,10 @@ fn input_ae(boxed: Box<Term<Empty, Empty>>) -> tlc::ArrayExpr<Empty, Empty> {
     let t = *boxed;
     match t.kind {
         TermKind::Var(vr) => ArrayExpr::Var(vr, t.ty),
-        TermKind::ArrayExpr(ae) => ae,
+        TermKind::Produce {
+            operation: Producer::Array(ae),
+            ..
+        } => ae,
         other => panic!("test SOAC input must be a variable or array expr, got {other:?}"),
     }
 }
@@ -123,12 +127,13 @@ fn unlifted_lambda_in_body_fails_verifier() {
     let mut program = empty_converted_program();
     let sym = program.symbols.alloc("f".to_string());
     let nested_body = converted_term(&mut program, TermKind::IntLit("0".into()), unit_ty());
+    let destination = program.term_ids.destinations.alloc(unit_ty());
     let nested_lam = converted_term(
         &mut program,
         TermKind::Lambda(Lambda {
             params: vec![],
             body: Box::new(nested_body),
-            ret_ty: unit_ty(),
+            destination,
         }),
         unit_ty(),
     );
@@ -170,6 +175,7 @@ fn append_capture_params_extends_param_list() {
 
     let inner_body = term_with_ids(&mut ids, TermKind::Var(VarRef::Symbol(x)), unit_ty());
     let lam_ty = Type::Constructed(TypeName::Arrow, vec![unit_ty(), unit_ty()]);
+    let destination = ids.destinations.alloc(unit_ty());
     let lam = Term {
         id: ids.next_id(),
         ty: lam_ty,
@@ -177,7 +183,7 @@ fn append_capture_params_extends_param_list() {
         kind: TermKind::Lambda(Lambda {
             params: vec![(x, unit_ty())],
             body: Box::new(inner_body),
-            ret_ty: unit_ty(),
+            destination,
         }),
     };
 
@@ -201,12 +207,13 @@ fn param_spine_lambdas_are_skipped() {
     let sym = program.symbols.alloc("f".to_string());
     let p = program.symbols.alloc("p".to_string());
     let inner = converted_term(&mut program, TermKind::Var(VarRef::Symbol(p)), unit_ty());
+    let destination = program.term_ids.destinations.alloc(unit_ty());
     let body = converted_term(
         &mut program,
         TermKind::Lambda(Lambda {
             params: vec![(p, unit_ty())],
             body: Box::new(inner),
-            ret_ty: unit_ty(),
+            destination,
         }),
         unit_ty(),
     );
@@ -230,23 +237,23 @@ fn unlifted_scatter_envelope_fails_verifier() {
     let sym = program.symbols.alloc("f".to_string());
     let dest = program.symbols.alloc("dest".to_string());
     let scatter_body = converted_term(&mut program, TermKind::UnitLit, unit_ty());
-    let destination = converted_term(&mut program, TermKind::Var(VarRef::Symbol(dest)), unit_ty());
-    let scatter = converted_term(
-        &mut program,
-        TermKind::Soac(SoacOp::Scatter {
-            dest: Box::new(destination),
+    let input_destination = converted_term(&mut program, TermKind::Var(VarRef::Symbol(dest)), unit_ty());
+    let destination = program.term_ids.destinations.alloc(unit_ty());
+    let scatter = {
+        let operation = Producer::Soac(SoacOp::Scatter {
+            dest: Box::new(input_destination),
             lam: SoacBody {
                 lam: Lambda {
                     params: vec![],
                     body: Box::new(scatter_body),
-                    ret_ty: unit_ty(),
+                    destination,
                 },
                 data: tlc::data::ExplicitCaptures { captures: vec![] },
             },
             inputs: vec![],
-        }),
-        unit_ty(),
-    );
+        });
+        Term::produce(&mut program.term_ids, unit_ty(), Span::generated(), operation)
+    };
     program.defs.push(Def {
         data: (),
         name: sym,
@@ -269,32 +276,38 @@ fn scatter_envelope_params_count_as_bound_symbols() {
     let mut ids = tlc::TermIdSource::new();
     let dest = symbols.alloc("dest".to_string());
     let param = symbols.alloc("p".to_string());
-    let scatter = Term {
-        id: ids.next_id(),
-        ty: unit_ty(),
-        span: span(),
-        kind: TermKind::Soac(SoacOp::Scatter {
-            dest: Box::new(term_with_ids(
-                &mut ids,
-                TermKind::Var(VarRef::Symbol(dest)),
-                unit_ty(),
-            )),
-            lam: SoacBody {
-                lam: Lambda {
-                    params: vec![(param, unit_ty())],
-                    body: Box::new(term_with_ids(
+    let scatter = {
+        let destination = ids.destinations.alloc((unit_ty()).clone());
+        Term {
+            id: ids.next_id(),
+            ty: unit_ty(),
+            span: span(),
+            kind: TermKind::Produce {
+                destination,
+                operation: Producer::Soac(SoacOp::Scatter {
+                    dest: Box::new(term_with_ids(
                         &mut ids,
-                        TermKind::<ExplicitClosurePayload, ExplicitCapturesPayload>::Var(VarRef::Symbol(
-                            param,
-                        )),
+                        TermKind::Var(VarRef::Symbol(dest)),
                         unit_ty(),
                     )),
-                    ret_ty: unit_ty(),
-                },
-                data: tlc::data::ExplicitCaptures { captures: vec![] },
+                    lam: SoacBody {
+                        lam: Lambda {
+                            params: vec![(param, unit_ty())],
+                            body: Box::new(term_with_ids(
+                                &mut ids,
+                                TermKind::<ExplicitClosurePayload, ExplicitCapturesPayload>::Var(
+                                    VarRef::Symbol(param),
+                                ),
+                                unit_ty(),
+                            )),
+                            destination: ids.destinations.alloc(unit_ty()),
+                        },
+                        data: tlc::data::ExplicitCaptures { captures: vec![] },
+                    },
+                    inputs: vec![],
+                }),
             },
-            inputs: vec![],
-        }),
+        }
     };
 
     let (values, _) = Dataflow::build(&scatter);
@@ -340,12 +353,13 @@ fn reduce_with_operator(
     let ga = program.symbols.alloc("ga".to_string());
     let gb = program.symbols.alloc("gb".to_string());
     let g_lambda_body = term(&mut program, TermKind::Var(VarRef::Symbol(ga)), elem.clone());
+    let destination = program.term_ids.destinations.alloc(elem.clone());
     let g_body = term(
         &mut program,
         TermKind::Lambda(Lambda {
             params: vec![(ga, elem.clone()), (gb, elem.clone())],
             body: Box::new(g_lambda_body),
-            ret_ty: elem.clone(),
+            destination,
         }),
         op_ty.clone(),
     );
@@ -367,19 +381,19 @@ fn reduce_with_operator(
     let op_func = term(&mut program, TermKind::Var(VarRef::Symbol(g)), op_ty.clone());
     let op_arg0 = term(&mut program, TermKind::Var(VarRef::Symbol(a0)), elem.clone());
     let op_arg1 = term(&mut program, TermKind::Var(VarRef::Symbol(a1)), elem.clone());
-    let op_body = term(
-        &mut program,
-        TermKind::App {
+    let op_body = {
+        let operation = Producer::Call {
             func: Box::new(op_func),
             args: vec![op_arg0, op_arg1],
-        },
-        elem.clone(),
-    );
+        };
+        Term::produce(&mut program.term_ids, elem.clone(), Span::generated(), operation)
+    };
+    let destination = program.term_ids.destinations.alloc(elem.clone());
     let op = tlc::SoacBody {
         lam: Lambda {
             params: vec![(p0, elem.clone()), (p1, elem.clone())],
             body: Box::new(op_body),
-            ret_ty: elem.clone(),
+            destination,
         },
         data: (),
     };
@@ -387,23 +401,23 @@ fn reduce_with_operator(
     let arr = program.symbols.alloc("arr".to_string());
     let ne = term(&mut program, TermKind::UnitLit, elem.clone());
     let input = term(&mut program, TermKind::Var(VarRef::Symbol(arr)), elem.clone());
-    let reduce = term(
-        &mut program,
-        TermKind::Soac(SoacOp::Reduce {
+    let reduce = {
+        let operation = Producer::Soac(SoacOp::Reduce {
             op,
             ne: Box::new(ne),
             input: input_ae(Box::new(input)),
-        }),
-        elem.clone(),
-    );
+        });
+        Term::produce(&mut program.term_ids, elem.clone(), Span::generated(), operation)
+    };
     let main = program.symbols.alloc("main".to_string());
     let main_ty = Type::Constructed(TypeName::Arrow, vec![elem.clone(), elem.clone()]);
+    let destination = program.term_ids.destinations.alloc(elem.clone());
     let main_body = term(
         &mut program,
         TermKind::Lambda(Lambda {
             params: vec![(arr, elem.clone())],
             body: Box::new(reduce),
-            ret_ty: elem.clone(),
+            destination,
         }),
         main_ty.clone(),
     );
@@ -433,7 +447,11 @@ fn reduce_operator_body(
     while let TermKind::Lambda(Lambda { body: inner, .. }) = &body.kind {
         body = inner;
     }
-    let TermKind::Soac(SoacOp::Reduce { op, .. }) = &body.kind else {
+    let TermKind::Produce {
+        operation: Producer::Soac(SoacOp::Reduce { op, .. }),
+        ..
+    } = &body.kind
+    else {
         panic!("expected reduce soac, got {:?}", body.kind);
     };
     (*op.lam.body).clone()

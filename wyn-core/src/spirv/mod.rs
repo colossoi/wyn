@@ -12,6 +12,7 @@ use crate::EntryId;
 use crate::FunctionId;
 use crate::ResourceAccess;
 use wspirv as builder;
+use wyn_host::ResourceId;
 mod entry;
 mod lower;
 mod lower_builtin;
@@ -118,6 +119,7 @@ struct Constructor {
     storage_buffer_types: LookupMap<(Option<EntryId>, BindingRef), spirv::Word>,
     current_entry: Option<EntryId>,
     current_storage_accesses: LookupMap<BindingRef, ResourceAccess>,
+    resource_bindings: LookupMap<(EntryId, ResourceId), BindingRef>,
     /// Per-entry bindings keyed by the SSA parameter they initialize.
     /// Names are emitted/debug metadata only; they are never identity here.
     env: LookupMap<ValueId, spirv::Word>,
@@ -192,6 +194,7 @@ impl Constructor {
             storage_buffer_types: LookupMap::new(),
             current_entry: None,
             current_storage_accesses: LookupMap::new(),
+            resource_bindings: LookupMap::new(),
             current_functions: LookupMap::new(),
             emitted_functions: LookupMap::new(),
             entry_functions: LookupMap::new(),
@@ -226,7 +229,15 @@ impl Constructor {
         }
     }
 
-    fn storage_buffer(&self, binding: BindingRef) -> Option<StorageBufferInfo> {
+    fn resource_binding(&self, resource: ResourceId) -> Option<BindingRef> {
+        self.resource_bindings.get(&(self.current_entry?, resource)).copied()
+    }
+
+    fn storage_buffer(&self, resource: ResourceId) -> Option<StorageBufferInfo> {
+        self.descriptor_buffer(self.resource_binding(resource)?)
+    }
+
+    fn descriptor_buffer(&self, binding: BindingRef) -> Option<StorageBufferInfo> {
         let element = self.storage_buffer_types.get(&(self.current_entry, binding))?;
         self.storage_buffers.get(&(self.storage_use(binding), *element)).copied()
     }
@@ -303,7 +314,10 @@ impl Constructor {
     /// Load the storage-image global selected by the operand's pinned region.
     /// This supports multiple images and keeps image operations on module-scope
     /// variables even inside captured loop/SOAC bodies.
-    fn load_storage_image(&mut self, binding: BindingRef) -> Result<spirv::Word> {
+    fn load_storage_image(&mut self, resource: ResourceId) -> Result<spirv::Word> {
+        let Some(binding) = self.resource_binding(resource) else {
+            return Err(err_spirv!("resource {resource} has no entry descriptor"));
+        };
         let &(var, img_type) = self.storage_images.get(&binding).ok_or_else(|| {
             err_spirv!(
                 "storage image binding(set={}, binding={}) has no declared global",
@@ -418,6 +432,13 @@ pub fn lower_ssa_program(program: &ssa::stage::SpirvReady) -> Result<Vec<u32>> {
 
 fn lower_ssa_program_impl(program: &ssa::stage::SpirvReady) -> Result<Vec<u32>> {
     let mut constructor = Constructor::new();
+    constructor.resource_bindings = program
+        .entry_points
+        .iter()
+        .flat_map(|entry| {
+            entry.resource_bindings.iter().map(move |(&resource, &binding)| ((entry.id, resource), binding))
+        })
+        .collect();
     let function_variants = StorageFunctionVariants::for_spirv(program);
 
     // Collect entry point info for later
@@ -591,7 +612,7 @@ fn lower_ssa_program_impl(program: &ssa::stage::SpirvReady) -> Result<Vec<u32>> 
                 constructor.select_storage_accesses(&entry.spirv_storage_accesses(), Some(entry.id));
                 for input in &entry.inputs {
                     if let Some(br) = input.storage_binding() {
-                        if let Some(buffer) = constructor.storage_buffer(br) {
+                        if let Some(buffer) = constructor.descriptor_buffer(br) {
                             if !interfaces.contains(&buffer.variable) {
                                 interfaces.push(buffer.variable);
                             }
@@ -600,7 +621,7 @@ fn lower_ssa_program_impl(program: &ssa::stage::SpirvReady) -> Result<Vec<u32>> 
                 }
                 for output in &entry.outputs {
                     if let Some(br) = output.storage_binding() {
-                        if let Some(buffer) = constructor.storage_buffer(br) {
+                        if let Some(buffer) = constructor.descriptor_buffer(br) {
                             if !interfaces.contains(&buffer.variable) {
                                 interfaces.push(buffer.variable);
                             }
@@ -611,7 +632,7 @@ fn lower_ssa_program_impl(program: &ssa::stage::SpirvReady) -> Result<Vec<u32>> 
                 // the entry's typed `storage_bindings` list (e.g.
                 // parallelize's partials/result intermediates).
                 for sb in &entry.storage_bindings {
-                    if let Some(buffer) = constructor.storage_buffer(sb.binding) {
+                    if let Some(buffer) = constructor.descriptor_buffer(sb.binding) {
                         if !interfaces.contains(&buffer.variable) {
                             interfaces.push(buffer.variable);
                         }

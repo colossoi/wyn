@@ -2,6 +2,7 @@ use crate::ast::{BinaryOp, TypeName};
 use crate::op::BinaryOperator;
 use crate::tlc;
 use crate::tlc::test_support::TestBuilder;
+use crate::tlc::Producer;
 use crate::tlc::{Def, DefMeta, Family, Lambda, LoopKind, Payload, Program, Term, TermKind, VarRef};
 use crate::types;
 use crate::SymbolTable;
@@ -98,7 +99,10 @@ fn print_term<C: Payload, S: Payload>(term: &Term<C, S>, symbols: &SymbolTable, 
                 print_term(body, symbols, indent + 1)
             )
         }
-        TermKind::App { func, args } => {
+        TermKind::Produce {
+            operation: Producer::Call { func, args },
+            ..
+        } => {
             let args_str: Vec<_> = args.iter().map(|a| print_term(a, symbols, indent + 2)).collect();
             format!(
                 "{}App\n{}  func:\n{}\n{}  args:\n{}",
@@ -197,15 +201,18 @@ fn test_defunc_simple_lambda_no_capture() {
         id: b.next_id(),
         ty: arrow(i32_ty(), i32_ty()),
         span: b.span(),
-        kind: TermKind::Lambda(Lambda {
-            params: vec![(x_sym, i32_ty())],
-            body: Box::new(Term {
-                id: b.next_id(),
-                ty: i32_ty(),
-                span: b.span(),
-                kind: TermKind::Var(VarRef::Symbol(x_sym)),
-            }),
-            ret_ty: i32_ty(),
+        kind: TermKind::Lambda({
+            let destination = b.ids.destinations.alloc((i32_ty()).clone());
+            Lambda {
+                params: vec![(x_sym, i32_ty())],
+                body: Box::new(Term {
+                    id: b.next_id(),
+                    ty: i32_ty(),
+                    span: b.span(),
+                    kind: TermKind::Var(VarRef::Symbol(x_sym)),
+                }),
+                destination,
+            }
         }),
     };
 
@@ -253,30 +260,39 @@ fn test_defunc_lambda_with_capture() {
         id: b.next_id(),
         ty: arrow(i32_ty(), i32_ty()),
         span: b.span(),
-        kind: TermKind::Lambda(Lambda {
-            params: vec![(x_sym, i32_ty())],
-            body: Box::new(Term {
-                id: b.next_id(),
-                ty: i32_ty(),
-                span: b.span(),
-                kind: TermKind::App {
-                    func: Box::new(Term {
-                        id: b.next_id(),
-                        ty: arrow(i32_ty(), arrow(i32_ty(), i32_ty())),
-                        span: b.span(),
-                        kind: TermKind::BinOp(BinaryOp {
-                            op: BinaryOperator::Add,
-                        }),
-                    }),
-                    args: vec![Term {
+        kind: TermKind::Lambda({
+            let destination = b.ids.destinations.alloc((i32_ty()).clone());
+            Lambda {
+                params: vec![(x_sym, i32_ty())],
+                body: Box::new({
+                    let destination = b.ids.destinations.alloc((i32_ty()).clone());
+                    Term {
                         id: b.next_id(),
                         ty: i32_ty(),
                         span: b.span(),
-                        kind: TermKind::Var(VarRef::Symbol(y_sym)),
-                    }],
-                },
-            }),
-            ret_ty: i32_ty(),
+                        kind: TermKind::Produce {
+                            destination,
+                            operation: Producer::Call {
+                                func: Box::new(Term {
+                                    id: b.next_id(),
+                                    ty: arrow(i32_ty(), arrow(i32_ty(), i32_ty())),
+                                    span: b.span(),
+                                    kind: TermKind::BinOp(BinaryOp {
+                                        op: BinaryOperator::Add,
+                                    }),
+                                }),
+                                args: vec![Term {
+                                    id: b.next_id(),
+                                    ty: i32_ty(),
+                                    span: b.span(),
+                                    kind: TermKind::Var(VarRef::Symbol(y_sym)),
+                                }],
+                            },
+                        },
+                    }
+                }),
+                destination,
+            }
         }),
     };
 
@@ -303,10 +319,13 @@ fn test_defunc_lambda_with_capture() {
         id: b.next_id(),
         ty: arrow(i32_ty(), arrow(i32_ty(), i32_ty())),
         span: b.span(),
-        kind: TermKind::Lambda(Lambda {
-            params: vec![(y_sym, i32_ty())],
-            body: Box::new(let_expr),
-            ret_ty: arrow(i32_ty(), i32_ty()),
+        kind: TermKind::Lambda({
+            let destination = b.ids.destinations.alloc((arrow(i32_ty(), i32_ty())).clone());
+            Lambda {
+                params: vec![(y_sym, i32_ty())],
+                body: Box::new(let_expr),
+                destination,
+            }
         }),
     };
 
@@ -373,151 +392,187 @@ fn test_nested_hof_passthrough() {
     let span = b.span();
 
     // hof_inner = |f| |x| f(x)
-    let hof_inner_body = Term {
-        id: b.next_id(),
-        ty: i32_ty(),
-        span,
-        kind: TermKind::App {
-            func: Box::new(Term {
-                id: b.next_id(),
-                ty: arrow(i32_ty(), i32_ty()),
-                span,
-                kind: TermKind::Var(VarRef::Symbol(f_sym)),
-            }),
-            args: vec![Term {
-                id: b.next_id(),
-                ty: i32_ty(),
-                span,
-                kind: TermKind::Var(VarRef::Symbol(x_sym)),
-            }],
-        },
+    let hof_inner_body = {
+        let destination = b.ids.destinations.alloc((i32_ty()).clone());
+        Term {
+            id: b.next_id(),
+            ty: i32_ty(),
+            span,
+            kind: TermKind::Produce {
+                destination,
+                operation: Producer::Call {
+                    func: Box::new(Term {
+                        id: b.next_id(),
+                        ty: arrow(i32_ty(), i32_ty()),
+                        span,
+                        kind: TermKind::Var(VarRef::Symbol(f_sym)),
+                    }),
+                    args: vec![Term {
+                        id: b.next_id(),
+                        ty: i32_ty(),
+                        span,
+                        kind: TermKind::Var(VarRef::Symbol(x_sym)),
+                    }],
+                },
+            },
+        }
     };
 
     let hof_inner = Term {
         id: b.next_id(),
         ty: arrow(arrow(i32_ty(), i32_ty()), arrow(i32_ty(), i32_ty())),
         span,
-        kind: TermKind::Lambda(Lambda {
-            params: vec![(f_sym, arrow(i32_ty(), i32_ty())), (x_sym, i32_ty())],
-            body: Box::new(hof_inner_body),
-            ret_ty: i32_ty(),
+        kind: TermKind::Lambda({
+            let destination = b.ids.destinations.alloc((i32_ty()).clone());
+            Lambda {
+                params: vec![(f_sym, arrow(i32_ty(), i32_ty())), (x_sym, i32_ty())],
+                body: Box::new(hof_inner_body),
+                destination,
+            }
         }),
     };
 
     // hof_outer = |g| |y| hof_inner g y
     // Just passes g directly to hof_inner, no lambda wrapping
-    let hof_inner_call = Term {
-        id: b.next_id(),
-        ty: i32_ty(),
-        span,
-        kind: TermKind::App {
-            func: Box::new(Term {
-                id: b.next_id(),
-                ty: arrow(arrow(i32_ty(), i32_ty()), arrow(i32_ty(), i32_ty())),
-                span,
-                kind: TermKind::Var(VarRef::Symbol(hof_inner_sym)),
-            }),
-            args: vec![
-                Term {
-                    id: b.next_id(),
-                    ty: arrow(i32_ty(), i32_ty()),
-                    span,
-                    kind: TermKind::Var(VarRef::Symbol(g_sym)), // <-- Just passes g, no lambda
+    let hof_inner_call = {
+        let destination = b.ids.destinations.alloc((i32_ty()).clone());
+        Term {
+            id: b.next_id(),
+            ty: i32_ty(),
+            span,
+            kind: TermKind::Produce {
+                destination,
+                operation: Producer::Call {
+                    func: Box::new(Term {
+                        id: b.next_id(),
+                        ty: arrow(arrow(i32_ty(), i32_ty()), arrow(i32_ty(), i32_ty())),
+                        span,
+                        kind: TermKind::Var(VarRef::Symbol(hof_inner_sym)),
+                    }),
+                    args: vec![
+                        Term {
+                            id: b.next_id(),
+                            ty: arrow(i32_ty(), i32_ty()),
+                            span,
+                            kind: TermKind::Var(VarRef::Symbol(g_sym)), // <-- Just passes g, no lambda
+                        },
+                        Term {
+                            id: b.next_id(),
+                            ty: i32_ty(),
+                            span,
+                            kind: TermKind::Var(VarRef::Symbol(y_sym)),
+                        },
+                    ],
                 },
-                Term {
-                    id: b.next_id(),
-                    ty: i32_ty(),
-                    span,
-                    kind: TermKind::Var(VarRef::Symbol(y_sym)),
-                },
-            ],
-        },
+            },
+        }
     };
 
     let hof_outer = Term {
         id: b.next_id(),
         ty: arrow(arrow(i32_ty(), i32_ty()), arrow(i32_ty(), i32_ty())),
         span,
-        kind: TermKind::Lambda(Lambda {
-            params: vec![(g_sym, arrow(i32_ty(), i32_ty())), (y_sym, i32_ty())],
-            body: Box::new(hof_inner_call),
-            ret_ty: i32_ty(),
+        kind: TermKind::Lambda({
+            let destination = b.ids.destinations.alloc((i32_ty()).clone());
+            Lambda {
+                params: vec![(g_sym, arrow(i32_ty(), i32_ty())), (y_sym, i32_ty())],
+                body: Box::new(hof_inner_call),
+                destination,
+            }
         }),
     };
 
     // main = |cap| hof_outer (|a| a + cap) 5
-    let a_plus_cap = Term {
-        id: b.next_id(),
-        ty: i32_ty(),
-        span,
-        kind: TermKind::App {
-            func: Box::new(Term {
-                id: b.next_id(),
-                ty: arrow(i32_ty(), arrow(i32_ty(), i32_ty())),
-                span,
-                kind: TermKind::BinOp(BinaryOp {
-                    op: BinaryOperator::Add,
-                }),
-            }),
-            args: vec![
-                Term {
-                    id: b.next_id(),
-                    ty: i32_ty(),
-                    span,
-                    kind: TermKind::Var(VarRef::Symbol(a_sym)),
+    let a_plus_cap = {
+        let destination = b.ids.destinations.alloc((i32_ty()).clone());
+        Term {
+            id: b.next_id(),
+            ty: i32_ty(),
+            span,
+            kind: TermKind::Produce {
+                destination,
+                operation: Producer::Call {
+                    func: Box::new(Term {
+                        id: b.next_id(),
+                        ty: arrow(i32_ty(), arrow(i32_ty(), i32_ty())),
+                        span,
+                        kind: TermKind::BinOp(BinaryOp {
+                            op: BinaryOperator::Add,
+                        }),
+                    }),
+                    args: vec![
+                        Term {
+                            id: b.next_id(),
+                            ty: i32_ty(),
+                            span,
+                            kind: TermKind::Var(VarRef::Symbol(a_sym)),
+                        },
+                        Term {
+                            id: b.next_id(),
+                            ty: i32_ty(),
+                            span,
+                            kind: TermKind::Var(VarRef::Symbol(cap_sym)),
+                        },
+                    ],
                 },
-                Term {
-                    id: b.next_id(),
-                    ty: i32_ty(),
-                    span,
-                    kind: TermKind::Var(VarRef::Symbol(cap_sym)),
-                },
-            ],
-        },
+            },
+        }
     };
 
     let capturing_lambda = Term {
         id: b.next_id(),
         ty: arrow(i32_ty(), i32_ty()),
         span,
-        kind: TermKind::Lambda(Lambda {
-            params: vec![(a_sym, i32_ty())],
-            body: Box::new(a_plus_cap),
-            ret_ty: i32_ty(),
+        kind: TermKind::Lambda({
+            let destination = b.ids.destinations.alloc((i32_ty()).clone());
+            Lambda {
+                params: vec![(a_sym, i32_ty())],
+                body: Box::new(a_plus_cap),
+                destination,
+            }
         }),
     };
 
-    let main_body = Term {
-        id: b.next_id(),
-        ty: i32_ty(),
-        span,
-        kind: TermKind::App {
-            func: Box::new(Term {
-                id: b.next_id(),
-                ty: arrow(arrow(i32_ty(), i32_ty()), arrow(i32_ty(), i32_ty())),
-                span,
-                kind: TermKind::Var(VarRef::Symbol(hof_outer_sym)),
-            }),
-            args: vec![
-                capturing_lambda,
-                Term {
-                    id: b.next_id(),
-                    ty: i32_ty(),
-                    span,
-                    kind: TermKind::IntLit("5".to_string()),
+    let main_body = {
+        let destination = b.ids.destinations.alloc((i32_ty()).clone());
+        Term {
+            id: b.next_id(),
+            ty: i32_ty(),
+            span,
+            kind: TermKind::Produce {
+                destination,
+                operation: Producer::Call {
+                    func: Box::new(Term {
+                        id: b.next_id(),
+                        ty: arrow(arrow(i32_ty(), i32_ty()), arrow(i32_ty(), i32_ty())),
+                        span,
+                        kind: TermKind::Var(VarRef::Symbol(hof_outer_sym)),
+                    }),
+                    args: vec![
+                        capturing_lambda,
+                        Term {
+                            id: b.next_id(),
+                            ty: i32_ty(),
+                            span,
+                            kind: TermKind::IntLit("5".to_string()),
+                        },
+                    ],
                 },
-            ],
-        },
+            },
+        }
     };
 
     let main_def = Term {
         id: b.next_id(),
         ty: arrow(i32_ty(), i32_ty()),
         span,
-        kind: TermKind::Lambda(Lambda {
-            params: vec![(cap_sym, i32_ty())],
-            body: Box::new(main_body),
-            ret_ty: i32_ty(),
+        kind: TermKind::Lambda({
+            let destination = b.ids.destinations.alloc((i32_ty()).clone());
+            Lambda {
+                params: vec![(cap_sym, i32_ty())],
+                body: Box::new(main_body),
+                destination,
+            }
         }),
     };
 
@@ -631,15 +686,18 @@ fn specialized_hof_preserves_consuming_data_param_diet() {
         id: b.next_id(),
         ty: i2i.clone(),
         span: b.span(),
-        kind: TermKind::Lambda(Lambda {
-            params: vec![(n_sym, i32_ty())],
-            body: Box::new(Term {
-                id: b.next_id(),
-                ty: i32_ty(),
-                span: b.span(),
-                kind: TermKind::Var(VarRef::Symbol(n_sym)),
-            }),
-            ret_ty: i32_ty(),
+        kind: TermKind::Lambda({
+            let destination = b.ids.destinations.alloc((i32_ty()).clone());
+            Lambda {
+                params: vec![(n_sym, i32_ty())],
+                body: Box::new(Term {
+                    id: b.next_id(),
+                    ty: i32_ty(),
+                    span: b.span(),
+                    kind: TermKind::Var(VarRef::Symbol(n_sym)),
+                }),
+                destination,
+            }
         }),
     };
 
@@ -649,28 +707,31 @@ fn specialized_hof_preserves_consuming_data_param_diet() {
         id: b.next_id(),
         ty: apply_ty.clone(),
         span: b.span(),
-        kind: TermKind::Lambda(Lambda {
-            params: vec![(f_sym, i2i.clone()), (a_sym, arr.clone())],
-            body: Box::new(Term {
-                id: b.next_id(),
-                ty: i32_ty(),
-                span: b.span(),
-                kind: TermKind::Index {
-                    array: Box::new(Term {
-                        id: b.next_id(),
-                        ty: arr.clone(),
-                        span: b.span(),
-                        kind: TermKind::Var(VarRef::Symbol(a_sym)),
-                    }),
-                    index: Box::new(Term {
-                        id: b.next_id(),
-                        ty: i32_ty(),
-                        span: b.span(),
-                        kind: TermKind::IntLit("0".to_string()),
-                    }),
-                },
-            }),
-            ret_ty: i32_ty(),
+        kind: TermKind::Lambda({
+            let destination = b.ids.destinations.alloc((i32_ty()).clone());
+            Lambda {
+                params: vec![(f_sym, i2i.clone()), (a_sym, arr.clone())],
+                body: Box::new(Term {
+                    id: b.next_id(),
+                    ty: i32_ty(),
+                    span: b.span(),
+                    kind: TermKind::Index {
+                        array: Box::new(Term {
+                            id: b.next_id(),
+                            ty: arr.clone(),
+                            span: b.span(),
+                            kind: TermKind::Var(VarRef::Symbol(a_sym)),
+                        }),
+                        index: Box::new(Term {
+                            id: b.next_id(),
+                            ty: i32_ty(),
+                            span: b.span(),
+                            kind: TermKind::IntLit("0".to_string()),
+                        }),
+                    },
+                }),
+                destination,
+            }
         }),
     };
 
@@ -679,31 +740,40 @@ fn specialized_hof_preserves_consuming_data_param_diet() {
         id: b.next_id(),
         ty: arrow(arr.clone(), i32_ty()),
         span: b.span(),
-        kind: TermKind::Lambda(Lambda {
-            params: vec![(x_sym, arr.clone())],
-            body: Box::new(Term {
-                id: b.next_id(),
-                ty: i32_ty(),
-                span: b.span(),
-                kind: TermKind::App {
-                    func: Box::new(Term {
+        kind: TermKind::Lambda({
+            let destination = b.ids.destinations.alloc((i32_ty()).clone());
+            Lambda {
+                params: vec![(x_sym, arr.clone())],
+                body: Box::new({
+                    let destination = b.ids.destinations.alloc((i32_ty()).clone());
+                    Term {
                         id: b.next_id(),
-                        ty: apply_ty.clone(),
+                        ty: i32_ty(),
                         span: b.span(),
-                        kind: TermKind::Var(VarRef::Symbol(apply_sym)),
-                    }),
-                    args: vec![
-                        callback,
-                        Term {
-                            id: b.next_id(),
-                            ty: arr.clone(),
-                            span: b.span(),
-                            kind: TermKind::Var(VarRef::Symbol(x_sym)),
+                        kind: TermKind::Produce {
+                            destination,
+                            operation: Producer::Call {
+                                func: Box::new(Term {
+                                    id: b.next_id(),
+                                    ty: apply_ty.clone(),
+                                    span: b.span(),
+                                    kind: TermKind::Var(VarRef::Symbol(apply_sym)),
+                                }),
+                                args: vec![
+                                    callback,
+                                    Term {
+                                        id: b.next_id(),
+                                        ty: arr.clone(),
+                                        span: b.span(),
+                                        kind: TermKind::Var(VarRef::Symbol(x_sym)),
+                                    },
+                                ],
+                            },
                         },
-                    ],
-                },
-            }),
-            ret_ty: i32_ty(),
+                    }
+                }),
+                destination,
+            }
         }),
     };
 

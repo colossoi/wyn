@@ -26,6 +26,7 @@ use crate::FunctionId;
 use crate::ResourceAccess;
 use crate::{LookupMap, LookupSet};
 use std::fmt::Write as _;
+use wyn_host::ResourceId;
 
 use polytype::Type as PolyType;
 
@@ -668,7 +669,11 @@ fn is_view_array_ty(ty: &polytype::Type<TypeName>) -> bool {
 }
 
 fn atomic_storage_bindings(program: &ssa::stage::WgslReady) -> LookupSet<(BindingRef, types::Type)> {
-    fn collect(body: &FuncBody, bindings: &mut LookupSet<(BindingRef, types::Type)>) {
+    fn collect(
+        program: &ssa::stage::WgslReady,
+        body: &FuncBody,
+        bindings: &mut LookupSet<(BindingRef, types::Type)>,
+    ) {
         for (_, atomic) in body.inner.insts.iter() {
             let InstKind::Atomic { place, .. } = &atomic.data else {
                 continue;
@@ -680,7 +685,11 @@ fn atomic_storage_bindings(program: &ssa::stage::WgslReady) -> LookupSet<(Bindin
             if let Some(view) = view {
                 let ty = body.get_value_type(view);
                 if let (Some(binding), Some(element)) = (types::array_view_buffer(ty), ty.elem_type()) {
-                    bindings.insert((binding, element.clone()));
+                    for entry in &program.entry_points {
+                        if let Some(binding) = entry.resource_bindings.get(&binding) {
+                            bindings.insert((*binding, element.clone()));
+                        }
+                    }
                 }
             }
         }
@@ -688,10 +697,10 @@ fn atomic_storage_bindings(program: &ssa::stage::WgslReady) -> LookupSet<(Bindin
 
     let mut bindings = LookupSet::new();
     for function in &program.functions {
-        collect(&function.body, &mut bindings);
+        collect(program, &function.body, &mut bindings);
     }
     for entry in &program.entry_points {
-        collect(&entry.body, &mut bindings);
+        collect(program, &entry.body, &mut bindings);
     }
     bindings
 }
@@ -1904,7 +1913,7 @@ struct BodyLowerCtx<'a, 'b> {
     /// Workgroup view name (`_wg_<entry>_<id>`) keyed by `StorageView` result ValueId.
     /// Storage views recover their buffer name from the type's region; only
     /// workgroup views (whose name isn't in any type) need this.
-    workgroup_view_name: LookupMap<ValueId, String>,
+    local_view_name: LookupMap<ValueId, String>,
     /// WGSL place expression per `PlaceId` — output variable name,
     /// `_alloca_N` for function-local `Alloca`s, or `buf[offset+idx]`
     /// for `ViewIndex`. Consumed by `Load` / `Store` in `emit_nodes`.
@@ -1948,7 +1957,7 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
             immutable_addresses: LookupSet::new(),
             writable: LookupSet::new(),
             needs_mutable_binding,
-            workgroup_view_name: LookupMap::new(),
+            local_view_name: LookupMap::new(),
             place_targets: LookupMap::new(),
             return_statement: "return;".into(),
             output_target_names: LookupMap::new(),
@@ -1962,7 +1971,10 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
             InstKind::ViewIndex { view, result, .. } if *result == place => {
                 view.as_ssa().is_some_and(|view| {
                     let ty = self.body.get_value_type(view);
-                    types::array_view_buffer(ty).zip(ty.elem_type()).is_some_and(|(binding, element)| {
+                    types::array_view_buffer(ty).zip(ty.elem_type()).is_some_and(|(resource, element)| {
+                        let Ok(binding) = self.resource_binding(resource) else {
+                            return false;
+                        };
                         self.ctx
                             .current_storage_accesses
                             .get(&binding)
@@ -2108,8 +2120,11 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
     /// from the `ViewHandle` set when the view was created.
     fn view_buffer_name(&self, view_ssa: ValueId) -> Result<String> {
         match types::array_view_buffer(self.body.get_value_type(view_ssa)) {
-            Some(br) => self.storage_name(br.set, br.binding),
-            None => self.workgroup_view_name.get(&view_ssa).cloned().ok_or_else(|| {
+            Some(resource) => {
+                let binding = self.resource_binding(resource)?;
+                self.storage_name(binding.set, binding.binding)
+            }
+            None => self.local_view_name.get(&view_ssa).cloned().ok_or_else(|| {
                 err_wgsl_at!(
                     self.blame_span(),
                     "view {:?} has neither a concrete buffer nor a workgroup name",
@@ -2134,7 +2149,25 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
         ))
     }
 
-    fn storage_image_name(&self, binding: BindingRef) -> Result<String> {
+    fn resource_binding(&self, resource: ResourceId) -> Result<BindingRef> {
+        let binding = self
+            .ctx
+            .program
+            .entry_points
+            .iter()
+            .find(|entry| Some(entry.id) == self.ctx.current_entry)
+            .and_then(|entry| entry.resource_bindings.get(&resource));
+        let Some(binding) = binding else {
+            return Err(err_wgsl_at!(
+                self.blame_span(),
+                "resource {resource} has no entry descriptor"
+            ));
+        };
+        Ok(*binding)
+    }
+
+    fn storage_image_name(&self, resource: ResourceId) -> Result<String> {
+        let binding = self.resource_binding(resource)?;
         let declared =
             self.ctx.program.entry_points.iter().flat_map(|entry| &entry.inputs).any(|input| {
                 input.storage_image_binding().is_some_and(|(candidate, ..)| candidate == binding)
@@ -3281,23 +3314,6 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
                             arg_strs[0], arg_strs[1], arg_strs[2], arg_strs[3]
                         ));
                     }
-                    if *id == known.storage_len && args.len() == 2 {
-                        let set = self.resolve_const_u32(args[0]);
-                        let binding = self.resolve_const_u32(args[1]);
-                        match (set, binding) {
-                            (Some(s), Some(b)) => {
-                                let name = self.storage_name(s, b)?;
-                                let expr = format!("arrayLength(&{})", name);
-                                return Ok(if wants_i32 { format!("i32({})", expr) } else { expr });
-                            }
-                            _ => {
-                                return Err(err_wgsl_at!(
-                                    self.blame_span(),
-                                    "_w_intrinsic_storage_len expects const set/binding args"
-                                ));
-                            }
-                        }
-                    }
                     // `_w_intrinsic_length(arr)` is array length, semantically
                     // distinct from WGSL's vector-magnitude `length`. For a
                     // fixed-size composite array we emit the statically-known
@@ -3537,7 +3553,7 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
                         let Some(entry) = self.ctx.current_entry else {
                             return Err(err_wgsl_at!(self.blame_span(), "workgroup view outside an entry"));
                         };
-                        self.workgroup_view_name.insert(result_id, format!("_wg_{}_{}", entry.0, id));
+                        self.local_view_name.insert(result_id, format!("_wg_{}_{}", entry.0, id));
                     }
                     let inherited = matches!(src, op::PureViewSource::Inherited);
                     let count = operands.len() - usize::from(inherited);
@@ -3547,8 +3563,8 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
                         .collect::<Result<Vec<_>>>()?;
                     if inherited {
                         if let Some(parent) = operands[count].as_ssa() {
-                            if let Some(name) = self.workgroup_view_name.get(&parent).cloned() {
-                                self.workgroup_view_name.insert(result_id, name);
+                            if let Some(name) = self.local_view_name.get(&parent).cloned() {
+                                self.local_view_name.insert(result_id, name);
                             }
                         }
                         let parent = self.get_value(operands[count])?;
@@ -3558,6 +3574,18 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
                     Ok(format!("{ty}({})", fields.join(", ")))
                 }
 
+                op::OpTag::StorageLength(resource) => {
+                    let binding = self.resource_binding(*resource)?;
+                    let name = self.storage_name(binding.set, binding.binding)?;
+                    let expression = format!("arrayLength(&{name})");
+                    Ok(
+                        if matches!(result_ty, Some(PolyType::Constructed(TypeName::Int(32), _))) {
+                            format!("i32({expression})")
+                        } else {
+                            expression
+                        },
+                    )
+                }
                 op::OpTag::StorageViewLen => {
                     // Length is the `.y` of the view's `vec2<u32>` value.
                     let view = operands[0];
@@ -3566,6 +3594,20 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
                 }
             },
 
+            InstKind::PlaceView { place, length } => {
+                let Some(result) = inst.result else {
+                    return Err(err_wgsl_at!(self.blame_span(), "local view requires a result"));
+                };
+                let Some(target) = self.place_targets.get(place).cloned() else {
+                    return Err(err_wgsl_at!(
+                        self.blame_span(),
+                        "local view requires an allocated place"
+                    ));
+                };
+                self.local_view_name.insert(result, target);
+                let length = self.get_value(*length)?;
+                Ok(format!("vec2<u32>(0u, u32({length}))"))
+            }
             // OutputSlot / Alloca / ViewIndex / PlaceIndex / Load / Store are
             // all handled specially in `emit_nodes` (they produce places or
             // emit statements, not let-binding expressions). Reaching

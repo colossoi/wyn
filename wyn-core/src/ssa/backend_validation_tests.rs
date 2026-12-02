@@ -65,6 +65,7 @@ fn entry_with(params: Vec<Type<TypeName>>, return_ty: Type<TypeName>) -> EntryPo
         },
         inputs: Vec::new(),
         parameter_inputs: Vec::new(),
+        resource_bindings: Default::default(),
         outputs: Vec::new(),
         storage_bindings: Vec::new(),
         stage_descriptor_storage_accesses: LookupMap::new(),

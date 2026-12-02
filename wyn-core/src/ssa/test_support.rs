@@ -22,17 +22,18 @@ pub(crate) fn storage_write_value(
     ty: types::Type,
     value: impl FnOnce(&mut FuncBuilder) -> ValueRef,
 ) -> EntryPoint {
+    let resource = wyn_host::ResourceId(0);
     let mut builder = FuncBuilder::new(vec![], types::unit());
     let value = value(&mut builder);
     let view_ty = types::view_array_with_size(
         &ty,
         types::Type::Constructed(types::TypeName::Size(4), vec![]),
-        types::buffer_tag(binding),
+        types::buffer_tag(resource),
     );
     let view = builder
         .push_inst(
             InstKind::Op {
-                tag: OpTag::StorageView(PureViewSource::Storage(binding)),
+                tag: OpTag::StorageView(PureViewSource::Storage(resource)),
                 operands: vec![
                     ValueRef::Const(ConstantValue::U32(0)),
                     ValueRef::Const(ConstantValue::U32(4)),
@@ -60,6 +61,7 @@ pub(crate) fn storage_write_value(
         },
         inputs: vec![],
         parameter_inputs: vec![],
+        resource_bindings: LookupMap::from_iter([(resource, binding)]),
         outputs: vec![],
         storage_bindings: vec![StorageBindingDecl {
             binding,
@@ -161,6 +163,7 @@ pub(crate) fn graphics(vertex: bool, colors: &[Vec<f32>]) -> EntryPoint {
             },
         }],
         parameter_inputs: vec![vec![0]],
+        resource_bindings: Default::default(),
         outputs,
         storage_bindings: vec![],
         stage_descriptor_storage_accesses: Default::default(),
@@ -194,6 +197,7 @@ pub(crate) fn scalar_entry(
         body: builder.finish().unwrap(),
         execution_model: ExecutionModel::Fragment,
         parameter_inputs: (0..params.len()).map(|index| vec![index]).collect(),
+        resource_bindings: Default::default(),
         inputs: params
             .into_iter()
             .enumerate()

@@ -7,9 +7,7 @@
 (relation BranchCandidate (OperationKey RegionKey))
 
 ; Forward proven product projections through the graph editor.
-(rule ((LiveOperation operation) (ResultOrigin (ValueNameRef output) operation 0)
-       (= (ProjectionAlias (ValueNameRef output)) (ValueNameRef input)) (!= input output))
-      ((ForwardCandidate (ValueNameRef output) (ValueNameRef input))) :ruleset graph-candidates)
+
 ; Rewire keyed cells in place; immutable index proofs are rebuilt independently.
 (function RewrittenIndex (IndexExp) IndexExp :no-merge)
 (function IndexReplacement (IndexExp) bool :merge (or old new))
@@ -86,12 +84,3 @@
       ((set (RewrittenAccumulatorInfo info) (AccumulatorInfo replacement elements))) :ruleset graph-substitution)
 (rule ((= old (AccumulatorType token)) (= replacement (RewrittenAccumulatorInfo old)) (!= old replacement))
       ((delete (AccumulatorType token)) (set (AccumulatorType token) replacement)) :ruleset graph-apply)
-(rule ((= (RegionReturnType region slot) (ReturnAccumulator old))
-       (= replacement (RewrittenAccumulatorInfo old)) (!= old replacement))
-      ((delete (RegionReturnType region slot)) (set (RegionReturnType region slot) (ReturnAccumulator replacement))) :ruleset graph-apply)
-(rule ((= (FunctionResultType function slot) (ReturnAccumulator old))
-       (= replacement (RewrittenAccumulatorInfo old)) (!= old replacement))
-      ((delete (FunctionResultType function slot)) (set (FunctionResultType function slot) (ReturnAccumulator replacement))) :ruleset graph-apply)
-(rule ((= (CallReturnType operation slot) (ReturnAccumulator old))
-       (= replacement (RewrittenAccumulatorInfo old)) (!= old replacement))
-      ((delete (CallReturnType operation slot)) (set (CallReturnType operation slot) (ReturnAccumulator replacement))) :ruleset graph-apply)

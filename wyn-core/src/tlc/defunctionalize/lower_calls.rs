@@ -7,6 +7,7 @@
 use super::{ClosureConverted, Defunctionalized};
 use crate::builtins;
 use crate::tlc::data::{ExplicitCapturesPayload, ExplicitClosurePayload};
+use crate::tlc::Producer;
 use crate::tlc::{Program, RewriteDecision, Term, TermId, TermIdSource, TermKind, TermRewriter, VarRef};
 use crate::{LookupMap, SymbolId, SymbolTable};
 
@@ -43,7 +44,11 @@ fn verify_term(
     arities: &LookupMap<SymbolId, usize>,
     symbols: &SymbolTable,
 ) -> Result<(), ClosureCallsLowerError> {
-    if let TermKind::App { func, args } = &term.kind {
+    if let TermKind::Produce {
+        destination: _,
+        operation: Producer::Call { func, args },
+    } = &term.kind
+    {
         if !is_static_func(&func.kind) {
             return Err(ClosureCallsLowerError::IndirectCall {
                 def,
@@ -91,17 +96,33 @@ fn discriminant_name(kind: &TermKind<ExplicitClosurePayload, ExplicitCapturesPay
         TermKind::UnOp(_) => "UnOp",
         TermKind::Lambda(_) => "Lambda",
         TermKind::Closure(_) => "Closure",
-        TermKind::App { .. } => "App",
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Call { .. },
+        } => "App",
         TermKind::Let { .. } => "Let",
         TermKind::IntLit(_) => "IntLit",
         TermKind::FloatLit(_) => "FloatLit",
         TermKind::BoolLit(_) => "BoolLit",
         TermKind::Extern(_) => "Extern",
-        TermKind::If { .. } => "If",
+        TermKind::If { .. }
+        | TermKind::Produce {
+            operation: Producer::Branch { .. },
+            ..
+        } => "If",
         TermKind::Loop { .. } => "Loop",
-        TermKind::Soac(_) => "Soac",
-        TermKind::ArrayExpr(_) => "ArrayExpr",
-        TermKind::Tuple(_) => "Tuple",
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Soac(_),
+        } => "Soac",
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Array(_),
+        } => "ArrayExpr",
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Product(_),
+        } => "Tuple",
         TermKind::TupleProj { .. } => "TupleProj",
         TermKind::Index { .. } => "Index",
         TermKind::VecLit(_) => "VecLit",
@@ -123,7 +144,11 @@ impl TermRewriter<ExplicitClosurePayload, ExplicitCapturesPayload> for CallLower
         &mut self,
         term: &mut Term<ExplicitClosurePayload, ExplicitCapturesPayload>,
     ) -> RewriteDecision {
-        let TermKind::App { func, args } = &mut term.kind else {
+        let TermKind::Produce {
+            destination: _,
+            operation: Producer::Call { func, args },
+        } = &mut term.kind
+        else {
             return RewriteDecision::Unchanged;
         };
         let TermKind::Closure(closure) = &mut func.kind else {

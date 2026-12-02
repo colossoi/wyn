@@ -8,6 +8,7 @@ use crate::builtins::by_id;
 use crate::tlc::context::RewriteGlobal;
 use crate::tlc::data::PolymorphicDefinition;
 use crate::tlc::test_support::TestBuilder;
+use crate::tlc::Producer;
 use crate::tlc::{Def, DefMeta, Program, Term, TermKind};
 use crate::types;
 use crate::LookupSet;
@@ -43,14 +44,20 @@ fn test_specialize_sign_f32() {
         }),
     };
 
-    let sign_call = Term {
-        id: b.next_id(),
-        ty: f32_ty.clone(),
-        span: b.span(),
-        kind: TermKind::App {
-            func: Box::new(sign_var),
-            args: vec![x_var],
-        },
+    let sign_call = {
+        let destination = b.ids.destinations.alloc((f32_ty.clone()).clone());
+        Term {
+            id: b.next_id(),
+            ty: f32_ty.clone(),
+            span: b.span(),
+            kind: TermKind::Produce {
+                destination,
+                operation: Producer::Call {
+                    func: Box::new(sign_var),
+                    args: vec![x_var],
+                },
+            },
+        }
     };
 
     let (symbols, term_ids) = b.finish();
@@ -79,7 +86,10 @@ fn test_specialize_sign_f32() {
 
     // Check that sign became f32.sign
     match &program.defs[0].body.kind {
-        TermKind::App { func, .. } => {
+        TermKind::Produce {
+            operation: Producer::Call { func, .. },
+            ..
+        } => {
             let name = match &func.kind {
                 TermKind::Var(VarRef::Symbol(sym)) => {
                     program.symbols.get(*sym).expect("BUG: symbol not in table").clone()
@@ -132,14 +142,20 @@ fn test_specialize_min_i32() {
         }),
     };
 
-    let min_a_b = Term {
-        id: b.next_id(),
-        ty: i32_ty.clone(),
-        span: b.span(),
-        kind: TermKind::App {
-            func: Box::new(min_var),
-            args: vec![a_var, b_var],
-        },
+    let min_a_b = {
+        let destination = b.ids.destinations.alloc((i32_ty.clone()).clone());
+        Term {
+            id: b.next_id(),
+            ty: i32_ty.clone(),
+            span: b.span(),
+            kind: TermKind::Produce {
+                destination,
+                operation: Producer::Call {
+                    func: Box::new(min_var),
+                    args: vec![a_var, b_var],
+                },
+            },
+        }
     };
 
     let (symbols, term_ids) = b.finish();
@@ -168,7 +184,10 @@ fn test_specialize_min_i32() {
 
     // Check that min became i32.min in the application
     match &program.defs[0].body.kind {
-        TermKind::App { func, args } => {
+        TermKind::Produce {
+            operation: Producer::Call { func, args },
+            ..
+        } => {
             let name = match &func.kind {
                 TermKind::Var(VarRef::Symbol(sym)) => {
                     program.symbols.get(*sym).expect("BUG: symbol not in table").clone()

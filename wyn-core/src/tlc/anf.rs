@@ -17,6 +17,7 @@
 
 use super::{Family, Payload, Program, Term, TermKind};
 use crate::ast::TypeName;
+use crate::tlc::Producer;
 use polytype::Type;
 
 /// Verify the array-producer ANF invariant for every def body. Returns the
@@ -53,7 +54,10 @@ fn walk<C: Payload, S: Payload>(term: &Term<C, S>) -> Result<(), &'static str> {
         TermKind::Index { array, .. } if is_inline_producer(array) => {
             return Err("Index array operand is an inline producer (not ANF)");
         }
-        TermKind::App { args, .. } if args.iter().any(is_inline_producer) => {
+        TermKind::Produce {
+            destination,
+            operation: Producer::Call { args, .. },
+        } if args.iter().any(is_inline_producer) => {
             return Err("App argument is an inline array producer (not ANF)");
         }
         _ => {}
@@ -83,7 +87,13 @@ fn walk<C: Payload, S: Payload>(term: &Term<C, S>) -> Result<(), &'static str> {
 /// `Term` operand position is the thing the backend can't place. An `Index`
 /// array operand is array-typed by construction, so this gate is a no-op there.
 fn is_inline_producer<C: Payload, S: Payload>(t: &Term<C, S>) -> bool {
-    matches!(&t.kind, TermKind::Soac(_)) && matches!(&t.ty, Type::Constructed(TypeName::Array, _))
+    matches!(
+        &t.kind,
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Soac(_)
+        }
+    ) && matches!(&t.ty, Type::Constructed(TypeName::Array, _))
 }
 
 #[cfg(test)]

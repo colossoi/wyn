@@ -1,8 +1,10 @@
 //! Instantiate a region using its actual edges and the caller's argument identities.
 use super::ir::Code;
 use super::properties;
+use crate::destination::{Destination, DestinationId};
 use crate::egglog::graph::{
-    ArgumentSite, CertificateSite, CollectiveInput, Formula, Graph, IterationDomain, ParallelResults, State,
+    ArgumentSite, CertificateSite, CollectiveInput, DestinationSite, Formula, Graph, IterationDomain,
+    ParallelResults, State,
 };
 use crate::egglog::{output_error, query::Query, OptimizeError};
 use crate::{LookupMap, LookupSet, StableMap};
@@ -78,10 +80,39 @@ pub(in crate::egglog) fn clone_region(
     context: Value,
     root: Value,
     arguments: &[Value],
+    destination: Option<&Destination>,
 ) -> Result<ClonedRegion, OptimizeError> {
+    let mut destination_roots = LookupMap::new();
+    if let Some(destination) = destination {
+        let formal = graph.destination(DestinationSite::Region(root))?;
+        if !formal.fields().is_empty() {
+            return Err(output_error("region result parameter must be a destination root"));
+        }
+        if graph.destination_type(&formal)? != graph.destination_type(destination)? {
+            return Err(output_error(
+                "cloned region destination type differs from its parameter",
+            ));
+        }
+        destination_roots.insert(formal.root(), destination.clone());
+    }
     let formals = graph.parameters(root);
     if formals.len() != arguments.len() {
         return Err(output_error("region entry edge has the wrong argument count"));
+    }
+    for (&formal, &argument) in formals.iter().zip(arguments) {
+        if let Some(formal) = graph.referenced_destination(formal) {
+            let Some(actual) = graph.referenced_destination(argument) else {
+                return Err(output_error("aggregate argument has no destination reference"));
+            };
+            if !formal.fields().is_empty()
+                || graph.destination_type(&formal)? != graph.destination_type(&actual)?
+            {
+                return Err(output_error(
+                    "aggregate argument differs from its destination parameter",
+                ));
+            }
+            destination_roots.insert(formal.root(), actual);
+        }
     }
     let mut names = LookupSet::new();
     let mut pending = vec![root];
@@ -142,7 +173,10 @@ pub(in crate::egglog) fn clone_region(
 
     graph
         .update(|mut sink| {
-            let mut clone = CloneNames::default();
+            let mut clone = CloneNames {
+                destinations: destination_roots,
+                ..CloneNames::default()
+            };
             for (old, original, new, replacement, kind) in bindings {
                 clone.names.insert(old, new);
                 if kind == "ValueNameRef" {
@@ -153,9 +187,7 @@ pub(in crate::egglog) fn clone_region(
             for (name, kind, raw) in definitions {
                 let replacement = if kind == "ValueNameRef" {
                     let value = sink.add("ClonedValue", (context, raw))?;
-                    if let Some(ty) = sink.lookup("ValueType", raw)? {
-                        sink.set_value_type(value, ty)?;
-                    }
+                    sink.clone_value_declaration(raw, value, &mut clone.destinations)?;
                     clone.values.insert(raw, value);
                     value
                 } else {
@@ -179,13 +211,11 @@ pub(in crate::egglog) fn clone_region(
             for region in regions {
                 let target = sink.add("ClonedRegion", (context, region.source))?;
                 sink.add("FlowScope", target)?;
-                for (slot, _) in region.yields.iter().enumerate() {
-                    let slot = slot as i64;
-                    if let Some(info) = sink.lookup("RegionReturnType", (region.source, slot))? {
-                        let info = clone.return_type(&mut sink, info)?;
-                        sink.set("RegionReturnType", (target, slot), info)?;
-                    }
-                }
+                sink.clone_destination(
+                    DestinationSite::Region(region.source),
+                    DestinationSite::Region(target),
+                    &mut clone.destinations,
+                )?;
                 for (slot, certificate) in region.certificates {
                     sink.add_certificate(CertificateSite::Yield(target, slot), clone.value(certificate));
                 }
@@ -213,6 +243,7 @@ pub(in crate::egglog) fn clone_region(
 
 #[derive(Default)]
 struct CloneNames {
+    destinations: LookupMap<DestinationId, Destination>,
     names: LookupMap<Value, Value>,
     values: LookupMap<Value, Value>,
     indices: LookupMap<Value, Value>,
@@ -327,18 +358,6 @@ impl CloneNames {
         }
     }
 
-    fn return_type(&mut self, sink: &mut State<'_, '_, '_>, info: Value) -> Result<Value, Error> {
-        let Some(args) = fields(sink, "ReturnAccumulator", info)? else {
-            return Ok(info);
-        };
-        let accumulator = self.accumulator(sink, args[0])?;
-        if accumulator == args[0] {
-            Ok(info)
-        } else {
-            sink.add("ReturnAccumulator", accumulator)
-        }
-    }
-
     fn domain(
         &mut self,
         sink: &mut State<'_, '_, '_>,
@@ -361,17 +380,17 @@ impl CloneNames {
     ) -> Result<(), Error> {
         let key = sink.add("ClonedOperation", (context, operation.source))?;
         sink.copy_occurrence(operation.source, key)?;
+        sink.clone_destination(
+            DestinationSite::Operation(operation.source),
+            DestinationSite::Operation(key),
+            &mut self.destinations,
+        )?;
         properties::visit(
             &operation.code,
             operation.inputs.len() as i64,
             operation.outputs.len() as i64,
             |property| {
-                if let Some(mut value) = property.read(sink, operation.source)? {
-                    if property.table == "CallReturnType" {
-                        if let properties::Contents::Value(info) = &mut value {
-                            *info = self.return_type(sink, *info)?;
-                        }
-                    }
+                if let Some(value) = property.read(sink, operation.source)? {
                     property.write(sink, key, value)?;
                 }
                 Ok(())

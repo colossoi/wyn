@@ -174,12 +174,12 @@ fn dead_pure_elimination_removes_unused_texture_samples() {
 fn dead_pure_elimination_preserves_storage_updates_and_opaque_calls() {
     use crate::ssa::types::ConstantValue;
     use crate::types::{buffer_tag, i32, view_array_with_size};
-    use crate::{BindingRef, FunctionId};
+    use crate::FunctionId;
 
     let view_ty = view_array_with_size(
         &i32(),
         Type::Constructed(TypeName::Size(4), vec![]),
-        buffer_tag(BindingRef::new(0, 0)),
+        buffer_tag(wyn_host::ResourceId(0)),
     );
     let mut builder = FuncBuilder::new(vec![view_ty.clone(), i32()], i32());
     let dest = builder.get_param(0);

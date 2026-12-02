@@ -13,9 +13,10 @@ use crate::error::{CompilerError, Result};
 use crate::op::{BinaryOperator, OpTag};
 use crate::timing;
 use crate::types::{Type, TypeExt, TypeName};
-use crate::{BindingRef, LookupMap, LookupSet};
+use crate::{LookupMap, LookupSet};
 use egglog_engine::{Read, Write};
 use wyn_graph::DominatorTree;
+use wyn_host::ResourceId;
 
 #[path = "local_slice.rs"]
 mod slices;
@@ -57,7 +58,7 @@ fn contains_local_array(ty: &Type) -> bool {
 fn op(
     body: &mut FuncBody,
     block: BlockId,
-    tag: OpTag<BindingRef>,
+    tag: OpTag<ResourceId>,
     operands: Vec<ValueRef>,
     ty: Type,
 ) -> ValueRef {
@@ -424,7 +425,7 @@ fn analyze(body: &FuncBody) -> Result<Analysis> {
                             InstKind::Op { tag: OpTag::Index | OpTag::DynamicExtract | OpTag::Materialize, .. } if i == 0)
                             || (i == 0 && (update(&node.data).is_some() || slices::source(&node.data).is_some()))
                             || matches!(&node.data, InstKind::Op { tag: OpTag::Intrinsic { id, .. }, .. }
-                                if *id == catalog().known().length || *id == catalog().known().storage_len);
+                                if *id == catalog().known().length);
                         if !modeled { sink.add("Escape", (v as i64,))?; }
                     }
                     for place in node.data.place_uses().into_iter().filter(|p| relevant_places.contains(p)) {
@@ -436,6 +437,7 @@ fn analyze(body: &FuncBody) -> Result<Analysis> {
                             sink.set("AllocationBoundary", (before, place_ids[&result]), true)?;
                         }
                         InstKind::PlaceIndex { place, result, .. } => { sink.add("PlaceIndex", (place_ids[&place], place_ids[&result]))?; }
+                        InstKind::PlaceView { place, .. } => { sink.add("BorrowedPlace", (place_ids[&place],))?; }
                         _ => {}
                     }
                 }
@@ -728,7 +730,7 @@ fn rewrite(
                 operands,
             } = &node.data
             {
-                if (*id == catalog().known().length || *id == catalog().known().storage_len)
+                if (*id == catalog().known().length)
                     && operands[0].as_ssa().is_some_and(|v| promoted.contains_key(&v))
                 {
                     // Fixed-array metadata never needs a snapshot of contents.

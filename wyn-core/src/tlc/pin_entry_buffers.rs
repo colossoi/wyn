@@ -1,24 +1,6 @@
-//! Pin each compute entry's storage-param buffer region into its type.
-//!
-//! After type inference a view-array entry param `xs: []f32` has an
-//! unresolved region *variable* in its type's buffer slot — the checker
-//! cannot know which descriptor `xs` reads, because the source never says
-//! so. The binding is decided separately, by `compute_entry_binding_layout`
-//! (auto-allocated `set, 0..N` in declaration order) or by an explicit
-//! `#[storage(set, binding)]` attribute. This pass takes that decided
-//! binding and writes it into the type: it substitutes the param's region
-//! variable → `Buffer(set, binding)` throughout the entry body.
-//!
-//! The entry is the one place a region is genuinely born (a buffer attaches
-//! to a parameter); every other view — a slice of `xs`, `xs` passed into a
-//! function, an element loaded from it — inherits its region by ordinary
-//! unification, exactly as element types flow. So pinning entry params is
-//! enough; `monomorphize` (which keys on the concrete region) then
-//! specializes view functions per buffer.
-//!
-//! Runs after stage extraction has created the final entry interfaces and
-//! before any pass that observes concrete regions.
+//! Assign program resource identities to entry parameter regions before specialization.
 
+use crate::tlc::Producer;
 #[cfg(test)]
 #[path = "pin_entry_buffers_tests.rs"]
 mod pin_entry_buffers_tests;
@@ -41,11 +23,13 @@ use crate::error::CompilerError;
 use crate::interface;
 use crate::interface::lowering::AUTO_STORAGE_SET;
 use crate::interface::{EntryDecl, EntryParamBindingKind};
+use crate::resources::Resources;
 use crate::types;
 use crate::types::{buffer_tag, TypeExt};
-use crate::{BindingRef, LookupMap, SymbolId};
+use crate::{LookupMap, SymbolId};
 use polytype::Type;
 use wyn_base::IdSource;
+use wyn_host::ResourceId;
 
 /// TLC after entry-parameter buffer regions are pinned into their types.
 pub type Polymorphic = super::TreeFamily<data::PolymorphicDefinition, data::PinnedEntry, Empty, Empty>;
@@ -54,7 +38,7 @@ pub type Polymorphic = super::TreeFamily<data::PolymorphicDefinition, data::Pinn
 pub enum BuffersPinnedTag {}
 pub type BuffersPinned = super::Program<BuffersPinnedTag, Polymorphic, super::context::RewriteGlobal>;
 
-/// Buffer-variable → concrete `Buffer(set, binding)` substitution.
+/// Buffer-variable → internal resource substitution.
 type BufferSubst = LookupMap<usize, Type<TypeName>>;
 
 pub fn pin_entry_buffers(program: StagesExtracted) -> error::Result<BuffersPinned> {
@@ -141,6 +125,8 @@ fn pin_definition(
                 &param_bindings,
                 &mut subst,
                 &mut buffer_env,
+                name,
+                &mut term_ids.resources,
                 span,
             )?;
             let (values, _) =
@@ -169,93 +155,98 @@ fn pin_definition(
     })
 }
 
-/// Map each storage param's buffer variable to its concrete region. An
-/// explicit `#[storage(set, binding)]` wins; otherwise the auto-allocated
-/// layout decides. Non-view params contribute nothing (their type has no
-/// buffer slot variable to pin).
+/// Attach ABI coordinates to the entry export; only arena identities enter types.
 fn collect_buffer_subst(
     params: &[(SymbolId, Type<TypeName>)],
     entry: &EntryDecl,
     layout: &[Option<interface::EntryParamBinding>],
     subst: &mut BufferSubst,
     buffer_env: &mut LookupMap<SymbolId, Type<TypeName>>,
+    entry_symbol: SymbolId,
+    resources: &mut Resources,
     span: Span,
 ) -> error::Result<()> {
-    for (i, (_sym, ty)) in params.iter().enumerate() {
-        let ty = ty;
-
-        if let Some((binding, ..)) = entry.params.get(i).and_then(extract_storage_image_binding) {
-            pin_resource_buffer(ty, binding, subst, span)?;
-            buffer_env.insert(params[i].0, buffer_tag(binding));
-            continue;
-        }
-
-        // Host-wired explicit binding: the region is the attribute's.
-        if let Some(binding) = entry.params.get(i).and_then(extract_storage_binding) {
-            pin_resource_buffer(ty, binding, subst, span)?;
-            buffer_env.insert(params[i].0, buffer_tag(binding));
-            continue;
-        }
-
-        match layout.get(i).and_then(|b| b.as_ref()).map(|b| &b.kind) {
-            Some(EntryParamBindingKind::Single { binding, .. }) => {
-                pin_resource_buffer(ty, *binding, subst, span)?;
-                buffer_env.insert(params[i].0, buffer_tag(*binding));
-            }
-            Some(EntryParamBindingKind::TupleOfViews(fields)) => {
-                if let Type::Constructed(TypeName::Tuple(_), comps) = ty {
-                    for (field, comp_ty) in fields.iter().zip(comps) {
-                        pin_resource_buffer(comp_ty, field.binding, subst, span)?;
+    let mut exports = LookupMap::new();
+    for (i, (symbol, ty)) in params.iter().enumerate() {
+        let declaration = &entry.params[i];
+        let resource = resources.source(*symbol, &[], ty);
+        let mut attributes = declaration.attributes.clone();
+        if let Some((_, ..)) = extract_storage_image_binding(declaration) {
+            pin_resource_buffer(ty, resource, subst, span)?;
+            buffer_env.insert(*symbol, buffer_tag(resource));
+        } else if extract_storage_binding(declaration).is_some() {
+            pin_resource_buffer(ty, resource, subst, span)?;
+            buffer_env.insert(*symbol, buffer_tag(resource));
+        } else {
+            match layout.get(i).and_then(|binding| binding.as_ref()).map(|binding| &binding.kind) {
+                Some(EntryParamBindingKind::Single { binding, .. }) => {
+                    pin_resource_buffer(ty, resource, subst, span)?;
+                    buffer_env.insert(*symbol, buffer_tag(resource));
+                    attributes.push(interface::Attribute::Storage {
+                        set: binding.set,
+                        binding: binding.binding,
+                        layout: interface::StorageLayout::Std430,
+                        access: interface::StorageAccess::ReadWrite,
+                    });
+                }
+                Some(EntryParamBindingKind::TupleOfViews(fields)) => {
+                    if let Type::Constructed(TypeName::Tuple(_), components) = ty {
+                        for (index, (field, ty)) in fields.iter().zip(components).enumerate() {
+                            let resource = resources.source(*symbol, &[index], ty);
+                            pin_resource_buffer(ty, resource, subst, span)?;
+                            exports.insert(
+                                resource,
+                                vec![interface::Attribute::Storage {
+                                    set: field.binding.set,
+                                    binding: field.binding.binding,
+                                    layout: interface::StorageLayout::Std430,
+                                    access: interface::StorageAccess::ReadWrite,
+                                }],
+                            );
+                        }
                     }
                 }
+                None => {}
             }
-            None => {}
         }
+        exports.insert(resource, attributes);
     }
+    resources.interfaces.insert(entry_symbol, exports);
     Ok(())
 }
 
-/// If `view_ty`'s buffer slot is a free variable, record `var → Region(binding)`.
-/// A region already concrete (or absent — a non-array) is left untouched.
-///
-/// A buffer variable shared by two params (because type inference unified
-/// them — e.g. `if c then xs else ys` forces both branches to one type) being
-/// pinned to two *distinct* buffers is the merge-over-distinct-descriptors
-/// case: there's no single static binding, so it's a type error rather than a
-/// silent wrong-buffer read.
 fn pin_resource_buffer(
     view_ty: &Type<TypeName>,
-    binding: BindingRef,
+    resource: ResourceId,
     subst: &mut BufferSubst,
     span: Span,
 ) -> error::Result<()> {
+    if let Some(Type::Variable(id)) = view_ty.array_variant() {
+        subst.insert(*id, types::array_variant_view());
+    }
     let buffer_slot = match view_ty {
         Type::Constructed(TypeName::StorageTexture, args) => args.first(),
         _ => view_ty.array_buffer(),
     };
     if let Some(Type::Variable(id)) = buffer_slot {
-        let region = buffer_tag(binding);
+        let region = buffer_tag(resource);
         if let Some(existing) = subst.get(id) {
             if *existing != region {
-                let prev = match existing {
-                    Type::Constructed(TypeName::Buffer(b), _) => *b,
-                    _ => unreachable!("region subst only holds Region tags"),
-                };
                 return Err(err_type_at!(
                     span,
-                    "this resource merges two distinct descriptor bindings — \
-                     region(set={}, binding={}) and region(set={}, binding={}); \
-                     a view's descriptor must be a single compile-time constant, \
-                     so `if … then … else …` (or any merge) across different \
-                     resources cannot be lowered",
-                    prev.set,
-                    prev.binding,
-                    binding.set,
-                    binding.binding
+                    "this view merges distinct resources ({existing:?} and {resource}); \
+                     its storage must have a single compile-time identity"
                 ));
             }
         }
         subst.insert(*id, region);
+    } else if let Some(Type::Constructed(TypeName::Buffer(existing), _)) = buffer_slot {
+        if *existing != resource {
+            return Err(err_type_at!(
+                span,
+                "entry capture changes resource {existing} to {resource}"
+            ));
+        }
     }
     Ok(())
 }
@@ -319,7 +310,10 @@ fn view_buffer_for_term(
             let input = values.binding_input(*symbol)?;
             buffer_env.get(&input).cloned()
         }
-        TermKind::App { func, args } => {
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Call { func, args },
+        } => {
             let TermKind::Var(VarRef::Builtin { id, .. }) = &func.kind else {
                 return None;
             };

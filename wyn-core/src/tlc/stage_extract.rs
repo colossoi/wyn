@@ -25,10 +25,11 @@ use crate::host;
 use crate::interface::lowering::AUTO_STORAGE_SET;
 use crate::interface::{self, Attribute, EntryKind};
 use crate::op;
+use crate::tlc::Producer;
 use crate::types;
 use crate::types::{Diet, Type, TypeExt, TypeName, TypeScheme};
-use crate::BindingRef;
 use crate::{LookupMap, LookupSet, SymbolId, SymbolTable};
+use wyn_host::ResourceId;
 
 #[cfg(test)]
 #[path = "stage_extract_tests.rs"]
@@ -441,6 +442,7 @@ fn extract_root(
                         &shape.targets,
                         Some(operation.target_symbol),
                         symbols,
+                        term_ids,
                     )?;
                 let (
                     fragment_external,
@@ -457,6 +459,7 @@ fn extract_root(
                     &shape.targets,
                     Some(operation.target_symbol),
                     symbols,
+                    term_ids,
                 )?;
 
                 stages.push(build_vertex_stage(
@@ -735,7 +738,11 @@ fn source_results<'a>(
         symbols: &mut SymbolTable,
         root_name: &str,
     ) {
-        if let TermKind::Tuple(values) = &term.kind {
+        if let TermKind::Produce {
+            destination: _,
+            operation: Producer::Product(values),
+        } = &term.kind
+        {
             let record_fields = match types::strip_existentials(&term.ty) {
                 Type::Constructed(TypeName::Record(fields), _) => Some(fields),
                 _ => None,
@@ -969,7 +976,11 @@ fn builtin_app<'a>(
     term: &'a Term,
     candidates: &[builtins::BuiltinId],
 ) -> Option<(builtins::BuiltinId, &'a [Term])> {
-    let TermKind::App { func, args } = &term.kind else {
+    let TermKind::Produce {
+        destination: _,
+        operation: Producer::Call { func, args },
+    } = &term.kind
+    else {
         return None;
     };
     let TermKind::Var(VarRef::Builtin { id, .. }) = func.kind else {
@@ -1012,11 +1023,11 @@ fn callback_lambda(
         result_ty = next_ty;
     }
     let function = clone_term_with_fresh_ids(callback, term_ids);
-    let body = Term::fresh(
+    let body = Term::produce(
         term_ids,
         result_ty.clone(),
         callback.span,
-        TermKind::App {
+        Producer::Call {
             func: Box::new(function),
             args: arguments,
         },
@@ -1024,7 +1035,7 @@ fn callback_lambda(
     Some(Lambda {
         params,
         body: Box::new(body),
-        ret_ty: result_ty.clone(),
+        destination: term_ids.destinations.alloc(result_ty.clone()),
     })
 }
 
@@ -1335,7 +1346,11 @@ fn parse_fragment_state(term: &Term) -> Option<host::FragmentState> {
 }
 
 fn record_component<'a>(term: &'a Term, field: &str) -> Option<&'a Term> {
-    let TermKind::Tuple(values) = &term.kind else {
+    let TermKind::Produce {
+        destination: _,
+        operation: Producer::Product(values),
+    } = &term.kind
+    else {
         return None;
     };
     let Type::Constructed(TypeName::Record(fields), _) = &term.ty else {
@@ -1346,14 +1361,22 @@ fn record_component<'a>(term: &'a Term, field: &str) -> Option<&'a Term> {
 }
 
 fn sum_tag(term: &Term) -> Option<u32> {
-    let TermKind::Tuple(values) = &term.kind else {
+    let TermKind::Produce {
+        destination: _,
+        operation: Producer::Product(values),
+    } = &term.kind
+    else {
         return None;
     };
     u32_literal(values.first()?)
 }
 
 fn sum_payload(term: &Term, index: usize) -> Option<&Term> {
-    let TermKind::Tuple(values) = &term.kind else {
+    let TermKind::Produce {
+        destination: _,
+        operation: Producer::Product(values),
+    } = &term.kind
+    else {
         return None;
     };
     values.get(index + 1)
@@ -1424,7 +1447,10 @@ fn integer_constant(term: &Term) -> Option<i64> {
             .replace('_', "")
             .parse()
             .ok(),
-        TermKind::App { func, args } => {
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Call { func, args },
+        } => {
             let TermKind::Var(VarRef::Builtin { id, overload_idx }) = func.kind else {
                 return None;
             };
@@ -1496,9 +1522,11 @@ fn is_trivially_discardable_value(term: &Term) -> bool {
         | TermKind::FloatLit(_)
         | TermKind::BoolLit(_)
         | TermKind::UnitLit => true,
-        TermKind::Tuple(values) | TermKind::VecLit(values) => {
-            values.iter().all(is_trivially_discardable_value)
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Product(values),
         }
+        | TermKind::VecLit(values) => values.iter().all(is_trivially_discardable_value),
         TermKind::TupleProj { tuple, .. } => is_trivially_discardable_value(tuple),
         _ => false,
     }
@@ -1521,6 +1549,7 @@ fn stage_captures(
     targets: &LookupMap<SymbolId, TargetValue>,
     output_target: Option<SymbolId>,
     symbols: &mut SymbolTable,
+    term_ids: &mut TermIdSource,
 ) -> Option<StageCaptures> {
     // A generated stage is a closure over the unified root. Reuse closure
     // conversion's scope-aware free-variable analysis for its logical capture
@@ -1537,6 +1566,7 @@ fn stage_captures(
         root_lambda,
         root_entry,
         symbols,
+        term_ids,
         &mut params,
         &mut declarations,
         &mut substitutions,
@@ -1547,6 +1577,7 @@ fn stage_captures(
         computed,
         values,
         symbols,
+        term_ids,
         &mut params,
         &mut declarations,
         &mut substitutions,
@@ -1578,6 +1609,7 @@ fn append_root_captures(
     root_lambda: &Lambda,
     root_entry: &EntryPoint<()>,
     symbols: &mut SymbolTable,
+    term_ids: &mut TermIdSource,
     params: &mut Vec<(SymbolId, Type)>,
     declarations: &mut Vec<interface::EntryParamDecl>,
     substitutions: &mut ExternalSubstitutions,
@@ -1595,7 +1627,9 @@ fn append_root_captures(
         }
         let binding = root_parameter_binding(declaration).unwrap_or(binding as u32);
         let new_symbol = symbols.alloc(declaration.name.clone());
-        let external_ty = external_parameter_type(ty, binding);
+        let resource = term_ids.resources.source(*old_symbol, &[], ty);
+        term_ids.resources.alias(new_symbol, resource);
+        let external_ty = external_parameter_type(ty, resource);
         substitutions.insert((*old_symbol, vec![]), (new_symbol, external_ty.clone()));
         params.push((new_symbol, external_ty.clone()));
         let mut declaration = declaration.clone();
@@ -1613,6 +1647,7 @@ fn append_computed_captures(
     computed: &[ComputedValue],
     values: &Dataflow,
     symbols: &mut SymbolTable,
+    term_ids: &mut TermIdSource,
     params: &mut Vec<(SymbolId, Type)>,
     declarations: &mut Vec<interface::EntryParamDecl>,
     substitutions: &mut ExternalSubstitutions,
@@ -1632,6 +1667,7 @@ fn append_computed_captures(
                 &leaf.output_name,
                 leaf.binding.expect("named compute captures have a storage binding"),
                 symbols,
+                term_ids,
                 params,
                 declarations,
                 substitutions,
@@ -1723,12 +1759,15 @@ fn append_external_param(
     name: &str,
     binding: u32,
     symbols: &mut SymbolTable,
+    term_ids: &mut TermIdSource,
     params: &mut Vec<(SymbolId, Type)>,
     declarations: &mut Vec<interface::EntryParamDecl>,
     substitutions: &mut ExternalSubstitutions,
 ) {
-    let external_ty = external_parameter_type(ty, binding);
+    let resource = term_ids.resources.source(old_symbol, path, ty);
+    let external_ty = external_parameter_type(ty, resource);
     let new_symbol = symbols.alloc(name.to_string());
+    term_ids.resources.alias(new_symbol, resource);
     substitutions.insert((old_symbol, path.to_vec()), (new_symbol, external_ty.clone()));
     params.push((new_symbol, external_ty.clone()));
     declarations.push(interface::EntryParamDecl {
@@ -1748,7 +1787,7 @@ fn append_external_param(
     });
 }
 
-fn external_parameter_type(ty: &Type, binding: u32) -> Type {
+fn external_parameter_type(ty: &Type, resource: ResourceId) -> Type {
     let Type::Constructed(TypeName::Array, args) = ty else {
         return ty.clone();
     };
@@ -1756,10 +1795,7 @@ fn external_parameter_type(ty: &Type, binding: u32) -> Type {
     if args.len() >= 4 {
         args[1] = Type::Constructed(TypeName::ArrayVariantView, vec![]);
         let slot = args.len() - 1;
-        args[slot] = types::buffer_tag(BindingRef {
-            set: AUTO_STORAGE_SET,
-            binding,
-        });
+        args[slot] = types::buffer_tag(resource);
     }
     Type::Constructed(TypeName::Array, args)
 }
@@ -1814,6 +1850,7 @@ fn build_compute_stage(
         root_lambda,
         root_entry,
         symbols,
+        term_ids,
         &mut params,
         &mut declarations,
         &mut substitutions,
@@ -1824,6 +1861,7 @@ fn build_compute_stage(
         computed,
         values,
         symbols,
+        term_ids,
         &mut params,
         &mut declarations,
         &mut substitutions,
@@ -1983,7 +2021,7 @@ fn flatten_compute_output_many(
             TypeName::Tuple(leaves.len()),
             leaves.iter().map(|leaf| leaf.ty.clone()).collect(),
         );
-        Term::fresh(term_ids, result_ty, span, TermKind::Tuple(leaves))
+        Term::produce(term_ids, result_ty, span, Producer::Product(leaves))
     };
     let result_ty = result.ty.clone();
     Some(Term::fresh(
@@ -2023,7 +2061,11 @@ impl TermRewriter<data::Empty, data::Empty> for ExternalValueRewriter<'_> {
                 return (term, RewriteDecision::Changed);
             }
         }
-        let TermKind::App { func, args } = &term.kind else {
+        let TermKind::Produce {
+            destination: _,
+            operation: Producer::Call { func, args },
+        } = &term.kind
+        else {
             return (term, RewriteDecision::Unchanged);
         };
         let TermKind::Var(VarRef::Builtin { id, .. }) = func.kind else {
@@ -2146,11 +2188,11 @@ fn filtered_target_leaf(
     let sampler = clone_term_with_fresh_ids(sampler, term_ids);
     let uv = clone_term_with_fresh_ids(uv, term_ids);
     let lod = Term::fresh(term_ids, lod_ty, span, TermKind::FloatLit(0.0));
-    let sampled = Term::fresh(
+    let sampled = Term::produce(
         term_ids,
         sampled_ty.clone(),
         span,
-        TermKind::App {
+        Producer::Call {
             func: Box::new(function),
             args: vec![texture, sampler, uv, lod],
         },
@@ -2183,11 +2225,11 @@ fn sampled_target_leaf(
     let texture = Term::fresh(term_ids, texture_ty, span, TermKind::Var(VarRef::Symbol(texture)));
     let coord = clone_term_with_fresh_ids(coord, term_ids);
     let lod = Term::fresh(term_ids, lod_ty, span, TermKind::IntLit("0".to_string()));
-    let sampled = Term::fresh(
+    let sampled = Term::produce(
         term_ids,
         sampled_ty.clone(),
         span,
-        TermKind::App {
+        Producer::Call {
             func: Box::new(function),
             args: vec![texture, coord, lod],
         },
@@ -2253,17 +2295,21 @@ fn rebuild_target_value(
     span: Span,
     term_ids: &mut TermIdSource,
 ) -> Option<Term> {
-    let kind = match ty {
-        Type::Constructed(TypeName::Record(_), components)
-        | Type::Constructed(TypeName::Tuple(_), components) => TermKind::Tuple(
-            components
+    match ty {
+        Type::Constructed(TypeName::Record(_) | TypeName::Tuple(_), components) => {
+            let fields = components
                 .iter()
                 .map(|component| rebuild_target_value(component, leaves, span, term_ids))
-                .collect::<Option<Vec<_>>>()?,
-        ),
-        _ => return leaves.next(),
-    };
-    Some(Term::fresh(term_ids, ty.clone(), span, kind))
+                .collect::<Option<Vec<_>>>()?;
+            Some(Term::produce(
+                term_ids,
+                ty.clone(),
+                span,
+                Producer::Product(fields),
+            ))
+        }
+        _ => leaves.next(),
+    }
 }
 
 fn varying_leaf_types(ty: &Type) -> Vec<(String, Type)> {
@@ -2312,7 +2358,12 @@ fn rebuild_varying_value(
                 .iter()
                 .map(|component| rebuild_varying_value(component, symbols, span, term_ids))
                 .collect::<Option<Vec<_>>>()?;
-            TermKind::Tuple(values)
+            return Some(Term::produce(
+                term_ids,
+                ty.clone(),
+                span,
+                Producer::Product(values),
+            ));
         }
         _ => TermKind::Var(VarRef::Symbol(symbols.next()?)),
     };
@@ -2337,7 +2388,7 @@ fn flatten_varying_term(term: Term, symbols: &mut SymbolTable, term_ids: &mut Te
             TypeName::Tuple(leaves.len()),
             leaves.iter().map(|leaf| leaf.ty.clone()).collect(),
         );
-        Term::fresh(term_ids, ty, term.span, TermKind::Tuple(leaves))
+        Term::produce(term_ids, ty, term.span, Producer::Product(leaves))
     };
     Term::fresh(
         term_ids,
@@ -2393,7 +2444,7 @@ fn build_vertex_stage(
     symbols: &mut SymbolTable,
     term_ids: &mut TermIdSource,
 ) -> Option<Def<UnpinnedPolymorphic>> {
-    let payload_ty = match &callback.ret_ty {
+    let payload_ty = match &callback.body.ty {
         Type::Constructed(TypeName::Vertex, args) if args.len() == 1 => args[0].clone(),
         _ => return None,
     };
@@ -2538,11 +2589,11 @@ fn fragment_tag_is(
             op: op::BinaryOperator::Equal,
         }),
     );
-    Term::fresh(
+    Term::produce(
         term_ids,
         bool_ty(),
         span,
-        TermKind::App {
+        Producer::Call {
             func: Box::new(function),
             args: vec![tag_value, expected],
         },
@@ -2557,16 +2608,7 @@ fn selected_term(
     span: Span,
     term_ids: &mut TermIdSource,
 ) -> Term {
-    Term::fresh(
-        term_ids,
-        ty,
-        span,
-        TermKind::If {
-            cond: Box::new(condition),
-            then_branch: Box::new(then_branch),
-            else_branch: Box::new(else_branch),
-        },
-    )
+    Term::branch(term_ids, ty, span, condition, then_branch, else_branch)
 }
 
 fn lower_fragment_output(
@@ -2618,7 +2660,7 @@ fn lower_fragment_output(
         TypeName::Tuple(values.len()),
         values.iter().map(|value| value.ty.clone()).collect(),
     );
-    let value = Term::fresh(term_ids, value_ty, span, TermKind::Tuple(values));
+    let value = Term::produce(term_ids, value_ty, span, Producer::Product(values));
     let value = flatten_varying_term(value, symbols, term_ids);
     Some(Term::fresh(
         term_ids,
@@ -2655,10 +2697,10 @@ fn build_fragment_stage(
     // The flattened representation of fragment_output<C> can coincide with
     // an ordinary tuple color type. The target's C disambiguates the two:
     // a direct callback returns C itself, while the sum representation wraps C.
-    let fragment_output = if callback.ret_ty == target_color_ty {
+    let fragment_output = if callback.body.ty == target_color_ty {
         None
     } else {
-        fragment_output_color_type(&callback.ret_ty).filter(|color| *color == target_color_ty)
+        fragment_output_color_type(&callback.body.ty).filter(|color| *color == target_color_ty)
     };
     let has_fragment_output = fragment_output.is_some();
     let referenced: LookupSet<_> = callback_values.free_symbols().collect();
@@ -2896,7 +2938,11 @@ impl TermRewriter<data::Empty, data::Empty> for VertexBodyRewriter<'_> {
     }
 
     fn rewrite_owned_node(&mut self, mut term: Term) -> (Term, RewriteDecision) {
-        if let TermKind::App { func, args } = &term.kind {
+        if let TermKind::Produce {
+            operation: Producer::Call { func, args },
+            ..
+        } = &term.kind
+        {
             if matches!(func.kind, TermKind::Var(VarRef::Builtin { id, .. }) if id == self.vertex_output)
                 && args.len() == 2
             {
@@ -2904,7 +2950,12 @@ impl TermRewriter<data::Empty, data::Empty> for VertexBodyRewriter<'_> {
                     TypeName::Tuple(2),
                     args.iter().map(|arg| arg.ty.clone()).collect(),
                 );
-                term.kind = TermKind::Tuple(args.clone());
+                term = Term::produce(
+                    self.term_ids,
+                    term.ty.clone(),
+                    term.span,
+                    Producer::Product(args.clone()),
+                );
                 term = flatten_varying_term(term, self.symbols, self.term_ids);
                 return (term, RewriteDecision::Changed);
             }

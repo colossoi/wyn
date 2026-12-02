@@ -13,6 +13,7 @@ use super::{
 };
 use crate::ast::TypeName;
 use crate::error::CompilerError;
+use crate::tlc::Producer;
 use crate::types::{TypeExt, TypeScheme};
 use crate::{LookupMap, SymbolId, SymbolTable};
 use polytype::Type;
@@ -438,7 +439,11 @@ impl<E: Clone + Debug> TermRewriter<Empty, Empty> for Monomorphizer<'_, '_, E> {
                 self.producer_variants.insert(*name, variant);
             }
         }
-        let TermKind::App { func, args } = &mut term.kind else {
+        let TermKind::Produce {
+            destination: _,
+            operation: Producer::Call { func, args },
+        } = &mut term.kind
+        else {
             return RewriteDecision::Unchanged;
         };
         let TermKind::Var(VarRef::Symbol(symbol)) = &func.kind else {
@@ -471,7 +476,10 @@ impl<E: Clone + Debug> TermRewriter<Empty, Empty> for Monomorphizer<'_, '_, E> {
                 *symbol = specialized;
                 RewriteDecision::Changed
             }
-            TermKind::ArrayExpr(array) => {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Array(array),
+            } => {
                 if self.rewrite_array_references(array) {
                     RewriteDecision::Changed
                 } else {
@@ -501,8 +509,8 @@ fn specialize_lambda_params(
             *index += 1;
         }
         specialize_lambda_params(&mut lambda.body, representations, index, variants, term_ids);
-        lambda.ret_ty = lambda.body.ty.clone();
-        term.ty = curried_function_type(lambda.params.iter().map(|(_, ty)| ty), &lambda.ret_ty);
+        term_ids.destinations.rewrite_root_type(lambda.destination.root(), &mut |_| lambda.body.ty.clone());
+        term.ty = curried_function_type(lambda.params.iter().map(|(_, ty)| ty), &lambda.body.ty);
         term.id = term_ids.next_id();
     }
 }
@@ -571,7 +579,7 @@ fn format_type_compact(ty: &Type<TypeName>) -> String {
         }
         Type::Constructed(TypeName::ArrayVariantView, _) => "array_view".to_string(),
         Type::Constructed(TypeName::Buffer(binding), _) => {
-            format!("buffer_s{}_b{}", binding.set, binding.binding)
+            format!("resource{}", binding.0)
         }
         Type::Constructed(TypeName::NoBuffer, _) => "no_buffer".to_string(),
         Type::Constructed(TypeName::ArrayVariantComposite, _) => "array_composite".to_string(),
@@ -668,7 +676,10 @@ fn detect_producer_variant(
     variants: &ProducerVariants,
 ) -> Option<ConcreteVariant> {
     match &rhs.kind {
-        TermKind::Soac(SoacOp::Filter { input, .. }) => {
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Soac(SoacOp::Filter { input, .. }),
+        } => {
             let input_ty = input.array_type();
             let size = array_size(&input_ty)?;
             Some(match size {

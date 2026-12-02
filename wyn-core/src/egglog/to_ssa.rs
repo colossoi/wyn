@@ -1,16 +1,13 @@
 //! Read the final memory program once to emit SSA and its public interfaces.
 use super::query::Query;
-use super::representation::return_type;
-use super::representation::same_value_structure;
-pub(super) use super::representation::{
-    domain_axes, reducer_state_type, runtime_binding, value_type, Axis,
-};
+pub(super) use super::representation::{domain_axes, reducer_state_type, Axis};
 use super::{execution::ExecutionPlan, InterfacesPrepared, OptimizeError, Program};
 use crate::ast::Span;
+use crate::resources::Resources;
 use crate::ssa::builder::BuilderError;
 use crate::ssa::stage::Elaborated;
 use crate::ssa::types::{Function, ValueRef};
-use crate::types::{self, Type};
+use crate::types::Type;
 use crate::{CodegenTarget, FunctionId, LookupMap};
 use egglog_engine::{sort::S, Value};
 use wyn_base::IdSource;
@@ -32,6 +29,7 @@ pub(super) fn lower(
         program,
         execution,
         functions: Vec::new(),
+        resources: program.source.resources().clone(),
         callable_ids: LookupMap::default(),
         function_ids: IdSource::new(),
     };
@@ -44,6 +42,7 @@ pub(super) fn lower(
 
 pub(super) struct Compiler<'a, 'source> {
     pub program: &'a Program<'source, InterfacesPrepared>,
+    pub resources: Resources,
     pub functions: Vec<Function>,
     pub execution: &'a ExecutionPlan,
     callable_ids: LookupMap<Value, (FunctionId, Vec<Type>, Type)>,
@@ -65,7 +64,7 @@ impl Compiler<'_, '_> {
         let text = self.program.graph.value_to_base::<S>(name_fields[1]).to_string();
         let params = if let Some(root) = root {
             query.0.parameters(root).into_iter().try_fold(Vec::new(), |mut out, name| {
-                let Some(binding) = runtime_binding(query, name)? else {
+                let Some(binding) = query.0.value_binding(name)? else {
                     return Err(error(
                         "memory-bearing shader helper must be inlined before emission",
                     ));
@@ -78,24 +77,11 @@ impl Compiler<'_, '_> {
                 .0
                 .external_parameters(name)?
                 .into_iter()
-                .map(|parameter| Ok((parameter.name, value_type(query, parameter.info)?)))
+                .map(|parameter| Ok((parameter.name, query.0.named_value_type(parameter.name)?)))
                 .collect::<Result<Vec<_>, OptimizeError>>()?
         };
-        let count = super::analysis::count(query, "FunctionResultCount", name)?;
-        let result_types = (0..count)
-            .filter_map(|slot| {
-                match query
-                    .required("FunctionResultType", (name, slot))
-                    .and_then(|info| return_type(query, info))
-                {
-                    Ok(Some(ty)) => Some(Ok(ty)),
-                    Ok(None) => None,
-                    Err(error) => Some(Err(error)),
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let result_type =
-            if let [ty] = result_types.as_slice() { ty.clone() } else { types::tuple(result_types) };
+        let destination = query.0.function_destination(name)?;
+        let result_type = query.0.destination_type(&destination)?;
         let id = self.function_ids.next_id();
         let signature = (
             id,
@@ -103,7 +89,7 @@ impl Compiler<'_, '_> {
             result_type.clone(),
         );
         self.callable_ids.insert(name, signature.clone());
-        let mut body = Body::new(self, name, params, result_type.clone());
+        let mut body = Body::new(self, name, params, result_type.clone())?;
         let body = if external {
             body.builder.terminate(crate::ssa::types::Terminator::Unreachable).map_err(builder_error)?;
             body.builder.finish().map_err(builder_error)?

@@ -1,5 +1,6 @@
 //! Shared structural flow analysis; arithmetic remains in TLC.
 use crate::egglog::graph::Graph;
+use crate::tlc::Producer;
 pub(super) mod body;
 mod clone;
 pub(super) mod cse;
@@ -347,7 +348,10 @@ impl Dataflow {
                     self.locals.insert(*var);
                 }
             }
-            TermKind::Soac(soac) => {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Soac(soac),
+            } => {
                 let callback = match soac {
                     SoacOp::Map { lam, .. }
                     | SoacOp::FlatMap { lam, .. }
@@ -373,7 +377,10 @@ impl Dataflow {
         let update = tlc::record_update_parts(term);
         let mut expr = match &term.kind {
             TermKind::Var(VarRef::Symbol(symbol))
-            | TermKind::ArrayExpr(ArrayExpr::Var(VarRef::Symbol(symbol), _)) => {
+            | TermKind::Produce {
+                destination: _,
+                operation: Producer::Array(ArrayExpr::Var(VarRef::Symbol(symbol), _)),
+            } => {
                 self.references.entry(*symbol).or_insert_with(|| (term.id, term.ty.clone(), term.span));
                 let input = self.symbol(*symbol, sink)?;
                 let evaluation = self.fresh(sink)?;
@@ -396,7 +403,10 @@ impl Dataflow {
                     ..input
                 }
             }
-            TermKind::App { .. } if update.is_some() => {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Call { .. },
+            } if update.is_some() => {
                 let (record, index, replacement) = update.unwrap();
                 let record = self.child(record, sink, &mut children)?;
                 let replacement = self.child(replacement, sink, &mut children)?;
@@ -417,9 +427,15 @@ impl Dataflow {
                     self.computed("FlowEvaluation", &[rhs.evaluation, body.evaluation], sink)?;
                 Expression::new(body.value, evaluation)
             }
-            TermKind::Tuple(fields)
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Product(fields),
+            }
             | TermKind::VecLit(fields)
-            | TermKind::ArrayExpr(ArrayExpr::Literal(fields)) => {
+            | TermKind::Produce {
+                destination: _,
+                operation: Producer::Array(ArrayExpr::Literal(fields)),
+            } => {
                 let fields: Vec<_> = fields
                     .iter()
                     .map(|field| self.child(field, sink, &mut children))
@@ -562,7 +578,10 @@ impl Dataflow {
                 }
                 (children[0].control.0, exit)
             }
-            TermKind::Soac(SoacOp::ScatterRanges { lam, .. }) => {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Soac(SoacOp::ScatterRanges { lam, .. }),
+            } => {
                 // Visit order is destination, prepare (+ captures), emit (+ captures), inputs.
                 let mut emit_index = 2;
                 S::for_each(&lam.data, &mut |_| emit_index += 1);
@@ -581,9 +600,19 @@ impl Dataflow {
                 let enter = self.sequence(&children[2..emit_index], enter, sink)?;
                 (self.sequence(&children[..1], enter, sink)?, exit)
             }
-            TermKind::Lambda(_) | TermKind::Soac(_) => {
+            TermKind::Lambda(_)
+            | TermKind::Produce {
+                destination: _,
+                operation: Producer::Soac(_),
+            } => {
                 let repeat = self.fresh(sink)?;
-                if matches!(term.kind, TermKind::Soac(_)) {
+                if matches!(
+                    term.kind,
+                    TermKind::Produce {
+                        destination: _,
+                        operation: Producer::Soac(_)
+                    }
+                ) {
                     self.actions.insert(repeat, Action::Define(term.id));
                 }
                 sink.add("FlowNext", (repeat, children[0].control.0))?;

@@ -727,7 +727,7 @@ fn uniform_sized_maps_launch_from_their_logical_domain() {
         domain.reads_mut(&mut |source, _| sources.push(source.clone()));
         assert!(!sources.is_empty(), "launch reads the source dimensions");
         assert!(
-            !sources.contains(&host::ScalarSource::Resource(pixels)),
+            !sources.contains(&host(pixels)),
             "allocation capacity must not determine the logical launch domain"
         );
         assert_eq!(&groups[1..], &[Expr::Integer(1), Expr::Integer(1)]);
@@ -1003,9 +1003,9 @@ fn grouped_entries_keep_storage_and_dispatch_contracts() {
                         };
                         let mut sources = Vec::new();
                         value.sources(&mut sources);
-                        sources.into_iter().any(|source| {
-                            matches!(source, host::ScalarSource::Resource(id) if entry.host_inputs.contains_key(id))
-                        })
+                        sources.into_iter().any(
+                            |source| matches!(source, host::(id) if entry.host_inputs.contains_key(id)),
+                        )
                     }),
                     "the bias is evaluated from a CPU parameter before the map dispatch"
                 );

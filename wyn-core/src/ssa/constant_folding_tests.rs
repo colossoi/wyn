@@ -83,18 +83,15 @@ fn late_vector_conversions_preserve_unsigned_lane_values() {
 
 #[test]
 fn dead_view_cleanup_removes_its_length_query_but_retains_live_views() {
-    let binding = BindingRef::new(0, 0);
+    let binding = wyn_host::ResourceId(0);
     let view_ty = types::view_array_of(&types::i32(), types::buffer_tag(binding));
     for live in [false, true] {
         let mut body = FuncBuilder::new(vec![], view_ty.clone()).finish_unchecked();
         let length = body.inner.append_inst(
             body.inner.entry,
             InstKind::Op {
-                tag: OpTag::Intrinsic {
-                    id: catalog().known().storage_len,
-                    overload_idx: 0,
-                },
-                operands: vec![ValueRef::Const(ConstantValue::U32(0)); 2],
+                tag: OpTag::StorageLength(binding),
+                operands: vec![],
             },
             Type::Constructed(TypeName::UInt(32), vec![]),
         );

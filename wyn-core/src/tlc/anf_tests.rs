@@ -1,6 +1,7 @@
 use super::check;
 use crate::ast::{Span, TypeName};
 use crate::compile_thru_tlc;
+use crate::tlc::Producer;
 use crate::tlc::{
     self, ArrayExpr, Def, DefMeta, Lambda, Program, SoacBody, SoacOp, Term, TermIdSource, TermKind, VarRef,
 };
@@ -46,10 +47,13 @@ fn term(kind: TermKind, ty: Type<TypeName>, ids: &mut TermIdSource) -> Term {
 /// predicate or a Map's elementwise body.
 fn trivial_lam(ret: Type<TypeName>, lit: TermKind, ids: &mut TermIdSource) -> SoacBody {
     SoacBody {
-        lam: Lambda {
-            params: vec![(SymbolId::from(99), i32_ty())],
-            body: Box::new(term(lit, ret.clone(), ids)),
-            ret_ty: ret,
+        lam: {
+            let destination = ids.destinations.alloc((ret).clone());
+            Lambda {
+                params: vec![(SymbolId::from(99), i32_ty())],
+                body: Box::new(term(lit, ret.clone(), ids)),
+                destination,
+            }
         },
         data: (),
     }
@@ -70,14 +74,13 @@ fn map_producer(xs: u32, ids: &mut TermIdSource) -> SoacOp {
 
 /// `filter(λ_. true, <input>)`.
 fn filter_term(input: ArrayExpr, ids: &mut TermIdSource) -> Term {
-    term(
-        TermKind::Soac(SoacOp::Filter {
+    {
+        let operation = Producer::Soac(SoacOp::Filter {
             pred: trivial_lam(bool_ty(), TermKind::BoolLit(true), ids),
             input,
-        }),
-        arr_ty(),
-        ids,
-    )
+        });
+        Term::produce(ids, arr_ty(), Span::generated(), operation)
+    }
 }
 
 fn prog(body: Term, ids: TermIdSource) -> tlc::stage::SoacsAnfNormalized {
@@ -121,7 +124,10 @@ fn named_filter_input_is_anf() {
 fn inline_producer_in_index_is_rejected() {
     // (map(f, xs))[i] — an inline producer in an `Index` array operand.
     let mut ids = TermIdSource::new();
-    let map_t = term(TermKind::Soac(map_producer(0, &mut ids)), arr_ty(), &mut ids);
+    let map_t = {
+        let operation = Producer::Soac(map_producer(0, &mut ids));
+        Term::produce(&mut ids, arr_ty(), Span::generated(), operation)
+    };
     let idx = term(TermKind::IntLit("0".into()), i32_ty(), &mut ids);
     let body = term(
         TermKind::Index {
@@ -140,7 +146,10 @@ fn let_bound_producer_then_named_consumer_is_anf() {
     // let ys = map(f, xs) in filter(p, ys) — producer in a binding position,
     // consumer over the name. No violation.
     let mut ids = TermIdSource::new();
-    let rhs = term(TermKind::Soac(map_producer(0, &mut ids)), arr_ty(), &mut ids);
+    let rhs = {
+        let operation = Producer::Soac(map_producer(0, &mut ids));
+        Term::produce(&mut ids, arr_ty(), Span::generated(), operation)
+    };
     let consumer = filter_term(arr_var(1), &mut ids);
     let body = term(
         TermKind::Let {

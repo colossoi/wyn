@@ -2,10 +2,13 @@
 use super::bindings::Bindings;
 use super::dataflow::ir::{self, Bounds, Code, Name, OperationId, Parameter, RegionId};
 use super::payload::Payload;
+use super::representation::native_type;
 use super::{fusion, output_error, OptimizeError};
 use crate::ast::Span;
 use crate::builtins::{by_id, catalog, BuiltinId, Purity};
+use crate::destination::Destination;
 use crate::egglog::graph::CollectiveInput;
+use crate::egglog::graph::DestinationSite;
 use crate::egglog::graph::Formula;
 use crate::egglog::graph::{ArgumentSite, Graph, ScalarExpressionId, State};
 use crate::egglog::graph::{Dimension, IterationDomain};
@@ -13,6 +16,7 @@ use crate::egglog::graph::{OutputBinding, ParallelResults};
 use crate::op::BinaryOperator;
 use crate::tlc::data::{ExplicitCapturesPayload, ExplicitClosurePayload};
 use crate::tlc::stage::OwnershipApplied;
+use crate::tlc::Producer;
 use crate::tlc::{
     self, extract_lambda_params_ref, ArrayExpr, DefMeta, LoopKind, SoacBody, SoacOp, TermKind, VarRef,
 };
@@ -38,6 +42,7 @@ use layout::Layout;
 
 pub(super) fn import(source: &OwnershipApplied) -> Result<(Graph, Interner<i64, SymbolId>), OptimizeError> {
     let mut graph = fusion::new_graph()?;
+    graph.set_destinations(source.destinations().clone());
     let mut symbols = Interner::default();
     graph.update(|sink| {
         let mut import = Import {
@@ -126,6 +131,137 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
             statements: Vec::new(),
             parameters: Vec::new(),
         })
+    }
+
+    fn region(&mut self, scope: Scope, yields: &[Name]) -> Result<RegionId, OptimizeError> {
+        ir::place_region(&mut self.sink, scope.region, &scope.statements)?;
+        ir::parameters(&mut self.sink, scope.region, &scope.parameters)?;
+        ir::yields(&mut self.sink, scope.region, yields)?;
+        Ok(scope.region)
+    }
+
+    fn read_destination(
+        &mut self,
+        destination: &Destination,
+        scope: &mut Scope,
+    ) -> Result<Imported<'source>, OptimizeError> {
+        let ty = self.sink.destination_type(destination)?;
+        let info = self.value_info(&ty)?;
+        let name = self.fresh("ValueId")?;
+        self.sink.set_value_destination(name, info, destination.clone())?;
+        let operation = self.operation(Code::Read, &[])?;
+        self.sink.set_destination(DestinationSite::Operation(operation.0), destination.clone())?;
+        self.statement(vec![Name::Value(name)], operation, scope)?;
+        Ok(Imported::Leaf(Leaf { name, info, ty }))
+    }
+
+    fn product(
+        &mut self,
+        fields: Vec<Leaf>,
+        ty: Type,
+        scope: &mut Scope,
+    ) -> Result<Imported<'source>, OptimizeError> {
+        let destination = self.sink.allocate_destination(ty);
+        for (index, field) in fields.into_iter().enumerate() {
+            let child = self.sink.project_destination(&destination, index)?;
+            self.initialize(&child, Imported::Leaf(field), scope)?;
+        }
+        self.read_destination(&destination, scope)
+    }
+
+    fn initialize(
+        &mut self,
+        destination: &Destination,
+        value: Imported<'source>,
+        scope: &mut Scope,
+    ) -> Result<(), OptimizeError> {
+        let value = Self::leaf(value)?;
+        if self.sink.value_destination(value.name)?.as_ref() == Some(destination) {
+            return Ok(());
+        }
+        let expected = self.sink.destination_type(destination)?;
+        if native_type(&value.ty) != expected {
+            return Err(output_error(format!(
+                "initializer type {:?} differs from destination {expected:?}",
+                value.ty
+            )));
+        }
+        let operation = self.operation(Code::Initialize, &[Name::Value(value.name)])?;
+        self.sink.set_destination(DestinationSite::Operation(operation.0), destination.clone())?;
+        self.statement(Vec::new(), operation, scope)
+    }
+
+    fn visit_into(
+        &mut self,
+        term: &'source Term,
+        destination: &Destination,
+        scope: &mut Scope,
+    ) -> Result<(), OptimizeError> {
+        match &term.kind {
+            TermKind::Let { name, rhs, body, .. } => {
+                let value = self.visit(rhs, scope)?;
+                let checkpoint = self.bindings.checkpoint();
+                self.bindings.insert(*name, value);
+                let result = self.visit_into(body, destination, scope);
+                self.bindings.restore(checkpoint);
+                result
+            }
+            TermKind::Coerce { inner, target_ty } if inner.ty == *target_ty => {
+                self.visit_into(inner, destination, scope)
+            }
+            TermKind::Produce {
+                operation: Producer::Product(fields),
+                ..
+            } => {
+                for (index, field) in fields.iter().enumerate() {
+                    let field_destination = self.sink.project_destination(destination, index)?;
+                    self.visit_into(field, &field_destination, scope)?;
+                }
+                Ok(())
+            }
+            TermKind::Produce {
+                operation: Producer::Array(ArrayExpr::Literal(elements)),
+                ..
+            } => self.initialize_elements(elements, destination, scope),
+            TermKind::Produce {
+                operation: Producer::Call { func, args },
+                ..
+            } => {
+                let result = self.apply(func, args, &term.ty, destination, scope)?;
+                self.initialize(destination, result, scope)
+            }
+            TermKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            }
+            | TermKind::Produce {
+                operation:
+                    Producer::Branch {
+                        cond,
+                        then_branch,
+                        else_branch,
+                    },
+                ..
+            } => {
+                let condition = self.atom(cond, scope)?;
+                let operation = self.operation(Code::Branch, &[Name::Value(condition)])?;
+                self.sink.set_destination(DestinationSite::Operation(operation.0), destination.clone())?;
+                for (edge, arm) in [then_branch, else_branch].into_iter().enumerate() {
+                    let mut child = self.scope()?;
+                    self.sink
+                        .set_destination(DestinationSite::Region(child.region.0), destination.clone())?;
+                    self.visit_into(arm, destination, &mut child)?;
+                    let child = self.region(child, &[])?;
+                    self.sink.set_control(operation.0, edge as i64, child.0);
+                }
+                self.statement(Vec::new(), operation, scope)
+            }
+            _ => {
+                let result = self.visit(term, scope)?;
+                self.initialize(destination, result, scope)
+            }
+        }
     }
 
     fn node(&mut self, name: &str, values: impl IntoValues) -> Result<Value, OptimizeError> {
@@ -271,9 +407,9 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
             Type::Constructed(TypeName::Sampler, _) => Some(self.unit("SamplerType")?),
             Type::Constructed(TypeName::StorageTexture, _) => {
                 let Some(binding) = types::storage_image_buffer(ty) else {
-                    return Err(output_error("storage image has no descriptor identity"));
+                    return Err(output_error("storage image has no resource identity"));
                 };
-                Some(self.node("ImageType", (i64::from(binding.set), i64::from(binding.binding)))?)
+                Some(self.node("ImageType", binding.0 as i64)?)
             }
             _ => None,
         })
@@ -381,7 +517,7 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
     ) -> Result<Leaf, OptimizeError> {
         let name = self.node("ScalarValue", expression.index())?;
         if fresh {
-            self.sink.set_value_type(name, info)?;
+            self.sink.set_value_type(name, info, strip_existentials(ty).clone())?;
         }
         Ok(Leaf {
             name,
@@ -400,19 +536,20 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
         function: &'source Term,
         arguments: &'source [Term],
         ty: &Type,
+        destination: &Destination,
         scope: &mut Scope,
     ) -> Result<Imported<'source>, OptimizeError> {
         let arguments =
             arguments.iter().map(|arg| self.visit(arg, scope)).collect::<Result<Vec<_>, _>>()?;
         if let TermKind::Var(VarRef::Symbol(symbol)) = function.kind {
             if !self.bindings.contains_key(&symbol) {
-                return self.call(symbol, arguments, ty, scope);
+                return self.call(symbol, arguments, ty, destination, scope);
             }
         }
         let Imported::Callable(function, captures) = self.visit(function, scope)? else {
             return Err(output_error("application target is not callable"));
         };
-        self.apply_value(function, arguments, captures, ty, scope)
+        self.apply_value(function, arguments, captures, ty, destination, scope)
     }
 
     fn apply_value(
@@ -421,6 +558,7 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
         mut arguments: Vec<Imported<'source>>,
         captures: Vec<Imported<'source>>,
         ty: &Type,
+        destination: &Destination,
         scope: &mut Scope,
     ) -> Result<Imported<'source>, OptimizeError> {
         arguments.extend(captures);
@@ -433,9 +571,40 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
             for ((name, _), argument) in params.iter().zip(arguments) {
                 self.bindings.insert(*name, argument);
             }
-            let result = self.visit(body, scope);
+            let result = self.visit_into(body, destination, scope);
             self.bindings.restore(checkpoint);
-            return result;
+            result?;
+            return self.read_destination(destination, scope);
+        }
+        if matches!(&function.kind,
+            TermKind::Var(VarRef::Builtin { id, .. }) if *id == catalog().known().record_with)
+        {
+            let [base, index, update]: [Imported<'source>; 3] = arguments
+                .try_into()
+                .map_err(|_| output_error("record update requires base, field, and replacement"))?;
+            let base = Self::leaf(base)?;
+            let index = Self::leaf(index)?;
+            let Some(index) = self.sink.constant(index.name)?.and_then(|n| usize::try_from(n).ok()) else {
+                return Err(output_error("record update requires a constant field"));
+            };
+            let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) =
+                strip_existentials(ty)
+            else {
+                return Err(output_error("record update requires a product destination"));
+            };
+            if index >= fields.len() {
+                return Err(output_error("record update field is out of bounds"));
+            }
+            for (field, ty) in fields.iter().enumerate() {
+                let value = if field == index {
+                    update.clone()
+                } else {
+                    Imported::Leaf(self.project(&base, field, ty, scope)?)
+                };
+                let target = self.sink.project_destination(destination, field)?;
+                self.initialize(&target, value, scope)?;
+            }
+            return self.read_destination(destination, scope);
         }
         let (payload, pure) = match &function.kind {
             TermKind::BinOp(operator) => (Payload::Binary(operator.op), operator.op.is_speculatable()),
@@ -457,16 +626,14 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
                 )
             }
             TermKind::Var(VarRef::Symbol(symbol)) => {
-                return self.call(*symbol, arguments, ty, scope);
+                return self.call(*symbol, arguments, ty, destination, scope);
             }
             _ => return Err(output_error("non-callable source expression")),
         };
-        let aggregate_update = matches!(&function.kind,
-            TermKind::Var(VarRef::Builtin { id, .. }) if *id == catalog().known().record_with);
         let mut atoms = Vec::new();
         for argument in arguments {
             let leaf = Self::leaf(argument)?;
-            if leaf.ty.is_array() && !aggregate_update {
+            if leaf.ty.is_array() {
                 return Err(output_error(
                     "array operation was not normalized to memory statements",
                 ));
@@ -540,33 +707,31 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
         self.typed_leaf(ty, info)
     }
 
-    fn typed_leaf(&mut self, ty: &Type, info: Value) -> Result<Leaf, OptimizeError> {
+    fn parameter(&mut self, ty: &Type) -> Result<Leaf, OptimizeError> {
         let ty = strip_existentials(ty);
+        if !ty.is_array() && !matches!(ty, Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)) {
+            return self.scalar(ty);
+        }
+        let info = self.value_info(ty)?;
         let name = self.fresh("ValueId")?;
-        self.sink.set_value_type(name, info)?;
+        let destination = self.sink.allocate_destination(ty.clone());
+        self.sink.set_value_destination(name, info, destination)?;
         Ok(Leaf {
             name,
             info,
-            ty: ty.clone(),
+            ty: native_type(ty),
         })
     }
 
-    fn return_info(&mut self, ty: &Type) -> Result<Value, OptimizeError> {
+    fn typed_leaf(&mut self, ty: &Type, info: Value) -> Result<Leaf, OptimizeError> {
         let ty = strip_existentials(ty);
-        if ty.is_array()
-            || matches!(
-                strip_existentials(ty),
-                Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)
-            )
-        {
-            let ty = self.logical_type(ty)?;
-            self.node("LogicalReturn", ty)
-        } else if let Some(resource) = self.resource_type(ty)? {
-            self.node("ReturnResource", resource)
-        } else {
-            let element = self.element(ty)?;
-            self.node("ReturnScalar", element)
-        }
+        let name = self.fresh("ValueId")?;
+        self.sink.set_value_type(name, info, strip_existentials(ty).clone())?;
+        Ok(Leaf {
+            name,
+            info,
+            ty: native_type(ty),
+        })
     }
 
     fn diet(&mut self, diet: &Diet) -> Result<Value, OptimizeError> {
@@ -587,33 +752,13 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
         ty: &Type,
         scope: &mut Scope,
     ) -> Result<Imported<'source>, OptimizeError> {
-        let value = self.scalar(ty)?;
+        let value = self.parameter(ty)?;
+        if let Some(destination) = self.sink.value_destination(value.name)? {
+            self.sink.set_destination(DestinationSite::Operation(expression.0), destination)?;
+        }
         let binding = self.binding(&value);
         self.statement(vec![binding], expression, scope)?;
         Ok(Imported::Leaf(value))
-    }
-
-    fn finish_region(
-        &mut self,
-        scope: Scope,
-        results: &[Name],
-        returns: &[Value],
-    ) -> Result<RegionId, OptimizeError> {
-        let region = scope.region;
-        ir::place_region(&mut self.sink, region, &scope.statements)?;
-        ir::parameters(&mut self.sink, region, &scope.parameters)?;
-        ir::yields(&mut self.sink, region, results)?;
-        for (index, &info) in returns.iter().enumerate() {
-            self.sink.set("RegionReturnType", (region.0, index as i64), info)?;
-        }
-        Ok(region)
-    }
-
-    fn finish(&mut self, scope: Scope, value: &Imported<'source>) -> Result<RegionId, OptimizeError> {
-        let value = Self::leaf(value.clone())?;
-        let result = self.binding(&value);
-        let info = self.return_info(&value.ty)?;
-        self.finish_region(scope, &[result], &[info])
     }
 
     fn program(&mut self) -> Result<(), OptimizeError> {
@@ -632,7 +777,7 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
                 (Vec::new(), body.ty.clone())
             };
             for (i, (symbol, ty)) in source_params.iter().enumerate() {
-                let value = self.scalar(ty)?;
+                let value = self.parameter(ty)?;
                 let diet = self.diet(&definition.param_diets.get(i).cloned().unwrap_or_default())?;
                 params.push(Parameter {
                     name: self.binding(&value),
@@ -642,7 +787,7 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
                 self.bindings.insert(*symbol, Imported::Leaf(value));
             }
             for (i, ty) in external_params.iter().enumerate() {
-                let value = self.scalar(ty)?;
+                let value = self.parameter(ty)?;
                 let diet = self.diet(&definition.param_diets.get(i).cloned().unwrap_or_default())?;
                 params.push(Parameter {
                     name: self.binding(&value),
@@ -650,9 +795,10 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
                     diet,
                 });
             }
-            let result = self.return_info(&result_type)?;
-            self.sink.set("FunctionResultCount", name, 1_i64)?;
-            self.sink.set("FunctionResultType", (name, 0_i64), result)?;
+            let destination = match &definition.body.kind {
+                TermKind::Lambda(lambda) => lambda.destination.clone(),
+                _ => self.sink.allocate_destination(result_type),
+            };
             if matches!(&body.kind, TermKind::Extern(_)) {
                 let mut parameters = Vec::with_capacity(params.len());
                 for parameter in params {
@@ -666,6 +812,7 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
                     });
                 }
                 self.sink.set_external(name, parameters);
+                self.sink.set_destination(DestinationSite::External(name), destination.clone())?;
                 let behavior = self.unit("MayTrapCall")?;
                 self.sink.set("FunctionBehavior", name, behavior)?;
             } else {
@@ -673,8 +820,9 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
                     parameters: params,
                     ..self.scope()?
                 };
-                let value = self.visit(body, &mut scope)?;
-                let body = self.finish(scope, &value)?;
+                self.sink.set_destination(DestinationSite::Region(scope.region.0), destination.clone())?;
+                self.visit_into(body, &destination, &mut scope)?;
+                let body = self.region(scope, &[])?;
 
                 self.sink.set_function_root(name, body.0);
             }
@@ -709,6 +857,7 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
         symbol: SymbolId,
         arguments: Vec<Imported<'source>>,
         ty: &Type,
+        destination: &Destination,
         scope: &mut Scope,
     ) -> Result<Imported<'source>, OptimizeError> {
         let name = self.function_name(symbol)?;
@@ -727,9 +876,12 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
         for (index, &diet) in diets.iter().enumerate() {
             self.sink.set("InputDiet", (operation.0, index as i64), diet)?;
         }
-        let result = self.return_info(ty)?;
-        self.sink.set("CallReturnType", (operation.0, 0_i64), result)?;
-        self.emit(operation, ty, scope)
+        if native_type(ty) != self.sink.destination_type(destination)? {
+            return Err(output_error("call destination has the wrong type"));
+        }
+        self.sink.set_destination(DestinationSite::Operation(operation.0), destination.clone())?;
+        self.statement(Vec::new(), operation, scope)?;
+        self.read_destination(destination, scope)
     }
 
     fn visit(
@@ -749,7 +901,10 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
         scope: &mut Scope,
     ) -> Result<Imported<'source>, OptimizeError> {
         let mut term = term;
-        while let TermKind::Coerce { inner, .. } = &term.kind {
+        while let TermKind::Coerce { inner, target_ty } = &term.kind {
+            if inner.ty != *target_ty {
+                break;
+            }
             term = inner;
         }
         match &term.kind {
@@ -762,13 +917,15 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
                 self.bindings.restore(checkpoint);
                 result
             }
-            TermKind::Coerce { .. } => unreachable!("coercions were peeled before import"),
-            TermKind::Tuple(fields) => {
-                let fields =
-                    fields.iter().map(|field| self.atom(field, scope)).collect::<Result<Vec<_>, _>>()?;
-                let fields = fields.into_iter().map(Name::Value).collect::<Vec<_>>();
-                let operation = self.operation(Code::Product, &fields)?;
-                self.emit(operation, &term.ty, scope)
+            TermKind::Coerce { .. } => Err(output_error(
+                "type-changing coercion must be lowered to an explicit conversion",
+            )),
+            TermKind::Produce {
+                destination,
+                operation: Producer::Product(_) | Producer::Branch { .. },
+            } => {
+                self.visit_into(term, destination, scope)?;
+                self.read_destination(destination, scope)
             }
             TermKind::TupleProj { tuple, idx } => {
                 let value = Self::leaf(self.visit(tuple, scope)?)?;
@@ -778,8 +935,7 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
                         u32::try_from(*idx).map_err(|_| output_error("vector projection is too large"))?;
                     self.primitive(Payload::Project(index), vec![atom], &term.ty, true, scope)
                 } else {
-                    let operation = self.operation(Code::Project { index: *idx }, &[Name::Value(atom)])?;
-                    self.emit(operation, &term.ty, scope)
+                    self.project(&value, *idx, &term.ty, scope).map(Imported::Leaf)
                 }
             }
             TermKind::Lambda(_)
@@ -797,7 +953,10 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
                     .collect::<Result<_, _>>()?;
                 Ok(Imported::Callable(function, captures))
             }
-            TermKind::App { func, args } => self.apply(func, args, &term.ty, scope),
+            TermKind::Produce {
+                destination,
+                operation: Producer::Call { func, args },
+            } => self.apply(func, args, &term.ty, destination, scope),
             TermKind::IntLit(text) => {
                 let bits = text
                     .parse::<i64>()
@@ -828,14 +987,24 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
                 let mut right = self.scope()?;
                 let yes = self.visit(then_branch, &mut left)?;
                 let no = self.visit(else_branch, &mut right)?;
-                let yes = self.finish(left, &yes)?;
-                let no = self.finish(right, &no)?;
+                let yes = self.region(left, &[self.result(&yes)?])?;
+                let no = self.region(right, &[self.result(&no)?])?;
                 let expression = self.operation(Code::Branch, &[Name::Value(condition)])?;
                 self.sink.set_control(expression.0, 0_i64, yes.0);
                 self.sink.set_control(expression.0, 1_i64, no.0);
                 self.emit(expression, &term.ty, scope)
             }
-            TermKind::ArrayExpr(array) => self.array(array, scope),
+            TermKind::Produce {
+                destination,
+                operation: Producer::Array(ArrayExpr::Literal(elements)),
+            } => {
+                self.initialize_elements(elements, destination, scope)?;
+                self.read_destination(destination, scope)
+            }
+            TermKind::Produce {
+                operation: Producer::Array(array),
+                ..
+            } => self.array(array, scope),
             TermKind::Index { array, index } => {
                 let array = Self::leaf(self.visit(array, scope)?)?;
                 let index = self.atom(index, scope)?;
@@ -852,7 +1021,10 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
                     fields.iter().map(|field| self.atom(field, scope)).collect::<Result<Vec<_>, _>>()?;
                 self.primitive(Payload::Vector, atoms, &term.ty, true, scope)
             }
-            TermKind::Soac(operator) => self.soac(operator, &term.ty, scope),
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Soac(operator),
+            } => self.soac(operator, &term.ty, scope),
             TermKind::Loop { .. } => self.loop_expression(term, scope),
             TermKind::Extern(_) => Err(output_error("external declaration in an expression")),
         }
@@ -952,7 +1124,7 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
         clauses: Vec<Clause>,
     ) -> Result<OperationId, OptimizeError> {
         inner.parameters = domain.parameters;
-        let body = self.finish_region(inner, &[], &[])?;
+        let body = self.region(inner, &[])?;
         let operation = self.operation(Code::Parallel, &[])?;
         self.sink.set_operation_domain(operation.0, domain.key);
         self.sink.set_control(operation.0, 0_i64, body.0);
@@ -1031,6 +1203,26 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
         Ok(Name::Value(value.name))
     }
 
+    fn initialize_elements(
+        &mut self,
+        elements: &'source [Term],
+        destination: &Destination,
+        scope: &mut Scope,
+    ) -> Result<(), OptimizeError> {
+        let ty = self.sink.destination_type(destination)?;
+        if !matches!(ty.array_size(), Some(Type::Constructed(TypeName::Size(count), _)) if *count == elements.len())
+        {
+            return Err(output_error(
+                "array initializer differs from its destination extent",
+            ));
+        }
+        for (index, element) in elements.iter().enumerate() {
+            let target = self.sink.project_destination(destination, index)?;
+            self.visit_into(element, &target, scope)?;
+        }
+        Ok(())
+    }
+
     fn array(
         &mut self,
         array: &'source SourceArray,
@@ -1040,11 +1232,9 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
             ArrayExpr::Var(VarRef::Symbol(symbol), _) => self.resolve(*symbol),
             ArrayExpr::Var(VarRef::Builtin { .. }, _) => Err(output_error("builtin used as an array")),
             ArrayExpr::Literal(elements) => {
-                let elements =
-                    elements.iter().map(|term| self.atom(term, scope)).collect::<Result<Vec<_>, _>>()?;
-                let inputs = elements.into_iter().map(Name::Value).collect::<Vec<_>>();
-                let expression = self.operation(Code::ArrayLiteral, &inputs)?;
-                self.emit(expression, &array.array_type(), scope)
+                let destination = self.sink.allocate_destination(array.array_type());
+                self.initialize_elements(elements, &destination, scope)?;
+                self.read_destination(&destination, scope)
             }
             ArrayExpr::Zip(inputs) => {
                 let values = inputs
@@ -1062,12 +1252,10 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
                     let row_type = Self::row_type(&source.ty)?;
                     let expression = self.traversal_input(source.name, index.name)?;
                     let value = Self::leaf(self.emit(expression, &row_type, &mut inner)?)?;
-                    fields.push(value.name);
+                    fields.push(value);
                     types.push(row_type);
                 }
-                let inputs = fields.into_iter().map(Name::Value).collect::<Vec<_>>();
-                let expression = self.operation(Code::Product, &inputs)?;
-                let value = self.emit(expression, &types::tuple(types), &mut inner)?;
+                let value = self.product(fields, types::tuple(types), &mut inner)?;
                 let result = self.result(&value)?;
                 let clause = Clause::Collect(vec![result]);
                 self.parallel(domain, inner, vec![clause], &array.array_type(), scope)
@@ -1116,7 +1304,6 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
         }
         if ![
             known.length,
-            known.storage_len,
             known.storage_index,
             known.slice,
             known.array_with,
@@ -1132,7 +1319,7 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
         let Some(source) = values.first() else {
             return Err(output_error("array operand missing"));
         };
-        let expression = if id == known.length || id == known.storage_len {
+        let expression = if id == known.length {
             self.operation(Code::Length { axis: 0 }, &[Name::Value(source.name)])?
         } else if id == known.scratch_annotation {
             self.operation(Code::Scratch, &[Name::Value(source.name)])?
@@ -1216,7 +1403,12 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
             };
             let mut arguments = arguments;
             arguments.extend(captures.into_iter().map(|(_, value)| value));
-            self.apply_value(function, arguments, closure, &callback.lam.ret_ty, scope)
+            let ty = self
+                .source
+                .destinations()
+                .ty(&callback.lam.destination)
+                .map_err(|error| output_error(error.to_string()))?;
+            self.apply_value(function, arguments, closure, ty, &callback.lam.destination, scope)
         } else {
             self.visit(body, scope)
         };
@@ -1375,19 +1567,17 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
         let names = tokens.iter().map(|&(name, _)| Name::Accumulator(name)).collect();
         let parallel = self.parallel_operation(domain, lane, vec![Clause::Contribute(names)])?;
         let mut pattern = Vec::new();
-        let mut returns = Vec::new();
         for (_, info) in tokens {
             let name = self.fresh("AccumulatorId")?;
             self.sink.set("AccumulatorType", name, info)?;
             pattern.push(Name::Accumulator(name));
-            returns.push(self.node("ReturnAccumulator", info)?);
         }
         let mut body = Scope {
             parameters,
             ..self.scope()?
         };
         self.statement(pattern.clone(), parallel, &mut body)?;
-        let body = self.finish_region(body, &pattern, &returns)?;
+        let body = self.region(body, &pattern)?;
         let operation = self.operation(Code::WithAcc, &[])?;
         self.sink.set_control(operation.0, 0_i64, body.0);
         let policies = inputs.iter().map(|input| Some(input.policy)).collect();
@@ -1437,9 +1627,18 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
         ty: &Type,
         scope: &mut Scope,
     ) -> Result<Leaf, OptimizeError> {
-        let atom = value.name;
-        let expression = self.operation(Code::Project { index }, &[Name::Value(atom)])?;
-        Self::leaf(self.emit(expression, ty, scope)?)
+        let Some(destination) = self.sink.value_destination(value.name)? else {
+            return Err(output_error(
+                "product projection requires a destination reference",
+            ));
+        };
+        let field = self.sink.project_destination(&destination, index)?;
+        if self.sink.destination_type(&field)? != native_type(ty) {
+            return Err(output_error(
+                "product projection type differs from its destination",
+            ));
+        }
+        Self::leaf(self.read_destination(&field, scope)?)
     }
 
     fn scatter_groups(
@@ -1572,8 +1771,7 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
         });
         let (index, value) = element(self, &mut inner, j)?;
         let (next, _) = self.accumulate(carry, info, index, value, &mut inner)?;
-        let returns = self.node("ReturnAccumulator", info)?;
-        let inner = self.finish_region(inner, &[Name::Accumulator(next)], &[returns])?;
+        let inner = self.region(inner, &[Name::Accumulator(next)])?;
         let repeated = self.operation(Code::CountedLoop, &[])?;
         self.sink.set_control(repeated.0, 0_i64, inner.0);
         let argument = Name::Accumulator(initial).fact(&mut self.sink)?;
@@ -1683,7 +1881,7 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
         let mut parameters = Vec::new();
         let mut arguments = Vec::new();
         for (name, ty) in &callback.lam.params {
-            let value = self.scalar(ty)?;
+            let value = self.parameter(ty)?;
             let binding = self.binding(&value);
             let diet = self.unit("Observe")?;
             parameters.push(Parameter {
@@ -1704,11 +1902,28 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
                 return Err(output_error("callback envelope does not reference a function"));
             };
             arguments.extend(captures);
-            self.apply_value(function, arguments, closure, &callback.lam.ret_ty, &mut inner)?
+            let ty = self
+                .source
+                .destinations()
+                .ty(&callback.lam.destination)
+                .map_err(|error| output_error(error.to_string()))?;
+            self.apply_value(
+                function,
+                arguments,
+                closure,
+                ty,
+                &callback.lam.destination,
+                &mut inner,
+            )?
         } else {
             self.visit(body, &mut inner)?
         };
-        let body = self.finish(inner, &result)?;
+        self.sink.set_destination(
+            DestinationSite::Region(inner.region.0),
+            callback.lam.destination.clone(),
+        )?;
+        self.initialize(&callback.lam.destination, result, &mut inner)?;
+        let body = self.region(inner, &[])?;
         self.bindings.restore(checkpoint);
         Ok(body)
     }
@@ -1731,7 +1946,7 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
             return Err(output_error("loop importer received another expression"));
         };
         let initial = Self::leaf(self.visit(init, scope)?)?;
-        let carried = self.scalar(loop_var_ty)?;
+        let carried = self.parameter(loop_var_ty)?;
         let checkpoint = self.bindings.checkpoint();
         let mut inner = self.scope()?;
         let mut initial_values = vec![initial.clone()];
@@ -1790,9 +2005,8 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
         self.bindings.restore(checkpoint);
         let observe = self.unit("Observe")?;
         let mut results = Vec::new();
-        let mut returns = Vec::new();
         let mut pattern = Vec::new();
-        let output = self.scalar(&term.ty)?;
+        let output = self.parameter(&term.ty)?;
         for (i, (carried, next)) in carried_values.iter().zip(&next_values).enumerate() {
             inner.parameters.push(Parameter {
                 name: self.binding(carried),
@@ -1800,7 +2014,6 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
                 diet: observe,
             });
             results.push(self.binding(next));
-            returns.push(self.return_info(&next.ty)?);
             let value = if i == 0 { output.clone() } else { self.scalar(&next.ty)? };
             pattern.push(self.binding(&value));
         }
@@ -1811,7 +2024,7 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
                 diet: observe,
             });
         }
-        let loop_region = self.finish_region(inner, &results, &returns)?;
+        let loop_region = self.region(inner, &results)?;
         let operation = self.operation(form, &[])?;
         self.sink.set_control(operation.0, 0_i64, loop_region.0);
         for (index, initial) in initial_values.iter().enumerate() {
@@ -1825,6 +2038,9 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
                 let count = self.node("IndexConstant", bound)?;
                 self.sink.set_formula(operation.0, Formula::LoopCount, count)?;
             }
+        }
+        if let Some(destination) = self.sink.value_destination(output.name)? {
+            self.sink.set_destination(DestinationSite::Operation(operation.0), destination)?;
         }
         self.statement(pattern, operation, scope)?;
         Ok(Imported::Leaf(output))

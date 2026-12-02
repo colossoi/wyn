@@ -46,15 +46,7 @@ impl<'a> Transformer<'a> {
             let (cond, bindings) = self.compile_pattern_test(&scrut_var, &case.pattern);
             let body = self.transform_expr(&case.body);
             let then_branch = self.apply_bindings_around(bindings, body, span);
-            acc = self.mk_term(
-                result_ty.clone(),
-                span,
-                TermKind::If {
-                    cond: Box::new(cond),
-                    then_branch: Box::new(then_branch),
-                    else_branch: Box::new(acc),
-                },
-            );
+            acc = Term::branch(self.term_ids, result_ty.clone(), span, cond, then_branch, acc);
         }
 
         self.mk_term(

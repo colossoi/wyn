@@ -755,9 +755,9 @@ fn cpu_launch_sizes_preserve_division_errors_for_empty_maps() {
 fn readbacks_are_shared_until_a_writer_and_unselected_reads_remain_lazy() {
     use wyn_host::{
         Access, Binding, BufferLen, BufferUsage, ComputePipeline, ComputeStage, DispatchSize, Expr,
-        FrameGraph, ModuleInterface, Pipeline, ScalarExpr, ScalarSource, ScalarType, StageBindingUses,
+        FrameGraph, ModuleInterface, Pipeline, ResourceId, ScalarExpr, ScalarType, StageBindingUses,
     };
-    let source = ScalarSource::Binding { set: 0, binding: 0 };
+    let source = ResourceId::Binding { set: 0, binding: 0 };
     let count = ScalarExpr::Read {
         source: source.clone(),
         offset: 0,

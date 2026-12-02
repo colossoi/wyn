@@ -3,7 +3,7 @@ use crate::egglog::dataflow::{
     edit,
     ir::{self, Code, Name, OperationId, Parameter, RegionId},
 };
-use crate::egglog::graph::CollectiveInput;
+use crate::egglog::graph::{CollectiveInput, DestinationSite};
 use crate::egglog::graph::{Graph, State};
 use crate::egglog::payload::Payload;
 use crate::egglog::query::Query;
@@ -208,12 +208,11 @@ fn make_count(
     let element = sink.add("I32", RawValues(Vec::new()))?;
     let element = sink.add("ScalarElement", element)?;
     let info = sink.add("ScalarInfo", element)?;
-    let returns = sink.add("ReturnScalar", element)?;
     let observe = sink.add("Observe", RawValues(Vec::new()))?;
     let zero = constant(sink, context, 0, 0, info)?;
     let one = constant(sink, context, 1, 1, info)?;
     let flag = sink.add("DerivedValue", (context, 92_i64, 2_i64))?;
-    sink.set_value_type(flag, info)?;
+    sink.set_value_type(flag, info, types::i32())?;
     let id = sink.add("DerivedOperation", (context, 92_i64, 2_i64))?;
     let flag_operation = ir::operation_at(
         sink,
@@ -226,8 +225,10 @@ fn make_count(
     ir::outputs(sink, flag_operation, &[Name::Value(flag)])?;
     let left = sink.add("DerivedValue", (context, 92_i64, 3_i64))?;
     let right = sink.add("DerivedValue", (context, 92_i64, 4_i64))?;
+    sink.set_value_type(left, info, types::i32())?;
+    sink.set_value_type(right, info, types::i32())?;
     let sum = sink.add("DerivedValue", (context, 92_i64, 5_i64))?;
-    sink.set_value_type(sum, info)?;
+    sink.set_value_type(sum, info, types::i32())?;
     let id = sink.add("DerivedOperation", (context, 92_i64, 3_i64))?;
     let add = ir::operation_at(
         sink,
@@ -257,10 +258,17 @@ fn make_count(
             },
         ],
     )?;
-    ir::yields(sink, RegionId(reducer), &[Name::Value(sum)])?;
-    sink.set("RegionReturnType", (reducer, 0_i64), returns)?;
+    let destination = sink.allocate_destination(types::i32());
+    sink.set_destination(DestinationSite::Region(reducer), destination.clone())?;
+    let store = sink.add("DerivedOperation", (context, 92_i64, 4_i64))?;
+    ir::operation_at(sink, OperationId(store), Code::Initialize, &[Name::Value(sum)])?;
+    sink.set_destination(DestinationSite::Operation(store), destination)?;
+    ir::outputs(sink, OperationId(store), &[])?;
+    ir::yields(sink, RegionId(reducer), &[])?;
     sink.set_region(id, reducer);
     sink.set_order(id, 0_i64);
+    sink.set_region(store, reducer);
+    sink.set_order(store, 1_i64);
     let kind = sink.add("Total", RawValues(Vec::new()))?;
     let kind = sink.add("Folded", kind)?;
     sink.set_result_kind(operation, clause, kind)?;
@@ -284,7 +292,7 @@ fn constant(
     info: Value,
 ) -> Result<(Value, Value), OptimizeError> {
     let value = sink.add("DerivedValue", (owner, 92_i64, slot))?;
-    sink.set_value_type(value, info)?;
+    sink.set_value_type(value, info, types::i32())?;
     let id = sink.add("DerivedOperation", (owner, 92_i64, slot))?;
     let operation = ir::operation_at(
         sink,

@@ -2,9 +2,9 @@ use super::*;
 use crate::ast::TypeName;
 use crate::ast_type_holes;
 use crate::compile_thru_frontend;
+use crate::tlc::Producer;
 use crate::tlc::{self, DefMeta};
 use crate::types::TypeExt;
-use crate::BindingRef;
 use polytype::Type;
 
 /// Compile `src` through type-check → TLC → region-pinning and return the
@@ -44,7 +44,7 @@ fn single_view_param_pins_to_binding_zero() {
     let region = entry_param_buffer(&program, 0);
     assert_eq!(
         region,
-        Type::Constructed(TypeName::Buffer(BindingRef::new(0, 0)), vec![]),
+        Type::Constructed(TypeName::Buffer(wyn_host::ResourceId(0)), vec![]),
         "view param region should be pinned to its auto-allocated binding"
     );
 }
@@ -58,11 +58,11 @@ fn two_view_params_pin_to_distinct_bindings() {
          \x20   reduce(|a: f32, b: f32| a + b, 0.0, xs) + reduce(|a: f32, b: f32| a + b, 0.0, ys)\n");
     assert_eq!(
         entry_param_buffer(&program, 0),
-        Type::Constructed(TypeName::Buffer(BindingRef::new(0, 0)), vec![]),
+        Type::Constructed(TypeName::Buffer(wyn_host::ResourceId(0)), vec![]),
     );
     assert_eq!(
         entry_param_buffer(&program, 1),
-        Type::Constructed(TypeName::Buffer(BindingRef::new(0, 1)), vec![]),
+        Type::Constructed(TypeName::Buffer(wyn_host::ResourceId(1)), vec![]),
     );
 }
 
@@ -77,14 +77,14 @@ fn aliased_and_nested_slices_keep_the_input_descriptor() {
         let mut slices = 0;
         for def in program.defs.iter().filter(|def| matches!(def.meta, DefMeta::EntryPoint(_))) {
             def.body.walk(&mut |term: &Term| {
-                if matches!(&term.kind, TermKind::App { func, .. }
+                if matches!(&term.kind, TermKind::Produce { operation: Producer::Call { func, .. }, .. }
                     if matches!(func.kind, TermKind::Var(VarRef::Builtin { id, .. })
                         if id == builtins::catalog().known().slice))
                 {
                     slices += 1;
                     assert_eq!(
                         term.ty.array_buffer(),
-                        Some(&buffer_tag(BindingRef::new(0, 0))),
+                        Some(&buffer_tag(wyn_host::ResourceId(0))),
                         "{body}"
                     );
                 }

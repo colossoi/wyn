@@ -2,20 +2,18 @@
 use super::body::{Collection, CollectionShape, IndexTransform};
 use super::{domain_axes, error, Axis, Body, OptimizeError, Typed};
 use crate::builtins::catalog;
-use crate::egglog::dataflow::ir::Code;
 use crate::egglog::execution::{ColumnScan, Dispatch, KernelAlgorithm};
-use crate::egglog::graph::{CollectiveInput, Origin};
+use crate::egglog::graph::CollectiveInput;
 use crate::egglog::to_ssa::host;
-use crate::egglog::to_ssa::runtime_binding;
 use crate::host::{Expr, InitialContents};
 use crate::op::{BinaryOperator, OpTag, PureViewSource};
 use crate::ssa::ir::InstPlacement;
 use crate::ssa::layout::{storage_elem_stride, storage_value_type};
 use crate::ssa::types::{BlockId, InstKind};
 use crate::types::{self, Type, TypeExt, TypeName};
-use crate::BindingRef;
 use crate::{LookupMap, LookupSet};
 use egglog_engine::Value;
+use wyn_host::ResourceId;
 
 enum FoldMode {
     Total,
@@ -44,11 +42,11 @@ pub(super) enum CollectivePhase<'a> {
     Chunks {
         range: (Typed, Typed),
         group: Typed,
-        partials: &'a [(BindingRef, Type)],
+        partials: &'a [(ResourceId, Type)],
     },
     Carries {
-        partials: &'a [(BindingRef, Type)],
-        carries: &'a [(BindingRef, Type)],
+        partials: &'a [(ResourceId, Type)],
+        carries: &'a [(ResourceId, Type)],
         groups: Typed,
         width: u32,
     },
@@ -56,7 +54,7 @@ pub(super) enum CollectivePhase<'a> {
         epilogue: Option<Value>,
         range: (Typed, Typed),
         group: Typed,
-        carries: &'a [(BindingRef, Type)],
+        carries: &'a [(ResourceId, Type)],
     },
 }
 
@@ -235,7 +233,7 @@ impl Body<'_, '_, '_> {
                 let Some(parameter) = parameters.get(i) else {
                     return Err(error("reducer has no state parameter"));
                 };
-                let Some((_, mut ty)) = runtime_binding(self.query(), *parameter)? else {
+                let Some((_, mut ty)) = self.query().0.value_binding(*parameter)? else {
                     return Err(error("reducer state has no runtime value"));
                 };
                 ty = super::reducer_state_type(self.query(), reducer, i, atom, ty)?;
@@ -262,7 +260,7 @@ impl Body<'_, '_, '_> {
                     };
                     ty = types::sized_array(count, element.clone());
                 }
-                neutral.push(self.canonical_value(value, &ty)?);
+                neutral.push(self.cast(value, &ty)?);
             }
             folds.push(Fold {
                 compact,
@@ -329,7 +327,7 @@ impl Body<'_, '_, '_> {
             }
         }
         for &binding in pattern {
-            if let Some((name, ty)) = runtime_binding(self.query(), binding)? {
+            if let Some((name, ty)) = self.query().0.value_binding(binding)? {
                 if !collected.contains(&name) {
                     continue;
                 }
@@ -512,7 +510,7 @@ impl Body<'_, '_, '_> {
                         Ok(state)
                     },
                 )?;
-                body.pack_results(state)
+                Ok(state)
             };
             let counts = if let Some(dispatch) = dispatch {
                 let (group, _) = self.workgroups(dispatch.grid)?;
@@ -520,7 +518,7 @@ impl Body<'_, '_, '_> {
                 if let (true, Some(phase)) = (compact, &phase) {
                     self.compact_phase(domain, region, &collects, &compacts, dispatch.width.get(), phase)?
                 } else if compact {
-                    self.branch(
+                    self.branch_values(
                         first_group,
                         |body| {
                             body.compact_group(
@@ -533,18 +531,17 @@ impl Body<'_, '_, '_> {
                                 Some(initial.clone()),
                             )
                         },
-                        |body| body.pack_results(initial.clone()),
+                        |_body| Ok(initial.clone()),
                     )?
                 } else {
                     let lane = self.local_id()?;
                     let first_lane = self.binary(BinaryOperator::Equal, lane, Self::number(0))?;
                     let leader = self.binary(BinaryOperator::LogicalAnd, first_group, first_lane)?;
-                    self.branch(leader, run, |body| body.pack_results(initial.clone()))?
+                    self.branch_values(leader, run, |_body| Ok(initial.clone()))?
                 }
             } else {
                 run(self)?
             };
-            let counts = self.unpack_results(counts, initial.len())?;
             // Reserve full capacity until the carry stage publishes the global survivor count.
             let counts = if matches!(phase, Some(CollectivePhase::Chunks { .. })) && compact {
                 vec![self.index_expression(axes[0].extent)?; compacts.len()]
@@ -583,7 +580,7 @@ impl Body<'_, '_, '_> {
             }
             let mut values = Vec::new();
             for &binding in pattern {
-                if let Some((name, _)) = runtime_binding(self.query(), binding)? {
+                if let Some((name, _)) = self.query().0.value_binding(binding)? {
                     values.push(self.named(name)?);
                 }
             }
@@ -740,7 +737,7 @@ impl Body<'_, '_, '_> {
         let mut scalars = scalar_results.into_iter();
         let mut values = Vec::new();
         for &binding in pattern {
-            if let Some((name, _)) = runtime_binding(self.query(), binding)? {
+            if let Some((name, _)) = self.query().0.value_binding(binding)? {
                 if collected.contains(&name) {
                     let mut array = self.named(name)?;
                     if let Some(CollectivePhase::Epilogue {
@@ -752,7 +749,7 @@ impl Body<'_, '_, '_> {
                         array =
                             self.slice_array(array, Self::number(0), range.1.clone(), Self::number(1))?;
                     }
-                    values.push(self.snapshot(array)?);
+                    values.push(array);
                 } else {
                     let Some(value) = scalars.next() else {
                         return Err(error("parallel scalar result arity mismatch"));
@@ -788,7 +785,7 @@ impl Body<'_, '_, '_> {
         let [binding] = pattern else {
             return Err(error("column scan requires one result"));
         };
-        let Some((name, ty)) = runtime_binding(query, *binding)? else {
+        let Some((name, ty)) = query.0.value_binding(*binding)? else {
             return Err(error("column scan result cannot be a capability"));
         };
         let steps = query.operations(lane)?;
@@ -979,8 +976,8 @@ impl Body<'_, '_, '_> {
     fn collective_carries(
         &mut self,
         folds: &[Fold],
-        partials: &[(BindingRef, Type)],
-        carries: &[(BindingRef, Type)],
+        partials: &[(ResourceId, Type)],
+        carries: &[(ResourceId, Type)],
         groups: Typed,
         width: u32,
     ) -> Result<(), OptimizeError> {
@@ -1001,8 +998,8 @@ impl Body<'_, '_, '_> {
 
     fn scan_partials(
         &mut self,
-        partials: &[(BindingRef, Type)],
-        carries: &[(BindingRef, Type)],
+        partials: &[(ResourceId, Type)],
+        carries: &[(ResourceId, Type)],
         groups: Typed,
         width: u32,
         neutral: &[Typed],
@@ -1017,7 +1014,7 @@ impl Body<'_, '_, '_> {
             |body, tile, state| {
                 let index = body.binary(BinaryOperator::Add, tile, lane.clone())?;
                 let active = body.binary(BinaryOperator::Less, index.clone(), groups.clone())?;
-                let values = body.branch(
+                let values = body.branch_values(
                     active.clone(),
                     |body| {
                         let mut values = Vec::new();
@@ -1029,13 +1026,12 @@ impl Body<'_, '_, '_> {
                                 groups.clone(),
                             )?;
                             let value = body.index(buffer, index.clone())?;
-                            values.push(body.canonical_value(value, &initial.ty)?);
+                            values.push(body.cast(value, &initial.ty)?);
                         }
-                        body.pack_results(values)
+                        Ok(values)
                     },
-                    |body| body.pack_results(neutral.to_vec()),
+                    |_body| Ok(neutral.to_vec()),
                 )?;
-                let values = body.unpack_results(values, neutral.len())?;
                 let (exclusive, totals) = if body.subgroup.is_some() {
                     let (_, exclusive, totals) = body.subgroup_scan(values, width, None)?;
                     (exclusive, totals)
@@ -1065,7 +1061,7 @@ impl Body<'_, '_, '_> {
         compacts: &[(Value, Vec<(Value, Value)>)],
         width: u32,
         phase: &CollectivePhase<'_>,
-    ) -> Result<Typed, OptimizeError> {
+    ) -> Result<Vec<Typed>, OptimizeError> {
         match phase {
             CollectivePhase::Chunks {
                 range,
@@ -1081,7 +1077,7 @@ impl Body<'_, '_, '_> {
                     Some(range.clone()),
                     None,
                 )?;
-                let values = self.unpack_results(totals.clone(), compacts.len())?;
+                let values = totals.clone();
                 let lane = self.local_id()?;
                 let leader = self.binary(BinaryOperator::Equal, lane, Self::number(0))?;
                 self.when(leader, |body| {
@@ -1123,7 +1119,7 @@ impl Body<'_, '_, '_> {
                         self.values.insert(name, view.into());
                     }
                 }
-                self.pack_results(totals)
+                Ok(totals)
             }
             CollectivePhase::Apply {
                 epilogue: _,
@@ -1156,7 +1152,7 @@ impl Body<'_, '_, '_> {
         &mut self,
         folds: &[Fold],
         epilogue: Option<Value>,
-        carries: &[(BindingRef, Type)],
+        carries: &[(ResourceId, Type)],
         group: Typed,
         range: (Typed, Typed),
         width: u32,
@@ -1212,7 +1208,8 @@ impl Body<'_, '_, '_> {
                         let array = body.named(name)?;
                         args.push(body.index(array, index.clone())?);
                     }
-                    let values = body.lambda(fold.reducer, args)?;
+                    let place = body.lambda(fold.reducer, args)?;
+                    let values = body.result_registers(place, fold.neutral.len())?;
                     for (&name, value) in fold.prefixes.iter().zip(values) {
                         body.write_array(name, &[index.clone()], value)?;
                     }
@@ -1296,7 +1293,8 @@ impl Body<'_, '_, '_> {
             let contribution = self.yield_values(&fold.values)?;
             let mut args = previous.clone();
             args.extend(contribution);
-            let combined = self.lambda(fold.reducer, args)?;
+            let place = self.lambda(fold.reducer, args)?;
+            let combined = self.result_registers(place, fold.neutral.len())?;
             let prefix = if matches!(fold.mode, FoldMode::Scan { exclusive: true, .. }) {
                 &previous
             } else {
@@ -1444,12 +1442,13 @@ impl Body<'_, '_, '_> {
             let end = offset + fold.neutral.len();
             let mut args = left[offset..end].to_vec();
             args.extend_from_slice(&right[offset..end]);
-            let values = self.lambda(fold.reducer, args)?;
+            let place = self.lambda(fold.reducer, args)?;
+            let values = self.result_registers(place, fold.neutral.len())?;
             if values.len() != fold.neutral.len() {
                 return Err(error("reducer changes its accumulator arity"));
             }
             for (value, neutral) in values.into_iter().zip(&fold.neutral) {
-                result.push(self.canonical_value(value, &neutral.ty)?);
+                result.push(self.cast(value, &neutral.ty)?);
             }
             offset = end;
         }
@@ -1484,7 +1483,7 @@ impl Body<'_, '_, '_> {
                 let ordinal = body.binary(BinaryOperator::Add, base, index)?;
                 body.values.insert(flat, ordinal.into());
                 let coordinates = body.domain_coordinates(domain)?;
-                let values = body.branch(
+                let values = body.branch_values(
                     active.clone(),
                     |body| {
                         body.statements(&body.query().operations(statements)?)?;
@@ -1498,14 +1497,13 @@ impl Body<'_, '_, '_> {
                         for fold in folds {
                             let contributions = body.yield_values(&fold.values)?;
                             for (value, neutral) in contributions.into_iter().zip(&fold.neutral) {
-                                values.push(body.canonical_value(value, &neutral.ty)?);
+                                values.push(body.cast(value, &neutral.ty)?);
                             }
                         }
-                        body.pack_results(values)
+                        Ok(values)
                     },
-                    |body| body.pack_results(initial.clone()),
+                    |_body| Ok(initial.clone()),
                 )?;
-                let values = body.unpack_results(values, initial.len())?;
                 let (exclusive, totals) = body.workgroup_fold(folds, &values, lane.clone(), width)?;
                 let inclusive = body.combine_folds(folds, &exclusive, &values)?;
                 let exclusive = body.combine_folds(folds, &carried, &exclusive)?;
@@ -1539,15 +1537,6 @@ impl Body<'_, '_, '_> {
     ) -> Result<(), OptimizeError> {
         if let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) = ty {
             for (index, field) in fields.iter().enumerate() {
-                if path.is_empty() {
-                    if let Some(Origin::Result(operation, 0)) = self.query().0.origin(name) {
-                        if self.query().0.code(operation)? == Code::Product {
-                            let value = self.query().0.input(operation, index as i64)?;
-                            self.fold_components(value, field, Vec::new(), components)?;
-                            continue;
-                        }
-                    }
-                }
                 let mut projection = path.clone();
                 projection.push(index);
                 self.fold_components(name, field, projection, components)?;
@@ -1613,7 +1602,7 @@ impl Body<'_, '_, '_> {
                 }
                 body.workgroup_barrier()?;
                 let active = body.binary(BinaryOperator::GreaterEqual, lane.clone(), state[0].clone())?;
-                let next = body.branch(
+                let next = body.branch_values(
                     active,
                     |body| {
                         let previous =
@@ -1623,15 +1612,15 @@ impl Body<'_, '_, '_> {
                             .map(|buffer| body.index(buffer.clone(), previous.clone()))
                             .collect::<Result<Vec<_>, _>>()?;
                         let combined = combine(body, &left, &state[1..])?;
-                        body.pack_results(combined)
+                        Ok(combined)
                     },
-                    |body| body.pack_results(state[1..].to_vec()),
+                    |_body| Ok(state[1..].to_vec()),
                 )?;
                 // No lane overwrites scratch until all lanes have read this step.
                 body.workgroup_barrier()?;
                 let mut result =
                     vec![body.binary(BinaryOperator::Multiply, state[0].clone(), Self::number(2))?];
-                result.extend(body.unpack_results(next, values.len())?);
+                result.extend(next);
                 Ok(result)
             },
         )?;
@@ -1640,7 +1629,7 @@ impl Body<'_, '_, '_> {
         }
         self.workgroup_barrier()?;
         let active = self.binary(BinaryOperator::Greater, lane.clone(), Self::number(0))?;
-        let exclusive = self.branch(
+        let exclusive = self.branch_values(
             active,
             |body| {
                 let previous = body.binary(BinaryOperator::Subtract, lane, Self::number(1))?;
@@ -1648,11 +1637,10 @@ impl Body<'_, '_, '_> {
                     .iter()
                     .map(|buffer| body.index(buffer.clone(), previous.clone()))
                     .collect::<Result<Vec<_>, _>>()?;
-                body.pack_results(values)
+                Ok(values)
             },
-            |body| body.pack_results(neutral.to_vec()),
+            |_body| Ok(neutral.to_vec()),
         )?;
-        let exclusive = self.unpack_results(exclusive, values.len())?;
         let totals = buffers
             .iter()
             .map(|buffer| self.index(buffer.clone(), Self::number(width - 1)))
@@ -1670,7 +1658,7 @@ impl Body<'_, '_, '_> {
         width: u32,
         range: Option<(Typed, Typed)>,
         bases: Option<Vec<Typed>>,
-    ) -> Result<Typed, OptimizeError> {
+    ) -> Result<Vec<Typed>, OptimizeError> {
         let axes = domain_axes(self.query(), domain)?;
         let ordinal_name = self.query().0.domain_ordinal(domain)?;
         let axis = axes[0];
@@ -1748,6 +1736,6 @@ impl Body<'_, '_, '_> {
                 Ok(next)
             },
         )?;
-        self.pack_results(totals)
+        Ok(totals)
     }
 }

@@ -104,13 +104,7 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
         let stored = self.fresh("AccumulatorId")?;
         self.sink.set("AccumulatorType", stored, data_info)?;
         self.statement(vec![Name::Accumulator(stored)], write, &mut writer)?;
-        let token_result = self.node("ReturnAccumulator", data_info)?;
-        let index_result = self.return_info(&types::i32())?;
-        let writer = self.finish_region(
-            writer,
-            &[Name::Accumulator(stored), self.binding(&start)],
-            &[token_result, index_result],
-        )?;
+        let writer = self.region(writer, &[Name::Accumulator(stored), self.binding(&start)])?;
         let reserve = self.operation(
             Code::WithReservedSpan,
             &[
@@ -144,15 +138,10 @@ impl<'source> Import<'_, '_, '_, '_, 'source> {
             true,
             &mut lane,
         )?)?;
-        let descriptor =
-            self.operation(Code::Product, &[Name::Value(start.name), Name::Value(used.name)])?;
         let handle = types::tuple(vec![types::i32(), types::i32()]);
-        let descriptor = Self::leaf(self.emit(descriptor, &handle, &mut lane)?)?;
-        let record = self.operation(
-            Code::Product,
-            &[Name::Value(descriptor.name), Name::Value(side.name)],
-        )?;
-        let record = Self::leaf(self.emit(record, &Self::row_type(&records.ty)?, &mut lane)?)?;
+        let descriptor = Self::leaf(self.product(vec![start, used], handle, &mut lane)?)?;
+        let record =
+            Self::leaf(self.product(vec![descriptor, side], Self::row_type(&records.ty)?, &mut lane)?)?;
         let meta = self.accumulate(meta_token, meta_info, axis.name, record.name, &mut lane)?;
         self.contribute(
             vec![(stored, data_info), meta],

@@ -11,6 +11,7 @@ use crate::error::CompilerError;
 use crate::tlc;
 use crate::tlc::data::Empty;
 use crate::tlc::run::{Transformed, UnpinnedPolymorphic};
+use crate::tlc::Producer;
 use crate::tlc::{
     var_term_builtin_id, ArrayExpr, Family, LoopKind, Program, SoacBody, SoacOp, Term, TermId, TermKind,
     VarRef,
@@ -99,7 +100,11 @@ fn check_shade_target_capture_in_term<Tag, F: Family, GlobalContext>(
     program: &Program<Tag, F, GlobalContext>,
     model: &AnalysisState,
 ) -> Option<CompilerError> {
-    if let TermKind::App { func, args } = &term.kind {
+    if let TermKind::Produce {
+        destination: _,
+        operation: Producer::Call { func, args },
+    } = &term.kind
+    {
         let builtin = var_term_builtin_id(func, &program.symbols);
         let shade = catalog().lookup_by_surface_name("shade").map(|entry| entry.id);
         let shade_with = catalog().lookup_by_surface_name("shade_with").map(|entry| entry.id);
@@ -233,7 +238,10 @@ enum LinearImageUseContext {
 
 fn is_image_with_app(term: &Term<Empty, Empty>, program: &Transformed) -> bool {
     match &term.kind {
-        TermKind::App { func, args } if args.len() == 3 => {
+        TermKind::Produce {
+            destination,
+            operation: Producer::Call { func, args },
+        } if args.len() == 3 => {
             var_term_builtin_id(func, &program.symbols) == Some(catalog().known().image_with)
         }
         _ => false,
@@ -242,7 +250,10 @@ fn is_image_with_app(term: &Term<Empty, Empty>, program: &Transformed) -> bool {
 
 fn is_image_load_app(term: &Term<Empty, Empty>, program: &Transformed) -> bool {
     match &term.kind {
-        TermKind::App { func, args } if args.len() == 2 => {
+        TermKind::Produce {
+            destination,
+            operation: Producer::Call { func, args },
+        } if args.len() == 2 => {
             var_term_builtin_id(func, &program.symbols) == Some(catalog().known().image_load)
         }
         _ => false,
@@ -310,6 +321,15 @@ fn check_linear_image_results_in_term(
             cond,
             then_branch,
             else_branch,
+        }
+        | TermKind::Produce {
+            operation:
+                Producer::Branch {
+                    cond,
+                    then_branch,
+                    else_branch,
+                },
+            ..
         } => check_linear_image_results_in_term(cond, program, model, LinearImageUseContext::Discarded)
             .or_else(|| check_linear_image_results_in_term(then_branch, program, model, context))
             .or_else(|| check_linear_image_results_in_term(else_branch, program, model, context)),
@@ -356,7 +376,10 @@ fn check_linear_image_results_in_term(
                 check_linear_image_results_in_term(body, program, model, LinearImageUseContext::Used)
             })
         }
-        TermKind::App { func, args } => {
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Call { func, args },
+        } => {
             if let Some(err) =
                 check_linear_image_results_in_term(func, program, model, LinearImageUseContext::Discarded)
             {
@@ -378,7 +401,11 @@ fn check_linear_image_results_in_term(
             }
             None
         }
-        TermKind::Tuple(parts) | TermKind::VecLit(parts) => {
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Product(parts),
+        }
+        | TermKind::VecLit(parts) => {
             for part in parts {
                 let part_context = if matches!(part.ty, Type::Constructed(TypeName::StorageTexture, _)) {
                     context
@@ -392,7 +419,11 @@ fn check_linear_image_results_in_term(
             None
         }
         TermKind::TupleProj { tuple, idx } => {
-            if let TermKind::Tuple(parts) = &tuple.kind {
+            if let TermKind::Produce {
+                destination: _,
+                operation: Producer::Product(parts),
+            } = &tuple.kind
+            {
                 for (i, part) in parts.iter().enumerate() {
                     let part_context = if i == *idx { context } else { LinearImageUseContext::Discarded };
                     if let Some(err) =
@@ -421,8 +452,14 @@ fn check_linear_image_results_in_term(
             check_linear_image_results_in_term(inner, program, model, context)
         }
         TermKind::Closure(()) => None,
-        TermKind::ArrayExpr(ae) => check_linear_image_results_in_array_expr(ae, program, model),
-        TermKind::Soac(op) => check_linear_image_results_in_soac(op, program, model),
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Array(ae),
+        } => check_linear_image_results_in_array_expr(ae, program, model),
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Soac(op),
+        } => check_linear_image_results_in_soac(op, program, model),
         TermKind::Var(_)
         | TermKind::IntLit(_)
         | TermKind::FloatLit(_)
@@ -596,6 +633,15 @@ fn term_consumes_owner_on_all_paths(
             then_branch,
             else_branch,
             ..
+        }
+        | TermKind::Produce {
+            operation:
+                Producer::Branch {
+                    then_branch,
+                    else_branch,
+                    ..
+                },
+            ..
         } => {
             term_consumes_owner_on_all_paths(then_branch, owners, model)
                 && term_consumes_owner_on_all_paths(else_branch, owners, model)
@@ -611,7 +657,10 @@ fn term_observes_owner_on_all_paths(
     model: &AnalysisState,
 ) -> bool {
     match &term.kind {
-        TermKind::App { func, args } => {
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Call { func, args },
+        } => {
             let observes_here = matches!(&func.kind, TermKind::Var(VarRef::Builtin { id, .. }) if *id == catalog().known().image_load)
                 && args.first().is_some_and(|arg| owner_sets_intersect(&arg_aliases(arg, model), owners));
             observes_here || args.iter().any(|arg| term_observes_owner_on_all_paths(arg, owners, model))
@@ -627,6 +676,15 @@ fn term_observes_owner_on_all_paths(
         TermKind::If {
             then_branch,
             else_branch,
+            ..
+        }
+        | TermKind::Produce {
+            operation:
+                Producer::Branch {
+                    then_branch,
+                    else_branch,
+                    ..
+                },
             ..
         } => {
             term_observes_owner_on_all_paths(then_branch, owners, model)
@@ -663,6 +721,15 @@ fn term_returns_owner_on_all_paths(
         TermKind::If {
             then_branch,
             else_branch,
+            ..
+        }
+        | TermKind::Produce {
+            operation:
+                Producer::Branch {
+                    then_branch,
+                    else_branch,
+                    ..
+                },
             ..
         } => {
             term_returns_owner_on_all_paths(then_branch, owners, model)

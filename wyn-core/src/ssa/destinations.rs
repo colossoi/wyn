@@ -2,6 +2,7 @@
 
 use super::types::{FuncBody, InstKind, PlaceOrigin, Program};
 use crate::error::{CompilerError, Result};
+use crate::types::{Type, TypeExt, TypeName};
 use crate::LookupMap;
 
 pub(super) fn verify<Tag, Context>(program: &Program<Tag, Context>) -> Result<()> {
@@ -61,6 +62,28 @@ fn verify_body(body: &FuncBody) -> Result<()> {
         }
     }
     for node in body.inner.insts.values() {
+        if let InstKind::PlaceView { place, length } = node.data {
+            let Some(storage) = body.places.get(place) else {
+                return Err(invalid("local view refers to a missing place"));
+            };
+            let Some(result) = node.result else {
+                return Err(invalid("local view has no register result"));
+            };
+            let ty = body.get_value_type(result);
+            if storage.elem_ty.array_rank() != Some(1)
+                || !storage.elem_ty.array_variant().is_some_and(crate::types::is_array_variant_composite)
+                || !ty.array_variant().is_some_and(crate::types::is_array_variant_view)
+                || ty.elem_type() != storage.elem_ty.elem_type()
+                || !matches!(
+                    body.value_ref_type(length),
+                    Type::Constructed(TypeName::Int(32) | TypeName::UInt(32), _)
+                )
+            {
+                return Err(invalid(
+                    "local view disagrees with its array storage or length type",
+                ));
+            }
+        }
         if let InstKind::Store { place, value } = node.data {
             let ty = body.places.get(place).ok_or_else(|| invalid("store destination is missing"))?;
             if ty.elem_ty != body.value_ref_type(value) {

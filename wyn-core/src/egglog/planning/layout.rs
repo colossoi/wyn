@@ -32,7 +32,7 @@ pub(super) fn fuse(graph: &mut Graph) -> Result<bool, OptimizeError> {
     };
     // The legality check excludes uses of the producer ordinal.
     let arguments = [*first].into_iter().chain(inputs.into_iter().skip(1)).collect::<Vec<_>>();
-    let cloned = edit::clone_region(graph, read, lane, &arguments)?;
+    let cloned = edit::clone_region(graph, read, lane, &arguments, None)?;
     let query = Query(graph);
     let operations = query.operations(cloned.region)?;
     let replacement = cloned.name(result);

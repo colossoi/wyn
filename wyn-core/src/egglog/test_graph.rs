@@ -3,7 +3,8 @@ use super::dataflow::ir::{self, Code};
 use super::query::Query;
 use super::{from_tlc, memory, OptimizeError};
 use crate::egglog::graph::{
-    CollectiveInput, Dimension, Formula, Graph, IterationDomain, OutputBinding, ParallelResults,
+    CollectiveInput, DestinationSite, Dimension, Formula, Graph, IterationDomain, OutputBinding,
+    ParallelResults,
 };
 use egglog_engine::{Value, Write};
 
@@ -45,6 +46,25 @@ pub(super) fn for_entries(
 
 pub(super) fn root(graph: &Graph) -> Value {
     Query(graph).0.function_root(entry(graph)).unwrap()
+}
+
+pub(super) fn initializer(graph: &Graph, region: Value) -> Value {
+    let destination = graph.destination(DestinationSite::Region(region)).unwrap();
+    let initializers = Query(graph)
+        .operations(region)
+        .unwrap()
+        .into_iter()
+        .filter(|&op| {
+            graph.code(op).unwrap() == Code::Initialize
+                && graph.destination_at(DestinationSite::Operation(op)).as_ref() == Some(&destination)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        initializers.len(),
+        1,
+        "fixture must initialize its whole result once"
+    );
+    initializers[0]
 }
 
 pub(super) fn facts_with_positions(graph: &mut Graph, facts: &str) -> Result<(), OptimizeError> {

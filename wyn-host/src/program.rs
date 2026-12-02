@@ -5,8 +5,7 @@ use thiserror::Error;
 use crate::{
     arithmetic, Binding, BufferLen, BufferSource, BufferUsage, DepthTest, DispatchLoopControl,
     DispatchSize, DrawBufferRef, DrawCall, DrawCount, FrameResource, FrameResourceKind, InitialContents,
-    ModuleInterface, Pipeline, ResultShape, ScalarExpr, ScalarSource, SourceResultBinding,
-    StorageTextureSize,
+    ModuleInterface, Pipeline, ResultShape, ScalarExpr, SourceResultBinding, StorageTextureSize,
 };
 
 mod readbacks;
@@ -27,8 +26,20 @@ pub enum ShaderFormat {
     Wgsl,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ResourceId(pub usize);
+
+impl From<u32> for ResourceId {
+    fn from(id: u32) -> Self {
+        Self(id as usize)
+    }
+}
+
+impl std::fmt::Display for ResourceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "resource#{}", self.0)
+    }
+}
 
 /// Checked i64 capacity arithmetic, with explicit wrapping i32/u32 source operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,7 +48,7 @@ pub enum Expr {
     Scalar(ScalarExpr),
     /// Capacity from a physical buffer, without reading or narrowing its contents.
     BufferLength {
-        source: ScalarSource,
+        source: ResourceId,
         stride: u32,
     },
     Integer(i64),
@@ -49,7 +60,7 @@ pub enum Expr {
         signed: bool,
     },
     TextureDimension {
-        source: ScalarSource,
+        source: ResourceId,
         axis: usize,
     },
     Add(Box<Expr>, Box<Expr>),
@@ -95,11 +106,7 @@ impl Dependencies {
         }
     }
 
-    fn scalar(
-        &mut self,
-        value: &ScalarExpr,
-        resolve: impl Fn(&ScalarSource) -> Result<ResourceId, HostError>,
-    ) -> Result<(), HostError> {
+    fn scalar(&mut self, value: &ScalarExpr) {
         let mut sources = Vec::new();
         value.visit(&mut |value| match value {
             ScalarExpr::Parameter { source, offset, .. } => {
@@ -110,13 +117,12 @@ impl Dependencies {
             _ => {}
         });
         for (source, bytes, read) in sources {
-            let id = resolve(source)?;
+            let id = *source;
             if read {
                 self.reads.insert(id);
             }
             self.resource(id, bytes);
         }
-        Ok(())
     }
 }
 
@@ -133,9 +139,7 @@ impl Expr {
         let (left, right, operation): (_, _, fn(i64, i64) -> Result<i64, HostError>) = match self {
             Self::BufferSize(resource) => return Ok(bytes(*resource)),
             Self::BufferLength { source, stride } => {
-                let ScalarSource::Resource(resource) = source else {
-                    return Ok(None);
-                };
+                let resource = source;
                 return bytes(*resource)
                     .map(|size| arithmetic::floor(size, i64::from(*stride)))
                     .transpose();
@@ -163,9 +167,9 @@ impl Expr {
 
     fn dependencies(&self, result: &mut Dependencies) -> Result<(), HostError> {
         match self {
-            Self::Scalar(value) => result.scalar(value, ScalarSource::resource)?,
+            Self::Scalar(value) => result.scalar(value),
             Self::BufferLength { source, .. } | Self::TextureDimension { source, .. } => {
-                result.resource(source.resource()?, 0)
+                result.resource(*source, 0)
             }
             Self::BufferSize(id) => result.resource(*id, 0),
             Self::ReadScalar { resource: id, .. } => {
@@ -214,7 +218,7 @@ impl Expr {
         ))
     }
 
-    pub fn reads_mut(&mut self, visit: &mut impl FnMut(&mut ScalarSource, &mut u32)) {
+    pub fn reads_mut(&mut self, visit: &mut impl FnMut(&mut ResourceId, &mut u32)) {
         match self {
             Self::Scalar(value) => value.reads_mut(visit),
             Self::BufferLength { source, .. } | Self::TextureDimension { source, .. } => {
@@ -381,24 +385,20 @@ impl Program {
         resources: &mut BTreeSet<ResourceId>,
     ) -> Result<(), HostError> {
         for operation in operations {
-            if let Operation::JoinBuffer { pipeline, source, .. } = operation {
+            if let Operation::JoinBuffer { source, .. } = operation {
                 for binding in source.bindings() {
-                    resources.insert(self.scalar_resource(*pipeline, binding)?);
+                    resources.insert(*binding);
                 }
             }
             if let Operation::Loop {
-                pipeline,
-                region,
-                test,
-                body,
-                ..
+                region, test, body, ..
             } = operation
             {
                 let repeated = &self.interface.dispatch_loops[*region];
                 for carry in &repeated.carried {
-                    resources.insert(self.scalar_resource(*pipeline, &carry.binding)?);
+                    resources.insert(carry.binding);
                     for binding in carry.initial.bindings().chain(carry.next.bindings()) {
-                        resources.insert(self.scalar_resource(*pipeline, binding)?);
+                        resources.insert(*binding);
                     }
                 }
                 self.loop_resources(body, resources)?;
@@ -459,17 +459,13 @@ impl Program {
             depth_targets,
         };
         for i in 0..program.interface.source_results.len() {
-            let pipeline = program.interface.source_results[i].pipeline_index;
             let mut shape = std::mem::take(&mut program.interface.source_results[i].shape);
-            for dimension in shape.expressions_mut() {
-                program.resolve_size_sources(pipeline, dimension)?;
-            }
             if let ResultShape::Segmented { offsets, .. } = &mut shape {
                 if offsets.is_empty() {
                     return Err(HostError::Invalid("segmented result has no offsets".into()));
                 }
                 for source in offsets {
-                    let id = program.scalar_resource(pipeline, source)?;
+                    let id = *source;
                     if program.interface.frame_graph.resources[id.0].kind
                         != FrameResourceKind::StorageBuffer
                     {
@@ -477,30 +473,13 @@ impl Program {
                             "segment offsets must be storage buffers".into(),
                         ));
                     }
-                    *source = ScalarSource::Resource(id);
                 }
             }
             program.interface.source_results[i].shape = shape;
         }
-        for pipeline in 0..program.interface.pipelines.len() {
-            let Pipeline::Graphics(graphics) = &program.interface.pipelines[pipeline] else {
-                continue;
-            };
-            let draw = graphics.invocation.draw.try_map_buffers(|buffer| {
-                let mut buffer = buffer.clone();
-                if let Some((producer, count)) = &mut buffer.elements {
-                    program.resolve_size_sources(*producer, count)?;
-                }
-                Ok::<_, HostError>(buffer)
-            })?;
-            let Pipeline::Graphics(graphics) = &mut program.interface.pipelines[pipeline] else {
-                unreachable!()
-            };
-            graphics.invocation.draw = draw;
-        }
         // Buffer joins publish handles after a pass, outside its shader accesses.
         for join in &program.interface.buffer_joins {
-            let target = program.scalar_resource(join.pipeline, &join.binding)?;
+            let target = join.binding;
             let passes = &mut program.interface.frame_graph.passes;
             let Some(producer) = passes
                 .iter()
@@ -520,11 +499,7 @@ impl Program {
         // Loop carries publish handles on completion, outside shader writes.
         // Consumers in other pipelines must wait for that publication too.
         for repeated in &program.interface.dispatch_loops {
-            let targets = repeated
-                .carried
-                .iter()
-                .map(|carry| program.scalar_resource(repeated.pipeline, &carry.binding))
-                .collect::<Result<BTreeSet<_>, _>>()?;
+            let targets = repeated.carried.iter().map(|carry| carry.binding).collect::<BTreeSet<_>>();
             let passes = &mut program.interface.frame_graph.passes;
             let Some(completion) = passes.iter().position(|pass| {
                 (pass.pipeline_index, pass.stage_index) == (repeated.pipeline, repeated.completion)
@@ -570,7 +545,7 @@ impl Program {
                         _ => Operation::Dispatch {
                             pipeline,
                             stage: pass.stage_index,
-                            groups: program.groups(pipeline, &stage.dispatch_size)?,
+                            groups: program.groups(&stage.dispatch_size)?,
                         },
                     };
                     (stage.owner.clone(), operation)
@@ -606,8 +581,8 @@ impl Program {
                 };
                 for (task, scalar) in program.interface.scalar_tasks.iter().enumerate() {
                     if scalar.stage == compute.stages[*stage].entry_point {
-                        let mut value = Expr::Scalar(scalar.value.clone());
-                        program.resolve_size_sources(pipeline, &mut value)?;
+                        let value = Expr::Scalar(scalar.value.clone());
+
                         let Expr::Scalar(value) = value else {
                             unreachable!()
                         };
@@ -625,7 +600,7 @@ impl Program {
             }
             for join in &program.interface.buffer_joins {
                 if (join.pipeline, join.stage) == key {
-                    let target = program.scalar_resource(pipeline, &join.binding)?;
+                    let target = join.binding;
                     if program.interface.frame_graph.resources[target.0].kind
                         != FrameResourceKind::StorageBuffer
                     {
@@ -635,8 +610,8 @@ impl Program {
                     }
                     let mut source = join.source.clone();
                     if let BufferSource::Select { tag, .. } = &mut source {
-                        let mut expression = Expr::Scalar(tag.clone());
-                        program.resolve_size_sources(pipeline, &mut expression)?;
+                        let expression = Expr::Scalar(tag.clone());
+
                         let Expr::Scalar(value) = expression else {
                             unreachable!()
                         };
@@ -847,7 +822,7 @@ impl Program {
                 .source_results
                 .iter()
                 .filter(|r| r.entry == entry.name)
-                .any(|r| r.shape.offsets().iter().any(|s| s.resource().is_ok_and(|r| r == id)))
+                .any(|r| r.shape.offsets().iter().any(|s| *s == id))
     }
 
     pub(crate) fn draw_count(
@@ -878,20 +853,14 @@ impl Program {
             .find_map(|r| self.bindings(r.pipeline_index).get(r.binding_index))
     }
 
-    fn groups(&self, pipeline: usize, size: &DispatchSize) -> Result<[Expr; 3], HostError> {
+    fn groups(&self, size: &DispatchSize) -> Result<[Expr; 3], HostError> {
         match size {
             DispatchSize::Fixed { x, y, z, .. } => Ok([
                 Expr::Integer((*x).into()),
                 Expr::Integer((*y).into()),
                 Expr::Integer((*z).into()),
             ]),
-            DispatchSize::Computed { groups, .. } => {
-                let mut groups = groups.clone();
-                for group in &mut groups {
-                    self.resolve_size_sources(pipeline, group)?;
-                }
-                Ok(groups)
-            }
+            DispatchSize::Computed { groups, .. } => Ok(groups.clone()),
             DispatchSize::Indirect { .. } => Err(HostError::Invalid(
                 "indirect dispatch does not have host group expressions".into(),
             )),
@@ -950,7 +919,7 @@ impl Program {
                 dimension.dependencies(&mut dependencies)?;
             }
             for source in output.shape.offsets() {
-                dependencies.resources.insert(source.resource()?);
+                dependencies.resources.insert(*source);
             }
             pipelines.insert(output.pipeline_index);
             entry.results.push(self.slot_resource(output.pipeline_index, output.set, output.binding)?);
@@ -1079,10 +1048,7 @@ impl Program {
                 Self::allocate_resource(id, operations, pending, available, initialized)?;
             }
             if let Operation::Loop {
-                pipeline,
-                region,
-                test,
-                body,
+                region, test, body, ..
             } = &mut operation
             {
                 // Local allocations are recreated on each iteration; only the
@@ -1091,16 +1057,16 @@ impl Program {
                 let mut written = initialized.clone();
                 let repeated = &self.interface.dispatch_loops[*region];
                 for carry in &repeated.carried {
-                    let initial = self.buffer_dependencies(*pipeline, &carry.initial)?;
+                    let initial = self.buffer_dependencies(&carry.initial)?;
                     if !initial.reads.is_subset(initialized) {
                         return Err(HostError::Invalid(
                             "loop carry has no initialized incoming storage".into(),
                         ));
                     }
-                    written.insert(self.scalar_resource(*pipeline, &carry.binding)?);
+                    written.insert(carry.binding);
                 }
                 if let DispatchLoopControl::Counted { index, .. } = &repeated.control {
-                    written.insert(self.scalar_resource(*pipeline, index)?);
+                    written.insert(*index);
                 }
                 self.allocate_operations(test, pending, &mut local, &mut written)?;
                 if !required.reads.is_subset(&written) {
@@ -1110,7 +1076,7 @@ impl Program {
                 }
                 self.allocate_operations(body, pending, &mut local, &mut written)?;
                 for carry in &repeated.carried {
-                    let selected = self.buffer_dependencies(*pipeline, &carry.next)?;
+                    let selected = self.buffer_dependencies(&carry.next)?;
                     if !selected.reads.is_subset(&written) {
                         return Err(HostError::Invalid(
                             "loop carry selects uninitialized storage".into(),
@@ -1129,15 +1095,11 @@ impl Program {
         Ok(())
     }
 
-    fn buffer_dependencies(
-        &self,
-        pipeline: usize,
-        source: &BufferSource,
-    ) -> Result<Dependencies, HostError> {
+    fn buffer_dependencies(&self, source: &BufferSource) -> Result<Dependencies, HostError> {
         let mut dependencies = Dependencies::default();
         // Rebinding a buffer handle does not read its payload (which may be empty or uninitialized).
         for binding in source.bindings() {
-            dependencies.resources.insert(self.scalar_resource(pipeline, binding)?);
+            dependencies.resources.insert(*binding);
         }
         if let BufferSource::Select { tag, cases } = source {
             let keys: BTreeSet<_> = cases.iter().map(|(key, _)| key).collect();
@@ -1146,7 +1108,7 @@ impl Program {
                     "buffer selection requires distinct cases".into(),
                 ));
             }
-            dependencies.scalar(tag, |source| self.scalar_resource(pipeline, source))?;
+            dependencies.scalar(tag);
         }
         Ok(dependencies)
     }
@@ -1154,36 +1116,27 @@ impl Program {
     fn operation_dependencies(&self, operation: &Operation) -> Result<Dependencies, HostError> {
         let mut dependencies = Dependencies::default();
         match operation {
-            Operation::Bind { value, .. } => dependencies.scalar(value, ScalarSource::resource)?,
+            Operation::Bind { value, .. } => dependencies.scalar(value),
             Operation::Allocate(_) => {
                 return Err(HostError::Invalid("entry was already scheduled".into()));
             }
-            Operation::JoinBuffer {
-                pipeline,
-                target,
-                source,
-            } => {
-                dependencies.extend(self.buffer_dependencies(*pipeline, source)?);
+            Operation::JoinBuffer { target, source, .. } => {
+                dependencies.extend(self.buffer_dependencies(source)?);
                 dependencies.writes.insert(*target);
             }
             Operation::Loop {
-                pipeline,
-                region,
-                test,
-                body,
+                region, test, body, ..
             } => {
                 let repeated = &self.interface.dispatch_loops[*region];
-                dependencies.scalar(repeated.control.expression(), |source| {
-                    self.scalar_resource(*pipeline, source)
-                })?;
+                dependencies.scalar(repeated.control.expression());
                 if let DispatchLoopControl::Counted { index, .. } = &repeated.control {
-                    dependencies.resources.insert(self.scalar_resource(*pipeline, index)?);
+                    dependencies.resources.insert(*index);
                 }
                 for carry in &repeated.carried {
-                    let current = self.scalar_resource(*pipeline, &carry.binding)?;
+                    let current = carry.binding;
                     dependencies.resources.insert(current);
                     dependencies.writes.insert(current);
-                    dependencies.extend(self.buffer_dependencies(*pipeline, &carry.initial)?);
+                    dependencies.extend(self.buffer_dependencies(&carry.initial)?);
                 }
                 let mut produced = BTreeSet::new();
                 for operation in test.iter().chain(body) {
@@ -1191,23 +1144,19 @@ impl Program {
                 }
                 let mut selections = Dependencies::default();
                 for carry in &repeated.carried {
-                    selections.extend(self.buffer_dependencies(*pipeline, &carry.next)?);
+                    selections.extend(self.buffer_dependencies(&carry.next)?);
                 }
                 dependencies.loop_allocations.extend(selections.resources.intersection(&produced).copied());
                 selections.resources.retain(|resource| !produced.contains(resource));
                 selections.reads.retain(|resource| !produced.contains(resource));
                 dependencies.extend(selections);
             }
-            Operation::Scalar {
-                pipeline,
-                task,
-                value,
-            } => {
+            Operation::Scalar { task, value, .. } => {
                 let task = &self.interface.scalar_tasks[*task];
-                let id = self.scalar_resource(*pipeline, &task.destination)?;
+                let id = task.destination;
                 dependencies.resources.insert(id);
                 dependencies.writes.insert(id);
-                dependencies.scalar(value, |source| self.scalar_resource(*pipeline, source))?;
+                dependencies.scalar(value);
             }
             Operation::Dispatch { pipeline, .. }
             | Operation::DispatchIndirect { pipeline, .. }
@@ -1272,29 +1221,18 @@ impl Program {
                     expression.dependencies(&mut dependencies)?;
                 }
             }
-            Operation::Loop { pipeline, region, .. } => {
+            Operation::Loop { region, .. } => {
                 let loop_ = &self.interface.dispatch_loops[*region];
-                dependencies.scalar(loop_.control.expression(), |source| {
-                    self.scalar_resource(*pipeline, source)
-                })?;
+                dependencies.scalar(loop_.control.expression());
                 for carry in &loop_.carried {
-                    dependencies.resource(self.scalar_resource(*pipeline, &carry.binding)?, 0);
-                    dependencies.extend(self.buffer_dependencies(*pipeline, &carry.initial)?);
-                    dependencies.extend(self.buffer_dependencies(*pipeline, &carry.next)?);
+                    dependencies.resource(carry.binding, 0);
+                    dependencies.extend(self.buffer_dependencies(&carry.initial)?);
+                    dependencies.extend(self.buffer_dependencies(&carry.next)?);
                 }
             }
             _ => dependencies = self.operation_dependencies(operation)?,
         }
         Ok(dependencies.resources.contains(&resource) || dependencies.writes.contains(&resource))
-    }
-
-    fn resolve_size_sources(&self, pipeline: usize, expr: &mut Expr) -> Result<(), HostError> {
-        let mut failure = None;
-        expr.reads_mut(&mut |source, _| match self.scalar_resource(pipeline, source) {
-            Ok(id) => *source = ScalarSource::Resource(id),
-            Err(error) => failure = Some(error),
-        });
-        failure.map_or(Ok(()), Err)
     }
 
     fn allocation(
@@ -1347,16 +1285,12 @@ impl Program {
                             let Some(domain) = domain else {
                                 return Ok(None);
                             };
-                            let mut domain = domain.clone();
-                            self.resolve_size_sources(r.pipeline_index, &mut domain)?;
+                            let domain = domain.clone();
+
                             Expr::Max(Box::new(Expr::Integer(1)), Box::new(domain))
                                 .multiply(Expr::Integer((*elem_bytes).into()))
                         }
-                        BufferLen::Computed { bytes } => {
-                            let mut bytes = bytes.clone();
-                            self.resolve_size_sources(r.pipeline_index, &mut bytes)?;
-                            bytes
-                        }
+                        BufferLen::Computed { bytes } => bytes.clone(),
                     };
                     return Ok(Some(Allocation::Buffer {
                         resource: id,

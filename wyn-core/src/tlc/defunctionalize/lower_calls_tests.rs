@@ -1,4 +1,5 @@
 //! Tests for direct-call lowering verification.
+use crate::tlc::Producer;
 
 use super::*;
 use crate::ast::{Span, TypeName};
@@ -48,13 +49,13 @@ fn direct_call_passes() {
     let g = p.symbols.alloc("g".into());
     let func = term(&mut p, TermKind::Var(VarRef::Symbol(g)));
     let arg = term(&mut p, TermKind::IntLit("0".into()));
-    let body = term(
-        &mut p,
-        TermKind::App {
+    let body = {
+        let operation = Producer::Call {
             func: Box::new(func),
             args: vec![arg],
-        },
-    );
+        };
+        Term::produce(&mut p.term_ids, unit_ty(), Span::generated(), operation)
+    };
     p.defs.push(Def {
         data: (),
         name: f,
@@ -90,13 +91,13 @@ fn arity_mismatch_fails() {
     // f calls g with only 1 arg — wrong.
     let func = term(&mut p, TermKind::Var(VarRef::Symbol(g)));
     let arg = term(&mut p, TermKind::IntLit("0".into()));
-    let body = term(
-        &mut p,
-        TermKind::App {
+    let body = {
+        let operation = Producer::Call {
             func: Box::new(func),
             args: vec![arg],
-        },
-    );
+        };
+        Term::produce(&mut p.term_ids, unit_ty(), Span::generated(), operation)
+    };
     p.defs.push(Def {
         data: (),
         name: f,
@@ -129,20 +130,20 @@ fn nested_app_in_func_position_fails() {
     let f = p.symbols.alloc("f".into());
     let g = p.symbols.alloc("g".into());
     let nested_func = term(&mut p, TermKind::Var(VarRef::Symbol(g)));
-    let nested = term(
-        &mut p,
-        TermKind::App {
+    let nested = {
+        let operation = Producer::Call {
             func: Box::new(nested_func),
             args: vec![],
-        },
-    );
-    let body = term(
-        &mut p,
-        TermKind::App {
+        };
+        Term::produce(&mut p.term_ids, unit_ty(), Span::generated(), operation)
+    };
+    let body = {
+        let operation = Producer::Call {
             func: Box::new(nested),
             args: vec![],
-        },
-    );
+        };
+        Term::produce(&mut p.term_ids, unit_ty(), Span::generated(), operation)
+    };
     p.defs.push(Def {
         data: (),
         name: f,

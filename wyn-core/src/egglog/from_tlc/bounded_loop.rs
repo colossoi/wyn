@@ -1,5 +1,6 @@
 use super::Term;
 use crate::op::BinaryOperator;
+use crate::tlc::Producer;
 use crate::tlc::{TermKind, VarRef};
 use crate::types::{self, Type};
 use crate::{LookupMap, SymbolId};
@@ -30,10 +31,18 @@ pub(super) fn maximum(
         if symbol(tuple) != Some(accumulator) {
             return None;
         }
-        let TermKind::Tuple(initial_fields) = &initial.kind else {
+        let TermKind::Produce {
+            destination: _,
+            operation: Producer::Product(initial_fields),
+        } = &initial.kind
+        else {
             return None;
         };
-        let TermKind::Tuple(next_fields) = &step.kind else {
+        let TermKind::Produce {
+            destination: _,
+            operation: Producer::Product(next_fields),
+        } = &step.kind
+        else {
             return None;
         };
         (initial_fields.get(*idx)?, next_fields.get(*idx)?)
@@ -85,7 +94,11 @@ fn result<'a>(mut term: &'a Term, definitions: &mut LookupMap<SymbolId, &'a Term
 }
 
 fn binary(term: &Term, expected: BinaryOperator) -> Option<(&Term, &Term)> {
-    let TermKind::App { func, args } = &term.kind else {
+    let TermKind::Produce {
+        destination: _,
+        operation: Producer::Call { func, args },
+    } = &term.kind
+    else {
         return None;
     };
     let TermKind::BinOp(op) = &func.kind else {

@@ -4,6 +4,7 @@ use super::{
 };
 use crate::builtins::catalog;
 use crate::egglog::graph::Formula;
+use crate::tlc::Producer;
 use crate::tlc::{extract_lambda_params_ref, stage::OwnershipApplied};
 use crate::{LookupSet, SymbolId};
 use egglog_engine::{Core, Value, Write};
@@ -65,7 +66,11 @@ fn transposes_parameter(
             body = rhs;
         }
     }
-    let TermKind::App { func, args } = &body.kind else {
+    let TermKind::Produce {
+        destination: _,
+        operation: Producer::Call { func, args },
+    } = &body.kind
+    else {
         return false;
     };
     let is_transpose = match &func.kind {

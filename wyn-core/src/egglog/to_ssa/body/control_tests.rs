@@ -1,6 +1,5 @@
 use super::joined_type;
 use crate::types::{self, Type, TypeName};
-use crate::BindingRef;
 
 #[test]
 fn local_array_joins_widen_capacity_inside_products() {
@@ -24,7 +23,7 @@ fn joins_do_not_erase_distinct_buffer_identities() {
         types::view_array_with_size(
             &types::i32(),
             Type::Constructed(TypeName::Size(4), vec![]),
-            types::buffer_tag(BindingRef::new(0, binding)),
+            types::buffer_tag(wyn_host::ResourceId(binding as usize)),
         )
     };
     assert!(joined_type(&view(0), &view(1)).is_err());

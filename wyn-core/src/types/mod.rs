@@ -15,7 +15,7 @@ mod warnings;
 pub use warnings::{FrontendWarning, UnusedBindingKind, UnusedDeclarationKind};
 
 use crate::ast::Span;
-use crate::BindingRef;
+use crate::host::ResourceId;
 use crate::FunctionId;
 use crate::LookupMap;
 use std::hash::{Hash, Hasher};
@@ -304,7 +304,7 @@ pub enum TypeName {
     /// Introduced at egglog lowering (where the binding is known), so the backend
     /// reads a view's descriptor off its type instead of a per-value side-map.
     /// Never appears in source/TLC types — views are nullary (`View[]`) there.
-    Buffer(BindingRef),
+    Buffer(ResourceId),
     /// The buffer slot's value for a non-view array (composite/virtual/bounded):
     /// "this array is not buffer-backed, so it has no descriptor binding." A
     /// concrete tag (not a variable) so non-view arrays carry no free type var.
@@ -414,7 +414,7 @@ impl std::fmt::Display for TypeName {
             TypeName::ArrayVariantVirtual => write!(f, "virtual"),
             TypeName::ArrayVariantAbstract => write!(f, "abstract"),
             TypeName::AddressPlaceholder => write!(f, "?addrspace"),
-            TypeName::Buffer(b) => write!(f, "buffer(set={}, binding={})", b.set, b.binding),
+            TypeName::Buffer(b) => write!(f, "buffer({b})"),
             TypeName::NoBuffer => write!(f, "no_buffer"),
             TypeName::Texture2D => write!(f, "texture2d"),
             TypeName::Sampler => write!(f, "sampler"),
@@ -486,7 +486,7 @@ impl polytype::Name for TypeName {
             TypeName::ArrayVariantBounded => "bounded".to_string(),
             TypeName::ArrayVariantAbstract => "abstract".to_string(),
             TypeName::AddressPlaceholder => "?variant".to_string(),
-            TypeName::Buffer(b) => format!("buffer_s{}_b{}", b.set, b.binding),
+            TypeName::Buffer(b) => format!("resource{}", b.0),
             TypeName::NoBuffer => "no_buffer".to_string(),
             TypeName::Texture2D => "texture2d".to_string(),
             TypeName::Sampler => "sampler".to_string(),
@@ -963,7 +963,7 @@ pub fn matrix_type_constructors() -> LookupMap<String, Type> {
 }
 
 /// A concrete buffer-buffer tag `Buffer(set, binding)` for a View's buffer slot.
-pub fn buffer_tag(binding: BindingRef) -> Type {
+pub fn buffer_tag(binding: ResourceId) -> Type {
     Type::Constructed(TypeName::Buffer(binding), vec![])
 }
 
@@ -1027,7 +1027,7 @@ pub fn view_array_with_size(elem: &Type, size: Type, region: Type) -> Type {
 
 /// Read the concrete buffer off an array type's buffer slot, if it has
 /// a concrete `Region` (not `NoBuffer` and not a variable).
-pub fn array_view_buffer(ty: &Type) -> Option<BindingRef> {
+pub fn array_view_buffer(ty: &Type) -> Option<ResourceId> {
     match ty.array_buffer()? {
         Type::Constructed(TypeName::Buffer(b), _) => Some(*b),
         _ => None,
@@ -1037,7 +1037,7 @@ pub fn array_view_buffer(ty: &Type) -> Option<BindingRef> {
 /// Concrete descriptor carried by a monomorphized storage-image type.
 /// Storage images have no runtime payload; this region is their complete
 /// identity during egglog and backend lowering.
-pub fn storage_image_buffer(ty: &Type) -> Option<BindingRef> {
+pub fn storage_image_buffer(ty: &Type) -> Option<ResourceId> {
     match ty {
         Type::Constructed(TypeName::StorageTexture, args) => match args.first() {
             Some(Type::Constructed(TypeName::Buffer(binding), _)) => Some(*binding),

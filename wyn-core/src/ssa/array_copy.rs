@@ -7,6 +7,7 @@ use super::types::{
 use crate::error::{CompilerError, Result};
 use crate::op::{BinaryOperator, OpTag};
 use crate::types::{self, Type, TypeExt, TypeName};
+use wyn_host::ResourceId;
 
 /// A memory transfer preserves element representation; rank is unrestricted.
 pub(crate) fn matching_view_element<'a>(source: &'a Type, destination: &Type) -> Option<&'a Type> {
@@ -41,7 +42,7 @@ pub(super) fn lower(body: &mut FuncBody) {
 fn operation(
     body: &mut FuncBody,
     block: BlockId,
-    tag: OpTag<crate::BindingRef>,
+    tag: OpTag<ResourceId>,
     operands: Vec<ValueRef>,
     ty: Type,
 ) -> ValueRef {

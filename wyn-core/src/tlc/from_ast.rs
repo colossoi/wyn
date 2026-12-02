@@ -12,6 +12,7 @@ use crate::ast_type_holes;
 use crate::builtins::{catalog, BuiltinId};
 use crate::op;
 use crate::op::BinaryOperator;
+use crate::tlc::Producer;
 use crate::types;
 use crate::types::TypeExt;
 use crate::{interface, LookupMap, SymbolId, SymbolTable};
@@ -308,15 +309,8 @@ impl<'a> Transformer<'a> {
             }
             ty
         };
-        result = self.mk_term(
-            lam_ty,
-            span,
-            TermKind::Lambda(Lambda {
-                params: all_params,
-                ret_ty,
-                body: Box::new(result),
-            }),
-        );
+        let lambda = Lambda::new(self.term_ids, all_params, result);
+        result = self.mk_term(lam_ty, span, TermKind::Lambda(lambda));
 
         result
     }
@@ -589,15 +583,7 @@ impl<'a> Transformer<'a> {
                 let cond = self.transform_expr(&if_expr.condition);
                 let then_branch = self.transform_expr(&if_expr.then_branch);
                 let else_branch = self.transform_expr(&if_expr.else_branch);
-                self.mk_term(
-                    ty,
-                    span,
-                    TermKind::If {
-                        cond: Box::new(cond),
-                        then_branch: Box::new(then_branch),
-                        else_branch: Box::new(else_branch),
-                    },
-                )
+                Term::branch(self.term_ids, ty, span, cond, then_branch, else_branch)
             }
 
             ast::ExprKind::Loop(loop_expr) => self.transform_loop(loop_expr, ty, span),
@@ -675,7 +661,7 @@ impl<'a> Transformer<'a> {
                     len: Box::new(len),
                     step: step.map(Box::new),
                 };
-                self.mk_term(ty, span, TermKind::ArrayExpr(range_ae))
+                self.mk_producer(ty, span, Producer::Array(range_ae))
             }
 
             ast::ExprKind::Slice(slice) => {
@@ -763,30 +749,38 @@ impl<'a> Transformer<'a> {
 
         // If func_term is already an App, flatten by merging args.
         // The AST represents chained calls as nested Application nodes.
-        if let TermKind::App { .. } = &func_term.kind {
-            let TermKind::App {
-                func: inner_func,
-                args: inner_args,
+        if let TermKind::Produce {
+            destination: _,
+            operation: Producer::Call { .. },
+        } = &func_term.kind
+        {
+            let TermKind::Produce {
+                destination: _,
+                operation:
+                    Producer::Call {
+                        func: inner_func,
+                        args: inner_args,
+                    },
             } = func_term.kind
             else {
                 unreachable!()
             };
             let mut all_args = inner_args;
             all_args.extend(arg_terms);
-            return self.mk_term(
+            return self.mk_producer(
                 ty,
                 span,
-                TermKind::App {
+                Producer::Call {
                     func: inner_func,
                     args: all_args,
                 },
             );
         }
 
-        self.mk_term(
+        self.mk_producer(
             ty,
             span,
-            TermKind::App {
+            Producer::Call {
                 func: Box::new(func_term),
                 args: arg_terms,
             },
@@ -837,10 +831,10 @@ impl<'a> Transformer<'a> {
                     overload_idx: 0,
                 }),
             );
-            let conv_call = self.mk_term(
+            let conv_call = self.mk_producer(
                 target_elem_ty.clone(),
                 span,
-                TermKind::App {
+                Producer::Call {
                     func: Box::new(conv_func),
                     args: vec![proj],
                 },
@@ -902,10 +896,10 @@ impl<'a> Transformer<'a> {
                 let dest = binds.name(dest, "_w_destination", self.symbols, self.term_ids);
                 let lam = self.term_to_lambda(func);
                 let input = self.soac_input(input, &mut binds);
-                let term = self.mk_term(
+                let term = self.mk_producer(
                     ty,
                     span,
-                    TermKind::Soac(SoacOp::FlatMap {
+                    Producer::Soac(SoacOp::FlatMap {
                         dest: Box::new(dest),
                         lam,
                         inputs: vec![input],
@@ -940,16 +934,13 @@ impl<'a> Transformer<'a> {
         let index_ty = Type::Constructed(TypeName::Int(32), vec![]);
         let index = self.fresh("_w_replicate_index");
         let zero = self.mk_term(index_ty.clone(), span, TermKind::IntLit("0".into()));
-        let map = self.mk_term(
+        let lambda = Lambda::new(self.term_ids, vec![(index, index_ty)], value_ref);
+        let map = self.mk_producer(
             ty.clone(),
             span,
-            TermKind::Soac(SoacOp::Map {
+            Producer::Soac(SoacOp::Map {
                 lam: SoacBody {
-                    lam: Lambda {
-                        params: vec![(index, index_ty)],
-                        body: Box::new(value_ref),
-                        ret_ty: value_ty.clone(),
-                    },
+                    lam: lambda,
                     data: (),
                 },
                 inputs: vec![ArrayExpr::Range {
@@ -995,14 +986,17 @@ impl<'a> Transformer<'a> {
         let mut binds = Bindings::new();
         let core = binds.append(arr_term);
         let inputs = match core.kind {
-            TermKind::ArrayExpr(ArrayExpr::Zip(exprs)) => {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Array(ArrayExpr::Zip(exprs)),
+            } => {
                 lam.lam = self.unpack_map_tuple_parameter(lam.lam, exprs.len());
                 exprs
             }
             _ => vec![self.soac_input(core, &mut binds)],
         };
 
-        let soac = self.mk_term(ty, span, TermKind::Soac(SoacOp::Map { lam, inputs }));
+        let soac = self.mk_producer(ty, span, Producer::Soac(SoacOp::Map { lam, inputs }));
         binds.finish(soac, self.term_ids)
     }
 
@@ -1029,9 +1023,9 @@ impl<'a> Transformer<'a> {
             .iter()
             .map(|(name, ty)| self.mk_term(ty.clone(), span, TermKind::Var(VarRef::Symbol(*name))))
             .collect();
-        let tuple = self.mk_term(tuple_ty.clone(), span, TermKind::Tuple(elements));
+        let tuple = self.mk_producer(tuple_ty.clone(), span, Producer::Product(elements));
         let body = self.mk_term(
-            lam.ret_ty.clone(),
+            lam.body.ty.clone(),
             span,
             TermKind::Let {
                 name: tuple_name,
@@ -1043,7 +1037,7 @@ impl<'a> Transformer<'a> {
         Lambda {
             params,
             body: Box::new(body),
-            ret_ty: lam.ret_ty,
+            destination: lam.destination,
         }
     }
 
@@ -1062,10 +1056,10 @@ impl<'a> Transformer<'a> {
 
         let mut binds = Bindings::new();
         let input = self.soac_input(arr_term, &mut binds);
-        let soac = self.mk_term(
+        let soac = self.mk_producer(
             ty,
             span,
-            TermKind::Soac(SoacOp::Reduce {
+            Producer::Soac(SoacOp::Reduce {
                 op,
                 ne: Box::new(ne_term),
                 input,
@@ -1089,10 +1083,10 @@ impl<'a> Transformer<'a> {
 
         let mut binds = Bindings::new();
         let input = self.soac_input(arr_term, &mut binds);
-        let soac = self.mk_term(
+        let soac = self.mk_producer(
             ty,
             span,
-            TermKind::Soac(SoacOp::Scan {
+            Producer::Soac(SoacOp::Scan {
                 op,
                 ne: Box::new(ne_term),
                 input,
@@ -1115,7 +1109,7 @@ impl<'a> Transformer<'a> {
 
         let mut binds = Bindings::new();
         let input = self.soac_input(arr_term, &mut binds);
-        let soac = self.mk_term(ty, span, TermKind::Soac(SoacOp::Filter { pred, input }));
+        let soac = self.mk_producer(ty, span, Producer::Soac(SoacOp::Filter { pred, input }));
         binds.finish(soac, self.term_ids)
     }
 
@@ -1134,7 +1128,7 @@ impl<'a> Transformer<'a> {
             let t = self.transform_expr(a);
             exprs.push(self.soac_input(t, &mut binds));
         }
-        let zip = self.mk_term(ty, span, TermKind::ArrayExpr(ArrayExpr::Zip(exprs)));
+        let zip = self.mk_producer(ty, span, Producer::Array(ArrayExpr::Zip(exprs)));
         binds.finish(zip, self.term_ids)
     }
 
@@ -1157,10 +1151,10 @@ impl<'a> Transformer<'a> {
         let dest_term = binds.name(dest_term, "_w_destination", self.symbols, self.term_ids);
         let indices = self.soac_input(indices_term, &mut binds);
         let values = self.soac_input(values_term, &mut binds);
-        let soac = self.mk_term(
+        let soac = self.mk_producer(
             ty,
             span,
-            TermKind::Soac(SoacOp::ReduceByIndex {
+            Producer::Soac(SoacOp::ReduceByIndex {
                 dest: Box::new(dest_term),
                 op,
                 ne: Box::new(ne_term),
@@ -1198,20 +1192,20 @@ impl<'a> Transformer<'a> {
             Type::Constructed(TypeName::Tuple(2), vec![idx_elem_ty.clone(), val_elem_ty.clone()]);
         let body = self.mk_tuple(vec![i_var, v_var], tuple_ty.clone(), span);
         let lam = SoacBody {
-            lam: Lambda {
-                params: vec![(i_sym, idx_elem_ty), (v_sym, val_elem_ty)],
-                body: Box::new(body),
-                ret_ty: tuple_ty,
-            },
+            lam: Lambda::new(
+                self.term_ids,
+                vec![(i_sym, idx_elem_ty), (v_sym, val_elem_ty)],
+                body,
+            ),
             data: (),
         };
 
         let indices = self.soac_input(indices_term, &mut binds);
         let values = self.soac_input(values_term, &mut binds);
-        let soac = self.mk_term(
+        let soac = self.mk_producer(
             ty,
             span,
-            TermKind::Soac(SoacOp::Scatter {
+            Producer::Soac(SoacOp::Scatter {
                 dest: Box::new(dest_term),
                 lam,
                 inputs: vec![indices, values],
@@ -1235,10 +1229,10 @@ impl<'a> Transformer<'a> {
         let mut binds = Bindings::new();
         let dest = binds.name(dest, "_w_pack_destination", self.symbols, self.term_ids);
         let input = self.soac_input(input, &mut binds);
-        let term = self.mk_term(
+        let term = self.mk_producer(
             ty,
             span,
-            TermKind::Soac(SoacOp::ScatterRanges {
+            Producer::Soac(SoacOp::ScatterRanges {
                 dest: Box::new(dest),
                 lam,
                 emit,
@@ -1286,17 +1280,13 @@ impl<'a> Transformer<'a> {
         let emission_ty = Type::Constructed(TypeName::Tuple(3), vec![bool_ty, key_ty, value_ty]);
         let body = self.mk_tuple(vec![active, key, value], emission_ty.clone(), span);
         let lam = SoacBody {
-            lam: Lambda {
-                params: vec![(item, pair_ty.clone())],
-                body: Box::new(body),
-                ret_ty: emission_ty,
-            },
+            lam: Lambda::new(self.term_ids, vec![(item, pair_ty.clone())], body),
             data: (),
         };
-        let soac = self.mk_term(
+        let soac = self.mk_producer(
             ty,
             span,
-            TermKind::Soac(SoacOp::BucketScatter {
+            Producer::Soac(SoacOp::BucketScatter {
                 dest: Box::new(dest_term),
                 lam,
                 inputs: vec![items],
@@ -1340,21 +1330,17 @@ impl<'a> Transformer<'a> {
                     .iter()
                     .map(|(sym, ty)| self.mk_term(ty.clone(), span, TermKind::Var(VarRef::Symbol(*sym))))
                     .collect();
-                let body = self.mk_term(
+                let body = self.mk_producer(
                     ret_ty.clone(),
                     span,
-                    TermKind::App {
+                    Producer::Call {
                         func: Box::new(term),
                         args: arg_terms,
                     },
                 );
 
                 SoacBody {
-                    lam: Lambda {
-                        params,
-                        body: Box::new(body),
-                        ret_ty,
-                    },
+                    lam: Lambda::new(self.term_ids, params, body),
                     data: (),
                 }
             }
@@ -1766,7 +1752,7 @@ impl<'a> Transformer<'a> {
                 };
                 let elem_blank = self.build_blank(elem_ty, span);
                 let elems: Vec<Term> = std::iter::repeat(elem_blank).take(n).collect();
-                self.mk_term(ty.clone(), span, TermKind::ArrayExpr(ArrayExpr::Literal(elems)))
+                self.mk_producer(ty.clone(), span, Producer::Array(ArrayExpr::Literal(elems)))
             }
             Type::Constructed(TypeName::Vec, args) => {
                 debug_assert_eq!(args.len(), 2, "Vec type must have [elem, size] args");
@@ -1823,10 +1809,10 @@ impl<'a> Transformer<'a> {
             ],
         );
         let binop_term = self.mk_term(binop_ty, span, TermKind::BinOp(op));
-        self.mk_term(
+        self.mk_producer(
             result_ty,
             span,
-            TermKind::App {
+            Producer::Call {
                 func: Box::new(binop_term),
                 args: vec![lhs, rhs],
             },
@@ -1837,10 +1823,10 @@ impl<'a> Transformer<'a> {
     fn build_unop(&mut self, op: ast::UnaryOp, arg: Term, result_ty: Type<TypeName>, span: Span) -> Term {
         let unop_ty = Type::Constructed(TypeName::Arrow, vec![arg.ty.clone(), result_ty.clone()]);
         let unop_term = self.mk_term(unop_ty, span, TermKind::UnOp(op));
-        self.mk_term(
+        self.mk_producer(
             result_ty,
             span,
-            TermKind::App {
+            Producer::Call {
                 func: Box::new(unop_term),
                 args: vec![arg],
             },
@@ -1864,10 +1850,10 @@ impl<'a> Transformer<'a> {
             func_ty = Type::Constructed(TypeName::Arrow, vec![arg.ty.clone(), func_ty]);
         }
         let func_term = self.mk_term(func_ty, span, TermKind::Var(func_var));
-        self.mk_term(
+        self.mk_producer(
             result_ty,
             span,
-            TermKind::App {
+            Producer::Call {
                 func: Box::new(func_term),
                 args: args.to_vec(),
             },
@@ -1876,7 +1862,7 @@ impl<'a> Transformer<'a> {
 
     /// Construct a `TermKind::Tuple` directly.
     pub(super) fn mk_tuple(&mut self, parts: Vec<Term>, result_ty: Type<TypeName>, span: Span) -> Term {
-        self.mk_term(result_ty, span, TermKind::Tuple(parts))
+        self.mk_producer(result_ty, span, Producer::Product(parts))
     }
 
     /// Construct a `TermKind::TupleProj` directly.
@@ -1915,9 +1901,9 @@ impl<'a> Transformer<'a> {
     }
 
     /// Construct an array literal `[a, b, c]` as
-    /// `TermKind::ArrayExpr(ArrayExpr::Literal(parts))`.
+    /// `TermKind::Produce { destination: _, operation: Producer::Array(ArrayExpr::Literal(parts)) }`.
     pub(super) fn mk_array_lit(&mut self, parts: Vec<Term>, result_ty: Type<TypeName>, span: Span) -> Term {
-        self.mk_term(result_ty, span, TermKind::ArrayExpr(ArrayExpr::Literal(parts)))
+        self.mk_producer(result_ty, span, Producer::Array(ArrayExpr::Literal(parts)))
     }
 
     pub(super) fn type_of(header: &ast::TypedHeader) -> Type<TypeName> {
@@ -1983,6 +1969,10 @@ impl<'a> Transformer<'a> {
 
     pub(super) fn mk_term(&mut self, ty: Type<TypeName>, span: Span, kind: TermKind) -> Term {
         Term::fresh(self.term_ids, ty, span, kind)
+    }
+
+    fn mk_producer(&mut self, ty: Type<TypeName>, span: Span, operation: Producer) -> Term {
+        Term::produce(self.term_ids, ty, span, operation)
     }
 
     fn mk_i32(&mut self, value: i32, span: Span) -> Term {

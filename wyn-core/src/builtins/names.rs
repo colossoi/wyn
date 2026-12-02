@@ -48,7 +48,6 @@ pub const INTRINSIC_REPLICATE: &str = "_w_intrinsic_replicate";
 // ---------------------------------------------------------------------------
 
 /// Runtime length of a storage-buffer-backed view.
-pub const INTRINSIC_STORAGE_LEN: &str = "_w_intrinsic_storage_len";
 
 /// Element pointer (`PlaceId`) into a storage view at a given index.
 pub const INTRINSIC_STORAGE_INDEX: &str = "_w_intrinsic_storage_index";

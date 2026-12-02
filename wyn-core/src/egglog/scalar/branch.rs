@@ -2,7 +2,7 @@
 use super::fold;
 use crate::egglog::dataflow::{edit, ir::Code};
 use crate::egglog::graph::{Graph, Origin};
-use crate::egglog::{output_error, query::Query, representation, timing, OptimizeError};
+use crate::egglog::{output_error, query::Query, timing, OptimizeError};
 use crate::types::Type;
 use crate::LookupMap;
 use egglog_engine::Value;
@@ -198,7 +198,6 @@ impl Constants<'_> {
     }
 
     fn ty(&self, name: Value) -> Result<Type, OptimizeError> {
-        let info = crate::egglog::analysis::typed(self.query, name)?;
-        representation::value_type(self.query, info)
+        self.query.0.value_type(name)
     }
 }

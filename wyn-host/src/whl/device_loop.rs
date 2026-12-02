@@ -79,33 +79,22 @@ impl Program {
             return Ok(BTreeMap::new());
         }
         let mut definitions = BTreeMap::<_, Vec<_>>::new();
-        let mut add_sources = |target, pipeline, sources: &[&BufferSource]| -> Result<(), HostError> {
+        let mut add_sources = |target, sources: &[&BufferSource]| -> Result<(), HostError> {
             for source in sources {
                 for binding in source.bindings() {
-                    definitions
-                        .entry(target)
-                        .or_default()
-                        .push(Expr::BufferSize(self.scalar_resource(pipeline, binding)?));
+                    definitions.entry(target).or_default().push(Expr::BufferSize(*binding));
                 }
             }
             Ok(())
         };
         for op in walk_operations(&entry.operations) {
             match op {
-                Operation::Loop { pipeline, region, .. } => {
+                Operation::Loop { region, .. } => {
                     for carry in &self.interface.dispatch_loops[*region].carried {
-                        add_sources(
-                            self.scalar_resource(*pipeline, &carry.binding)?,
-                            *pipeline,
-                            &[&carry.initial, &carry.next],
-                        )?;
+                        add_sources(carry.binding, &[&carry.initial, &carry.next])?;
                     }
                 }
-                Operation::JoinBuffer {
-                    pipeline,
-                    target,
-                    source,
-                } => add_sources(*target, *pipeline, &[source])?,
+                Operation::JoinBuffer { target, source, .. } => add_sources(*target, &[source])?,
                 _ => {}
             }
         }
@@ -161,7 +150,7 @@ impl Program {
         else {
             return Ok(None);
         };
-        let predicate = self.scalar_resource(pipeline, source)?;
+        let predicate = *source;
         let mut plan = DeviceLoop {
             region,
             maximum: *maximum,
@@ -181,9 +170,9 @@ impl Program {
             else {
                 return Ok(None);
             };
-            let current = self.scalar_resource(pipeline, &carry.binding)?;
-            let initial = self.scalar_resource(pipeline, initial)?;
-            let next = self.scalar_resource(pipeline, next)?;
+            let current = carry.binding;
+            let initial = *initial;
+            let next = *next;
             let Some(&allocation) = local.get(&next) else {
                 return Ok(None);
             };
@@ -260,10 +249,7 @@ impl Program {
                     plan.masks_indirect = true;
                 }
                 Operation::Loop {
-                    pipeline,
-                    region,
-                    test,
-                    body,
+                    region, test, body, ..
                 } => {
                     let repeated = &self.interface.dispatch_loops[*region];
                     if let Some(nested) = plans.get(region) {
@@ -278,12 +264,12 @@ impl Program {
                         index,
                     } = &repeated.control
                     {
-                        let index = self.scalar_resource(*pipeline, index)?;
+                        let index = *index;
                         if !test.is_empty() || !self.private_loop_index(entry, repeated, index)? {
                             return Ok(false);
                         }
                         for carry in &repeated.carried {
-                            let current = self.scalar_resource(*pipeline, &carry.binding)?;
+                            let current = carry.binding;
                             if !matches!(carry.initial, BufferSource::Binding(_))
                                 || !matches!(carry.next, BufferSource::Binding(_))
                                 || local.remove(&current).is_none()
@@ -338,7 +324,6 @@ impl Program {
         &self,
         out: &mut String,
         entry: &Entry,
-        pipeline: usize,
         body: &[Operation],
         loops: &DeviceLoops,
         plan: &DeviceLoop,
@@ -349,7 +334,6 @@ impl Program {
         self.write_buffer_bindings(
             out,
             entry,
-            pipeline,
             repeated.carried.iter().map(|c| (&c.binding, &c.initial)),
         )?;
         writeln!(out, "    (dotimes (device-loop-iteration (i32 {}))", plan.maximum)?;
@@ -378,12 +362,7 @@ impl Program {
             .collect::<Vec<_>>()
             .join(" ");
         writeln!(out, "      (gpu-dispatch 'device-loop-{region}-keep :indirect (list loop-grid-{region} (i64 {})) :args (list {copies}))", plan.copy_offset())?;
-        self.write_buffer_bindings(
-            out,
-            entry,
-            pipeline,
-            repeated.carried.iter().map(|c| (&c.binding, &c.next)),
-        )?;
+        self.write_buffer_bindings(out, entry, repeated.carried.iter().map(|c| (&c.binding, &c.next)))?;
         writeln!(out, "      (gpu-free loop-grid-{region})))")?;
         Ok(())
     }

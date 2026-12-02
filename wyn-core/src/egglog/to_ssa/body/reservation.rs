@@ -105,7 +105,7 @@ impl Body<'_, '_, '_> {
                                             vec![state[0].clone(), next],
                                             &element,
                                         )?;
-                                        body.unpack(claim)
+                                        Ok(vec![body.field(claim.clone(), 0)?, body.field(claim, 1)?])
                                     },
                                 )?;
                                 Ok(result[0].clone())

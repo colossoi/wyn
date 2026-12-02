@@ -116,14 +116,19 @@ fn region_order_refreshes_the_changed_body() -> Result<(), OptimizeError> {
     let other = roots[1].1;
     let original = query.0.region_order(main)?.to_vec();
     let untouched = query.0.region_order(other)?.to_vec();
-    edit::move_before(&mut graph, original[1], original[0])?;
+    let second = original
+        .iter()
+        .copied()
+        .find(|&op| matches!(graph.code(op).unwrap(), Code::Scalar(payload) if payload.spelling() == "-"))
+        .unwrap();
+    edit::move_before(&mut graph, second, original[0])?;
     ensure(&mut graph)?;
     let query = Query(&graph);
     assert_eq!(query.0.region_order(other)?, untouched);
-    assert!(query.contains("FirstOperation", (main, original[1]))?);
+    assert!(query.contains("FirstOperation", (main, second))?);
     assert!(query.contains("LastOperation", (main, *original.last().unwrap()))?);
-    assert!(query.contains("NextOperation", (original[1], original[0]))?);
-    assert!(!query.contains("NextOperation", (original[0], original[1]))?);
+    assert!(query.contains("NextOperation", (second, original[0]))?);
+    assert!(!query.contains("NextOperation", (original[0], second))?);
     Ok(())
 }
 
@@ -219,7 +224,7 @@ fn constant_index_arithmetic_does_not_prove_wrapping_counts() {
 
 #[test]
 fn immutable_term_facts_survive_an_analysis_refresh() -> Result<(), OptimizeError> {
-    let mut graph = fusion::new_graph()?;
+    let mut graph = test_graph::fixture(&[(1, Code::Scratch)], "")?;
     test_graph::facts_with_positions(
         &mut graph,
         r#"
@@ -299,7 +304,7 @@ fn reducer_width_requires_agreement_and_a_length_preserving_combiner() -> Result
     for (item_width, preserves, expected) in [(4, true, true), (3, true, false), (4, false, false)] {
         let result_bound = if preserves { "(IndexValue length)" } else { "(IndexConstant 3)" };
         let mut graph = test_graph::fixture(
-            &[(1, Code::Length { axis: 0 })],
+            &[(0, Code::Parallel), (1, Code::Length { axis: 0 })],
             &format!(
                 r#"
             (let fold (OperationId 0)) (let reducer (RegionId 0))
@@ -368,8 +373,9 @@ fn bounded_work_counts_every_loop_iteration() {
                 let info = sink.add("ScalarInfo", element)?;
                 let diet = sink.add("Observe", RawValues(Vec::new()))?;
                 let value = sink.add("ValueId", 0_i64)?;
-                sink.set("ValueType", value, info)?;
+                sink.set_value_type(value, info, types::i32())?;
                 let index = sink.add("ValueId", 1_i64)?;
+                sink.set_value_type(index, info, types::i32())?;
                 let literal = operation(
                     &mut sink,
                     0,
@@ -401,7 +407,8 @@ fn bounded_work_counts_every_loop_iteration() {
                 yields(&mut sink, root, &[])?;
                 let function = sink.add("FunctionId", (0_i64, "work"))?;
                 sink.set_function_root(function, root.0);
-                sink.set("FunctionResultCount", function, 0_i64)?;
+                let destination = sink.allocate_destination(types::unit());
+                sink.set_destination(crate::egglog::graph::DestinationSite::Region(root.0), destination)?;
                 sink.set_entry(function, 0_i64);
                 Ok(())
             })())

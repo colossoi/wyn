@@ -35,36 +35,35 @@ pub(crate) fn is_discardable(instruction: &InstKind) -> bool {
             // dispatch family.
             BuiltinLowering::ByBuiltinId => {
                 let known = catalog().known();
-                *id == known.texture_load
-                    || *id == known.texture_sample
-                    || *id == known.storage_len
-                    || *id == known.length
+                *id == known.texture_load || *id == known.texture_sample || *id == known.length
             }
             BuiltinLowering::LinkedSpirv(_) | BuiltinLowering::NotLowered => false,
         };
     }
     matches!(
         instruction,
-        InstKind::Op {
-            tag: OpTag::Int(_)
-                | OpTag::Uint(_)
-                | OpTag::Float(_)
-                | OpTag::Bool(_)
-                | OpTag::Unit
-                | OpTag::BinOp(_)
-                | OpTag::UnaryOp(_)
-                | OpTag::Tuple
-                | OpTag::Vector
-                | OpTag::ArrayLit
-                | OpTag::ArrayRange { .. }
-                | OpTag::Project { .. }
-                | OpTag::Index
-                | OpTag::Materialize
-                | OpTag::AddressableConstant(_)
-                | OpTag::DynamicExtract
-                | OpTag::StorageView(_)
-                | OpTag::StorageViewLen,
-            ..
-        }
+        InstKind::PlaceView { .. }
+            | InstKind::Op {
+                tag: OpTag::Int(_)
+                    | OpTag::Uint(_)
+                    | OpTag::Float(_)
+                    | OpTag::Bool(_)
+                    | OpTag::Unit
+                    | OpTag::BinOp(_)
+                    | OpTag::UnaryOp(_)
+                    | OpTag::Tuple
+                    | OpTag::Vector
+                    | OpTag::ArrayLit
+                    | OpTag::ArrayRange { .. }
+                    | OpTag::Project { .. }
+                    | OpTag::Index
+                    | OpTag::Materialize
+                    | OpTag::AddressableConstant(_)
+                    | OpTag::DynamicExtract
+                    | OpTag::StorageView(_)
+                    | OpTag::StorageViewLen
+                    | OpTag::StorageLength(_),
+                ..
+            }
     )
 }

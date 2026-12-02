@@ -269,21 +269,14 @@ fn format_inst_kind(out: &mut fmt::Formatter<'_>, kind: &InstKind) -> fmt::Resul
                 let name = builtins::by_id(*id).dispatch_name();
                 write!(out, "intrinsic @{name}#{overload_idx}({})", format_refs(operands))?;
             }
+            OpTag::StorageLength(resource) => write!(out, "storage_length {resource}")?,
             OpTag::StorageImageLoad(binding) => {
-                write!(
-                    out,
-                    "storage_image_load @({}, {})({})",
-                    binding.set,
-                    binding.binding,
-                    format_ref(&operands[0])
-                )?;
+                write!(out, "storage_image_load {binding}({})", format_ref(&operands[0]))?;
             }
             OpTag::StorageImageStore(binding) => {
                 write!(
                     out,
-                    "storage_image_write @({}, {})({}, {})",
-                    binding.set,
-                    binding.binding,
+                    "storage_image_write {binding}({}, {})",
                     format_ref(&operands[0]),
                     format_ref(&operands[1])
                 )?;
@@ -291,7 +284,7 @@ fn format_inst_kind(out: &mut fmt::Formatter<'_>, kind: &InstKind) -> fmt::Resul
             OpTag::StorageView(src) => {
                 let src_str = match src {
                     PureViewSource::Storage(br) => {
-                        format!("storage({}, {})", br.set, br.binding)
+                        format!("storage({br})")
                     }
                     PureViewSource::Inherited => format_ref(&operands[operands.len() - 1]),
                     PureViewSource::Workgroup { id, count } => {
@@ -334,6 +327,9 @@ fn format_inst_kind(out: &mut fmt::Formatter<'_>, kind: &InstKind) -> fmt::Resul
         }
         InstKind::Alloca { result } => {
             write!(out, "alloca {}", fmt_place(*result))?;
+        }
+        InstKind::PlaceView { place, length } => {
+            write!(out, "place_view {:?}, {}", place, format_ref(length))?
         }
         InstKind::Load { place } => {
             write!(out, "load {}", fmt_place(*place))?;

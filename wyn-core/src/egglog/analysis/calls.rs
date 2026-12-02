@@ -4,6 +4,7 @@ use crate::egglog::graph::Graph;
 use crate::egglog::query::Query;
 use crate::egglog::OptimizeError;
 use crate::memory_ir::call_graph::{CallGraph, CallSite};
+use crate::types::{strip_existentials, Type, TypeName};
 use crate::{LookupMap, LookupSet, StableMap};
 use egglog_engine::{RawValues, Value, Write};
 use wyn_graph::{for_each_reachable, WalkOrder};
@@ -148,18 +149,12 @@ fn has_memory_signature(query: Query<'_>, function: Value, root: Value) -> Resul
             return Ok(true);
         }
     }
-    let Some(count) = query.lookup("FunctionResultCount", function)? else {
-        return Ok(false);
-    };
-    for slot in 0..query.0.value_to_base::<i64>(count) {
-        let result = query.required("FunctionResultType", (function, slot))?;
-        if query.enode("LogicalReturn", result)?.is_some()
-            || query.enode("ReturnAccumulator", result)?.is_some()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let destination = query.0.function_destination(function)?;
+    let ty = query.0.destination_type(&destination)?;
+    Ok(matches!(
+        strip_existentials(&ty),
+        Type::Constructed(TypeName::Array | TypeName::Tuple(_) | TypeName::Record(_), _)
+    ))
 }
 
 pub(super) fn publish(

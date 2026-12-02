@@ -1,12 +1,43 @@
 //! Generic traversal and reconstruction for TLC terms.
 
 use super::*;
+use crate::tlc::Producer;
 
 // =============================================================================
 // Generic child traversal
 // =============================================================================
 
 impl<C: Payload, S: Payload> Term<C, S> {
+    /// Visit destinations owned by this node, including embedded callback contracts.
+    pub(super) fn for_each_destination_mut(&mut self, visit: &mut impl FnMut(&mut Destination)) {
+        match &mut self.kind {
+            TermKind::Lambda(lambda) => visit(&mut lambda.destination),
+            TermKind::Produce {
+                destination,
+                operation,
+            } => {
+                visit(destination);
+                if let Producer::Soac(soac) = operation {
+                    match soac {
+                        SoacOp::Map { lam, .. }
+                        | SoacOp::FlatMap { lam, .. }
+                        | SoacOp::Scatter { lam, .. }
+                        | SoacOp::BucketScatter { lam, .. } => visit(&mut lam.lam.destination),
+                        SoacOp::ScatterRanges { lam, emit, .. } => {
+                            visit(&mut lam.lam.destination);
+                            visit(&mut emit.lam.destination);
+                        }
+                        SoacOp::Reduce { op, .. }
+                        | SoacOp::Scan { op, .. }
+                        | SoacOp::ReduceByIndex { op, .. } => visit(&mut op.lam.destination),
+                        SoacOp::Filter { pred, .. } => visit(&mut pred.lam.destination),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Walk this term and its descendants in preorder.
     pub fn walk<V>(&self, visitor: &mut V)
     where
@@ -44,9 +75,22 @@ impl<C: Payload, S: Payload> Term<C, S> {
     where
         M: FnMut(&Type<TypeName>) -> Type<TypeName>,
     {
-        self.rewrite_node_types(map);
-        self.for_each_child_mut(&mut |child| child.rewrite_types(term_ids, map));
-        self.id = term_ids.next_id();
+        fn rewrite<C: Payload, S: Payload>(
+            term: &mut Term<C, S>,
+            ids: &mut TermIdSource,
+            roots: &mut LookupSet<DestinationId>,
+            map: &mut impl FnMut(&Type<TypeName>) -> Type<TypeName>,
+        ) {
+            term.for_each_destination_mut(&mut |destination| {
+                if roots.insert(destination.root()) {
+                    ids.destinations.rewrite_root_type(destination.root(), map);
+                }
+            });
+            term.rewrite_node_types(map);
+            term.for_each_child_mut(&mut |child| rewrite(child, ids, roots, map));
+            term.id = ids.next_id();
+        }
+        rewrite(self, term_ids, &mut LookupSet::new(), map);
     }
 
     /// Rewrite this node's type annotations, including embedded binder and
@@ -78,8 +122,14 @@ impl<C: Payload, S: Payload> Term<C, S> {
                     LoopKind::While { .. } => {}
                 }
             }
-            TermKind::Soac(soac) => rewrite_soac_types(soac, map),
-            TermKind::ArrayExpr(array) => rewrite_array_expr_types(array, map),
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Soac(soac),
+            } => rewrite_soac_types(soac, map),
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Array(array),
+            } => rewrite_array_expr_types(array, map),
             _ => {}
         }
     }
@@ -93,7 +143,10 @@ impl<C: Payload, S: Payload> Term<C, S> {
     /// destructure named calls instead of nesting two `match`es.
     pub fn as_direct_call(&self) -> Option<(SymbolId, &[Term<C, S>])> {
         match &self.kind {
-            TermKind::App { func, args } => match &func.kind {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Call { func, args },
+            } => match &func.kind {
                 TermKind::Var(VarRef::Symbol(sym)) => Some((*sym, args.as_slice())),
                 _ => None,
             },
@@ -102,15 +155,27 @@ impl<C: Payload, S: Payload> Term<C, S> {
     }
 
     pub(super) fn assert_flat_apps_in(&self, def_name: &str) {
-        if let TermKind::App { func, args } = &self.kind {
-            if let TermKind::App { args: inner_args, .. } = &func.kind {
+        if let TermKind::Produce {
+            destination: _,
+            operation: Producer::Call { func, args },
+        } = &self.kind
+        {
+            if let TermKind::Produce {
+                destination: _,
+                operation: Producer::Call { args: inner_args, .. },
+            } = &func.kind
+            {
                 panic!(
                     "Nested App detected in def '{}': outer has {} args, inner func has {} args. \
                      Inner func kind: {:?}",
                     def_name,
                     args.len(),
                     inner_args.len(),
-                    if let TermKind::App { func: f, .. } = &func.kind {
+                    if let TermKind::Produce {
+                        destination: _,
+                        operation: Producer::Call { func: f, .. },
+                    } = &func.kind
+                    {
                         format!("App(func={:?})", std::mem::discriminant(&f.kind))
                     } else {
                         format!("{:?}", std::mem::discriminant(&func.kind))
@@ -150,9 +215,32 @@ impl<C: Payload, S: Payload> Term<C, S> {
                 target_ty,
             },
 
-            TermKind::App { func, args } => TermKind::App {
-                func: Box::new(f(*func)),
-                args: args.into_iter().map(&mut *f).collect(),
+            TermKind::Produce {
+                destination,
+                operation: Producer::Call { func, args },
+            } => TermKind::Produce {
+                destination,
+                operation: Producer::Call {
+                    func: Box::new(f(*func)),
+                    args: args.into_iter().map(&mut *f).collect(),
+                },
+            },
+
+            TermKind::Produce {
+                destination,
+                operation:
+                    Producer::Branch {
+                        cond,
+                        then_branch,
+                        else_branch,
+                    },
+            } => TermKind::Produce {
+                destination,
+                operation: Producer::Branch {
+                    cond: Box::new(f(*cond)),
+                    then_branch: Box::new(f(*then_branch)),
+                    else_branch: Box::new(f(*else_branch)),
+                },
             },
 
             TermKind::Let {
@@ -195,11 +283,29 @@ impl<C: Payload, S: Payload> Term<C, S> {
                 body: Box::new(f(*body)),
             },
 
-            TermKind::Soac(soac) => TermKind::Soac(map_soac_children(soac, f)),
+            TermKind::Produce {
+                destination,
+                operation: Producer::Soac(soac),
+            } => TermKind::Produce {
+                destination,
+                operation: Producer::Soac(map_soac_children(soac, f)),
+            },
 
-            TermKind::ArrayExpr(ae) => TermKind::ArrayExpr(map_array_expr_children(ae, f)),
+            TermKind::Produce {
+                destination,
+                operation: Producer::Array(ae),
+            } => TermKind::Produce {
+                destination,
+                operation: Producer::Array(map_array_expr_children(ae, f)),
+            },
 
-            TermKind::Tuple(parts) => TermKind::Tuple(parts.into_iter().map(&mut *f).collect()),
+            TermKind::Produce {
+                destination,
+                operation: Producer::Product(parts),
+            } => TermKind::Produce {
+                destination,
+                operation: Producer::Product(parts.into_iter().map(&mut *f).collect()),
+            },
 
             TermKind::TupleProj { tuple, idx } => TermKind::TupleProj {
                 tuple: Box::new(f(*tuple)),
@@ -242,7 +348,10 @@ impl<C: Payload, S: Payload> Term<C, S> {
 
             TermKind::Coerce { inner, .. } => f(inner),
 
-            TermKind::App { func, args } => {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Call { func, args },
+            } => {
                 f(func);
                 for a in args {
                     f(a);
@@ -260,6 +369,15 @@ impl<C: Payload, S: Payload> Term<C, S> {
                 cond,
                 then_branch,
                 else_branch,
+            }
+            | TermKind::Produce {
+                operation:
+                    Producer::Branch {
+                        cond,
+                        then_branch,
+                        else_branch,
+                    },
+                ..
             } => {
                 f(cond);
                 f(then_branch);
@@ -281,10 +399,20 @@ impl<C: Payload, S: Payload> Term<C, S> {
                 f(body);
             }
 
-            TermKind::Soac(soac) => visit_soac_children(soac, f),
-            TermKind::ArrayExpr(ae) => visit_array_expr_children(ae, f),
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Soac(soac),
+            } => visit_soac_children(soac, f),
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Array(ae),
+            } => visit_array_expr_children(ae, f),
 
-            TermKind::Tuple(parts) | TermKind::VecLit(parts) => {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Product(parts),
+            }
+            | TermKind::VecLit(parts) => {
                 for p in parts {
                     f(p);
                 }
@@ -319,7 +447,10 @@ impl<C: Payload, S: Payload> Term<C, S> {
 
             TermKind::Coerce { inner, .. } => f(inner),
 
-            TermKind::App { func, args } => {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Call { func, args },
+            } => {
                 f(func);
                 for a in args {
                     f(a);
@@ -337,6 +468,15 @@ impl<C: Payload, S: Payload> Term<C, S> {
                 cond,
                 then_branch,
                 else_branch,
+            }
+            | TermKind::Produce {
+                operation:
+                    Producer::Branch {
+                        cond,
+                        then_branch,
+                        else_branch,
+                    },
+                ..
             } => {
                 f(cond);
                 f(then_branch);
@@ -358,10 +498,20 @@ impl<C: Payload, S: Payload> Term<C, S> {
                 f(body);
             }
 
-            TermKind::Soac(soac) => visit_soac_children_mut(soac, f),
-            TermKind::ArrayExpr(ae) => visit_array_expr_children_mut(ae, f),
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Soac(soac),
+            } => visit_soac_children_mut(soac, f),
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Array(ae),
+            } => visit_array_expr_children_mut(ae, f),
 
-            TermKind::Tuple(parts) | TermKind::VecLit(parts) => {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Product(parts),
+            }
+            | TermKind::VecLit(parts) => {
                 for p in parts {
                     f(p);
                 }
@@ -384,7 +534,6 @@ where
     for (_, ty) in &mut lambda.params {
         *ty = map(ty);
     }
-    lambda.ret_ty = map(&lambda.ret_ty);
 }
 
 fn rewrite_soac_body_types<C, S, M>(body: &mut SoacBody<C, S>, map: &mut M)

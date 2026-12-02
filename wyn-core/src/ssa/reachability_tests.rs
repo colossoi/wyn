@@ -47,6 +47,7 @@ fn entry(references: &[FunctionId]) -> EntryPoint {
         },
         inputs: vec![],
         parameter_inputs: vec![],
+        resource_bindings: Default::default(),
         outputs: vec![],
         storage_bindings: vec![],
         stage_descriptor_storage_accesses: LookupMap::new(),

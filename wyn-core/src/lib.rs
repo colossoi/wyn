@@ -5,6 +5,7 @@ pub mod ast_type_holes;
 pub mod binding_layout;
 pub mod builtins;
 mod constant_eval;
+pub mod destination;
 pub mod diags;
 mod elaborate_modules;
 pub mod error;
@@ -20,6 +21,7 @@ mod resolve_imports;
 mod resolve_opens;
 mod resolve_placeholders;
 mod resolve_resources;
+pub mod resources;
 mod scalar_eval;
 pub mod scope;
 pub mod semantic_modules;
@@ -49,7 +51,6 @@ mod slice_range_tests;
 use wyn_base::IdArena;
 
 use ast::NodeCounter;
-use host::ScalarSource;
 // =============================================================================
 // Collection aliases
 // =============================================================================
@@ -383,7 +384,7 @@ fn adapt_host_interface_for_wgsl(
 ) -> error::Result<()> {
     use host::{Access, Binding, BufferLen, BufferUsage, Pipeline};
 
-    for (pipeline_index, pipeline) in descriptor.pipelines.iter_mut().enumerate() {
+    for pipeline in &mut descriptor.pipelines {
         let Pipeline::Compute(compute) = pipeline else {
             continue;
         };
@@ -456,80 +457,6 @@ fn adapt_host_interface_for_wgsl(
                     .collect(),
             });
             block_binding_indices.push(binding_index);
-        }
-
-        let values = descriptor
-            .scalar_tasks
-            .iter_mut()
-            .filter(|task| compute.stages.iter().any(|stage| stage.entry_point == task.stage))
-            .map(|task| &mut task.value)
-            .chain(
-                descriptor
-                    .dispatch_loops
-                    .iter_mut()
-                    .filter(|repeated| repeated.pipeline == pipeline_index)
-                    .map(|repeated| repeated.control.expression_mut()),
-            )
-            .chain(
-                descriptor.buffer_joins.iter_mut().filter_map(|join| match &mut join.source {
-                    host::BufferSource::Select { tag, .. } if join.pipeline == pipeline_index => Some(tag),
-                    _ => None,
-                }),
-            );
-        let mut missing = None;
-        let mut legalize = |source: &mut ScalarSource, offset: &mut u32, stage: Option<&str>| {
-            let ScalarSource::PushConstant { name, offset: base } = source else {
-                return;
-            };
-            let found = blocks.iter().find_map(|block| {
-                if stage.is_some_and(|stage| block.entry_point != stage) {
-                    return None;
-                }
-                block.members.iter().find_map(|member| {
-                    if member.name != *name
-                        || member.push_constant_offset != *base
-                        || offset.checked_add(4)? > member.size
-                    {
-                        return None;
-                    }
-                    Some((*block, member.offset.checked_add(*offset)?))
-                })
-            });
-            if let Some((block, storage_offset)) = found {
-                *offset = storage_offset;
-                *source = ScalarSource::Binding {
-                    set: block.set,
-                    binding: block.binding,
-                };
-            } else {
-                missing = Some(name.clone());
-            }
-        };
-        for value in values {
-            value.reads_mut(&mut |source, offset| legalize(source, offset, None));
-        }
-        for result in
-            descriptor.source_results.iter_mut().filter(|result| result.pipeline_index == pipeline_index)
-        {
-            for dimension in result.shape.expressions_mut() {
-                dimension.reads_mut(&mut |source, offset| legalize(source, offset, None));
-            }
-        }
-        for binding in &mut compute.bindings {
-            if let Binding::StorageBuffer {
-                length: Some(length), ..
-            } = binding
-            {
-                length.reads_mut(&mut |source, offset| legalize(source, offset, None));
-            }
-        }
-        for stage in &mut compute.stages {
-            stage.dispatch_size.reads_mut(&mut |source, offset| {
-                legalize(source, offset, Some(&stage.entry_point));
-            });
-        }
-        if let Some(name) = missing {
-            return Err(err_wgsl!("host scalar '{}' has no WGSL parameter", name));
         }
 
         for stage in &mut compute.stages {

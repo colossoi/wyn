@@ -11,6 +11,7 @@ use crate::egglog::dataflow::Dataflow;
 use crate::tlc::data::{
     Empty, ExplicitCaptures, ExplicitCapturesPayload, ExplicitClosure, ExplicitClosurePayload,
 };
+use crate::tlc::Producer;
 use crate::tlc::{
     self, ArrayExpr, Def, DefMeta, Lambda, LoopKind, Program, SoacBody, SoacOp, Term, TermIdSource,
     TermKind, VarRef,
@@ -73,7 +74,11 @@ fn verify_no_nested_lambdas(
     if matches!(&term.kind, TermKind::Lambda(_)) {
         return Err(ClosureConvertError::UnliftedLambda { def });
     }
-    if let TermKind::Soac(soac) = &term.kind {
+    if let TermKind::Produce {
+        destination: _,
+        operation: Producer::Soac(soac),
+    } = &term.kind
+    {
         let check = |body: &SoacBody<ExplicitClosurePayload, ExplicitCapturesPayload>| {
             if matches!(
                 &body.lam.body.kind,
@@ -146,7 +151,11 @@ impl ClosureConverter {
     ) -> Term<ExplicitClosurePayload, ExplicitCapturesPayload> {
         let Term { ty, span, kind, .. } = term;
         match kind {
-            TermKind::Lambda(Lambda { params, body, ret_ty }) => {
+            TermKind::Lambda(Lambda {
+                params,
+                body,
+                destination,
+            }) => {
                 let body = self.convert_def_body(*body);
                 Term::fresh(
                     &mut self.term_ids,
@@ -155,7 +164,7 @@ impl ClosureConverter {
                     TermKind::Lambda(Lambda {
                         params,
                         body: Box::new(body),
-                        ret_ty,
+                        destination,
                     }),
                 )
             }
@@ -190,15 +199,21 @@ impl ClosureConverter {
             TermKind::Closure(()) => {
                 unreachable!("pre-defunctionalization family cannot contain a closure")
             }
-            TermKind::App { func, args } => {
+            TermKind::Produce {
+                destination,
+                operation: Producer::Call { func, args },
+            } => {
                 let func = self.convert_term(*func);
                 let args = args.into_iter().map(|arg| self.convert_term(arg)).collect();
                 self.term(
                     ty,
                     span,
-                    TermKind::App {
-                        func: Box::new(func),
-                        args,
+                    TermKind::Produce {
+                        destination,
+                        operation: Producer::Call {
+                            func: Box::new(func),
+                            args,
+                        },
                     },
                 )
             }
@@ -239,6 +254,31 @@ impl ClosureConverter {
                     TermKind::Coerce {
                         inner: Box::new(inner),
                         target_ty,
+                    },
+                )
+            }
+            TermKind::Produce {
+                destination,
+                operation:
+                    Producer::Branch {
+                        cond,
+                        then_branch,
+                        else_branch,
+                    },
+            } => {
+                let cond = self.convert_term(*cond);
+                let then_branch = self.convert_term(*then_branch);
+                let else_branch = self.convert_term(*else_branch);
+                self.term(
+                    ty,
+                    span,
+                    TermKind::Produce {
+                        destination,
+                        operation: Producer::Branch {
+                            cond: Box::new(cond),
+                            then_branch: Box::new(then_branch),
+                            else_branch: Box::new(else_branch),
+                        },
                     },
                 )
             }
@@ -302,17 +342,47 @@ impl ClosureConverter {
                     },
                 )
             }
-            TermKind::Soac(soac) => {
+            TermKind::Produce {
+                destination,
+                operation: Producer::Soac(soac),
+            } => {
                 let soac = self.convert_soac(soac, span);
-                self.term(ty, span, TermKind::Soac(soac))
+                self.term(
+                    ty,
+                    span,
+                    TermKind::Produce {
+                        destination,
+                        operation: Producer::Soac(soac),
+                    },
+                )
             }
-            TermKind::ArrayExpr(array) => {
+            TermKind::Produce {
+                destination,
+                operation: Producer::Array(array),
+            } => {
                 let array = self.convert_array_expr(array);
-                self.term(ty, span, TermKind::ArrayExpr(array))
+                self.term(
+                    ty,
+                    span,
+                    TermKind::Produce {
+                        destination,
+                        operation: Producer::Array(array),
+                    },
+                )
             }
-            TermKind::Tuple(parts) => {
+            TermKind::Produce {
+                destination,
+                operation: Producer::Product(parts),
+            } => {
                 let parts = parts.into_iter().map(|part| self.convert_term(part)).collect();
-                self.term(ty, span, TermKind::Tuple(parts))
+                self.term(
+                    ty,
+                    span,
+                    TermKind::Produce {
+                        destination,
+                        operation: Producer::Product(parts),
+                    },
+                )
             }
             TermKind::TupleProj { tuple, idx } => {
                 let tuple = Box::new(self.convert_term(*tuple));
@@ -359,7 +429,11 @@ impl ClosureConverter {
         params: &[(SymbolId, Type<TypeName>)],
         body: &Term<ExplicitClosurePayload, ExplicitCapturesPayload>,
     ) -> Option<SymbolId> {
-        let TermKind::App { func, args } = &body.kind else {
+        let TermKind::Produce {
+            destination: _,
+            operation: Producer::Call { func, args },
+        } = &body.kind
+        else {
             return None;
         };
         let TermKind::Var(VarRef::Symbol(target)) = &func.kind else {
@@ -447,7 +521,8 @@ impl ClosureConverter {
         span: Span,
     ) -> SoacBody<ExplicitClosurePayload, ExplicitCapturesPayload> {
         let original_params = lambda.params.clone();
-        let original_ret_ty = lambda.ret_ty.clone();
+        let original_ret_ty = lambda.body.ty.clone();
+        let destination = lambda.destination.clone();
         let mut lambda_ty = original_ret_ty.clone();
         for (_, param_ty) in original_params.iter().rev() {
             lambda_ty = Type::Constructed(TypeName::Arrow, vec![param_ty.clone(), lambda_ty]);
@@ -480,7 +555,7 @@ impl ClosureConverter {
             lam: Lambda {
                 params: original_params,
                 body: Box::new(body),
-                ret_ty: original_ret_ty,
+                destination,
             },
             data: ExplicitCaptures { captures },
         }

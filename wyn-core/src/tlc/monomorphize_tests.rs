@@ -2,6 +2,7 @@
 
 use super::{format_type_compact, SpecKey};
 use crate::ast::TypeName;
+use crate::tlc::Producer;
 use crate::tlc::{apply_type_substitution, TypeSubstitution};
 use polytype::Type;
 
@@ -23,7 +24,11 @@ fn intrinsic_specialization_uses_instantiated_helper_types() {
     let mut intrinsics = Vec::new();
     for def in &program.defs {
         def.body.walk(&mut |term: &Term| {
-            if let TermKind::App { func, .. } = &term.kind {
+            if let TermKind::Produce {
+                operation: Producer::Call { func, .. },
+                ..
+            } = &term.kind
+            {
                 if let TermKind::Var(VarRef::Builtin { id, .. }) = func.kind {
                     intrinsics.push(crate::builtins::by_id(id).raw.surface_name);
                 }
@@ -65,8 +70,14 @@ fn nested_array_helpers_are_exposed_before_buffer_specialization() {
     let mut reductions = 0;
     specialized.defs[0].body.walk(&mut |term: &Term| {
         match term.kind {
-            TermKind::Soac(SoacOp::Filter { .. }) => filters += 1,
-            TermKind::Soac(SoacOp::Reduce { .. }) => reductions += 1,
+            TermKind::Produce {
+                operation: Producer::Soac(SoacOp::Filter { .. }),
+                ..
+            } => filters += 1,
+            TermKind::Produce {
+                operation: Producer::Soac(SoacOp::Reduce { .. }),
+                ..
+            } => reductions += 1,
             _ => {}
         }
         WalkDecision::Recurse

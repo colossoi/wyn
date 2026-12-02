@@ -30,21 +30,14 @@ pub(super) fn apply(graph: &mut Graph, branch: Value, yes: Value, no: Value) -> 
     let count = outputs.len();
     let mut yes_values = Vec::new();
     let mut no_values = Vec::new();
-    let mut returns = Vec::new();
+    let mut types = Vec::new();
     for slot in 0..count as i64 {
         let y = query.0.collective_input(yes, 0_i64, CollectiveInput::Contribution, slot)?;
         let n = query.0.collective_input(no, 0_i64, CollectiveInput::Contribution, slot)?;
         yes_values.push(Name::Value(query.name(y)?));
         no_values.push(Name::Value(query.name(n)?));
         let info = query.required("ValueType", query.name(y)?)?;
-        let (kind, fields) = query.application(info, &["ScalarInfo", "LogicalValue", "ResourceInfo"])?;
-        let kind = match kind {
-            "ScalarInfo" => "ReturnScalar",
-            "LogicalValue" => "LogicalReturn",
-            "ResourceInfo" => "ReturnResource",
-            _ => unreachable!(),
-        };
-        returns.push((info, kind, fields[0]));
+        types.push((info, query.0.value_type(y)?));
     }
     let parent = query.0.operation_region(branch)?;
     let order = query.0.operation_order(branch)?;
@@ -91,15 +84,10 @@ pub(super) fn apply(graph: &mut Graph, branch: Value, yes: Value, no: Value) -> 
             ir::yields(&mut sink, RegionId(a), &yes_values)?;
             ir::yields(&mut sink, RegionId(b), &no_values)?;
             let mut bindings = Vec::new();
-            for (slot, (info, kind, ty)) in returns.into_iter().enumerate() {
+            for (slot, (info, native)) in types.into_iter().enumerate() {
                 let value = sink.add("DerivedValue", (branch, 61_i64, slot as i64))?;
-                sink.set_value_type(value, info)?;
+                sink.set_value_type(value, info, native)?;
                 bindings.push(Name::Value(value));
-                let info = sink.add(kind, ty)?;
-                for arm in [a, b] {
-                    sink.remove("RegionReturnType", (arm, slot as i64))?;
-                    sink.set("RegionReturnType", (arm, slot as i64), info)?;
-                }
             }
             ir::outputs(&mut sink, OperationId(branch), &bindings)?;
             sink.set_control(branch, 0_i64, a);

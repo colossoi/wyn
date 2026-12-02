@@ -47,10 +47,8 @@ pub(in crate::egglog) enum Code {
         ty: Type,
         bits: i64,
     },
-    Product,
-    Project {
-        index: usize,
-    },
+    Initialize,
+    Read,
     Length {
         axis: usize,
     },
@@ -73,7 +71,6 @@ pub(in crate::egglog) enum Code {
         depth: usize,
     },
     View,
-    ArrayLiteral,
     Range,
     Copy,
     Update {
@@ -88,12 +85,7 @@ impl Code {
     pub fn has_expression_identity(&self) -> bool {
         matches!(
             self,
-            Self::Scalar(_)
-                | Self::Constant { .. }
-                | Self::Product
-                | Self::Project { .. }
-                | Self::Length { .. }
-                | Self::IndexValue
+            Self::Scalar(_) | Self::Constant { .. } | Self::Length { .. } | Self::IndexValue
         )
     }
 }
@@ -128,9 +120,6 @@ pub(in crate::egglog) fn operation_at(
 ) -> Result<OperationId, OptimizeError> {
     let operation = operation.0;
 
-    if matches!(code, Code::ArrayLiteral) {
-        sink.set("InstructionWork", operation, inputs.len() as i64)?;
-    }
     properties(sink, operation, code)?;
     let inputs = inputs.iter().map(|input| input.fact(sink)).collect::<Result<Vec<_>, _>>()?;
     sink.set_inputs(operation, inputs)?;
@@ -146,8 +135,6 @@ pub(in crate::egglog) fn properties(
         code,
         Code::Scalar(_)
             | Code::Constant { .. }
-            | Code::Product
-            | Code::Project { .. }
             | Code::Length { .. }
             | Code::Index
             | Code::TraversalInput
@@ -170,15 +157,13 @@ pub(in crate::egglog) fn properties(
             sink.add("DiscardableOperation", operation)?;
             sink.add("RepeatableOperation", operation)?;
         }
-        Code::Product => {
-            sink.add("ProductOperation", operation)?;
-            sink.add("DiscardableOperation", operation)?;
-            sink.add("RepeatableOperation", operation)?;
+        Code::Initialize => {
+            sink.add("InitializeOperation", operation)?;
+            sink.add("OrderedOperation", operation)?;
         }
-        Code::Project { index } => {
-            sink.add("ProjectionOperation", (operation, *index as i64))?;
-            sink.add("DiscardableOperation", operation)?;
-            sink.add("RepeatableOperation", operation)?;
+        Code::Read => {
+            sink.add("ReadOperation", operation)?;
+            sink.add("OrderedOperation", operation)?;
         }
         Code::Length { axis } => {
             sink.add("LengthOperation", (operation, *axis as i64))?;
@@ -190,14 +175,11 @@ pub(in crate::egglog) fn properties(
             sink.add("ReadsInput", (operation, 0_i64))?;
             sink.add("OrderedOperation", operation)?;
         }
-        Code::Scratch | Code::ArrayLiteral | Code::Range => {
+        Code::Scratch | Code::Range => {
             sink.add("FreshOutput", (operation, 0_i64))?;
             match code {
                 Code::Scratch => {
                     sink.add("ScratchAllocation", operation)?;
-                }
-                Code::ArrayLiteral => {
-                    sink.add("ArrayLiteralOperation", operation)?;
                 }
                 Code::Range => {
                     sink.add("RangeOperation", operation)?;
@@ -307,7 +289,13 @@ pub(in crate::egglog) fn parameters(
     let mut names = Vec::with_capacity(parameters.len());
     for (index, parameter) in parameters.iter().enumerate() {
         match parameter.name {
-            Name::Value(value) => sink.set_value_type(value, parameter.info)?,
+            Name::Value(value) => {
+                if sink.declared_info(value)? != parameter.info {
+                    return Err(crate::egglog::output_error(
+                        "parameter must use its declared value type",
+                    ));
+                }
+            }
             Name::Accumulator(value) => sink.set("AccumulatorType", value, parameter.info)?,
         }
         let name = parameter.name.fact(sink)?;

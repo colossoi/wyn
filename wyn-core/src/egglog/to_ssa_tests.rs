@@ -4,30 +4,6 @@ use crate::PipelineTopologyPolicy;
 use crate::{compile_thru_tlc, host, CodegenTarget};
 
 #[test]
-fn logical_array_bindings_preserve_physical_boolean_storage() {
-    use crate::types::{self, Type, TypeName};
-    let logical = types::sized_array(4, types::bool_type());
-    let storage = types::view_array_with_size(
-        &Type::Constructed(TypeName::UInt(32), vec![]),
-        Type::Constructed(TypeName::SizePlaceholder, vec![]),
-        types::buffer_tag(crate::BindingRef::new(0, 2)),
-    );
-    assert!(super::same_value_structure(&storage, &logical));
-    assert!(super::same_value_structure(
-        &types::tuple(vec![storage.clone()]),
-        &types::tuple(vec![logical]),
-    ));
-    assert!(!super::same_value_structure(
-        &storage,
-        &types::sized_array(4, types::i32())
-    ));
-    assert!(!super::same_value_structure(
-        &Type::Constructed(TypeName::UInt(32), vec![]),
-        &types::bool_type(),
-    ));
-}
-
-#[test]
 fn fused_map_chain_keeps_permission_to_reuse_its_external_input() {
     let output = pipeline("entry main(xs:*[]i32) []i32 = let ys=map(|x:i32|x+1,xs) in map(|x:i32|x*2,ys)");
     let Pipeline::Compute(p) = &output.pipelines[0] else {
@@ -351,8 +327,8 @@ fn fused_outputs_reuse_distinct_consumed_inputs() {
     let mut planned = crate::LookupSet::new();
     query
         .for_each("CanReuse", |row| {
-            if let Some(StorageReuse::Input { binding, .. }) = prepared.execution.storage_reuse(row[0]) {
-                planned.insert(*binding);
+            if let Some(StorageReuse::Input { resource, .. }) = prepared.execution.storage_reuse(row[0]) {
+                planned.insert(*resource);
             }
             Ok(())
         })
@@ -399,7 +375,7 @@ fn allocation_index(expression: &host::Expr, input_elements: i64) -> i64 {
         Expr::Integer(n) => *n,
         Expr::Scalar(value) => scalar_index(value, input_elements),
         Expr::BufferLength { source, stride } => {
-            assert_eq!(*source, host::ScalarSource::Binding { set: 0, binding: 0 });
+            assert_eq!(*source, host::ResourceId(0));
             input_elements * 4 / i64::from(*stride)
         }
         Expr::Add(a, b) => allocation_index(a, input_elements) + allocation_index(b, input_elements),
@@ -553,8 +529,10 @@ fn bounded_filter_output_does_not_use_its_packed_backing_as_a_length() {
         panic!("rectangular output")
     };
     assert!(
-        !matches!(dimensions.as_slice(), [host::Expr::Scalar(host::ScalarExpr::BufferLength { source: host::ScalarSource::Binding { set, binding }, .. })]
-        if (*set, *binding) == (result.set, result.binding)),
+        !matches!(
+            dimensions.as_slice(),
+            [host::Expr::Scalar(host::ScalarExpr::BufferLength { .. })]
+        ),
         "physical capacity is not the filtered length"
     );
 }

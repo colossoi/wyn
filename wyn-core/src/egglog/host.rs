@@ -1,11 +1,11 @@
 //! Final host expressions for sizes and scalar arguments; never reinserted into egglog.
-use super::{output_error as error, representation, OptimizeError};
+use super::{output_error as error, OptimizeError};
 use crate::builtins::catalog;
 use crate::egglog::bindings::Bindings;
 use crate::egglog::dataflow::ir::Code;
 use crate::egglog::graph::Formula;
 use crate::egglog::query::Query;
-use crate::host::{Expr, ScalarExpr, ScalarSource, ScalarType};
+use crate::host::{Expr, ScalarExpr, ScalarType};
 use crate::types::{Type, TypeName};
 use egglog_engine::Value;
 
@@ -109,7 +109,7 @@ pub(super) fn scalar_index(
         let Some(value) = values.get(&args[0]).cloned() else {
             return Ok(None);
         };
-        let ty = representation::value_type(query, query.required("ValueType", args[0])?)?;
+        let ty = query.0.named_value_type(args[0])?;
         return Ok(Some(if scalar_type(&ty) == Some(ScalarType::U32) {
             ScalarExpr::Apply {
                 op: "to-i32".into(),
@@ -212,12 +212,6 @@ pub(super) fn remember(
             Some(ScalarType::Bool) => Some(ScalarExpr::Bool(bits != 0)),
             None => None,
         },
-        Code::Product => atoms
-            .iter()
-            .map(|&name| atom(query, values, name))
-            .collect::<Result<Option<Vec<_>>, _>>()?
-            .map(ScalarExpr::Tuple),
-        Code::Project { index } => atom(query, values, atoms[0])?.map(|value| field(value, index)),
         Code::IndexValue => scalar_index(query, values, query.0.formula(statement, Formula::Index)?)?,
         Code::Scalar(payload) => {
             let opcode = payload.spelling();
@@ -373,7 +367,7 @@ pub(super) fn remember(
 }
 
 fn atom_type(query: Query<'_>, _function: Value, name: Value) -> Result<Option<Type>, OptimizeError> {
-    super::representation::value_type(query, query.required("ValueType", name)?).map(Some)
+    query.0.named_value_type(name).map(Some)
 }
 
 fn results(
@@ -457,7 +451,7 @@ pub(super) fn scalar_extent(extent: &Expr) -> Option<ScalarExpr> {
             stride: *stride,
         }),
         Expr::ReadScalar { resource, offset, .. } => Some(ScalarExpr::Read {
-            source: ScalarSource::Resource(*resource),
+            source: (*resource),
             offset: *offset,
             ty: ScalarType::I32,
         }),

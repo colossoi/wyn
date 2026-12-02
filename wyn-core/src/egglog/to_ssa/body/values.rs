@@ -1,9 +1,10 @@
-use super::{builder_error, error, Body, Location, OptimizeError, Typed};
+use super::{builder_error, error, Binding, Body, Location, OptimizeError, Typed};
 use crate::builtins::{catalog, select};
-use crate::host::{Expr, ScalarExpr, ScalarSource};
+use crate::egglog::dataflow::ir::Code;
+use crate::egglog::graph::Origin;
+use crate::host::{Expr, ScalarExpr};
 use crate::op::{BinaryOperator, OpTag, PureViewSource};
 use crate::ssa::ir::ValueDef;
-use crate::ssa::layout::{storage_elem_stride, storage_value_type};
 use crate::ssa::types::ConstantValue;
 use crate::ssa::types::ValueRef;
 use crate::ssa::types::{InstKind, PlaceId};
@@ -78,62 +79,6 @@ impl Body<'_, '_, '_> {
         )?;
         self.op(OpTag::Unit, vec![], types::unit())
     }
-    pub(in crate::egglog::to_ssa) fn coalesce_arrays(
-        &mut self,
-        arrays: Vec<Typed>,
-    ) -> Result<Vec<Typed>, OptimizeError> {
-        let Some(element) = arrays.first().and_then(|array| array.ty.elem_type()).cloned() else {
-            return Err(error("array collection has no element type"));
-        };
-        if arrays.iter().any(|array| array.ty.elem_type() != Some(&element)) {
-            return Err(error(
-                "nested collection requires a common payload representation",
-            ));
-        }
-        let Some(stride) = storage_elem_stride(&storage_value_type(&element)) else {
-            return Err(error("array collection element has no storage stride"));
-        };
-        let mut total = self.literal(0, &types::i32())?;
-        let mut host_total = Expr::Integer(0);
-        let mut lengths = Vec::new();
-        for array in &arrays {
-            let length = self.array_length(array.clone())?;
-            total = self.binary(BinaryOperator::Add, total, length.clone())?;
-            host_total = Expr::Add(Box::new(host_total), Box::new(self.host_array_length(array)?));
-            lengths.push(length);
-        }
-        let bytes = Expr::Multiply(
-            Box::new(host_total.clone()),
-            Box::new(Expr::Integer(stride.into())),
-        );
-        let (_, payload) = self.device_buffer(&element, bytes, total)?;
-        self.set_shape(&payload, vec![host_total])?;
-        let mut offset = self.literal(0, &types::i32())?;
-        let mut views = Vec::new();
-        for (array, length) in arrays.into_iter().zip(lengths) {
-            self.counted(
-                Self::number(0),
-                length.clone(),
-                Self::number(1),
-                vec![],
-                |body, index, _| {
-                    let value = body.index(array, index.clone())?;
-                    let destination = body.binary(BinaryOperator::Add, offset.clone(), index)?;
-                    body.store(payload.clone(), destination, value)?;
-                    Ok(vec![])
-                },
-            )?;
-            let view = self.op(
-                OpTag::StorageView(PureViewSource::Inherited),
-                vec![offset.clone(), length.clone(), payload.clone()],
-                payload.ty.clone(),
-            )?;
-            views.push(view);
-            offset = self.binary(BinaryOperator::Add, offset, length)?;
-        }
-        Ok(views)
-    }
-
     pub(in crate::egglog::to_ssa) fn array_totals(
         &mut self,
         array: Typed,
@@ -188,101 +133,75 @@ impl Body<'_, '_, '_> {
         )
     }
 
-    fn aggregate_contents(&self, value: &Typed) -> Option<&[Typed]> {
-        let function = self.builder.func();
-        let instruction = function.inst_of_value(value.value.as_ssa()?)?;
-        let InstKind::Load { place } = function.insts[instruction].data else {
-            return None;
+    pub(in crate::egglog::to_ssa) fn constant_array(
+        &self,
+        array: &Typed,
+    ) -> Result<Option<Vec<i64>>, OptimizeError> {
+        let Some(element) = array.ty.elem_type() else {
+            return Ok(None);
         };
-        self.aggregate_contents.get(&place).map(Vec::as_slice)
-    }
-
-    fn known_field(&self, value: &Typed, index: usize) -> Option<ValueRef> {
-        if let Some(fields) = self.aggregate_contents(value) {
-            return fields.get(index).map(|field| field.value);
-        }
         let function = self.builder.func();
-        let instruction = function.inst_of_value(value.value.as_ssa()?)?;
-        match &function.insts[instruction].data {
-            InstKind::Op {
-                tag: OpTag::Tuple,
-                operands,
-            } => operands.get(index).copied(),
-            _ => None,
-        }
-    }
-
-    pub(in crate::egglog::to_ssa) fn constant_array(&self, array: &Typed) -> Option<Vec<i64>> {
-        let element = array.ty.elem_type()?;
-        if let Some(elements) = self.aggregate_contents(array) {
-            return elements.iter().map(|element| self.literal_bits(element)).collect();
-        }
-        if self.local_arrays.contains_key(&array.value) {
-            return None;
-        }
-        let function = self.builder.func();
-        let inst = function.inst_of_value(array.value.as_ssa()?)?;
-        let InstKind::Op { tag, operands } = &function.insts[inst].data else {
-            return None;
+        let Some(inst) = array.value.as_ssa().and_then(|id| function.inst_of_value(id)) else {
+            return Ok(None);
         };
-        if types::is_virtual_array(&array.ty) {
-            let (OpTag::Tuple, [start, step, length]) = (tag, operands.as_slice()) else {
-                return None;
-            };
-            let typed = |&value| Typed {
-                value,
-                ty: element.clone(),
-            };
-            return Some(vec![
-                self.literal_bits(&typed(start))?,
-                self.literal_bits(&typed(step))?,
-                self.integer_literal(&typed(length))?,
-            ]);
-        }
-        if !matches!(tag, OpTag::ArrayLit) {
-            return None;
-        }
-        operands
-            .iter()
-            .map(|&value| {
-                self.literal_bits(&Typed {
-                    value,
-                    ty: element.clone(),
-                })
-            })
-            .collect()
-    }
-
-    pub(in crate::egglog::to_ssa) fn snapshot(&mut self, array: Typed) -> Result<Typed, OptimizeError> {
-        if array.ty.array_variant().is_some_and(types::is_array_variant_bounded) {
-            let storage = self.field(array.clone(), 0)?;
-            let storage = self.snapshot(storage)?;
-            let count = self.field(array.clone(), 1)?;
-            let shape = self.host_shape(&array);
-            let value = self.op(OpTag::Tuple, vec![storage, count], array.ty)?;
-            if let Some(shape) = shape {
-                self.set_shape(&value, shape)?;
+        if let InstKind::Load { place } = &function.insts[inst].data {
+            let query = self.query();
+            for (&name, binding) in self.values.iter() {
+                if !matches!(binding, Binding::Place(candidate) if candidate == place) {
+                    continue;
+                }
+                let Some(reference) = query.constructor("ValueNameRef", name)? else {
+                    continue;
+                };
+                let Some(destination) = query.0.referenced_destination(reference) else {
+                    continue;
+                };
+                let Some(elements) = query.0.initialized_elements(&destination)? else {
+                    continue;
+                };
+                let mut bits = Vec::with_capacity(elements.len());
+                for element in elements {
+                    let Some(Origin::Result(producer, 0)) = query.0.origin(element) else {
+                        return Ok(None);
+                    };
+                    let Code::Constant { bits: value, .. } = query.0.code(producer)? else {
+                        return Ok(None);
+                    };
+                    bits.push(value);
+                }
+                return Ok(Some(bits));
             }
-            return Ok(value);
+            return Ok(None);
         }
-        if let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) = &array.ty {
-            let mut values = Vec::new();
-            for i in 0..fields.len() {
-                let field = self.field(array.clone(), i)?;
-                values.push(self.snapshot(field)?);
-            }
-            return self.tuple(values);
-        }
-        let Some(&place) = self.local_arrays.get(&array.value) else {
-            return Ok(array);
+        let InstKind::Op {
+            tag: OpTag::Tuple,
+            operands,
+        } = &function.insts[inst].data
+        else {
+            return Ok(None);
         };
-        let value =
-            self.builder.push_inst(InstKind::Load { place }, array.ty.clone()).map_err(builder_error)?;
-        Ok(Typed {
-            value: value.into(),
-            ty: array.ty,
-        })
+        if !types::is_virtual_array(&array.ty) {
+            return Ok(None);
+        }
+        let [start, step, length] = operands.as_slice() else {
+            return Ok(None);
+        };
+        let typed = |&value| Typed {
+            value,
+            ty: element.clone(),
+        };
+        Ok(
+            match (
+                self.literal_bits(&typed(start)),
+                self.literal_bits(&typed(step)),
+                self.integer_literal(&typed(length)),
+            ) {
+                (Some(start), Some(step), Some(length)) => Some(vec![start, step, length]),
+                _ => None,
+            },
+        )
     }
+
     pub(in crate::egglog::to_ssa) fn array_length(&mut self, array: Typed) -> Result<Typed, OptimizeError> {
         if array.ty.array_variant().is_some_and(types::is_array_variant_bounded) {
             return self.field(array, 1);
@@ -345,14 +264,6 @@ impl Body<'_, '_, '_> {
         if let Some(length) = self.located_length(array) {
             return Ok(length.clone());
         }
-        if let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) = &array.ty {
-            if let (Some(ty), Some(value)) = (fields.first(), self.known_field(array, 0)) {
-                return self.host_array_length(&Typed {
-                    value,
-                    ty: ty.clone(),
-                });
-            }
-        }
         if array.ty.array_variant().is_some_and(types::is_array_variant_bounded) {
             return Err(error("bounded array length has no host witness"));
         }
@@ -383,10 +294,7 @@ impl Body<'_, '_, '_> {
                 return Err(error("array element has no stride"));
             };
             return Ok(Expr::Scalar(ScalarExpr::BufferLength {
-                source: ScalarSource::Binding {
-                    set: binding.set,
-                    binding: binding.binding,
-                },
+                source: binding,
                 stride,
             }));
         }
@@ -426,9 +334,6 @@ impl Body<'_, '_, '_> {
         }) else {
             return Err(error(format!("invalid projection {index} of {:?}", value.ty)));
         };
-        if let Some(value) = self.known_field(&value, index) {
-            return Ok(Typed { value, ty });
-        }
         // Preserve resource identity in aggregates and fold descriptor dimensions.
         // Inherited views still need projection to compute their absolute offset.
         if let ValueRef::Ssa(id) = value.value {
@@ -461,16 +366,7 @@ impl Body<'_, '_, '_> {
             return Err(error("indexed value has no element type"));
         };
         let place = self.builder.new_place(ty.clone());
-        if let Some(&array) = self.local_arrays.get(&array.value) {
-            self.builder
-                .push_void_inst(InstKind::PlaceIndex {
-                    place: array,
-                    index: index.value,
-                    result: place,
-                })
-                .map_err(builder_error)?;
-            return Ok((place, ty));
-        }
+
         self.builder
             .push_void_inst(InstKind::ViewIndex {
                 view: array.value,
@@ -480,35 +376,6 @@ impl Body<'_, '_, '_> {
             .map_err(builder_error)?;
         Ok((place, ty))
     }
-    pub(in crate::egglog::to_ssa) fn canonical_value(
-        &mut self,
-        value: Typed,
-        logical: &Type,
-    ) -> Result<Typed, OptimizeError> {
-        if let Type::Constructed(name @ (TypeName::Tuple(_) | TypeName::Record(_)), fields) = logical {
-            let mut values = Vec::new();
-            for (i, field) in fields.iter().enumerate() {
-                let value = self.field(value.clone(), i)?;
-                values.push(self.canonical_value(value, field)?);
-            }
-            let ty = Type::Constructed(
-                name.clone(),
-                values.iter().map(|value| value.ty.clone()).collect(),
-            );
-            return self.op(OpTag::Tuple, values, ty);
-        }
-        if logical.is_array()
-            && !(logical.array_variant().is_some_and(types::is_array_variant_composite)
-                && matches!(
-                    logical.array_size(),
-                    Some(Type::Constructed(TypeName::Size(_), _))
-                ))
-        {
-            return Ok(value);
-        }
-        self.cast(value, logical)
-    }
-
     pub(in crate::egglog::to_ssa) fn cast(
         &mut self,
         value: Typed,
@@ -550,7 +417,16 @@ impl Body<'_, '_, '_> {
                     if bounded { types::sized_array(*capacity, element.clone()) } else { ty.clone() };
                 let destination = self.local_array(storage)?;
                 self.copy_elements(value, destination.clone(), count.clone())?;
-                let array = self.snapshot(destination)?;
+                let Some(id) = destination.value.as_ssa() else {
+                    return Err(error("local view has no definition"));
+                };
+                let Some(instruction) = self.builder.func().inst_of_value(id) else {
+                    return Err(error("local view has no producer"));
+                };
+                let InstKind::PlaceView { place, .. } = self.builder.func().insts[instruction].data else {
+                    return Err(error("array conversion destination is not local"));
+                };
+                let array = self.load_place(place)?;
                 return if bounded {
                     let count = self.cast(count, &types::i32())?;
                     self.op(OpTag::Tuple, vec![array, count], ty.clone())
@@ -727,9 +603,6 @@ impl Body<'_, '_, '_> {
     ) -> Result<(), OptimizeError> {
         let ty = self.builder.place_elem_ty(place).clone();
         let value = self.cast(value, &ty)?;
-        // A whole-array store copies the contents of local storage at the point of the store.
-        let value =
-            if self.local_arrays.contains_key(&value.value) { self.snapshot(value)? } else { value };
         self.builder
             .push_void_inst(InstKind::Store {
                 place,
@@ -739,13 +612,13 @@ impl Body<'_, '_, '_> {
             .map_err(builder_error)
     }
 
-    /// Allocate mutable local storage; reads used as values are explicit snapshots.
     pub(in crate::egglog::to_ssa) fn local_array(&mut self, ty: Type) -> Result<Typed, OptimizeError> {
-        // Preserve the allocation's logical lifetime for reuse across loop iterations.
-        let place = self.local_place(ty)?;
-        let array = self.load_place(place)?;
-        self.local_arrays.insert(array.value, place);
-        Ok(array)
+        let Some(Type::Constructed(TypeName::Size(capacity), _)) = ty.array_size() else {
+            return Err(error("local array requires a static capacity"));
+        };
+        let count =
+            Self::number(u32::try_from(*capacity).map_err(|_| error("local capacity exceeds u32"))?);
+        self.local_array_with_length(ty, count)
     }
 
     pub(in crate::egglog::to_ssa) fn local_array_with_length(
@@ -753,28 +626,29 @@ impl Body<'_, '_, '_> {
         ty: Type,
         count: Typed,
     ) -> Result<Typed, OptimizeError> {
-        let array = self.local_array(ty)?;
-        let Some(Type::Constructed(TypeName::Size(capacity), _)) = array.ty.array_size() else {
-            return Err(error("local array capacity missing"));
+        let Some(element) = ty.elem_type().cloned() else {
+            return Err(error("local array element missing"));
         };
-        if self.integer_literal(&count).and_then(|value| usize::try_from(value).ok()) == Some(*capacity) {
-            return Ok(array);
-        }
-        let ty = types::make_array1(
-            array.ty.elem_type().cloned().ok_or_else(|| error("local array element missing"))?,
-            types::array_variant_bounded(),
-            Type::Constructed(TypeName::Size(*capacity), vec![]),
-            types::no_buffer(),
+        let size = self.integer_literal(&count).and_then(|count| usize::try_from(count).ok()).map_or_else(
+            || Type::Constructed(TypeName::SizePlaceholder, vec![]),
+            |count| Type::Constructed(TypeName::Size(count), vec![]),
         );
-        let place = self
-            .local_arrays
-            .get(&array.value)
-            .copied()
-            .ok_or_else(|| error("local array place missing"))?;
-        let count = self.cast(count, &types::i32())?;
-        let value = self.op(OpTag::Tuple, vec![array, count], ty)?;
-        self.local_arrays.insert(value.value, place);
-        Ok(value)
+        let place = self.local_place(ty)?;
+        let ty = types::view_array_with_size(&element, size, types::no_buffer());
+        let value = self
+            .builder
+            .push_inst(
+                InstKind::PlaceView {
+                    place,
+                    length: count.value,
+                },
+                ty.clone(),
+            )
+            .map_err(builder_error)?;
+        Ok(Typed {
+            value: value.into(),
+            ty,
+        })
     }
 }
 
@@ -833,8 +707,7 @@ impl Body<'_, '_, '_> {
             types::is_array_variant_composite(variant)
                 || types::is_array_variant_virtual(variant)
                 || types::is_array_variant_bounded(variant)
-        }) && !self.local_arrays.contains_key(&array.value)
-        {
+        }) {
             let Some(element) = array.ty.elem_type().cloned() else {
                 return Err(error("indexed array has no element type"));
             };

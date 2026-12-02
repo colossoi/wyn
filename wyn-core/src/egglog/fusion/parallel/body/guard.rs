@@ -15,7 +15,6 @@ use std::mem::take;
 pub(super) struct Guard {
     operation: OperationId,
     outputs: Vec<Name>,
-    returns: Vec<Value>,
 }
 
 fn capability(query: Query<'_>, mut token: Value) -> Result<Option<Value>, OptimizeError> {
@@ -99,7 +98,7 @@ impl Body {
                 };
                 otherwise.push(incoming);
                 let info = query.required("AccumulatorType", token)?;
-                types.push((Name::Accumulator(token), info, info));
+                types.push((Name::Accumulator(token), info));
             } else {
                 let value = query.name(result)?;
                 let Some(&identity) = neutral.get(slot) else {
@@ -107,13 +106,14 @@ impl Body {
                 };
                 otherwise.push(identity);
                 let info = query.required("ValueType", value)?;
-                types.push((Name::Value(value), info, query.fields("ScalarInfo", info)?[0]));
+                query.fields("ScalarInfo", info)?;
+                types.push((Name::Value(value), info));
             }
         }
 
         // Mint bridge keys here. The branch and its arms are installed in the
         // Rust graph below and are published with the completed fusion batch.
-        let (branch, arms, names, outputs, returns) = graph.update(|mut sink| {
+        let (branch, arms, names, outputs) = graph.update(|mut sink| {
             Ok((|| -> Result<_, OptimizeError> {
                 let branch = sink.add("DerivedOperation", (key, 91_i64, 0_i64))?;
                 let arms = [
@@ -122,28 +122,24 @@ impl Body {
                 ];
                 let mut names = Vec::new();
                 let mut outputs = Vec::new();
-                let mut returns = Vec::new();
-                for (slot, &(original, info, returns_type)) in types.iter().enumerate() {
-                    let (name, returns_type) = match original {
-                        Name::Value(_) => {
+                for (slot, &(original, info)) in types.iter().enumerate() {
+                    let name = match original {
+                        Name::Value(original) => {
                             let value = sink.add("DerivedValue", (key, 91_i64, slot as i64))?;
-                            sink.set_value_type(value, info)?;
-                            (Name::Value(value), sink.add("ReturnScalar", returns_type)?)
+                            let native = sink.declared_type(original)?;
+                            sink.set_value_type(value, info, native)?;
+                            Name::Value(value)
                         }
                         Name::Accumulator(token) => {
                             let value = sink.add("ClonedAccumulator", (branch, token))?;
                             sink.set("AccumulatorType", value, info)?;
-                            (
-                                Name::Accumulator(value),
-                                sink.add("ReturnAccumulator", returns_type)?,
-                            )
+                            Name::Accumulator(value)
                         }
                     };
                     names.push(name.fact(&mut sink)?);
                     outputs.push(name);
-                    returns.push(returns_type);
                 }
-                Ok((branch, arms, names, outputs, returns))
+                Ok((branch, arms, names, outputs))
             })())
         })??;
         let mut operations = take(&mut self.graph.ir.regions[lane].operations);
@@ -176,7 +172,7 @@ impl Body {
                 definition: Definition::Other(Code::Branch),
                 inputs: vec![self.graph.refs[&predicate]],
                 bodies: edges,
-                result_types: types.into_iter().map(|(_, ty, _)| ty).collect(),
+                result_types: types.into_iter().map(|(_, ty)| ty).collect(),
                 span: Span::generated(),
             },
         );
@@ -207,7 +203,6 @@ impl Body {
         self.guards.push(Guard {
             operation: op,
             outputs,
-            returns,
         });
         Ok(())
     }
@@ -257,9 +252,6 @@ impl Body {
                         sink.add("FlowScope", region)?;
                         ir::parameters(&mut sink, WireRegionId(region), &[])?;
                         ir::yields(&mut sink, WireRegionId(region), &yields)?;
-                        for (field, &returns) in guard.returns.iter().enumerate() {
-                            sink.set("RegionReturnType", (region, field as i64), returns)?;
-                        }
                         sink.set_control(id, slot as i64, region);
                     }
                 }

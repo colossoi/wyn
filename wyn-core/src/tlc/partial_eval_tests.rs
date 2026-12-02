@@ -9,6 +9,7 @@ use crate::tlc::context::TransformedGlobal;
 use crate::tlc::data::{Empty, PolymorphicDefinition};
 use crate::tlc::ownership::OwnershipValidated;
 use crate::tlc::test_support::TestBuilder;
+use crate::tlc::Producer;
 use crate::tlc::{Def, DefMeta, Lambda, LoopKind, Program, Term, TermIdSource, TermKind};
 use crate::types;
 use crate::{SymbolId, SymbolTable};
@@ -19,7 +20,10 @@ fn input_ae(boxed: Box<Term<Empty, Empty>>) -> tlc::ArrayExpr<Empty, Empty> {
     let t = *boxed;
     match t.kind {
         TermKind::Var(vr) => ArrayExpr::Var(vr, t.ty),
-        TermKind::ArrayExpr(ae) => ae,
+        TermKind::Produce {
+            operation: Producer::Array(ae),
+            ..
+        } => ae,
         other => panic!("test SOAC input must be a variable or array expr, got {other:?}"),
     }
 }
@@ -93,22 +97,28 @@ fn make_float_builtin_call(ids: &mut TermIdSource, name: &str, args: &[f32]) -> 
         .lookup_by_surface_name(name)
         .unwrap_or_else(|| panic!("missing test builtin `{name}`"));
     let func_ty = args.iter().fold(float_ty(), |result, _| arrow_ty(float_ty(), result));
-    Term {
-        id: ids.next_id(),
-        ty: float_ty(),
-        span: make_span(),
-        kind: TermKind::App {
-            func: Box::new(Term {
-                id: ids.next_id(),
-                ty: func_ty,
-                span: make_span(),
-                kind: TermKind::Var(VarRef::Builtin {
-                    id: builtin.id,
-                    overload_idx: 0,
-                }),
-            }),
-            args: args.iter().map(|value| make_float(ids, *value)).collect(),
-        },
+    {
+        let destination = ids.destinations.alloc((float_ty()).clone());
+        Term {
+            id: ids.next_id(),
+            ty: float_ty(),
+            span: make_span(),
+            kind: TermKind::Produce {
+                destination,
+                operation: Producer::Call {
+                    func: Box::new(Term {
+                        id: ids.next_id(),
+                        ty: func_ty,
+                        span: make_span(),
+                        kind: TermKind::Var(VarRef::Builtin {
+                            id: builtin.id,
+                            overload_idx: 0,
+                        }),
+                    }),
+                    args: args.iter().map(|value| make_float(ids, *value)).collect(),
+                },
+            },
+        }
     }
 }
 
@@ -130,19 +140,25 @@ fn make_binop(
     let partial_ty = Type::Constructed(TypeName::Arrow, vec![result_ty.clone(), result_ty.clone()]);
     let binop_ty = Type::Constructed(TypeName::Arrow, vec![result_ty.clone(), partial_ty.clone()]);
 
-    Term {
-        id: ids.next_id(),
-        ty: result_ty,
-        span: make_span(),
-        kind: TermKind::App {
-            func: Box::new(Term {
-                id: ids.next_id(),
-                ty: binop_ty,
-                span: make_span(),
-                kind: TermKind::BinOp(BinaryOp { op }),
-            }),
-            args: vec![lhs, rhs],
-        },
+    {
+        let destination = ids.destinations.alloc((result_ty).clone());
+        Term {
+            id: ids.next_id(),
+            ty: result_ty,
+            span: make_span(),
+            kind: TermKind::Produce {
+                destination,
+                operation: Producer::Call {
+                    func: Box::new(Term {
+                        id: ids.next_id(),
+                        ty: binop_ty,
+                        span: make_span(),
+                        kind: TermKind::BinOp(BinaryOp { op }),
+                    }),
+                    args: vec![lhs, rhs],
+                },
+            },
+        }
     }
 }
 
@@ -274,7 +290,13 @@ fn scalar_glsl_math_keeps_poison_and_non_finite_results_residual() {
         ("f32.max", vec![1.0, f32::INFINITY]),
     ] {
         assert!(
-            matches!(eval_float_builtin(name, &args).kind, TermKind::App { .. }),
+            matches!(
+                eval_float_builtin(name, &args).kind,
+                TermKind::Produce {
+                    operation: Producer::Call { .. },
+                    ..
+                }
+            ),
             "{name}{args:?} must remain a runtime call"
         );
     }
@@ -291,10 +313,13 @@ fn scalar_glsl_math_folds_inside_lambda_body() {
         id: b.next_id(),
         ty: lambda_ty.clone(),
         span: b.span(),
-        kind: TermKind::Lambda(Lambda {
-            params: vec![(ignored_sym, float_ty())],
-            body: Box::new(body),
-            ret_ty: float_ty(),
+        kind: TermKind::Lambda({
+            let destination = b.ids.destinations.alloc((float_ty()).clone());
+            Lambda {
+                params: vec![(ignored_sym, float_ty())],
+                body: Box::new(body),
+                destination,
+            }
         }),
     };
     let (symbols, term_ids) = b.finish();
@@ -340,14 +365,20 @@ fn make_builtin_call(
             overload_idx,
         }),
     };
-    Term {
-        id: ids.next_id(),
-        ty: result_ty,
-        span: make_span(),
-        kind: TermKind::App {
-            func: Box::new(func),
-            args,
-        },
+    {
+        let destination = ids.destinations.alloc((result_ty).clone());
+        Term {
+            id: ids.next_id(),
+            ty: result_ty,
+            span: make_span(),
+            kind: TermKind::Produce {
+                destination,
+                operation: Producer::Call {
+                    func: Box::new(func),
+                    args,
+                },
+            },
+        }
     }
 }
 
@@ -403,10 +434,13 @@ fn vector_math_folds_all_existing_componentwise_overloads() {
                     id: b.next_id(),
                     ty: arrow_ty(float_ty(), body.ty.clone()),
                     span: make_span(),
-                    kind: TermKind::Lambda(Lambda {
-                        params: vec![(ignored, float_ty())],
-                        ret_ty: body.ty.clone(),
-                        body: Box::new(body),
+                    kind: TermKind::Lambda({
+                        let destination = b.ids.destinations.alloc((body.ty.clone()).clone());
+                        Lambda {
+                            params: vec![(ignored, float_ty())],
+                            destination,
+                            body: Box::new(body),
+                        }
                     }),
                 };
             }
@@ -577,7 +611,11 @@ fn constant_vectors_remain_valid_arguments_to_polymorphic_helpers() {
     let source = "def pair(x) = (x, x)\ndef p = pair(@[1.0, 2.0])\nentry e() (vec2f32, vec2f32) = p";
     let program = partial_source_program(source);
     let body = partial_definition_body(&program, "e");
-    let TermKind::App { args, .. } = &body.kind else {
+    let TermKind::Produce {
+        operation: Producer::Call { args, .. },
+        ..
+    } = &body.kind
+    else {
         panic!("expected retained helper call: {body:?}");
     };
     assert_eq!(args.len(), 1);
@@ -618,7 +656,13 @@ fn vector_math_keeps_unknown_lanes_and_invalid_domains_residual() {
     ] {
         let source = format!("entry e(x:f32) vec2f32 = {expression}");
         assert!(
-            matches!(partial_source_body(&source, "e").kind, TermKind::App { .. }),
+            matches!(
+                partial_source_body(&source, "e").kind,
+                TermKind::Produce {
+                    operation: Producer::Call { .. },
+                    ..
+                }
+            ),
             "{source}"
         );
     }
@@ -626,7 +670,10 @@ fn vector_math_keeps_unknown_lanes_and_invalid_domains_residual() {
     let source = "entry e(x:f32) vec2f32 = normalize(@[3.0, 4.0])";
     assert!(matches!(
         partial_source_body(source, "e").kind,
-        TermKind::App { .. }
+        TermKind::Produce {
+            operation: Producer::Call { .. },
+            ..
+        }
     ));
 }
 
@@ -664,7 +711,13 @@ fn scalar_math_preserves_signed_zero_and_declared_precision() {
             Some(expected) => {
                 assert!(matches!(result.defs[0].body.kind, TermKind::FloatLit(v) if v == expected))
             }
-            None => assert!(matches!(result.defs[0].body.kind, TermKind::App { .. })),
+            None => assert!(matches!(
+                result.defs[0].body.kind,
+                TermKind::Produce {
+                    operation: Producer::Call { .. },
+                    ..
+                }
+            )),
         }
     }
 }
@@ -700,7 +753,16 @@ fn integer_math_respects_width_signedness_and_clamp_domains() {
                 matches!(&result.defs[0].body.kind, TermKind::IntLit(v) if v == &expected.to_string()),
                 "{name}"
             ),
-            None => assert!(matches!(result.defs[0].body.kind, TermKind::App { .. }), "{name}"),
+            None => assert!(
+                matches!(
+                    result.defs[0].body.kind,
+                    TermKind::Produce {
+                        operation: Producer::Call { .. },
+                        ..
+                    }
+                ),
+                "{name}"
+            ),
         }
     }
 }
@@ -926,10 +988,13 @@ fn test_function_inlining() {
             ],
         ),
         span: b.span(),
-        kind: TermKind::Lambda(Lambda {
-            params: vec![(a_sym, int_ty.clone()), (b_sym, int_ty.clone())],
-            body: Box::new(a_plus_b),
-            ret_ty: int_ty.clone(),
+        kind: TermKind::Lambda({
+            let destination = b.ids.destinations.alloc((int_ty.clone()).clone());
+            Lambda {
+                params: vec![(a_sym, int_ty.clone()), (b_sym, int_ty.clone())],
+                body: Box::new(a_plus_b),
+                destination,
+            }
         }),
     };
 
@@ -944,14 +1009,20 @@ fn test_function_inlining() {
         kind: TermKind::Var(VarRef::Symbol(foo_sym)),
     };
 
-    let bar_body = Term {
-        id: b.next_id(),
-        ty: int_ty.clone(),
-        span: b.span(),
-        kind: TermKind::App {
-            func: Box::new(foo_ref),
-            args: vec![eight, nine],
-        },
+    let bar_body = {
+        let destination = b.ids.destinations.alloc((int_ty.clone()).clone());
+        Term {
+            id: b.next_id(),
+            ty: int_ty.clone(),
+            span: b.span(),
+            kind: TermKind::Produce {
+                destination,
+                operation: Producer::Call {
+                    func: Box::new(foo_ref),
+                    args: vec![eight, nine],
+                },
+            },
+        }
     };
 
     let (symbols, term_ids) = b.finish();
@@ -1025,15 +1096,18 @@ fn test_function_alias_inlining() {
         id: b.next_id(),
         ty: arrow_ty(int_ty(), int_ty()),
         span,
-        kind: TermKind::Lambda(Lambda {
-            params: vec![(y_sym, int_ty())],
-            body: Box::new(Term {
-                id: b.next_id(),
-                ty: int_ty(),
-                span,
-                kind: TermKind::Var(VarRef::Symbol(y_sym)),
-            }),
-            ret_ty: int_ty(),
+        kind: TermKind::Lambda({
+            let destination = b.ids.destinations.alloc((int_ty()).clone());
+            Lambda {
+                params: vec![(y_sym, int_ty())],
+                body: Box::new(Term {
+                    id: b.next_id(),
+                    ty: int_ty(),
+                    span,
+                    kind: TermKind::Var(VarRef::Symbol(y_sym)),
+                }),
+                destination,
+            }
         }),
     };
 
@@ -1052,24 +1126,30 @@ fn test_function_alias_inlining() {
                 span,
                 kind: TermKind::Var(VarRef::Symbol(g_sym)),
             }),
-            body: Box::new(Term {
-                id: b.next_id(),
-                ty: int_ty(),
-                span,
-                kind: TermKind::App {
-                    func: Box::new(Term {
-                        id: b.next_id(),
-                        ty: arrow_ty(int_ty(), int_ty()),
-                        span,
-                        kind: TermKind::Var(VarRef::Symbol(f_sym)),
-                    }),
-                    args: vec![Term {
-                        id: b.next_id(),
-                        ty: int_ty(),
-                        span,
-                        kind: TermKind::IntLit("42".to_string()),
-                    }],
-                },
+            body: Box::new({
+                let destination = b.ids.destinations.alloc((int_ty()).clone());
+                Term {
+                    id: b.next_id(),
+                    ty: int_ty(),
+                    span,
+                    kind: TermKind::Produce {
+                        destination,
+                        operation: Producer::Call {
+                            func: Box::new(Term {
+                                id: b.next_id(),
+                                ty: arrow_ty(int_ty(), int_ty()),
+                                span,
+                                kind: TermKind::Var(VarRef::Symbol(f_sym)),
+                            }),
+                            args: vec![Term {
+                                id: b.next_id(),
+                                ty: int_ty(),
+                                span,
+                                kind: TermKind::IntLit("42".to_string()),
+                            }],
+                        },
+                    },
+                }
             }),
         },
     };
@@ -1141,15 +1221,18 @@ fn test_function_alias_partial_application() {
         id: b.next_id(),
         ty: arrow_ty(int_ty(), arrow_ty(int_ty(), int_ty())),
         span,
-        kind: TermKind::Lambda(Lambda {
-            params: vec![(x_sym, int_ty()), (y_sym, int_ty())],
-            body: Box::new(Term {
-                id: b.next_id(),
-                ty: int_ty(),
-                span,
-                kind: TermKind::Var(VarRef::Symbol(x_sym)),
-            }),
-            ret_ty: int_ty(),
+        kind: TermKind::Lambda({
+            let destination = b.ids.destinations.alloc((int_ty()).clone());
+            Lambda {
+                params: vec![(x_sym, int_ty()), (y_sym, int_ty())],
+                body: Box::new(Term {
+                    id: b.next_id(),
+                    ty: int_ty(),
+                    span,
+                    kind: TermKind::Var(VarRef::Symbol(x_sym)),
+                }),
+                destination,
+            }
         }),
     };
 
@@ -1168,32 +1251,38 @@ fn test_function_alias_partial_application() {
                 span,
                 kind: TermKind::Var(VarRef::Symbol(g_sym)),
             }),
-            body: Box::new(Term {
-                id: b.next_id(),
-                ty: int_ty(),
-                span,
-                kind: TermKind::App {
-                    func: Box::new(Term {
-                        id: b.next_id(),
-                        ty: arrow_ty(int_ty(), arrow_ty(int_ty(), int_ty())),
-                        span,
-                        kind: TermKind::Var(VarRef::Symbol(f_sym)),
-                    }),
-                    args: vec![
-                        Term {
-                            id: b.next_id(),
-                            ty: int_ty(),
-                            span,
-                            kind: TermKind::IntLit("1".to_string()),
+            body: Box::new({
+                let destination = b.ids.destinations.alloc((int_ty()).clone());
+                Term {
+                    id: b.next_id(),
+                    ty: int_ty(),
+                    span,
+                    kind: TermKind::Produce {
+                        destination,
+                        operation: Producer::Call {
+                            func: Box::new(Term {
+                                id: b.next_id(),
+                                ty: arrow_ty(int_ty(), arrow_ty(int_ty(), int_ty())),
+                                span,
+                                kind: TermKind::Var(VarRef::Symbol(f_sym)),
+                            }),
+                            args: vec![
+                                Term {
+                                    id: b.next_id(),
+                                    ty: int_ty(),
+                                    span,
+                                    kind: TermKind::IntLit("1".to_string()),
+                                },
+                                Term {
+                                    id: b.next_id(),
+                                    ty: int_ty(),
+                                    span,
+                                    kind: TermKind::IntLit("2".to_string()),
+                                },
+                            ],
                         },
-                        Term {
-                            id: b.next_id(),
-                            ty: int_ty(),
-                            span,
-                            kind: TermKind::IntLit("2".to_string()),
-                        },
-                    ],
-                },
+                    },
+                }
             }),
         },
     };
@@ -1273,24 +1362,30 @@ fn test_intrinsic_alias_inlining() {
                 span,
                 kind: TermKind::Var(VarRef::Symbol(f32_sin_sym)),
             }),
-            body: Box::new(Term {
-                id: b.next_id(),
-                ty: float_ty.clone(),
-                span,
-                kind: TermKind::App {
-                    func: Box::new(Term {
-                        id: b.next_id(),
-                        ty: arrow_ty(float_ty.clone(), float_ty.clone()),
-                        span,
-                        kind: TermKind::Var(VarRef::Symbol(f_sym)),
-                    }),
-                    args: vec![Term {
-                        id: b.next_id(),
-                        ty: float_ty.clone(),
-                        span,
-                        kind: TermKind::FloatLit(0.5),
-                    }],
-                },
+            body: Box::new({
+                let destination = b.ids.destinations.alloc((float_ty.clone()).clone());
+                Term {
+                    id: b.next_id(),
+                    ty: float_ty.clone(),
+                    span,
+                    kind: TermKind::Produce {
+                        destination,
+                        operation: Producer::Call {
+                            func: Box::new(Term {
+                                id: b.next_id(),
+                                ty: arrow_ty(float_ty.clone(), float_ty.clone()),
+                                span,
+                                kind: TermKind::Var(VarRef::Symbol(f_sym)),
+                            }),
+                            args: vec![Term {
+                                id: b.next_id(),
+                                ty: float_ty.clone(),
+                                span,
+                                kind: TermKind::FloatLit(0.5),
+                            }],
+                        },
+                    },
+                }
             }),
         },
     };
@@ -1323,7 +1418,10 @@ fn test_intrinsic_alias_inlining() {
 
     // The result should be App(f32.sin, 0.5) - the alias `f` should be resolved to `f32.sin`
     match &main_def.body.kind {
-        TermKind::App { func, args } => {
+        TermKind::Produce {
+            operation: Producer::Call { func, args },
+            ..
+        } => {
             // Check that the function is now f32.sin (not f)
             match &func.kind {
                 TermKind::Var(VarRef::Symbol(sym)) => {
@@ -1419,11 +1517,17 @@ fn let_bound_array_substituted_through_soac_input() {
         make_int(&mut b.ids, 2),
         make_int(&mut b.ids, 3),
     ];
-    let arr_lit_term = Term {
-        id: b.next_id(),
-        ty: arr_ty.clone(),
-        span: b.span(),
-        kind: TermKind::ArrayExpr(ArrayExpr::Literal(lit_elems)),
+    let arr_lit_term = {
+        let destination = b.ids.destinations.alloc((arr_ty.clone()).clone());
+        Term {
+            id: b.next_id(),
+            ty: arr_ty.clone(),
+            span: b.span(),
+            kind: TermKind::Produce {
+                destination,
+                operation: Producer::Array(ArrayExpr::Literal(lit_elems)),
+            },
+        }
     };
 
     // `m`-typed var reference inside the SOAC input
@@ -1441,20 +1545,29 @@ fn let_bound_array_substituted_through_soac_input() {
         span: b.span(),
         kind: TermKind::Var(VarRef::Symbol(x_sym)),
     };
-    let lam = Lambda {
-        params: vec![(x_sym, i32_ty.clone())],
-        body: Box::new(x_var),
-        ret_ty: i32_ty.clone(),
+    let lam = {
+        let destination = b.ids.destinations.alloc((i32_ty.clone()).clone());
+        Lambda {
+            params: vec![(x_sym, i32_ty.clone())],
+            body: Box::new(x_var),
+            destination,
+        }
     };
 
-    let soac_term = Term {
-        id: b.next_id(),
-        ty: arr_ty.clone(),
-        span: b.span(),
-        kind: TermKind::Soac(SoacOp::Map {
-            lam: SoacBody { lam, data: () },
-            inputs: vec![input_ae(Box::new(m_var))],
-        }),
+    let soac_term = {
+        let destination = b.ids.destinations.alloc((arr_ty.clone()).clone());
+        Term {
+            id: b.next_id(),
+            ty: arr_ty.clone(),
+            span: b.span(),
+            kind: TermKind::Produce {
+                destination,
+                operation: Producer::Soac(SoacOp::Map {
+                    lam: SoacBody { lam, data: () },
+                    inputs: vec![input_ae(Box::new(m_var))],
+                }),
+            },
+        }
     };
 
     let let_term = Term {

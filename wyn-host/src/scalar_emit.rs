@@ -1,49 +1,32 @@
-use crate::{
-    FrameResourceKind, HostError, Program, ResourceId, ScalarExpr, ScalarSource, ScalarTask, ScalarType,
-};
+use crate::{FrameResourceKind, HostError, Program, ResourceId, ScalarExpr, ScalarTask, ScalarType};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::Index;
 
 impl Program {
-    pub(crate) fn whl_scalar(&self, pipeline: usize, value: &ScalarExpr) -> Result<String, HostError> {
-        whl_scalar(value, &|source| self.scalar_resource(pipeline, source))
+    pub(crate) fn whl_scalar(&self, value: &ScalarExpr) -> Result<String, HostError> {
+        whl_scalar(value)
     }
 
-    pub(crate) fn whl_scalar_task(&self, pipeline: usize, task: &ScalarTask) -> Result<String, HostError> {
+    pub(crate) fn whl_scalar_task(&self, task: &ScalarTask) -> Result<String, HostError> {
         Ok(format!(
             "(gpu-write-scalar resource-{} {} '{} {})",
-            self.scalar_resource(pipeline, &task.destination)?.0,
+            task.destination.0,
             task.offset,
             task.ty.name(),
-            self.whl_scalar(pipeline, &task.value)?
+            self.whl_scalar(&task.value)?
         ))
     }
 
-    pub(crate) fn rust_scalar(
-        &self,
-        pipeline: usize,
-        value: &ScalarExpr,
-    ) -> Result<TokenStream, HostError> {
-        rust_scalar(value, &|source| {
-            let resource = self.scalar_resource(pipeline, source)?;
-            Ok((
-                resource,
-                self.interface.frame_graph.resources[resource.0].kind == FrameResourceKind::PushConstant,
-            ))
+    pub(crate) fn rust_scalar(&self, value: &ScalarExpr) -> Result<TokenStream, HostError> {
+        rust_scalar(value, &|resource| {
+            self.interface.frame_graph.resources[resource.0].kind == FrameResourceKind::PushConstant
         })
     }
 
-    pub(crate) fn rust_scalar_task(
-        &self,
-        pipeline: usize,
-        task: &ScalarTask,
-    ) -> Result<TokenStream, HostError> {
-        let resource = format_ident!(
-            "resource_{}",
-            self.scalar_resource(pipeline, &task.destination)?.0
-        );
-        let value = self.rust_scalar(pipeline, &task.value)?;
+    pub(crate) fn rust_scalar_task(&self, task: &ScalarTask) -> Result<TokenStream, HostError> {
+        let resource = format_ident!("resource_{}", task.destination.0);
+        let value = self.rust_scalar(&task.value)?;
         let offset = u64::from(task.offset);
         let bytes = if task.ty == ScalarType::Bool {
             quote!(u32::from(value).to_le_bytes())
@@ -131,47 +114,39 @@ fn rust_operation(op: &str, ty: ScalarType, args: &[TokenStream]) -> Result<Toke
     })
 }
 
-pub(crate) fn whl_scalar(
-    value: &ScalarExpr,
-    resolve: &impl Fn(&ScalarSource) -> Result<ResourceId, HostError>,
-) -> Result<String, HostError> {
+pub(crate) fn whl_scalar(value: &ScalarExpr) -> Result<String, HostError> {
     Ok(match value {
         ScalarExpr::I32(n) => format!("(i32 {n})"),
         ScalarExpr::U32(n) => format!("(u32 {n})"),
         ScalarExpr::F32(bits) => format!("(wyn-f32-bits (u32 {bits}))"),
         ScalarExpr::Bool(b) => if *b { "t" } else { "nil" }.into(),
         ScalarExpr::Local(name) => name.clone(),
-        ScalarExpr::BufferLength { source, stride } => format!(
-            "(i32 (floor (gpu-buffer-size resource-{}) {stride}))",
-            resolve(source)?.0
-        ),
-        ScalarExpr::Read { source, offset, ty } => format!(
-            "(gpu-read-scalar resource-{} {offset} '{})",
-            resolve(source)?.0,
-            ty.name()
-        ),
-        ScalarExpr::Parameter { source, offset, ty } => format!(
-            "(host-read-scalar resource-{} {offset} '{})",
-            resolve(source)?.0,
-            ty.name()
-        ),
+        ScalarExpr::BufferLength { source, stride } => {
+            format!("(i32 (floor (gpu-buffer-size resource-{}) {stride}))", source.0)
+        }
+        ScalarExpr::Read { source, offset, ty } => {
+            format!("(gpu-read-scalar resource-{} {offset} '{})", source.0, ty.name())
+        }
+        ScalarExpr::Parameter { source, offset, ty } => {
+            format!("(host-read-scalar resource-{} {offset} '{})", source.0, ty.name())
+        }
         ScalarExpr::Apply { op, ty, args } => {
-            let args = args.iter().map(|a| whl_scalar(a, resolve)).collect::<Result<Vec<_>, _>>()?;
+            let args = args.iter().map(|a| whl_scalar(a)).collect::<Result<Vec<_>, _>>()?;
             let function = format!("wyn-{}-{op}", ty.name());
             format!("({function} {})", args.join(" "))
         }
         ScalarExpr::If { condition, yes, no } => format!(
             "(if {} {} {})",
-            whl_scalar(condition, resolve)?,
-            whl_scalar(yes, resolve)?,
-            whl_scalar(no, resolve)?
+            whl_scalar(condition)?,
+            whl_scalar(yes)?,
+            whl_scalar(no)?
         ),
         ScalarExpr::Let { bindings, result } => {
             let bindings = bindings
                 .iter()
-                .map(|(name, value)| Ok(format!("({name} {})", whl_scalar(value, resolve)?)))
+                .map(|(name, value)| Ok(format!("({name} {})", whl_scalar(value)?)))
                 .collect::<Result<Vec<_>, HostError>>()?;
-            format!("(let* ({}) {})", bindings.join(" "), whl_scalar(result, resolve)?)
+            format!("(let* ({}) {})", bindings.join(" "), whl_scalar(result)?)
         }
         ScalarExpr::Loop {
             name,
@@ -180,23 +155,23 @@ pub(crate) fn whl_scalar(
             step,
         } => format!(
             "(do (({name} {} {})) ((not {}) {name}))",
-            whl_scalar(initial, resolve)?,
-            whl_scalar(step, resolve)?,
-            whl_scalar(condition, resolve)?
+            whl_scalar(initial)?,
+            whl_scalar(step)?,
+            whl_scalar(condition)?
         ),
         ScalarExpr::Tuple(fields) => format!(
             "(list {})",
-            fields.iter().map(|a| whl_scalar(a, resolve)).collect::<Result<Vec<_>, _>>()?.join(" ")
+            fields.iter().map(|a| whl_scalar(a)).collect::<Result<Vec<_>, _>>()?.join(" ")
         ),
         ScalarExpr::Field { tuple, index } => {
-            format!("(nth {index} {})", whl_scalar(tuple, resolve)?)
+            format!("(nth {index} {})", whl_scalar(tuple)?)
         }
     })
 }
 
 pub(crate) fn rust_scalar(
     value: &ScalarExpr,
-    resolve: &impl Fn(&ScalarSource) -> Result<(ResourceId, bool), HostError>,
+    is_push_constant: &impl Fn(ResourceId) -> bool,
 ) -> Result<TokenStream, HostError> {
     Ok(match value {
         ScalarExpr::I32(n) => quote!(#n),
@@ -208,14 +183,15 @@ pub(crate) fn rust_scalar(
             quote!(#name)
         }
         ScalarExpr::BufferLength { source, stride } => {
-            let (resource, _) = resolve(source)?;
+            let resource = *source;
             let name = format_ident!("resource_{}", resource.0);
             let stride = u64::from(*stride);
             quote!(i32::try_from(#name.size() / #stride)
                     .map_err(|_| HostError::Invalid("array length exceeds i32".into()))?)
         }
         ScalarExpr::Read { source, offset, ty } => {
-            let (resource, push_constant) = resolve(source)?;
+            let resource = *source;
+            let push_constant = is_push_constant(resource);
             let name = format_ident!("resource_{}", resource.0);
             let primitive = format_ident!("{}", if *ty == ScalarType::Bool { "u32" } else { ty.name() });
             let read = if push_constant {
@@ -231,7 +207,8 @@ pub(crate) fn rust_scalar(
             }
         }
         ScalarExpr::Parameter { source, offset, ty } => {
-            let (resource, push_constant) = resolve(source)?;
+            let resource = *source;
+            let push_constant = is_push_constant(resource);
             let bytes = if push_constant {
                 crate::rust_wgpu::resource(resource)
             } else {
@@ -246,13 +223,14 @@ pub(crate) fn rust_scalar(
             }
         }
         ScalarExpr::Apply { op, ty, args } => {
-            let args = args.iter().map(|a| rust_scalar(a, resolve)).collect::<Result<Vec<_>, _>>()?;
+            let args =
+                args.iter().map(|a| rust_scalar(a, is_push_constant)).collect::<Result<Vec<_>, _>>()?;
             rust_operation(op, *ty, &args)?
         }
         ScalarExpr::If { condition, yes, no } => {
-            let condition = rust_scalar(condition, resolve)?;
-            let yes = rust_scalar(yes, resolve)?;
-            let no = rust_scalar(no, resolve)?;
+            let condition = rust_scalar(condition, is_push_constant)?;
+            let yes = rust_scalar(yes, is_push_constant)?;
+            let no = rust_scalar(no, is_push_constant)?;
             quote!(if #condition { #yes } else { #no })
         }
         ScalarExpr::Let { bindings, result } => {
@@ -260,11 +238,11 @@ pub(crate) fn rust_scalar(
                 .iter()
                 .map(|(name, value)| {
                     let name = format_ident!("{}", name.replace('-', "_"));
-                    let value = rust_scalar(value, resolve)?;
+                    let value = rust_scalar(value, is_push_constant)?;
                     Ok(quote!(let #name = #value;))
                 })
                 .collect::<Result<Vec<_>, HostError>>()?;
-            let result = rust_scalar(result, resolve)?;
+            let result = rust_scalar(result, is_push_constant)?;
             quote!({ #(#bindings)* #result })
         }
         ScalarExpr::Loop {
@@ -274,17 +252,18 @@ pub(crate) fn rust_scalar(
             step,
         } => {
             let name = format_ident!("{}", name.replace('-', "_"));
-            let initial = rust_scalar(initial, resolve)?;
-            let condition = rust_scalar(condition, resolve)?;
-            let step = rust_scalar(step, resolve)?;
+            let initial = rust_scalar(initial, is_push_constant)?;
+            let condition = rust_scalar(condition, is_push_constant)?;
+            let step = rust_scalar(step, is_push_constant)?;
             quote!({let mut #name = #initial; while #condition { #name = #step; } #name})
         }
         ScalarExpr::Tuple(fields) => {
-            let fields = fields.iter().map(|a| rust_scalar(a, resolve)).collect::<Result<Vec<_>, _>>()?;
+            let fields =
+                fields.iter().map(|a| rust_scalar(a, is_push_constant)).collect::<Result<Vec<_>, _>>()?;
             quote!((#(#fields,)*))
         }
         ScalarExpr::Field { tuple, index } => {
-            let tuple = rust_scalar(tuple, resolve)?;
+            let tuple = rust_scalar(tuple, is_push_constant)?;
             let index = Index::from(*index);
             quote!((#tuple).#index)
         }

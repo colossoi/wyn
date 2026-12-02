@@ -8,6 +8,7 @@ use super::{ClosureConverted, Defunctionalized};
 use crate::ast::{Span, TypeName};
 use crate::symbol_name_or_bug;
 use crate::tlc::data::{ExplicitCapturesPayload, ExplicitClosure, ExplicitClosurePayload};
+use crate::tlc::Producer;
 use crate::tlc::{
     self, apply_type_substitution, ArrayExpr, Def, DefMeta, LoopKind, Program, RewriteDecision, SoacBody,
     SoacOp, Term, TermId, TermIdSource, TermKind, TermRewriter, TypeSubstitution, VarRef,
@@ -212,7 +213,10 @@ fn substitute_in_place(
                 }
             }
         }
-        TermKind::Soac(soac) => {
+        TermKind::Produce {
+            destination: _,
+            operation: Producer::Soac(soac),
+        } => {
             substitute_in_soac(soac, old_symbol, replacement, term_ids);
         }
         _ => term
@@ -438,7 +442,11 @@ impl HofSpecializer<'_> {
         &mut self,
         term: &mut Term<ExplicitClosurePayload, ExplicitCapturesPayload>,
     ) -> bool {
-        let TermKind::App { func, args } = &term.kind else {
+        let TermKind::Produce {
+            destination: _,
+            operation: Producer::Call { func, args },
+        } = &term.kind
+        else {
             return false;
         };
         let TermKind::Var(VarRef::Symbol(hof_symbol)) = &func.kind else {
@@ -593,7 +601,11 @@ impl HofSpecializer<'_> {
         term.for_each_child_mut(&mut |child| {
             changed |= self.cascade_specialize_term(child);
         });
-        if let TermKind::Soac(soac) = &mut term.kind {
+        if let TermKind::Produce {
+            destination: _,
+            operation: Producer::Soac(soac),
+        } = &mut term.kind
+        {
             changed |= self.cascade_specialize_soac(soac);
         }
         changed |= self.rewrite_node(term) == RewriteDecision::Changed;

@@ -116,7 +116,7 @@ fn unrelated_syntax_does_not_add_evaluation_dependencies() -> Result<(), Optimiz
     let mut graph = optimized("entry main(x:i32) i32=x")?;
     let entry = graph.entries()[0].0;
     let root = Query(&graph).0.function_root(entry)?;
-    let before = Query(&graph).0.yield_values(root);
+    let before = Query(&graph).operations(root)?;
     graph.update(|mut sink| {
         Ok((|| -> Result<(), OptimizeError> {
             let value = sink.add("ValueId", 999_i64)?;
@@ -130,8 +130,9 @@ fn unrelated_syntax_does_not_add_evaluation_dependencies() -> Result<(), Optimiz
         })())
     })??;
     super::run(&mut graph, ScalarOptimization::Full)?;
-    assert_eq!(Query(&graph).0.yield_values(root), before);
-    assert!(Query(&graph).operations(root)?.is_empty());
+    assert_eq!(Query(&graph).operations(root)?, before);
+    assert_eq!(before.len(), 1);
+    assert_eq!(graph.code(before[0])?, Code::Initialize);
     Ok(())
 }
 
@@ -145,7 +146,6 @@ fn function_pruning_keeps_called_helpers_and_removes_substituted_callbacks() -> 
     graph.update(|mut sink| {
         let dead = sink.add("FunctionId", (999_i64, "substituted_callback"))?;
         sink.set_function_root(dead, root);
-        sink.set("FunctionResultCount", dead, 1_i64)?;
         Ok(())
     })?;
     for (policy, expected) in [(ScalarOptimization::Basic, 2), (ScalarOptimization::Full, 1)] {

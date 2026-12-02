@@ -4,7 +4,6 @@ use crate::ssa::eliminate_dead_pure_instructions;
 use crate::ssa::ir::LoopScopes;
 use crate::ssa::types::{ConstantValue, Terminator};
 use crate::types::{i32, sized_array};
-use crate::BindingRef;
 
 fn binary(op: BinaryOperator, a: ValueRef, b: ValueRef) -> InstKind {
     InstKind::Op {
@@ -256,7 +255,7 @@ fn dynamic_array_materialization_is_shared_outside_the_loop() {
     );
 }
 
-fn intrinsic(name: &str) -> OpTag<BindingRef> {
+fn intrinsic(name: &str) -> OpTag<wyn_host::ResourceId> {
     OpTag::Intrinsic {
         id: crate::builtins::catalog().lookup_by_any_name(name).unwrap().id,
         overload_idx: 0,
@@ -438,7 +437,7 @@ fn reachable_bodies<'a>(
     bodies
 }
 
-fn assert_case_operations(sources: &[&str], tags: &[OpTag<BindingRef>], expected: usize) {
+fn assert_case_operations(sources: &[&str], tags: &[OpTag<wyn_host::ResourceId>], expected: usize) {
     let source = sources
         .iter()
         .enumerate()

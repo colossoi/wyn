@@ -5,6 +5,8 @@
 
 #![deny(clippy::let_underscore_must_use)]
 
+use crate::tlc::Producer;
+
 use crate::ast;
 use crate::ast::*;
 use crate::builtins;
@@ -196,7 +198,7 @@ fn format_constructed_type(name: &TypeName, args: &[PolyType<TypeName>]) -> Stri
         TypeName::ArrayVariantBounded => "bounded".to_string(),
         TypeName::ArrayVariantAbstract => "abstract".to_string(),
         TypeName::AddressPlaceholder => "?variant".to_string(),
-        TypeName::Buffer(b) => format!("buffer(set={}, binding={})", b.set, b.binding),
+        TypeName::Buffer(b) => format!("buffer({b})"),
         TypeName::NoBuffer => "no_buffer".to_string(),
         TypeName::Texture2D => "texture2d".to_string(),
         TypeName::Sampler => "sampler".to_string(),
@@ -719,7 +721,10 @@ impl<C: tlc::Payload, S: tlc::Payload> tlc::Term<C, S> {
 
             tlc::TermKind::Closure(_) => write!(f, "<closure>"),
 
-            tlc::TermKind::App { func, args } => {
+            tlc::TermKind::Produce {
+                destination: _,
+                operation: Producer::Call { func, args },
+            } => {
                 if prec > 1 {
                     write!(f, "(")?;
                 }
@@ -769,6 +774,15 @@ impl<C: tlc::Payload, S: tlc::Payload> tlc::Term<C, S> {
                 cond,
                 then_branch,
                 else_branch,
+            }
+            | tlc::TermKind::Produce {
+                operation:
+                    Producer::Branch {
+                        cond,
+                        then_branch,
+                        else_branch,
+                    },
+                ..
             } => {
                 if prec > 0 {
                     write!(f, "(")?;
@@ -820,11 +834,21 @@ impl<C: tlc::Payload, S: tlc::Payload> tlc::Term<C, S> {
                 write!(f, "extern \"{}\"", linkage_name)
             }
 
-            tlc::TermKind::Soac(_) | tlc::TermKind::ArrayExpr(_) => {
+            tlc::TermKind::Produce {
+                destination: _,
+                operation: Producer::Soac(_),
+            }
+            | tlc::TermKind::Produce {
+                destination: _,
+                operation: Producer::Array(_),
+            } => {
                 write!(f, "<soac>")
             }
 
-            tlc::TermKind::Tuple(parts) => {
+            tlc::TermKind::Produce {
+                destination: _,
+                operation: Producer::Product(parts),
+            } => {
                 write!(f, "(")?;
                 for (i, p) in parts.iter().enumerate() {
                     if i > 0 {

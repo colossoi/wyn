@@ -1,14 +1,13 @@
 use super::{domain_names, error, host, statement_names, Body, EntryEmission, OptimizeError, Typed};
-use crate::builtins::catalog;
 use crate::egglog::execution::Collective;
 use crate::egglog::graph::CollectiveInput;
 use crate::egglog::to_ssa::kernels::CollectivePhase;
-use crate::egglog::to_ssa::runtime_binding;
 use crate::host::{DispatchSize, Expr};
 use crate::op::{BinaryOperator, OpTag};
 use crate::ssa::layout::storage_elem_stride;
-use crate::{BindingRef, LookupSet};
+use crate::LookupSet;
 use egglog_engine::Value;
+use wyn_host::ResourceId;
 
 impl EntryEmission<'_, '_, '_> {
     pub(super) fn emit_collective(
@@ -42,7 +41,7 @@ impl EntryEmission<'_, '_, '_> {
         let pattern = query.0.outputs(statement);
         let mut output_names = LookupSet::default();
         for (slot, &binding) in pattern.iter().enumerate() {
-            if let Some((name, _)) = runtime_binding(query, binding)? {
+            if let Some((name, _)) = query.0.value_binding(binding)? {
                 output_names.insert(name);
                 // The final carry dispatch can use arrays already published by the chunk dispatch.
                 if terminal && !plan.scan && after.contains(&name) {
@@ -207,15 +206,8 @@ impl EntryEmission<'_, '_, '_> {
         self.body.bind(&pattern, values)
     }
 
-    fn buffer_elements(&mut self, binding: BindingRef) -> Result<Typed, OptimizeError> {
-        self.body.op(
-            OpTag::Intrinsic {
-                id: catalog().known().storage_len,
-                overload_idx: 0,
-            },
-            vec![Body::number(binding.set), Body::number(binding.binding)],
-            Body::number(0).ty,
-        )
+    fn buffer_elements(&mut self, binding: ResourceId) -> Result<Typed, OptimizeError> {
+        self.body.op(OpTag::StorageLength(binding), vec![], Body::number(0).ty)
     }
 
     fn chunk_range(&mut self, count: Value) -> Result<(Typed, Typed, (Typed, Typed)), OptimizeError> {

@@ -2,8 +2,11 @@
 use super::dataflow::ir::Code;
 use super::executable_field::{ExecutableField, Field};
 use super::query::Query;
+use super::representation::native_type;
 use super::{output_error, OptimizeError};
 use crate::ast::Span;
+use crate::destination::{Destination, DestinationId, Destinations};
+use crate::types::{Type, TypeExt, TypeName};
 use crate::{LookupMap, LookupSet, StableMap};
 use egglog_engine::prelude::BaseSort;
 use egglog_engine::sort::{BoolSort, I64Sort};
@@ -93,11 +96,27 @@ impl ScalarExpressionId {
     }
 }
 
+/// Internal functions share their body's destination; only externals have a separate signature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum DestinationSite {
+    Region(Value),
+    Operation(Value),
+    External(Value),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum ValueStorage {
+    Register(Type),
+    Destination(Destination),
+}
+
 #[derive(Default)]
 pub(super) struct ExecutableStructure {
+    pub destinations: Destinations,
+    result_destinations: LookupMap<DestinationSite, Destination>,
     expressions: Interner<ScalarExpressionId, Arc<ScalarExpression>>,
     scalar_producers: LookupMap<ScalarExpressionId, LookupSet<Value>>,
-    value_types: LookupMap<Value, Value>,
+    value_types: LookupMap<Value, (Value, ValueStorage)>,
 
     pub operations: LookupMap<Value, Position>,
     pub by_region: LookupMap<Value, LookupSet<Value>>,
@@ -316,6 +335,110 @@ impl SharedStructure {
 }
 
 impl Graph {
+    /// Known element sources require a unique initialization for every element and no overlapping writer.
+    pub fn initialized_elements(
+        &self,
+        destination: &Destination,
+    ) -> Result<Option<Vec<Value>>, OptimizeError> {
+        let ty = self.destination_type(destination)?;
+        let Some(Type::Constructed(TypeName::Size(count), _)) = ty.array_size() else {
+            return Ok(None);
+        };
+        if ty.array_rank() != Some(1) {
+            return Ok(None);
+        }
+        let mut elements = vec![None; *count];
+        let structure = self.structure.read();
+        for (&operation, occurrence) in &self.operations {
+            if matches!(
+                occurrence.code(),
+                Code::Initialize
+                    | Code::Read
+                    | Code::Constant { .. }
+                    | Code::Scalar(_)
+                    | Code::Length { .. }
+                    | Code::Index
+                    | Code::TraversalInput
+            ) {
+                continue;
+            }
+            if structure.inputs.values.get(&operation).into_iter().flatten().any(|input| {
+                matches!(structure.value_types.get(input), Some((_, ValueStorage::Destination(source))) if source.root() == destination.root())
+            }) {
+                return Ok(None);
+            }
+        }
+        for (&site, target) in &structure.result_destinations {
+            let DestinationSite::Operation(operation) = site else {
+                continue;
+            };
+            if target.root() != destination.root() {
+                continue;
+            }
+            let path = target.fields();
+            let base = destination.fields();
+            if !path.starts_with(base) && !base.starts_with(path) {
+                continue;
+            }
+            match self.code(operation)? {
+                Code::Read | Code::Branch => continue,
+                Code::Initialize if path.len() == base.len() + 1 => {
+                    let slot = path[base.len()] as usize;
+                    let Some(element) = elements.get_mut(slot) else {
+                        return Ok(None);
+                    };
+                    let Some(input) =
+                        structure.inputs.values.get(&operation).and_then(|inputs| inputs.first()).copied()
+                    else {
+                        return Err(output_error("destination initializer has no source"));
+                    };
+                    if element.is_some_and(|old| old != input) {
+                        return Ok(None);
+                    }
+                    *element = Some(input);
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(elements.into_iter().collect())
+    }
+
+    pub fn referenced_destination(&self, reference: Value) -> Option<Destination> {
+        match self.structure.read().value_types.get(&reference) {
+            Some((_, ValueStorage::Destination(destination))) => Some(destination.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn value_binding(&self, reference: Value) -> Result<Option<(Value, Type)>, OptimizeError> {
+        let Some(fields) = Query(self).enode("ValueNameRef", reference)? else {
+            return Ok(None);
+        };
+        Ok(Some((fields[0], self.value_type(reference)?)))
+    }
+
+    pub fn named_value_type(&self, name: Value) -> Result<Type, OptimizeError> {
+        let Some(reference) = Query(self).constructor("ValueNameRef", name)? else {
+            return Err(output_error("value has no declared reference"));
+        };
+        self.value_type(reference)
+    }
+
+    pub fn value_type(&self, reference: Value) -> Result<Type, OptimizeError> {
+        let structure = self.structure.read();
+        let Some((_, ty)) = structure.value_types.get(&reference) else {
+            return Err(output_error("value has no declared native type"));
+        };
+        match ty {
+            ValueStorage::Register(ty) => Ok(ty.clone()),
+            ValueStorage::Destination(destination) => structure
+                .destinations
+                .ty(destination)
+                .cloned()
+                .map_err(|error| output_error(error.to_string())),
+        }
+    }
+
     pub fn from_facts(facts: EGraph) -> Self {
         Self {
             facts,
@@ -411,7 +534,7 @@ impl Graph {
                     let [output] = structure.outputs.get(&operation)?.as_slice() else {
                         return None;
                     };
-                    let result_type = *structure.value_types.get(output)?;
+                    let result_type = structure.value_types.get(output)?.0;
                     let inputs = structure.scalar_operands(
                         &self.operations,
                         structure.inputs.values.get(&operation).map_or(&[], Vec::as_slice),
@@ -635,6 +758,11 @@ impl Graph {
         Ok(())
     }
 
+    pub fn set_destinations(&mut self, mut destinations: Destinations) {
+        destinations.rewrite_types(&mut native_type);
+        self.structure.write().destinations = destinations;
+    }
+
     pub fn structure(&self) -> &SharedStructure {
         &self.structure
     }
@@ -677,6 +805,35 @@ impl Graph {
 
     pub fn function_root(&self, function: Value) -> Result<Value, OptimizeError> {
         self.root_of(function).ok_or_else(|| output_error(format!("function {function:?} has no body")))
+    }
+
+    pub fn destination_at(&self, site: DestinationSite) -> Option<Destination> {
+        self.structure.read().result_destinations.get(&site).cloned()
+    }
+
+    pub fn destination(&self, site: DestinationSite) -> Result<Destination, OptimizeError> {
+        let Some(destination) = self.destination_at(site) else {
+            return Err(output_error(format!("missing destination for {site:?}")));
+        };
+        Ok(destination)
+    }
+
+    pub fn destination_type(&self, destination: &Destination) -> Result<Type, OptimizeError> {
+        self.structure
+            .read()
+            .destinations
+            .ty(destination)
+            .cloned()
+            .map_err(|error| output_error(error.to_string()))
+    }
+
+    pub fn function_destination(&self, function: Value) -> Result<Destination, OptimizeError> {
+        let site = if self.is_external(function) {
+            DestinationSite::External(function)
+        } else {
+            DestinationSite::Region(self.function_root(function)?)
+        };
+        self.destination(site)
     }
 
     pub fn call_target(&self, operation: Value) -> Result<Value, OptimizeError> {
@@ -1213,10 +1370,6 @@ pub(super) struct State<'a, 'db, 'operations> {
 enum OperandProof {
     Binary(Value, Value),
     Index(Value, Value),
-    Projection {
-        slot: i64,
-        source: Value,
-    },
     Length {
         axis: i64,
         array: Value,
@@ -1225,17 +1378,178 @@ enum OperandProof {
 }
 
 impl State<'_, '_, '_> {
-    pub fn set_value_type(&mut self, name: Value, ty: Value) -> Result<(), Error> {
+    pub fn set_destination(
+        &mut self,
+        site: DestinationSite,
+        destination: Destination,
+    ) -> Result<(), Error> {
+        let mut structure = self.structure.write();
+        structure.destinations.ty(&destination).map_err(|error| Error::BackendError(error.to_string()))?;
+        structure.result_destinations.insert(site, destination);
+        match site {
+            DestinationSite::Region(region) => {
+                self.proof_changes.regions.insert(region);
+            }
+            DestinationSite::Operation(operation) => {
+                self.proof_changes.operations.insert(operation);
+            }
+            DestinationSite::External(function) => {
+                self.proof_changes.operations.extend(
+                    structure
+                        .targets
+                        .iter()
+                        .filter_map(|(&operation, &target)| (target == function).then_some(operation)),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn clone_destination(
+        &mut self,
+        source: DestinationSite,
+        target: DestinationSite,
+        roots: &mut LookupMap<DestinationId, Destination>,
+    ) -> Result<(), Error> {
+        let mut structure = self.structure.write();
+        let Some(destination) = structure.result_destinations.get(&source).cloned() else {
+            return Ok(());
+        };
+        let destination = structure
+            .destinations
+            .freshen(&destination, roots)
+            .map_err(|error| Error::BackendError(error.to_string()))?;
+        drop(structure);
+        self.set_destination(target, destination)
+    }
+
+    pub fn declared_info(&mut self, name: Value) -> Result<Value, Error> {
+        let reference = self.facts.add("ValueNameRef", name)?;
+        let structure = self.structure.read();
+        let Some((info, _)) = structure.value_types.get(&reference) else {
+            return Err(Error::BackendError("value has no declaration".into()));
+        };
+        Ok(*info)
+    }
+
+    pub fn declared_type(&mut self, name: Value) -> Result<Type, Error> {
+        let reference = self.facts.add("ValueNameRef", name)?;
+        let structure = self.structure.read();
+        let Some((_, ty)) = structure.value_types.get(&reference) else {
+            return Err(Error::BackendError("value has no declared native type".into()));
+        };
+        match ty {
+            ValueStorage::Register(ty) => Ok(ty.clone()),
+            ValueStorage::Destination(destination) => structure
+                .destinations
+                .ty(destination)
+                .cloned()
+                .map_err(|error| Error::BackendError(error.to_string())),
+        }
+    }
+
+    pub fn value_destination(&mut self, name: Value) -> Result<Option<Destination>, Error> {
+        let reference = self.facts.add("ValueNameRef", name)?;
+        let structure = self.structure.read();
+        let Some((_, storage)) = structure.value_types.get(&reference) else {
+            return Err(Error::BackendError("value has no declaration".into()));
+        };
+        Ok(match storage {
+            ValueStorage::Register(_) => None,
+            ValueStorage::Destination(destination) => Some(destination.clone()),
+        })
+    }
+
+    pub fn allocate_destination(&mut self, ty: Type) -> Destination {
+        self.structure.write().destinations.alloc(native_type(&ty))
+    }
+
+    pub fn project_destination(
+        &self,
+        destination: &Destination,
+        field: usize,
+    ) -> Result<Destination, Error> {
+        let field = u32::try_from(field)
+            .map_err(|_| Error::BackendError("destination field exceeds u32".into()))?;
+        self.structure
+            .read()
+            .destinations
+            .project(destination, field)
+            .map_err(|error| Error::BackendError(error.to_string()))
+    }
+
+    pub fn destination_type(&self, destination: &Destination) -> Result<Type, Error> {
+        self.structure
+            .read()
+            .destinations
+            .ty(destination)
+            .cloned()
+            .map_err(|error| Error::BackendError(error.to_string()))
+    }
+
+    pub fn clone_value_declaration(
+        &mut self,
+        source: Value,
+        target: Value,
+        roots: &mut LookupMap<DestinationId, Destination>,
+    ) -> Result<(), Error> {
+        let reference = self.facts.add("ValueNameRef", source)?;
+        let mut structure = self.structure.write();
+        let Some((info, storage)) = structure.value_types.get(&reference).cloned() else {
+            return Err(Error::BackendError("cloned value has no declaration".into()));
+        };
+        let storage = match storage {
+            ValueStorage::Register(ty) => ValueStorage::Register(ty),
+            ValueStorage::Destination(destination) => ValueStorage::Destination(
+                structure
+                    .destinations
+                    .freshen(&destination, roots)
+                    .map_err(|error| Error::BackendError(error.to_string()))?,
+            ),
+        };
+        drop(structure);
+        self.declare_value(target, info, storage)
+    }
+
+    pub fn set_value_destination(
+        &mut self,
+        name: Value,
+        info: Value,
+        destination: Destination,
+    ) -> Result<(), Error> {
+        self.destination_type(&destination)?;
+        self.declare_value(name, info, ValueStorage::Destination(destination))
+    }
+
+    pub fn set_value_type(&mut self, name: Value, ty: Value, native: Type) -> Result<(), Error> {
+        self.declare_value(name, ty, ValueStorage::Register(native_type(&native)))
+    }
+
+    fn declare_value(&mut self, name: Value, ty: Value, storage: ValueStorage) -> Result<(), Error> {
         let reference = self.facts.add("ValueNameRef", name)?;
         self.facts.set("ValueType", name, ty)?;
         let mut structure = self.structure.write();
-        if structure.value_types.insert(reference, ty) != Some(ty) {
+        let declaration = (ty, storage);
+        if structure.value_types.get(&reference) != Some(&declaration) {
+            structure.value_types.insert(reference, declaration);
             if let Some(Origin::Result(operation, _)) = structure.definitions.get(&reference).copied() {
                 drop(structure);
                 self.mark_scalar(operation);
             }
         }
         Ok(())
+    }
+
+    pub fn constant(&mut self, name: Value) -> Result<Option<i64>, Error> {
+        let reference = self.facts.add("ValueNameRef", name)?;
+        let structure = self.structure.read();
+        let Some(Origin::Result(operation, 0)) = structure.definitions.get(&reference) else {
+            return Ok(None);
+        };
+        Ok(match self.operations.get(operation).map(Occurrence::code) {
+            Some(Code::Constant { bits, .. }) => Some(*bits),
+            _ => None,
+        })
     }
 
     pub fn intern_scalar(
@@ -1363,11 +1677,7 @@ impl State<'_, '_, '_> {
         let code = self.operations.get(&operation)?.code();
         if !matches!(
             code,
-            Code::Scalar(_)
-                | Code::Index
-                | Code::TraversalInput
-                | Code::Length { .. }
-                | Code::Project { .. }
+            Code::Scalar(_) | Code::Index | Code::TraversalInput | Code::Length { .. }
         ) {
             return None;
         }
@@ -1378,10 +1688,6 @@ impl State<'_, '_, '_> {
             (Code::Index | Code::TraversalInput, [array, index]) => {
                 Some(OperandProof::Index(*array, *index))
             }
-            (Code::Project { index }, [source]) => Some(OperandProof::Projection {
-                slot: *index as i64,
-                source: *source,
-            }),
             (Code::Length { axis }, [array, ..]) => Some(OperandProof::Length {
                 axis: *axis as i64,
                 array: *array,
@@ -1407,9 +1713,6 @@ impl State<'_, '_, '_> {
             Some(OperandProof::Index(array, index)) => {
                 self.remove("IndexOperands", (operation, array, index))?
             }
-            Some(OperandProof::Projection { slot, source }) => {
-                self.remove("ProjectionOperand", (operation, slot, source))?
-            }
             Some(OperandProof::Length { axis, array, result }) => {
                 self.remove("LengthMeasure", (operation, axis, array, result))?
             }
@@ -1421,9 +1724,6 @@ impl State<'_, '_, '_> {
             }
             Some(OperandProof::Index(array, index)) => {
                 self.add("IndexOperands", (operation, array, index))?;
-            }
-            Some(OperandProof::Projection { slot, source }) => {
-                self.add("ProjectionOperand", (operation, slot, source))?;
             }
             Some(OperandProof::Length { axis, array, result }) => {
                 self.add("LengthMeasure", (operation, axis, array, result))?;
@@ -1893,6 +2193,7 @@ impl State<'_, '_, '_> {
         self.clear_collective_layouts(operation);
         let mut structure = self.structure.write();
         structure.targets.shift_remove(&operation);
+        structure.result_destinations.remove(&DestinationSite::Operation(operation));
         if let Some(occurrence) = occurrence {
             structure.forget_scalar(operation, &occurrence.definition);
         }

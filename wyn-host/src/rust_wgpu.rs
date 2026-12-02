@@ -12,7 +12,7 @@ use wyn_base::timing;
 use crate::{
     Allocation, Binding, BlendMode, BufferSource, BufferUsage, CullMode, DepthTest, DrawCall, DrawCount,
     Entry, Expr, FillMode, FrameResourceKind, FrontFace, HostError, IndexFormat, Operation, Pipeline,
-    PrimitiveTopology, Program, ResourceId, ResultKind, ScalarSource, Scissor, ShaderFormat, ShaderStage,
+    PrimitiveTopology, Program, ResourceId, ResultKind, Scissor, ShaderFormat, ShaderStage,
     StorageImageFormat, TextureViewDimension, VertexFormat, Viewport,
 };
 
@@ -228,17 +228,13 @@ impl Program {
     pub(crate) fn rust_expr(&self, expr: &Expr, entry: &Entry) -> Result<TokenStream, HostError> {
         Ok(match expr {
             Expr::Scalar(value) => {
-                let value = crate::scalar_emit::rust_scalar(value, &|source| {
-                    let id = source.resource()?;
-                    Ok((
-                        id,
-                        matches!(self.resource_binding(id), Some(Binding::PushConstant { .. })),
-                    ))
+                let value = crate::scalar_emit::rust_scalar(value, &|id| {
+                    matches!(self.resource_binding(id), Some(Binding::PushConstant { .. }))
                 })?;
                 quote!(i64::from(#value))
             }
             Expr::BufferLength { source, stride } => {
-                let bytes = self.rust_expr(&Expr::BufferSize(source.resource()?), entry)?;
+                let bytes = self.rust_expr(&Expr::BufferSize(*source), entry)?;
                 let stride = i64::from(*stride);
                 quote!(floor(#bytes, #stride)?)
             }
@@ -271,7 +267,7 @@ impl Program {
                 }
             }
             Expr::TextureDimension { source, axis } => {
-                let id = resource(source.resource()?);
+                let id = resource(*source);
                 match axis {
                     0 => quote!(i64::from(#id.width())),
                     1 => quote!(i64::from(#id.height())),
@@ -542,33 +538,32 @@ impl Program {
 
     fn rust_loop_bindings<'a>(
         &self,
-        pipeline: usize,
-        bindings: impl Iterator<Item = (&'a ScalarSource, &'a BufferSource)>,
+        bindings: impl Iterator<Item = (&'a ResourceId, &'a BufferSource)>,
     ) -> Result<TokenStream, HostError> {
         let mut selections = Vec::new();
         let mut assignments = Vec::new();
         for (i, (current, next)) in bindings.enumerate() {
-            let current = resource(self.scalar_resource(pipeline, current)?);
+            let current = resource(*current);
             let selected = format_ident!("carried_{i}");
-            let value = self.rust_buffer_source(pipeline, next)?;
+            let value = self.rust_buffer_source(next)?;
             selections.push(quote!(let #selected = #value;));
             assignments.push(quote!(#current = #selected;));
         }
         Ok(quote!({ #(#selections)* #(#assignments)* }))
     }
 
-    fn rust_buffer_source(&self, pipeline: usize, source: &BufferSource) -> Result<TokenStream, HostError> {
+    fn rust_buffer_source(&self, source: &BufferSource) -> Result<TokenStream, HostError> {
         Ok(match source {
             BufferSource::Binding(binding) => {
-                let source = resource(self.scalar_resource(pipeline, binding)?);
+                let source = resource(*binding);
                 quote!(#source.clone())
             }
             BufferSource::Select { tag, cases } => {
-                let tag = self.rust_scalar(pipeline, tag)?;
+                let tag = self.rust_scalar(tag)?;
                 let cases = cases
                     .iter()
                     .map(|(key, source)| {
-                        let source = resource(self.scalar_resource(pipeline, source)?);
+                        let source = resource(*source);
                         Ok(quote!(#key => #source.clone()))
                     })
                     .collect::<Result<Vec<_>, HostError>>()?;
@@ -589,29 +584,29 @@ impl Program {
             code.push(match operation {
                 Operation::Bind { name, value } => {
                     let name = format_ident!("{}", name.replace('-', "_"));
-                    let value = crate::scalar_emit::rust_scalar(value, &|source| Ok((source.resource()?, false)))?;
+                    let value = crate::scalar_emit::rust_scalar(value, &|_| false)?;
                     quote!(let #name = #value;)
                 }
                 Operation::Allocate(allocation) => self.rust_allocation(allocation, entry, context)?,
-                Operation::JoinBuffer { pipeline, target, source } => {
+                Operation::JoinBuffer { target, source, .. } => {
                     let bytes = format_ident!("resource_{}_bytes", target.0);
                     let target = resource(*target);
-                    let value = self.rust_buffer_source(*pipeline, source)?;
+                    let value = self.rust_buffer_source(source)?;
                     quote! {
                         let #target = #value;
                         let #bytes = #target.size();
                     }
                 }
-                Operation::Loop { pipeline, region, test, body } => {
+                Operation::Loop { region, test, body, .. } => {
                     let repeated = &self.interface.dispatch_loops[*region];
                     let test = self.rust_operations(test, entry, format, context)?;
                     let body = self.rust_operations(body, entry, format, context)?;
-                    let initial = self.rust_loop_bindings(*pipeline, repeated.carried.iter().map(|carry| (&carry.binding, &carry.initial)))?;
-                    let next = self.rust_loop_bindings(*pipeline, repeated.carried.iter().map(|carry| (&carry.binding, &carry.next)))?;
+                    let initial = self.rust_loop_bindings(repeated.carried.iter().map(|carry| (&carry.binding, &carry.initial)))?;
+                    let next = self.rust_loop_bindings(repeated.carried.iter().map(|carry| (&carry.binding, &carry.next)))?;
                     match &repeated.control {
                         crate::DispatchLoopControl::Counted { count, index } => {
-                            let count = self.rust_scalar(*pipeline, count)?;
-                            let index = resource(self.scalar_resource(*pipeline, index)?);
+                            let count = self.rust_scalar(count)?;
+                            let index = resource(*index);
                             quote!({
                                 #initial
                                 let iterations = #count;
@@ -623,7 +618,7 @@ impl Program {
                             })
                         }
                         crate::DispatchLoopControl::While { initial_condition, condition, .. } => {
-                            let condition = self.rust_scalar(*pipeline, condition)?;
+                            let condition = self.rust_scalar(condition)?;
                             let (setup, condition) = if let Some(value) = initial_condition {
                                 (
                                     quote!(let mut first_dispatch_iteration = true;),
@@ -649,10 +644,10 @@ impl Program {
                         }
                     }
                 }
-                Operation::Scalar { pipeline, task, value } => {
+                Operation::Scalar { task, value, .. } => {
                     let mut task = self.interface.scalar_tasks[*task].clone();
                     task.value = value.clone();
-                    self.rust_scalar_task(*pipeline, &task)?
+                    self.rust_scalar_task(&task)?
                 }
                 Operation::Dispatch { pipeline, stage, groups } => {
                     let (create, run) = self.rust_dispatch(*pipeline, *stage, groups, entry, format)?;

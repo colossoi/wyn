@@ -1,5 +1,5 @@
 //! Reuse scalar readbacks until the resource is written or rebound.
-use super::{Allocation, Entry, Expr, HostError, Operation, Program, ResourceId, ScalarExpr, ScalarSource};
+use super::{Allocation, Entry, Expr, HostError, Operation, Program, ResourceId, ScalarExpr};
 use crate::ScalarType;
 use std::collections::BTreeMap;
 
@@ -13,7 +13,7 @@ impl Readbacks {
     fn scalar(&mut self, value: &mut ScalarExpr, bindings: &mut Vec<Operation>) {
         match value {
             ScalarExpr::Read {
-                source: ScalarSource::Resource(resource),
+                source: resource,
                 offset,
                 ty,
             } => {
@@ -99,7 +99,7 @@ impl Readbacks {
                 signed,
             } => {
                 let mut value = ScalarExpr::Read {
-                    source: ScalarSource::Resource(*resource),
+                    source: (*resource),
                     offset: *offset,
                     ty: if *signed { ScalarType::I32 } else { ScalarType::U32 },
                 };

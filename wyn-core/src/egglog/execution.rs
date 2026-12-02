@@ -2,8 +2,9 @@
 mod planner;
 use super::query::Query;
 use super::{output_error as error, OptimizeError};
+use crate::host::ResourceId;
 use crate::types::Type;
-use crate::{BindingRef, LookupMap, LookupSet};
+use crate::{LookupMap, LookupSet};
 use egglog_engine::{IntoValues, Value};
 #[cfg(test)]
 pub(super) use planner::prepare_reducer_states;
@@ -34,7 +35,7 @@ pub(super) enum StorageReuse {
     Fresh,
     Input {
         name: Value,
-        binding: BindingRef,
+        resource: ResourceId,
     },
     Candidates(Vec<Value>),
 }

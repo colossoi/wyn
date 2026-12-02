@@ -1,5 +1,7 @@
 //! Derived facts are disposable; executable edges remain in the flat graph.
 use super::dataflow::edit;
+use super::dataflow::ir::Code;
+use super::graph::DestinationSite;
 use super::query::Query;
 use super::{output_error, timing, OptimizeError};
 use crate::egglog::graph::{callback_at, CollectiveInput, Graph, Origin};
@@ -10,7 +12,6 @@ use egglog_engine::{IntoValues, RawValues, Value, Write};
 pub(super) mod calls;
 mod formulas;
 mod liveness;
-mod projections;
 pub(super) mod scopes;
 
 pub(super) use liveness::{liveness, Liveness};
@@ -106,8 +107,7 @@ pub(super) fn publish_proof_operands(
         }
     }
     let mut direct_uses = Vec::new();
-    let mut product_fields = Vec::new();
-    let mut literal_elements = Vec::new();
+    let mut initialized_elements = Vec::new();
     let mut ranges = Vec::new();
     let mut operation_guards = Vec::new();
     let mut yield_guards = Vec::new();
@@ -122,23 +122,6 @@ pub(super) fn publish_proof_operands(
         for &operation in &operations {
             let inputs = structure.inputs.values.get(&operation).map_or(&[][..], Vec::as_slice);
             direct_uses.extend(inputs.iter().map(|&input| (operation, input)));
-            if query.contains("ProductOperation", operation)? {
-                if let Some(&output) = structure.outputs.get(&operation).and_then(|outputs| outputs.first())
-                {
-                    if let Some(product) = query.value_name(output)? {
-                        for (slot, &name) in inputs.iter().enumerate() {
-                            if let Some(field) = query.value_name(name)? {
-                                product_fields.push((product, slot as i64, field));
-                            }
-                        }
-                    }
-                }
-            }
-            if query.contains("ArrayLiteralOperation", operation)? {
-                literal_elements.extend(
-                    inputs.iter().enumerate().map(|(slot, &input)| (operation, slot as i64, input)),
-                );
-            }
             if query.contains("RangeOperation", operation)? {
                 if let [start, step] = inputs {
                     ranges.push((operation, *start, *step));
@@ -160,7 +143,57 @@ pub(super) fn publish_proof_operands(
             );
         }
     }
+    let destination_values = definitions
+        .iter()
+        .filter_map(|(name, _, _)| {
+            graph.referenced_destination(*name).map(|destination| (*name, destination.root()))
+        })
+        .collect::<Vec<_>>();
+    let mut destination_accesses = Vec::new();
+    let mut completions = Vec::new();
+    for &operation in &operations {
+        let Some(destination) = graph.destination_at(DestinationSite::Operation(operation)) else {
+            continue;
+        };
+        let access = match graph.code(operation)? {
+            Code::Read => "OperationRead",
+            _ => "OperationWrite",
+        };
+        destination_accesses.push((operation, destination.root(), access));
+        let region = graph.operation_region(operation)?;
+        if access == "OperationWrite"
+            && graph.destination_at(DestinationSite::Region(region)).as_ref() == Some(&destination)
+        {
+            completions.push((operation, region));
+        }
+    }
+    for &operation in &operations {
+        if graph.code(operation)? != Code::Read {
+            continue;
+        }
+        let destination = graph.destination(DestinationSite::Operation(operation))?;
+        let Some(elements) = graph.initialized_elements(&destination)? else {
+            continue;
+        };
+        let output = graph.output(operation, 0)?;
+        let Some((name, _)) = graph.value_binding(output)? else {
+            continue;
+        };
+        initialized_elements
+            .extend(elements.into_iter().enumerate().map(|(slot, element)| (name, slot as i64, element)));
+    }
     graph.update(|mut sink| {
+        for (name, destination) in destination_values {
+            let resource = sink.add("DestinationMemory", i64::from(destination.index()))?;
+            sink.add("ResourceRoot", (name, resource))?;
+        }
+        for (operation, destination, access) in destination_accesses {
+            let resource = sink.add("DestinationMemory", i64::from(destination.index()))?;
+            sink.add(access, (operation, resource))?;
+        }
+        for completion in completions {
+            sink.add("RegionCompletion", completion)?;
+        }
         let mut defined = LookupSet::new();
         for (name, origin, region) in definitions {
             if !defined.insert(name) {
@@ -193,11 +226,8 @@ pub(super) fn publish_proof_operands(
         for site in direct_uses {
             sink.add("DirectOperationUse", site)?;
         }
-        for field in product_fields {
-            sink.add("ProductField", field)?;
-        }
-        for element in literal_elements {
-            sink.add("ArrayLiteralOperand", element)?;
+        for element in initialized_elements {
+            sink.add("InitializedElement", element)?;
         }
         for range in ranges {
             sink.add("RangeOperands", range)?;
@@ -354,7 +384,6 @@ pub(super) fn publish_collective_uses(
 pub(super) fn run(graph: &mut Graph) -> Result<(), OptimizeError> {
     let _timing = timing::span("egglog graph analysis");
     let operations = structure(graph)?;
-    projections::publish(graph, &operations)?;
     totality::publish_literal_shifts(graph, &operations)?;
     graph.parse_and_run_program(
         None,

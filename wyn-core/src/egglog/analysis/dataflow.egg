@@ -6,7 +6,6 @@
 (rule ((LiveRegion child) (FlowScopeParent child parent) (FlowScopeAncestor child parent))
       ((InvalidDataflow (InvalidAtRegion child) "cyclic execution-region nesting")) :ruleset graph-structure)
 
-
 ; Index, shape, and slice facts follow immutable terms across graph edits.
 (rule ((= (AccumulatorType token) (AccumulatorInfo shape elements)))
       ((ShapeDemand shape)) :ruleset graph-indices)
@@ -80,8 +79,7 @@
 (rule ((LoopValueCarry loop slot carry initial next)
        (ArrayOuterBound initial bound) (ArrayOuterBound next bound))
       ((ArrayOuterBound carry bound) (LoopMatchesOuterBound loop slot)) :ruleset dataflow-dependencies)
-(rule ((= (ProjectionAlias (ValueNameRef array)) (ValueNameRef source)) (ArrayOuterBound source bound))
-      ((ArrayOuterBound array bound)) :ruleset dataflow-dependencies)
+
 (rule ((RangeOperation operation) (ResultOrigin (ValueNameRef array) operation 0)
        (= count (wyn-index-expression operation)))
       ((ArrayOuterBound array (IndexMax (IndexConstant 0) count))) :ruleset dataflow-dependencies)

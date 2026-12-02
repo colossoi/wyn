@@ -4,6 +4,7 @@
 use super::*;
 use crate::ast_type_holes;
 use crate::compile_thru_frontend;
+use crate::tlc::Producer;
 
 fn unit_test_term(ids: &mut TermIdSource, kind: TermKind) -> Term {
     Term {
@@ -19,7 +20,12 @@ fn mapping_children_assigns_caller_provided_parent_id() {
     let mut ids = TermIdSource::new();
     let child = unit_test_term(&mut ids, TermKind::UnitLit);
     let original_child_id = child.id;
-    let parent = unit_test_term(&mut ids, TermKind::Tuple(vec![child]));
+    let parent = Term::produce(
+        &mut ids,
+        crate::types::tuple(vec![crate::types::unit()]),
+        Span::generated(),
+        Producer::Product(vec![child]),
+    );
     let original_parent_id = parent.id;
 
     let fresh_child_id = ids.next_id();
@@ -28,7 +34,11 @@ fn mapping_children_assigns_caller_provided_parent_id() {
         child.id = fresh_child_id;
         child
     });
-    let TermKind::Tuple(children) = rewritten.kind else {
+    let TermKind::Produce {
+        operation: Producer::Product(children),
+        ..
+    } = rewritten.kind
+    else {
         panic!("expected tuple");
     };
 
@@ -58,10 +68,16 @@ fn record_update_stays_compact_through_helper_normalization() {
     let raw = compile_to_tlc_raw(source);
     fn counts<C: Payload, S: Payload>(term: &Term<C, S>) -> (usize, usize) {
         let mut updates = usize::from(matches!(&term.kind,
-            TermKind::App { func, .. }
+            TermKind::Produce { operation: Producer::Call { func, .. }, .. }
                 if matches!(func.kind, TermKind::Var(VarRef::Builtin { id, .. })
                     if id == crate::builtins::catalog().known().record_with)));
-        let mut tuples = usize::from(matches!(term.kind, TermKind::Tuple(_)));
+        let mut tuples = usize::from(matches!(
+            term.kind,
+            TermKind::Produce {
+                operation: Producer::Product(_),
+                ..
+            }
+        ));
         term.for_each_child(&mut |child| {
             let (u, t) = counts(child);
             updates += u;
@@ -85,7 +101,11 @@ fn record_update_stays_compact_through_helper_normalization() {
 /// lowering has an opportunity to repair it.
 fn assert_map_input_parameters(term: &Term) -> usize {
     let mut count = 0;
-    if let TermKind::Soac(SoacOp::Map { lam, inputs, .. }) = &term.kind {
+    if let TermKind::Produce {
+        operation: Producer::Soac(SoacOp::Map { lam, inputs, .. }),
+        ..
+    } = &term.kind
+    {
         assert_eq!(lam.lam.params.len(), inputs.len());
         for ((_, param_ty), input) in lam.lam.params.iter().zip(inputs) {
             assert_eq!(Some(param_ty), crate::types::array_elem(&input.array_type()));
@@ -154,7 +174,10 @@ fn find_def_body<'a>(program: &'a stage::Transformed, name: &str) -> &'a Term {
 /// (tag-term, payload-slot-terms) destructured from the def body.
 fn assert_constructor_tuple<'a>(body: &'a Term) -> &'a [Term] {
     match &body.kind {
-        TermKind::Tuple(slots) => slots,
+        TermKind::Produce {
+            operation: Producer::Product(slots),
+            ..
+        } => slots,
         other => panic!(
             "expected Constructor to lower to TermKind::Tuple, got {:?}",
             other
@@ -189,7 +212,10 @@ def make: #big([4]i32) | #small(i32) | #empty = #small(7)
 
     // big_payload (dead): ArrayExpr::Literal of 4 IntLit("0")
     let elems = match &slots[1].kind {
-        TermKind::ArrayExpr(ArrayExpr::Literal(es)) => es,
+        TermKind::Produce {
+            operation: Producer::Array(ArrayExpr::Literal(es)),
+            ..
+        } => es,
         other => panic!(
             "expected ArrayExpr::Literal for blank array slot, got {:?}",
             other
@@ -234,7 +260,10 @@ def make: #outer(#inner(i32) | #other) | #flat(i32) = #flat(1)
     // (#other has no payload, so no further slots.)
     // Blank for this lowered tuple type is (IntLit("0"), IntLit("0")).
     let inner_slots = match &slots[1].kind {
-        TermKind::Tuple(s) => s,
+        TermKind::Produce {
+            operation: Producer::Product(s),
+            ..
+        } => s,
         other => panic!("expected nested Tuple for blanked inner sum, got {:?}", other),
     };
     assert_eq!(
@@ -297,7 +326,10 @@ def make: #m([2][3]i32) | #s(i32) = #s(0)
     assert!(matches!(&slots[0].kind, TermKind::IntLit(s) if s == "1"));
 
     let outer_elems = match &slots[1].kind {
-        TermKind::ArrayExpr(ArrayExpr::Literal(es)) => es,
+        TermKind::Produce {
+            operation: Producer::Array(ArrayExpr::Literal(es)),
+            ..
+        } => es,
         other => panic!(
             "expected outer ArrayExpr::Literal for [2][3]i32 blank, got {:?}",
             other
@@ -306,7 +338,10 @@ def make: #m([2][3]i32) | #s(i32) = #s(0)
     assert_eq!(outer_elems.len(), 2, "outer dimension should have 2 elements");
     for (i, row) in outer_elems.iter().enumerate() {
         let inner = match &row.kind {
-            TermKind::ArrayExpr(ArrayExpr::Literal(es)) => es,
+            TermKind::Produce {
+                operation: Producer::Array(ArrayExpr::Literal(es)),
+                ..
+            } => es,
             other => panic!("row {i} should be inner ArrayExpr::Literal, got {:?}", other),
         };
         assert_eq!(inner.len(), 3, "inner dimension should have 3 elements");
@@ -339,7 +374,10 @@ def use_it(y: i32) i32 = map(y)
         other => panic!("expected `use_it` to be a Lambda, got {:?}", other),
     };
     match &call.kind {
-        TermKind::App { func, .. } => assert!(
+        TermKind::Produce {
+            operation: Producer::Call { func, .. },
+            ..
+        } => assert!(
             matches!(&func.kind, TermKind::Var(VarRef::Symbol(_))),
             "callee should be the user `map` symbol, not a SOAC/builtin; got {:?}",
             func.kind
@@ -362,7 +400,11 @@ fn replicate_lowers_to_a_map_over_a_range() {
         );
     };
     assert!(matches!(&rhs.kind, TermKind::IntLit(value) if value == "7"));
-    let TermKind::Soac(SoacOp::Map { lam, inputs, .. }) = &map.kind else {
+    let TermKind::Produce {
+        operation: Producer::Soac(SoacOp::Map { lam, inputs, .. }),
+        ..
+    } = &map.kind
+    else {
         panic!("replicate should lower to a map, got {:?}", map.kind);
     };
     assert_eq!(lam.lam.params.len(), 1);
@@ -390,7 +432,7 @@ def use_it(y: i32) i32 = replicate(y)
     };
     assert!(matches!(
         &call.kind,
-        TermKind::App { func, .. } if matches!(func.kind, TermKind::Var(VarRef::Symbol(_)))
+        TermKind::Produce { operation: Producer::Call { func, .. }, .. } if matches!(func.kind, TermKind::Var(VarRef::Symbol(_)))
     ));
 }
 
@@ -398,10 +440,17 @@ def use_it(y: i32) i32 = replicate(y)
 fn find_scatter(mut t: &Term) -> &SoacOp {
     loop {
         match &t.kind {
-            TermKind::Soac(op @ SoacOp::Scatter { .. }) => return op,
+            TermKind::Produce {
+                operation: Producer::Soac(op @ SoacOp::Scatter { .. }),
+                ..
+            } => return op,
             TermKind::Lambda(lam) => t = &lam.body,
             TermKind::Let { rhs, body, .. } => {
-                if let TermKind::Soac(op @ SoacOp::Scatter { .. }) = &rhs.kind {
+                if let TermKind::Produce {
+                    operation: Producer::Soac(op @ SoacOp::Scatter { .. }),
+                    ..
+                } = &rhs.kind
+                {
                     return op;
                 }
                 t = body;
@@ -443,14 +492,20 @@ entry rasterize(positions: []vec4f32,
         "pre-defunctionalization envelope has no capture payload"
     );
     assert!(
-        matches!(&lam.lam.ret_ty, Type::Constructed(TypeName::Tuple(2), _)),
+        matches!(
+            program.destinations().ty(&lam.lam.destination).unwrap(),
+            Type::Constructed(TypeName::Tuple(2), _)
+        ),
         "envelope returns a 2-tuple, got {:?}",
-        lam.lam.ret_ty
+        program.destinations().ty(&lam.lam.destination).unwrap()
     );
     let i_sym = lam.lam.params[0].0;
     let v_sym = lam.lam.params[1].0;
     match &lam.lam.body.kind {
-        TermKind::Tuple(parts) => {
+        TermKind::Produce {
+            operation: Producer::Product(parts),
+            ..
+        } => {
             assert_eq!(parts.len(), 2, "body is the pair (i, v)");
             assert!(
                 matches!(&parts[0].kind, TermKind::Var(VarRef::Symbol(s)) if *s == i_sym),

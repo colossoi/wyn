@@ -51,6 +51,7 @@ impl EntryPoint {
             body: self.body,
             execution_model: self.execution_model,
             parameter_inputs: self.parameter_inputs,
+            resource_bindings: self.resource_bindings,
             inputs: self
                 .inputs
                 .into_iter()

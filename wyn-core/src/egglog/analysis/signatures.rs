@@ -1,7 +1,9 @@
 //! Check signatures and capability boundaries on the selected graph.
-use super::{count, typed, Query};
-use crate::egglog::graph::CollectiveInput;
+use super::{typed, Query};
+use crate::egglog::dataflow::ir::Code;
+use crate::egglog::graph::{CollectiveInput, DestinationSite};
 use crate::egglog::{output_error, OptimizeError};
+use crate::types::{strip_existentials, tuple};
 use crate::LookupSet;
 use egglog_engine::Value;
 
@@ -10,27 +12,51 @@ pub(super) fn function(query: Query<'_>, function: Value) -> Result<(), Optimize
         return Ok(());
     }
     let root = query.0.function_root(function)?;
-    let results = count(query, "FunctionResultCount", function)?;
-    if query.0.yield_count(root) != results {
-        return Err(output_error("function result count differs from its signature"));
-    }
-    for slot in 0..results {
-        let name = query.0.yield_value(root, slot)?;
-        returns(
-            query,
-            name,
-            query.required("FunctionResultType", (function, slot))?,
-        )?;
-        if query.0.entry_order(function).is_some() && query.enode("AccNameRef", name)?.is_some() {
-            return Err(output_error(
-                "entry result cannot expose an accumulator capability",
-            ));
-        }
+    let destination = query.0.function_destination(function)?;
+    query.0.destination_type(&destination)?;
+    if query.0.yield_count(root) != 0 {
+        return Err(output_error(
+            "function body must initialize its destination, not yield values",
+        ));
     }
     Ok(())
 }
 
 pub(super) fn operation(query: Query<'_>, operation: Value) -> Result<(), OptimizeError> {
+    match query.0.code(operation)? {
+        Code::Initialize => {
+            let inputs = query.0.inputs(operation);
+            let [input] = inputs.as_slice() else {
+                return Err(output_error("destination initialization requires one source"));
+            };
+            let destination = query.0.destination(DestinationSite::Operation(operation))?;
+            if strip_existentials(&query.0.value_type(*input)?)
+                != strip_existentials(&query.0.destination_type(&destination)?)
+            {
+                return Err(output_error("initializer type differs from its destination"));
+            }
+            if query.0.output_count(operation) != 0 {
+                return Err(output_error(
+                    "destination initialization cannot define value results",
+                ));
+            }
+        }
+        Code::Read => {
+            let outputs = query.0.outputs(operation);
+            let [output] = outputs.as_slice() else {
+                return Err(output_error("destination read requires one reference"));
+            };
+            let destination = query.0.destination(DestinationSite::Operation(operation))?;
+            if !query.0.inputs(operation).is_empty()
+                || query.0.referenced_destination(*output).as_ref() != Some(&destination)
+            {
+                return Err(output_error(
+                    "destination read does not match its declared reference",
+                ));
+            }
+        }
+        _ => {}
+    }
     if query.contains("CallOperation", operation)? {
         let target = query.0.call_target(operation)?;
         let parameters = if query.0.is_external(target) {
@@ -62,29 +88,57 @@ pub(super) fn operation(query: Query<'_>, operation: Value) -> Result<(), Optimi
                 return Err(output_error("call argument diet differs from its signature"));
             }
         }
-        let results = count(query, "FunctionResultCount", target)?;
-        if query.0.output_count(operation) != results {
-            return Err(output_error("call result count differs from its signature"));
+        let destination = query.0.destination(DestinationSite::Operation(operation))?;
+        let formal = query.0.function_destination(target)?;
+        let actual = query.0.destination_type(&destination)?;
+        let expected = query.0.destination_type(&formal)?;
+        if actual != expected {
+            return Err(output_error(format!(
+                "call destination type {actual:?} differs from signature {expected:?}"
+            )));
         }
-        for slot in 0..results {
-            let expected = query.required("FunctionResultType", (target, slot))?;
-            let output = query.0.output(operation, slot)?;
-            if query.required("CallReturnType", (operation, slot))? != expected {
-                return Err(output_error("call result type differs from its signature"));
-            }
-            returns(query, output, expected)?;
+        if query.0.output_count(operation) != 0 {
+            return Err(output_error(
+                "call must initialize its destination, not define value results",
+            ));
         }
     }
     if query.contains("BranchOperation", operation)? {
         boolean(query, query.0.input(operation, 0_i64)?)?;
+        if let Some(destination) = query.0.destination_at(DestinationSite::Operation(operation)) {
+            if query.0.output_count(operation) != 0 {
+                return Err(output_error(
+                    "destination branch cannot also define value results",
+                ));
+            }
+            for edge in 0_i64..2 {
+                let child = query.0.control_region(operation, edge)?;
+                if query.0.destination(DestinationSite::Region(child))? != destination {
+                    return Err(output_error("branch arms must initialize the same destination"));
+                }
+            }
+        }
         for edge in 0_i64..2 {
             let child = query.0.control_region(operation, edge)?;
             if query.0.yield_count(child) != query.0.output_count(operation) {
-                return Err(output_error("branch result count differs from its signature"));
+                return Err(output_error(
+                    "branch register result count differs between its arms",
+                ));
             }
-            for slot in 0..query.0.output_count(operation) {
-                let result = query.0.output(operation, slot)?;
-                returns(query, result, query.required("RegionReturnType", (child, slot))?)?;
+            for (output, yielded) in query.0.outputs(operation).into_iter().zip(query.0.yield_values(child))
+            {
+                let expected = typed(query, output)?;
+                let actual = typed(query, yielded)?;
+                if expected != actual {
+                    return Err(output_error(
+                        "branch register result type differs between its arms",
+                    ));
+                }
+                if query.enode("ScalarInfo", expected)?.is_none()
+                    && query.enode("AccumulatorInfo", expected)?.is_none()
+                {
+                    return Err(output_error("aggregate branch results require a destination"));
+                }
             }
         }
     }
@@ -142,7 +196,7 @@ pub(super) fn operation(query: Query<'_>, operation: Value) -> Result<(), Optimi
                 let neutral = query.0.collective_input_count(operation, clause, CollectiveInput::Neutral);
                 if rank == 0
                     || query.0.parameter_count(reducer) != 2 * neutral
-                    || query.0.yield_count(reducer) != neutral
+                    || query.0.yield_count(reducer) != 0
                     || query.0.collective_input_count(operation, clause, CollectiveInput::Contribution)
                         != neutral
                 {
@@ -150,10 +204,14 @@ pub(super) fn operation(query: Query<'_>, operation: Value) -> Result<(), Optimi
                         "reducer must take two accumulator tuples and preserve their arity",
                     ));
                 }
+                let destination = query.0.destination(DestinationSite::Region(reducer))?;
+                let result_type = query.0.destination_type(&destination)?;
+                let mut state_types = Vec::new();
                 for slot in 0..neutral {
                     let initial =
                         query.0.collective_input(operation, clause, CollectiveInput::Neutral, slot)?;
                     let parameter = query.0.parameter(reducer, slot)?;
+                    state_types.push(query.0.value_type(parameter)?);
                     let other = query.0.parameter(reducer, slot + neutral)?;
                     if !compatible(query, typed(query, initial)?, typed(query, parameter)?)?
                         || !compatible(query, typed(query, parameter)?, typed(query, other)?)?
@@ -162,6 +220,13 @@ pub(super) fn operation(query: Query<'_>, operation: Value) -> Result<(), Optimi
                             "reducer parameter type differs from its accumulator",
                         ));
                     }
+                }
+                let state_type =
+                    if state_types.len() == 1 { state_types.remove(0) } else { tuple(state_types) };
+                if result_type != state_type {
+                    return Err(output_error(
+                        "reducer destination differs from its accumulator type",
+                    ));
                 }
             }
         }
@@ -226,7 +291,6 @@ pub(super) fn region(query: Query<'_>, region: Value) -> Result<(), OptimizeErro
                 return Err(output_error("body returns the same accumulator capability twice"));
             }
         }
-        returns(query, name, query.required("RegionReturnType", (region, slot))?)?;
     }
     Ok(())
 }
@@ -241,31 +305,6 @@ fn boolean(query: Query<'_>, name: Value) -> Result<(), OptimizeError> {
         }
     }
     Err(output_error("control predicate is not Boolean"))
-}
-
-fn returns(query: Query<'_>, name: Value, signature: Value) -> Result<(), OptimizeError> {
-    let info = typed(query, name)?;
-    for (declared, actual) in [
-        ("ReturnScalar", "ScalarInfo"),
-        ("ReturnResource", "ResourceInfo"),
-        ("LogicalReturn", "LogicalValue"),
-    ] {
-        if let Some(expected) = query.enode(declared, signature)? {
-            if let Some(actual) = query.enode(actual, info)? {
-                if actual[0] == expected[0]
-                    || (declared == "LogicalReturn" && logical_compatible(query, actual[0], expected[0])?)
-                {
-                    return Ok(());
-                }
-            }
-        }
-    }
-    if let Some(expected) = query.enode("ReturnAccumulator", signature)? {
-        if query.enode("AccNameRef", name)?.is_some() && info == expected[0] {
-            return Ok(());
-        }
-    }
-    Err(output_error("result binding type differs from its signature"))
 }
 
 // Signature slots preserve element structure and rank; ownership and lengths have separate proofs.
@@ -302,3 +341,7 @@ fn logical_compatible(query: Query<'_>, a: Value, b: Value) -> Result<bool, Opti
     }
     Ok(false)
 }
+
+#[cfg(test)]
+#[path = "signatures_tests.rs"]
+mod tests;

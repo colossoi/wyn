@@ -1,5 +1,6 @@
 use super::{data, RewriteDecision, Term, TermId, TermIdSource, TermKind, TermRewriter};
 use crate::ast::{Span, TypeName};
+use crate::tlc::Producer;
 use polytype::Type;
 
 type TestTerm = Term<data::Empty, data::Empty>;
@@ -58,10 +59,18 @@ fn consuming_rewriter_reuses_untouched_subtrees_and_refreshes_changed_path_ids()
 
     let target = unit_term(&mut term_ids, TestTermKind::UnitLit);
     let target_id = target.id;
-    let root = unit_term(&mut term_ids, TestTermKind::Tuple(vec![untouched, target]));
+    let root = Term::produce(
+        &mut term_ids,
+        Type::Constructed(TypeName::Tuple(2), vec![crate::types::unit(); 2]),
+        Span::generated(),
+        Producer::Product(vec![untouched, target]),
+    );
     let root_id = root.id;
     let root_allocation = match &root.kind {
-        TestTermKind::Tuple(children) => children.as_ptr(),
+        TestTermKind::Produce {
+            operation: Producer::Product(children),
+            ..
+        } => children.as_ptr(),
         _ => unreachable!(),
     };
 
@@ -73,7 +82,11 @@ fn consuming_rewriter_reuses_untouched_subtrees_and_refreshes_changed_path_ids()
     let rewritten = root.rewrite(&mut rewriter);
     assert!(rewriter.applied);
 
-    let TestTermKind::Tuple(children) = &rewritten.kind else {
+    let TestTermKind::Produce {
+        operation: Producer::Product(children),
+        ..
+    } = &rewritten.kind
+    else {
         panic!("expected tuple root");
     };
     assert_eq!(
@@ -109,7 +122,11 @@ impl TermRewriter<data::Empty, data::Empty> for RewriteFirstChildFromParent<'_> 
         if term.id != self.parent {
             return RewriteDecision::Unchanged;
         }
-        let TestTermKind::Tuple(children) = &mut term.kind else {
+        let TestTermKind::Produce {
+            operation: Producer::Product(children),
+            ..
+        } = &mut term.kind
+        else {
             panic!("expected tuple parent");
         };
         children[0].kind = TestTermKind::BoolLit(true);
@@ -123,7 +140,12 @@ fn consuming_rewriter_can_resolve_an_edge_before_visiting_that_child() {
     let mut term_ids = TermIdSource::new();
     let child = unit_term(&mut term_ids, TestTermKind::UnitLit);
     let child_id = child.id;
-    let root = unit_term(&mut term_ids, TestTermKind::Tuple(vec![child]));
+    let root = Term::produce(
+        &mut term_ids,
+        Type::Constructed(TypeName::Tuple(1), vec![crate::types::unit()]),
+        Span::generated(),
+        Producer::Product(vec![child]),
+    );
     let root_id = root.id;
 
     let mut rewriter = RewriteFirstChildFromParent {
@@ -132,7 +154,11 @@ fn consuming_rewriter_can_resolve_an_edge_before_visiting_that_child() {
     };
     let rewritten = root.rewrite(&mut rewriter);
 
-    let TestTermKind::Tuple(children) = rewritten.kind else {
+    let TestTermKind::Produce {
+        operation: Producer::Product(children),
+        ..
+    } = rewritten.kind
+    else {
         panic!("expected tuple root");
     };
     assert_ne!(rewritten.id, root_id);

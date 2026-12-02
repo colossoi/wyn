@@ -10,6 +10,7 @@ use crate::types;
 use crate::EntryId;
 use crate::FunctionId;
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use wyn_host::ResourceId;
 
 use crate::ssa::types::{FuncBody, InstKind, Program};
 use crate::{BindingRef, LookupMap, ResourceAccess};
@@ -115,15 +116,21 @@ impl StorageFunctionVariants {
             } else {
                 function.name.clone()
             };
-            let mut contexts = BTreeMap::<Vec<(u32, u32, bool)>, Vec<EntryId>>::new();
+            let mut contexts = BTreeMap::<Vec<(ResourceId, bool)>, Vec<EntryId>>::new();
             for (entry_id, functions) in &reachable {
                 if functions.contains(&function_index) {
                     let mut signature = dependencies[function_index]
                         .iter()
                         .map(|&binding| {
-                            let writable =
-                                entry_accesses[entry_id].get(&binding).is_none_or(|access| access.writes());
-                            (binding.set, binding.binding, writable)
+                            let entry = &program.entry_points.iter().find(|entry| entry.id == *entry_id);
+                            let Some(entry) = entry else {
+                                unreachable!("reachable entry must exist");
+                            };
+                            let descriptor = entry.resource_bindings.get(&binding);
+                            let writable = descriptor
+                                .and_then(|descriptor| entry_accesses[entry_id].get(descriptor))
+                                .is_none_or(|access| access.writes());
+                            (binding, writable)
                         })
                         .collect::<Vec<_>>();
                     signature.sort_unstable();
@@ -193,7 +200,7 @@ fn body_calls(body: &FuncBody, indices: &LookupMap<FunctionId, usize>) -> Vec<us
         .collect()
 }
 
-fn direct_storage_bindings(body: &FuncBody) -> HashSet<BindingRef> {
+fn direct_storage_bindings(body: &FuncBody) -> HashSet<ResourceId> {
     body.inner.values.iter().filter_map(|(_, value)| types::array_view_buffer(&value.ty)).collect()
 }
 

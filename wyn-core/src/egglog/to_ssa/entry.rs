@@ -5,7 +5,6 @@ use crate::binding_layout::{
     extract_storage_image_resource, extract_texture_backing, extract_texture_binding,
     extract_texture_resource, extract_uniform_binding,
 };
-use crate::builtins::catalog;
 use crate::egglog::dataflow::ir::Code;
 use crate::egglog::execution::{ExecutionPlan, LaunchGrouping, StepKind};
 use crate::egglog::graph::Formula;
@@ -14,8 +13,8 @@ use crate::egglog::query::Query;
 use crate::flow::ExecutionModel;
 use crate::host::{
     BufferJoin, BufferLen, BufferSource, ComputePipeline, ComputeStage, DispatchLoop, DispatchLoopControl,
-    DispatchSize, Expr, FrameGraph, InitialContents, LoopCarry, ModuleInterface, Pipeline, ScalarExpr,
-    ScalarSource, ScalarTask, ScalarType,
+    DispatchSize, Expr, FrameGraph, InitialContents, LoopCarry, ModuleInterface, Pipeline, ResourceId,
+    ScalarExpr, ScalarTask, ScalarType,
 };
 use crate::host::{
     DrawBufferRef, GraphicsInvocation, GraphicsPipeline, GraphicsStage, ResultKind, ResultShape,
@@ -33,6 +32,7 @@ use crate::interface::{
     StorageAccess, StorageLayout, StorageRole,
 };
 use crate::op::{BinaryOperator, OpTag, PureViewSource};
+use crate::resources::Resource;
 use crate::ssa::context::BackendGlobal;
 use crate::ssa::layout::{
     block_layout, std430_type_layout, storage_elem_stride, storage_value_type, type_byte_size,
@@ -85,7 +85,7 @@ pub(super) fn lower(
         let mut pc_offset = 0u32;
         let mut parameter_inputs = Vec::new();
         let mut templates = Vec::new();
-        for (index, (_, ty)) in parameters.iter().enumerate() {
+        for (index, (symbol, ty)) in parameters.iter().enumerate() {
             let Some(declared) = declaration.params.get(index) else {
                 return Err(error("entry parameter declaration missing"));
             };
@@ -109,7 +109,10 @@ pub(super) fn lower(
                             access: StorageAccess::ReadWrite,
                         },
                     };
-                    templates.push((input, ty.clone()));
+                    let Some(resource) = compiler.resources.source_id(*symbol, &[i]) else {
+                        return Err(error("entry field resource missing"));
+                    };
+                    templates.push((input, ty.clone(), resource));
                 }
             } else {
                 let mut host = InputHost {
@@ -162,6 +165,9 @@ pub(super) fn lower(
                     pc_offset += size;
                     EntryInputKind::PushConstant { slot }
                 };
+                let Some(resource) = compiler.resources.source_id(*symbol, &[]) else {
+                    return Err(error("entry parameter resource missing"));
+                };
                 templates.push((
                     EntryInput {
                         name: declared.name.clone(),
@@ -170,6 +176,7 @@ pub(super) fn lower(
                         host,
                     },
                     ty.clone(),
+                    resource,
                 ));
             }
             parameter_inputs.push((first..templates.len()).collect());
@@ -177,7 +184,7 @@ pub(super) fn lower(
 
         let next = templates
             .iter()
-            .filter_map(|(input, _)| input.descriptor_binding())
+            .filter_map(|(input, _, _)| input.descriptor_binding())
             .chain(
                 declaration.outputs.iter().filter_map(|output| match &output.attribute {
                     Some(Attribute::Storage { set, binding, .. }) => Some(BindingRef::new(*set, *binding)),
@@ -217,7 +224,7 @@ pub(super) fn lower(
                 },
             )
         };
-        let mut body = Body::new(compiler, function, vec![], types::unit());
+        let mut body = Body::new(compiler, function, vec![], types::unit())?;
         if let [output] = declaration.outputs.as_slice() {
             if declaration.entry_kind == EntryKind::Compute {
                 if let Some((name, ty)) =
@@ -233,6 +240,7 @@ pub(super) fn lower(
             declarations: vec![],
             scalar_tasks: vec![],
             input_length_buffer: None,
+            bindings: body.compiler.program.source.resources().descriptor_bindings(symbol),
         });
         let mut emission = EntryEmission {
             body,
@@ -277,17 +285,28 @@ pub(super) fn lower(
             || (output_arity == 1
                 && (declaration.source_entry.is_some()
                     || declaration.outputs.first().is_some_and(|output| output.ty.is_array())));
-        let mut output_values =
-            if output_arity == 0 { Vec::new() } else { emission.body.results(region)? };
-        if !whole_result
-            && matches!(
-                strip_existentials(&source_body.ty),
-                Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)
-            )
-            && output_values.len() == 1
-        {
-            output_values = emission.body.unpack(output_values.remove(0))?;
-        }
+        let destination =
+            emission.body.query().0.destination(crate::egglog::graph::DestinationSite::Region(region))?;
+        let output_values = if output_arity == 0 {
+            Vec::new()
+        } else {
+            let place = emission.body.destination_place(&destination)?;
+            if whole_result
+                || !matches!(
+                    strip_existentials(&source_body.ty),
+                    Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)
+                )
+            {
+                vec![emission.body.load_place(place)?]
+            } else {
+                (0..output_arity)
+                    .map(|index| {
+                        let field = emission.body.project_place(place, index)?;
+                        emission.body.load_place(field)
+                    })
+                    .collect::<Result<Vec<_>, OptimizeError>>()?
+            }
+        };
         let lowered_types = match strip_existentials(&source_body.ty) {
             _ if output_arity == 0 => &[],
             ty if whole_result => std::slice::from_ref(ty),
@@ -382,10 +401,9 @@ pub(super) fn lower(
                 .map(|value| {
                     result_buffer(&emission.body, value).filter(|binding| {
                         declaration.outputs.iter().all(|output| output.attribute.is_none())
-                            || generated
-                                .declarations
-                                .iter()
-                                .any(|declaration| declaration.binding == *binding)
+                            || generated.declarations.iter().any(|declaration| {
+                                generated.bindings.get(binding) == Some(&declaration.binding)
+                            })
                     })
                 })
                 .collect()
@@ -401,11 +419,19 @@ pub(super) fn lower(
             declaration,
             &physical,
             &capacities,
-            &destinations,
+            &destinations
+                .iter()
+                .map(|resource| resource.map(|resource| emission.body.descriptor(resource)).transpose())
+                .collect::<Result<Vec<_>, _>>()?,
             declaration.entry_kind == EntryKind::Compute,
             &mut bindings,
         )
         .map_err(|failure| error(failure.to_string()))?;
+        for output in &outputs {
+            if let Some(binding) = output.storage_binding() {
+                emission.body.export_output(binding, &output.ty)?;
+            }
+        }
         if declaration.entry_kind == EntryKind::Compute {
             let arity = outputs.len();
             for (i, output) in outputs.iter_mut().enumerate() {
@@ -626,7 +652,9 @@ pub(super) fn lower(
             if let Some(width) = emission.body.query().output_copy_width(function)? {
                 let mut lengths = output_values.iter().zip(&outputs).filter_map(|(value, output)| {
                     let binding = output.storage_binding()?;
-                    if types::array_view_buffer(&value.ty) == Some(binding) {
+                    if types::array_view_buffer(&value.ty)
+                        .is_some_and(|resource| emission.body.descriptor(resource).ok() == Some(binding))
+                    {
                         return None;
                     }
                     output.host.elements.as_ref().map(|(_, length)| length.clone())
@@ -683,7 +711,7 @@ pub(super) fn lower(
                 };
                 pipeline.scalar_tasks.push(ScalarTask {
                     stage: stage.name.clone(),
-                    destination: scalar_source(destination),
+                    destination: emission.body.interface_resource(destination)?,
                     offset: 0,
                     ty,
                     value: ScalarExpr::Field {
@@ -1000,8 +1028,9 @@ fn flatten_product_output(
                 .iter()
                 .any(|component| component.is_array() || types::as_soa_tuple(component).is_some())
         {
-            for (value, ty) in body.unpack(value)?.into_iter().zip(fields.iter().cloned()) {
-                flatten_product_output(body, value, ty, None, values, types, shapes)?;
+            for (index, ty) in fields.iter().cloned().enumerate() {
+                let field = body.field(value.clone(), index)?;
+                flatten_product_output(body, field, ty, None, values, types, shapes)?;
             }
             return Ok(());
         }
@@ -1014,10 +1043,10 @@ fn flatten_product_output(
 
 struct EntryEmission<'a, 'p, 'source> {
     body: Body<'a, 'p, 'source>,
-    templates: Vec<(EntryInput, Type)>,
+    templates: Vec<(EntryInput, Type, ResourceId)>,
     params: Vec<Value>,
     parameter_inputs: Vec<Vec<usize>>,
-    input_lengths: LookupMap<usize, (BindingRef, u32)>,
+    input_lengths: LookupMap<usize, (ResourceId, u32)>,
     inputs: Vec<EntryInput>,
     parameters: LookupSet<Value>,
     saved: StableMap<Value, Location>,
@@ -1031,9 +1060,9 @@ struct EntryEmission<'a, 'p, 'source> {
     pending_observable: bool,
     restore_names: Option<LookupSet<Value>>,
     dispatch_override: Option<((u32, u32, u32), DispatchSize)>,
-    indirect_grids: LookupMap<(Value, u32), BindingRef>,
+    indirect_grids: LookupMap<(Value, u32), ResourceId>,
     indirect_requests: LookupMap<Value, (Value, Value, u32)>,
-    indirect_dispatches: LookupMap<Value, BindingRef>,
+    indirect_dispatches: LookupMap<Value, ResourceId>,
     stages: Vec<ComputeStage>,
     entries: Vec<EntryPoint>,
     loops: Vec<DispatchLoop>,
@@ -1041,15 +1070,30 @@ struct EntryEmission<'a, 'p, 'source> {
 }
 
 impl EntryEmission<'_, '_, '_> {
-    fn restored_results(&mut self, region: Value, count: usize) -> Result<Vec<Typed>, OptimizeError> {
-        let mut values = self.body.results(region)?;
-        if values.len() == 1 && count != 1 {
-            values = self.body.unpack(values.remove(0))?;
+    fn flush_results(&mut self, region: Value, count: usize) -> Result<Vec<Typed>, OptimizeError> {
+        let destination =
+            self.body.query().0.destination(crate::egglog::graph::DestinationSite::Region(region))?;
+        let place = self.body.destination_place(&destination)?;
+        let value = self.body.load_place(place)?;
+        let mut published = None;
+        let publish = |body: &mut Body<'_, '_, '_>| {
+            published = Some(save_component(body, value, true)?);
+            Ok(())
+        };
+        if let Some(leader) = publication_leader(&mut self.body)? {
+            self.body.when(leader, publish)?;
+        } else {
+            publish(&mut self.body)?;
         }
-        if values.len() != count {
-            return Err(error("output transport changed value arity"));
-        }
-        Ok(values)
+        let Some(saved) = published else {
+            return Err(error("result destination was not published"));
+        };
+        let live = live_names(&self.body, &[], region)?;
+        self.flush(&live, vec![], true)?;
+        let value = restore_value(&mut self.body, &saved)?;
+        let place = self.body.destination_place(&destination)?;
+        self.body.store_place(place, value)?;
+        self.body.result_registers(place, count)
     }
 
     fn prepare_array_outputs(
@@ -1067,9 +1111,7 @@ impl EntryEmission<'_, '_, '_> {
                         || value.ty.elem_type().is_some_and(TypeExt::is_array)))
         });
         if reads_results && self.body.active_dispatch.is_some() {
-            let live = live_names(&self.body, &[], results)?;
-            self.flush(&live, vec![], true)?;
-            values = self.restored_results(results, values.len())?;
+            values = self.flush_results(results, values.len())?;
         }
         let mut counts = Vec::new();
         let mut shapes = vec![None; values.len()];
@@ -1111,7 +1153,7 @@ impl EntryEmission<'_, '_, '_> {
             self.pending_observable = true;
             if rank == 1 && array_offset(&self.body, value) == Some(0) {
                 let length = Expr::Scalar(ScalarExpr::Read {
-                    source: scalar_source(binding),
+                    source: binding,
                     offset: 0,
                     ty: ScalarType::I32,
                 });
@@ -1132,9 +1174,7 @@ impl EntryEmission<'_, '_, '_> {
         }
         self.pending = true;
         self.pending_observable = true;
-        let live = live_names(&self.body, &[], results)?;
-        self.flush(&live, vec![], true)?;
-        values = self.restored_results(results, values.len())?;
+        values = self.flush_results(results, values.len())?;
         let mut materialized = false;
         for (i, plan) in counts.into_iter().enumerate() {
             let Some((binding, rank, mut leaf, known_shape)) = plan else {
@@ -1150,7 +1190,7 @@ impl EntryEmission<'_, '_, '_> {
                         return extent.clone();
                     }
                     Expr::Scalar(ScalarExpr::Read {
-                        source: scalar_source(binding),
+                        source: binding,
                         offset: depth as u32 * 4,
                         ty: ScalarType::I32,
                     })
@@ -1177,7 +1217,7 @@ impl EntryEmission<'_, '_, '_> {
                 let (binding, array) = self.body.device_buffer(&types::i32(), bytes, length)?;
                 self.body.store(array.clone(), Body::number(0), Body::number(0))?;
                 offsets.push(array);
-                offset_sources.push(scalar_source(binding));
+                offset_sources.push(binding);
             }
             let length = self.body.index(totals, Body::number((rank - 1) as u32))?;
             let stride = match storage_elem_stride(&storage_value_type(&leaf)) {
@@ -1225,7 +1265,7 @@ impl EntryEmission<'_, '_, '_> {
                 continue;
             };
             let input = &self.templates[*index].0;
-            let (Some(source), Some(element)) = (input.storage_binding(), input.ty.elem_type()) else {
+            let (Some(_), Some(element)) = (input.storage_binding(), input.ty.elem_type()) else {
                 continue;
             };
             if !self.body.query().host_input_length(name)?
@@ -1239,7 +1279,7 @@ impl EntryEmission<'_, '_, '_> {
             let Some(stride) = storage_elem_stride(&storage_value_type(element)) else {
                 return Err(error("input length requires a storage stride"));
             };
-            inputs.push((*index, source, stride));
+            inputs.push((*index, self.templates[*index].2, stride));
         }
         if inputs.is_empty() {
             return Ok(());
@@ -1261,11 +1301,11 @@ impl EntryEmission<'_, '_, '_> {
             self.input_lengths.insert(index, (binding, word));
             generated.scalar_tasks.push(ScalarTask {
                 stage: String::new(),
-                destination: scalar_source(binding),
+                destination: binding,
                 offset: word * 4,
                 ty: ScalarType::I32,
                 value: ScalarExpr::BufferLength {
-                    source: scalar_source(source),
+                    source: source,
                     stride,
                 },
                 replaces_dispatch: false,
@@ -1286,10 +1326,16 @@ impl EntryEmission<'_, '_, '_> {
             let mut values = Vec::new();
             let mut host = None;
             for &index in components {
-                let (input, ty) = &self.templates[index];
+                let (input, ty, resource) = &self.templates[index];
                 let length = self.input_lengths.get(&index).copied();
-                let (value, scalar) =
-                    bind_input(&mut self.body, input.clone(), ty, length, &mut self.inputs)?;
+                let (value, scalar) = bind_input(
+                    &mut self.body,
+                    *resource,
+                    input.clone(),
+                    ty,
+                    length,
+                    &mut self.inputs,
+                )?;
                 values.push(value);
                 host = scalar;
             }
@@ -1301,7 +1347,7 @@ impl EntryEmission<'_, '_, '_> {
             };
             self.body.bind(&[parameter], vec![value])?;
             if let Some(host) = host {
-                if let Some((name, _)) = super::runtime_binding(self.body.query(), parameter)? {
+                if let Some((name, _)) = self.body.query().0.value_binding(parameter)? {
                     self.body.host_values.insert(name, host);
                 }
             }
@@ -1391,7 +1437,8 @@ impl EntryEmission<'_, '_, '_> {
             self.invocation.clone()
         };
         if let Some(statement) = self.body.active_dispatch {
-            if let Some(binding) = self.indirect_dispatches.get(&statement) {
+            if let Some(resource) = self.indirect_dispatches.get(&statement) {
+                let binding = self.body.descriptor(*resource)?;
                 dispatch_size = DispatchSize::Indirect {
                     set: binding.set,
                     binding: binding.binding,
@@ -1428,7 +1475,16 @@ impl EntryEmission<'_, '_, '_> {
         let inputs = self.inputs.clone();
         let storage_bindings = generated.declarations.clone();
         let input_lengths = generated.input_length_buffer;
-        let mut accesses = std::mem::take(&mut self.body.storage_accesses);
+        let resource_bindings = generated.bindings.clone();
+        let mut accesses = std::mem::take(&mut self.body.storage_accesses)
+            .into_iter()
+            .map(|(resource, access)| {
+                let Some(binding) = resource_bindings.get(&resource) else {
+                    return Err(error(format!("resource {resource} has no entry interface")));
+                };
+                Ok((*binding, access))
+            })
+            .collect::<Result<LookupMap<_, _>, OptimizeError>>()?;
         for input in &inputs {
             if matches!(
                 input.kind,
@@ -1472,7 +1528,10 @@ impl EntryEmission<'_, '_, '_> {
                         .filter(|&binding| input_lengths == Some(binding)),
                     _ => None,
                 };
-                if let Some(binding) = binding {
+                if let Some(resource) = binding {
+                    let Some(binding) = resource_bindings.get(&resource).copied() else {
+                        return Err(error("restored resource has no descriptor"));
+                    };
                     accesses
                         .entry(binding)
                         .and_modify(|access| *access = access.merge(ResourceAccess::Read))
@@ -1550,6 +1609,7 @@ impl EntryEmission<'_, '_, '_> {
             execution_model,
             inputs,
             parameter_inputs: self.parameter_inputs.clone(),
+            resource_bindings: resource_bindings,
             outputs,
             storage_bindings,
             stage_descriptor_storage_accesses: accesses.clone(),
@@ -1609,7 +1669,7 @@ impl EntryEmission<'_, '_, '_> {
         extent: Value,
         width: u32,
         count: Typed,
-    ) -> Result<BindingRef, OptimizeError> {
+    ) -> Result<ResourceId, OptimizeError> {
         let zero = self.body.literal(0, &count.ty)?;
         let positive = self.body.binary(BinaryOperator::Greater, count.clone(), zero.clone())?;
         let count = self.body.select(positive, count, zero)?;
@@ -1654,7 +1714,6 @@ impl EntryEmission<'_, '_, '_> {
             if !matches!(
                 self.body.host_values.get(&name),
                 Some(ScalarExpr::Read {
-                    source: ScalarSource::Binding { .. },
                     ty: ScalarType::I32,
                     ..
                 })
@@ -1786,7 +1845,7 @@ impl EntryEmission<'_, '_, '_> {
         let pattern = self.body.query().0.outputs(loop_);
         let mut outputs = Vec::new();
         for &binding in &pattern {
-            let Some((name, ty)) = super::runtime_binding(self.body.query(), binding)? else {
+            let Some((name, ty)) = self.body.query().0.value_binding(binding)? else {
                 return Err(error("planned host loop has no scalar representation"));
             };
             let Some(scalar) = host::scalar_type(&ty) else {
@@ -1834,7 +1893,7 @@ impl EntryEmission<'_, '_, '_> {
         };
         generated.scalar_tasks.push(ScalarTask {
             stage: String::new(),
-            destination: scalar_source(slot),
+            destination: slot,
             offset: 0,
             ty: scalar,
             value,
@@ -1843,7 +1902,7 @@ impl EntryEmission<'_, '_, '_> {
         Ok(())
     }
 
-    fn scalar_slot(&mut self, ty: &Type) -> Result<BindingRef, OptimizeError> {
+    fn scalar_slot(&mut self, ty: &Type) -> Result<ResourceId, OptimizeError> {
         let Some(bytes) = storage_elem_stride(&storage_value_type(ty)) else {
             return Err(error("dispatch witness has no storage size"));
         };
@@ -1902,11 +1961,11 @@ impl EntryEmission<'_, '_, '_> {
         for (index, (merge, output)) in merges.into_iter().zip(&pattern).enumerate() {
             let parameter = merge;
             let argument = self.body.query().0.argument(expression, 0_i64, index as i64)?;
-            if let Some((name, ty)) = super::runtime_binding(self.body.query(), parameter)? {
+            if let Some((name, ty)) = self.body.query().0.value_binding(parameter)? {
                 let Some(value) = self.body.operand(argument)? else {
                     return Err(error("loop initial value missing"));
                 };
-                let Some((output, _)) = super::runtime_binding(self.body.query(), *output)? else {
+                let Some((output, _)) = self.body.query().0.value_binding(*output)? else {
                     return Err(error("loop output missing"));
                 };
                 let host_length = if self.body.query().loop_preserves_length(expression, index as i64)? {
@@ -1925,7 +1984,7 @@ impl EntryEmission<'_, '_, '_> {
                 let mut replacements = LookupMap::default();
                 for (binding, element) in &slots {
                     let bytes = Expr::BufferLength {
-                        source: scalar_source(*binding),
+                        source: *binding,
                         stride: 1,
                     };
                     let (slot, _) = self.body.device_buffer(element, bytes, Body::number(0))?;
@@ -1941,7 +2000,7 @@ impl EntryEmission<'_, '_, '_> {
                 carried_values.push((name, output, initial, current, slots));
             }
         }
-        let control = if counted {
+        let (control, ordinal) = if counted {
             let Some(count) = host::scalar_index(
                 self.body.query(),
                 &self.body.host_values,
@@ -1954,10 +2013,7 @@ impl EntryEmission<'_, '_, '_> {
             let zero = self.body.literal(0, &types::i32())?;
             self.body.values.insert(loop_parameter, zero.into());
             before.insert(loop_parameter);
-            DispatchLoopControl::Counted {
-                count,
-                index: scalar_source(slot),
-            }
+            (DispatchLoopControl::Counted { count, index: slot }, Some(slot))
         } else {
             let condition = loop_parameter;
             let Some((_, _, _, Location::Buffer(slot, _), _)) =
@@ -1974,33 +2030,26 @@ impl EntryEmission<'_, '_, '_> {
                 } else {
                     None
                 };
-            DispatchLoopControl::While {
-                initial_condition,
-                condition: ScalarExpr::Read {
-                    source: scalar_source(*slot),
-                    offset: 0,
-                    ty: ScalarType::Bool,
+            (
+                DispatchLoopControl::While {
+                    initial_condition,
+                    condition: ScalarExpr::Read {
+                        source: *slot,
+                        offset: 0,
+                        ty: ScalarType::Bool,
+                    },
+                    maximum,
                 },
-                maximum,
-            }
+                None,
+            )
         };
         self.flush(&before, vec![], true)?;
         let setup = self.stages.len() - 1;
         for (name, _, _, current, _) in &carried_values {
             self.install_saved(*name, current.clone());
         }
-        if counted {
-            let DispatchLoopControl::Counted {
-                index: ScalarSource::Binding { set, binding },
-                ..
-            } = &control
-            else {
-                return Err(error("loop ordinal binding missing"));
-            };
-            self.install_saved(
-                loop_parameter,
-                Location::Buffer(BindingRef::new(*set, *binding), types::i32()),
-            );
+        if let Some(slot) = ordinal {
+            self.install_saved(loop_parameter, Location::Buffer(slot, types::i32()));
         }
         self.restart()?;
         let mut live = live_names(&self.body, &[], region)?;
@@ -2029,9 +2078,9 @@ impl EntryEmission<'_, '_, '_> {
                     return Err(error("loop value changed its physical element type"));
                 }
                 carried.push(LoopCarry {
-                    binding: scalar_source(binding),
-                    initial: BufferSource::Binding(scalar_source(*initial)),
-                    next: BufferSource::Binding(scalar_source(next)),
+                    binding: binding,
+                    initial: BufferSource::Binding(*initial),
+                    next: BufferSource::Binding(next),
                 });
             }
         }
@@ -2109,7 +2158,7 @@ impl EntryEmission<'_, '_, '_> {
                 self.body.host_values.insert(
                     name,
                     ScalarExpr::Read {
-                        source: scalar_source(*binding),
+                        source: *binding,
                         offset: 0,
                         ty,
                     },
@@ -2242,10 +2291,10 @@ impl EntryEmission<'_, '_, '_> {
         self.buffer_joins.push(BufferJoin {
             pipeline: self.pipeline,
             stage: self.stages.len() - 1,
-            binding: scalar_source(binding),
+            binding: binding,
             source: BufferSource::Select {
                 tag,
-                cases: vec![(0, scalar_source(left)), (1, scalar_source(right))],
+                cases: vec![(0, left), (1, right)],
             },
         });
         Ok(Some(value))
@@ -2311,14 +2360,8 @@ impl EntryEmission<'_, '_, '_> {
                 } else {
                     let bytes = Expr::Scalar(ScalarExpr::If {
                         condition: Box::new(condition.clone()),
-                        yes: Box::new(ScalarExpr::BufferLength {
-                            source: scalar_source(a),
-                            stride: 1,
-                        }),
-                        no: Box::new(ScalarExpr::BufferLength {
-                            source: scalar_source(b),
-                            stride: 1,
-                        }),
+                        yes: Box::new(ScalarExpr::BufferLength { source: a, stride: 1 }),
+                        no: Box::new(ScalarExpr::BufferLength { source: b, stride: 1 }),
                     });
                     let (binding, _) = self.body.device_buffer(&element, bytes, Body::number(0))?;
                     copies.push((a, b, binding, element));
@@ -2354,14 +2397,7 @@ impl EntryEmission<'_, '_, '_> {
             let copy = |body: &mut Body<'_, '_, '_>, take_yes: bool| {
                 for (a, b, destination, element) in &copies {
                     let source = if take_yes { *a } else { *b };
-                    let count = body.op(
-                        OpTag::Intrinsic {
-                            id: catalog().known().storage_len,
-                            overload_idx: 0,
-                        },
-                        vec![Body::number(source.set), Body::number(source.binding)],
-                        Body::number(0).ty,
-                    )?;
+                    let count = body.op(OpTag::StorageLength(source), vec![], Body::number(0).ty)?;
                     let source = storage_view(body, source, element.clone(), count.clone())?;
                     let destination = storage_view(body, *destination, element.clone(), count.clone())?;
                     body.copy_elements(source, destination, count)?;
@@ -2376,13 +2412,6 @@ impl EntryEmission<'_, '_, '_> {
             |body| restore_value(body, yes),
             |body| restore_value(body, no),
         )
-    }
-}
-
-fn scalar_source(binding: BindingRef) -> ScalarSource {
-    ScalarSource::Binding {
-        set: binding.set,
-        binding: binding.binding,
     }
 }
 
@@ -2419,19 +2448,60 @@ fn domain_names(query: Query<'_>, domain: Value) -> Result<LookupSet<Value>, Opt
 
 pub(super) struct GeneratedBuffers {
     owner: String,
+    bindings: LookupMap<ResourceId, BindingRef>,
     next: u32,
     declarations: Vec<StorageBindingDecl>,
     scalar_tasks: Vec<ScalarTask>,
-    input_length_buffer: Option<BindingRef>,
+    input_length_buffer: Option<ResourceId>,
 }
 
 impl Body<'_, '_, '_> {
+    fn descriptor(&self, resource: ResourceId) -> Result<BindingRef, OptimizeError> {
+        let binding = self.generated.as_ref().and_then(|generated| generated.bindings.get(&resource));
+        let Some(binding) = binding else {
+            return Err(error(format!(
+                "resource {resource} has no descriptor in this entry"
+            )));
+        };
+        Ok(*binding)
+    }
+
+    fn interface_resource(&self, binding: BindingRef) -> Result<ResourceId, OptimizeError> {
+        let resource = self.generated.as_ref().and_then(|generated| {
+            generated
+                .bindings
+                .iter()
+                .find_map(|(&resource, &export)| (export == binding).then_some(resource))
+        });
+        let Some(resource) = resource else {
+            return Err(error(format!(
+                "output descriptor {binding:?} has no resource export"
+            )));
+        };
+        Ok(resource)
+    }
+
+    fn export_output(&mut self, binding: BindingRef, ty: &Type) -> Result<ResourceId, OptimizeError> {
+        let Some(generated) = self.generated.as_mut() else {
+            return Err(error("output has no entry interface"));
+        };
+        if let Some((&resource, _)) = generated.bindings.iter().find(|(_, export)| **export == binding) {
+            return Ok(resource);
+        }
+        let resource = self.compiler.resources.arena.alloc(Resource {
+            ty: ty.clone(),
+            backing: None,
+        });
+        generated.bindings.insert(resource, binding);
+        Ok(resource)
+    }
+
     pub(in crate::egglog::to_ssa) fn device_buffer(
         &mut self,
         element: &Type,
         bytes: Expr,
         count: Typed,
-    ) -> Result<(BindingRef, Typed), OptimizeError> {
+    ) -> Result<(ResourceId, Typed), OptimizeError> {
         let block = self.current()?;
         self.device_buffer_at(element, bytes, count, block, InitialContents::Zeroed)
     }
@@ -2443,7 +2513,7 @@ impl Body<'_, '_, '_> {
         count: Typed,
         block: crate::ssa::types::BlockId,
         initial_contents: InitialContents,
-    ) -> Result<(BindingRef, Typed), OptimizeError> {
+    ) -> Result<(ResourceId, Typed), OptimizeError> {
         let element = storage_value_type(element);
         let Some(stride) = storage_elem_stride(&element) else {
             return Err(error("device element has no byte stride"));
@@ -2467,15 +2537,20 @@ impl Body<'_, '_, '_> {
                 initial_contents,
             },
         });
+        let resource = self.compiler.resources.arena.alloc(Resource {
+            ty: element.clone(),
+            backing: None,
+        });
+        generated.bindings.insert(resource, binding);
         let ty = types::view_array_with_size(
             &element,
             Type::Constructed(TypeName::SizePlaceholder, vec![]),
-            buffer_tag(binding),
+            buffer_tag(resource),
         );
         let value = self.builder.func_mut().append_inst(
             block,
             InstKind::Op {
-                tag: OpTag::StorageView(PureViewSource::Storage(binding)),
+                tag: OpTag::StorageView(PureViewSource::Storage(resource)),
                 operands: vec![Body::number(0).value, count.value],
             },
             ty.clone(),
@@ -2485,7 +2560,7 @@ impl Body<'_, '_, '_> {
             ty,
         };
         self.register_array(&value, Body::number(0), vec![count])?;
-        Ok((binding, value))
+        Ok((resource, value))
     }
 }
 
@@ -2496,12 +2571,33 @@ pub(super) enum Location {
     Parameter(Value),
     Constant(i64, Type),
     ConstantArray(Vec<i64>, Type),
-    InputLength(BindingRef, u32, Type),
-    Buffer(BindingRef, Type),
+    InputLength(ResourceId, u32, Type),
+    Buffer(ResourceId, Type),
     Array(ArrayLocation),
 }
 
 impl Location {
+    fn outer_length(&self) -> Option<Expr> {
+        match self {
+            Location::Product(fields) => fields.first()?.outer_length(),
+            Location::Array(location) => location.dimensions.first()?.1.host(),
+            Location::ConstantArray(bits, ty) => Some(Expr::Integer(if types::is_virtual_array(ty) {
+                bits[2]
+            } else {
+                bits.len() as i64
+            })),
+            Location::Buffer(binding, ty)
+                if ty.array_variant().is_some_and(types::is_array_variant_virtual) =>
+            {
+                Some(Expr::Scalar(ScalarExpr::Read {
+                    source: *binding,
+                    offset: 8,
+                    ty: ScalarType::I32,
+                }))
+            }
+            _ => None,
+        }
+    }
     fn persistent(&self) -> bool {
         match self {
             Self::Product(fields) => fields.iter().all(Self::persistent),
@@ -2522,7 +2618,7 @@ impl Location {
 
 #[derive(Clone)]
 pub(super) struct ArrayLocation {
-    binding: Option<BindingRef>,
+    binding: Option<ResourceId>,
     element: Type,
     offset: Extent,
     dimensions: Vec<(Type, Extent)>,
@@ -2551,7 +2647,7 @@ struct Extent {
 enum ExtentValue {
     Constant(i64),
     Local(Typed),
-    Stored(BindingRef, u32),
+    Stored(ResourceId, u32),
 }
 
 impl Extent {
@@ -2574,7 +2670,7 @@ impl Extent {
         match self.value {
             ExtentValue::Constant(n) => Some(Expr::Integer(n)),
             ExtentValue::Stored(binding, index) => Some(Expr::Scalar(ScalarExpr::Read {
-                source: scalar_source(binding),
+                source: binding,
                 offset: index * 4,
                 ty: ScalarType::I32,
             })),
@@ -2593,7 +2689,7 @@ impl Extent {
         }
     }
 
-    fn remap(&mut self, bindings: &LookupMap<BindingRef, BindingRef>) {
+    fn remap(&mut self, bindings: &LookupMap<ResourceId, ResourceId>) {
         if let ExtentValue::Stored(binding, _) = &mut self.value {
             if let Some(next) = bindings.get(binding) {
                 *binding = *next;
@@ -2711,29 +2807,12 @@ impl Body<'_, '_, '_> {
     }
 
     pub(super) fn located_length(&self, value: &Typed) -> Option<Expr> {
-        match self.locations.get(&value.value)? {
-            Location::Array(location) => location.dimensions.first()?.1.host(),
-            Location::ConstantArray(bits, ty) => Some(Expr::Integer(if types::is_virtual_array(ty) {
-                bits[2]
-            } else {
-                bits.len() as i64
-            })),
-            Location::Buffer(binding, ty)
-                if ty.array_variant().is_some_and(types::is_array_variant_virtual) =>
-            {
-                Some(Expr::Scalar(ScalarExpr::Read {
-                    source: scalar_source(*binding),
-                    offset: 8,
-                    ty: ScalarType::I32,
-                }))
-            }
-            _ => None,
-        }
+        self.locations.get(&value.value)?.outer_length()
     }
 }
 
-fn remap_saved(saved: &Location, bindings: &LookupMap<BindingRef, BindingRef>) -> Location {
-    let get = |binding: &BindingRef| bindings.get(binding).copied().unwrap_or(*binding);
+fn remap_saved(saved: &Location, bindings: &LookupMap<ResourceId, ResourceId>) -> Location {
+    let get = |binding: &ResourceId| bindings.get(binding).copied().unwrap_or(*binding);
     match saved {
         Location::Product(fields) => {
             Location::Product(fields.iter().map(|field| remap_saved(field, bindings)).collect())
@@ -2787,13 +2866,13 @@ fn retain_fixed_shape(saved: &mut Location, logical: &Type) -> Result<(), Optimi
     Ok(())
 }
 
-fn saved_slots(saved: &Location) -> Result<Vec<(BindingRef, Type)>, OptimizeError> {
-    fn add(slots: &mut Vec<(BindingRef, Type)>, binding: BindingRef, ty: Type) {
+fn saved_slots(saved: &Location) -> Result<Vec<(ResourceId, Type)>, OptimizeError> {
+    fn add(slots: &mut Vec<(ResourceId, Type)>, binding: ResourceId, ty: Type) {
         if !slots.iter().any(|(existing, _)| *existing == binding) {
             slots.push((binding, ty));
         }
     }
-    fn nested(slots: &mut Vec<(BindingRef, Type)>, ty: &Type) -> Result<(), OptimizeError> {
+    fn nested(slots: &mut Vec<(ResourceId, Type)>, ty: &Type) -> Result<(), OptimizeError> {
         if let Some(binding) = types::array_view_buffer(ty) {
             let Some(element) = ty.elem_type() else {
                 return Err(error("carried view element missing"));
@@ -2807,7 +2886,7 @@ fn saved_slots(saved: &Location) -> Result<Vec<(BindingRef, Type)>, OptimizeErro
         }
         Ok(())
     }
-    fn visit(slots: &mut Vec<(BindingRef, Type)>, saved: &Location) -> Result<(), OptimizeError> {
+    fn visit(slots: &mut Vec<(ResourceId, Type)>, saved: &Location) -> Result<(), OptimizeError> {
         match saved {
             Location::Product(fields) => {
                 for field in fields {
@@ -2903,7 +2982,7 @@ fn restore_value(body: &mut Body<'_, '_, '_>, saved: &Location) -> Result<Typed,
 
 fn restore_slot(
     body: &mut Body<'_, '_, '_>,
-    binding: BindingRef,
+    binding: ResourceId,
     ty: Type,
     word: u32,
 ) -> Result<Typed, OptimizeError> {
@@ -2949,7 +3028,7 @@ fn save_component(
         if let Some(n) = body.literal_bits(&value) {
             return Ok(Location::Constant(n, value.ty));
         }
-        if let Some(bits) = body.constant_array(&value) {
+        if let Some(bits) = body.constant_array(&value)? {
             return Ok(Location::ConstantArray(bits, value.ty));
         }
     }
@@ -3019,7 +3098,7 @@ fn save_component(
     Ok(location)
 }
 
-fn remap_type(ty: &Type, bindings: &LookupMap<BindingRef, BindingRef>) -> Type {
+fn remap_type(ty: &Type, bindings: &LookupMap<ResourceId, ResourceId>) -> Type {
     match ty {
         Type::Constructed(TypeName::Buffer(binding), _) => {
             buffer_tag(bindings.get(binding).copied().unwrap_or(*binding))
@@ -3122,7 +3201,7 @@ fn save(
                 if let Some(value @ ScalarExpr::BufferLength { .. }) = body.host_values.get(&name) {
                     let input_length = body.generated.as_ref().and_then(|generated| {
                         let binding = generated.input_length_buffer?;
-                        let destination = scalar_source(binding);
+                        let destination = binding;
                         let task = generated
                             .scalar_tasks
                             .iter()
@@ -3142,7 +3221,7 @@ fn save(
                         body.host_values.insert(
                             name,
                             ScalarExpr::Read {
-                                source: scalar_source(*binding),
+                                source: *binding,
                                 offset: 0,
                                 ty,
                             },
@@ -3195,7 +3274,7 @@ fn buffer_capacity(bytes: Expr) -> Result<BufferLen, OptimizeError> {
 fn output_capacities(
     body: &Body<'_, '_, '_>,
     values: &[Typed],
-    destinations: &[Option<BindingRef>],
+    destinations: &[Option<ResourceId>],
 ) -> Result<Vec<BufferLen>, OptimizeError> {
     values
         .iter()
@@ -3203,7 +3282,10 @@ fn output_capacities(
         .map(|(index, value)| {
             if let Some(binding) = destinations.get(index).copied().flatten() {
                 if let Some(declaration) = body.generated.as_ref().and_then(|generated| {
-                    generated.declarations.iter().find(|declaration| declaration.binding == binding)
+                    generated
+                        .declarations
+                        .iter()
+                        .find(|declaration| generated.bindings.get(&binding) == Some(&declaration.binding))
                 }) {
                     return Ok(declaration.host.length.clone());
                 }
@@ -3272,7 +3354,7 @@ fn array_offset(body: &Body<'_, '_, '_>, value: &Typed) -> Option<i64> {
     }
 }
 
-fn result_buffer(body: &Body<'_, '_, '_>, value: &Typed) -> Option<BindingRef> {
+fn result_buffer(body: &Body<'_, '_, '_>, value: &Typed) -> Option<ResourceId> {
     if value.ty.is_array() {
         return (array_offset(body, value) == Some(0))
             .then(|| types::array_view_buffer(&value.ty))
@@ -3324,6 +3406,7 @@ fn write_results(
             let Some(binding) = output.storage_binding() else {
                 return Err(error("array output has no buffer"));
             };
+            let binding = body.interface_resource(binding)?;
             if types::array_view_buffer(&value.ty) == Some(binding) {
                 continue;
             }
@@ -3371,11 +3454,15 @@ fn write_results(
                 },
             )?;
         } else {
-            if output.storage_binding().is_some_and(|binding| result_buffer(body, value) == Some(binding)) {
+            if output.storage_binding().is_some_and(|binding| {
+                result_buffer(body, value)
+                    .is_some_and(|resource| body.descriptor(resource).ok() == Some(binding))
+            }) {
                 continue;
             }
             writes = true;
             if let Some(binding) = output.storage_binding() {
+                let binding = body.interface_resource(binding)?;
                 let destination = storage_view(body, binding, output.ty.clone(), Body::number(1))?;
                 if let Some((_, _, leader)) = &partition {
                     body.when(leader.clone(), |body| {
@@ -3404,7 +3491,7 @@ fn write_results(
 
 pub(super) fn storage_view(
     body: &mut Body<'_, '_, '_>,
-    binding: BindingRef,
+    binding: ResourceId,
     element: Type,
     count: Typed,
 ) -> Result<Typed, OptimizeError> {
@@ -3426,9 +3513,10 @@ pub(super) fn storage_view(
 
 fn bind_input(
     body: &mut Body<'_, '_, '_>,
+    resource: ResourceId,
     mut input: EntryInput,
     ty: &Type,
-    length: Option<(BindingRef, u32)>,
+    length: Option<(ResourceId, u32)>,
     inputs: &mut Vec<EntryInput>,
 ) -> Result<(Typed, Option<ScalarExpr>), OptimizeError> {
     let scalar_storage = input.storage_binding().is_some() && !ty.is_array();
@@ -3436,25 +3524,24 @@ fn bind_input(
         input.ty = types::sized_array(1, input.ty.clone());
     }
     input.ty = storage_value_type(&input.ty);
-    if let (Some(binding), Type::Constructed(TypeName::Array, fields)) =
-        (input.storage_binding(), &mut input.ty)
+    if let (Some(_), Type::Constructed(TypeName::Array, fields)) = (input.storage_binding(), &mut input.ty)
     {
         let Some(variant) = fields.get_mut(1) else {
             return Err(error("storage input has no array representation"));
         };
         *variant = types::array_variant_view();
         if let Some(region) = fields.last_mut() {
-            *region = buffer_tag(binding);
+            *region = buffer_tag(resource);
         }
     }
-    let param_ty = if let Some(binding) = input.storage_binding() {
+    let param_ty = if input.storage_binding().is_some() {
         let Some(element) = input.ty.elem_type() else {
             return Err(error("storage input has no element"));
         };
         types::view_array_with_size(
             element,
             Type::Constructed(TypeName::SizePlaceholder, vec![]),
-            buffer_tag(binding),
+            buffer_tag(resource),
         )
     } else {
         input.ty.clone()
@@ -3464,25 +3551,22 @@ fn bind_input(
         value: parameter.into(),
         ty: param_ty,
     };
-    if let Some(binding) = input.storage_binding() {
+    if input.storage_binding().is_some() {
         let length = if let Some(Type::Constructed(TypeName::Size(n), _)) = input.ty.array_size() {
             Body::number(u32::try_from(*n).map_err(|_| error("input size exceeds u32"))?)
         } else if let Some((metadata, word)) = length {
             read_input_length(body, metadata, word)?
         } else {
             body.op(
-                OpTag::Intrinsic {
-                    id: catalog().known().storage_len,
-                    overload_idx: 0,
-                },
-                vec![Body::number(binding.set), Body::number(binding.binding)],
+                OpTag::StorageLength(resource),
+                vec![],
                 Type::Constructed(TypeName::UInt(32), vec![]),
             )?
         };
         let Some(element) = value.ty.elem_type().cloned() else {
             return Err(error("input view element missing"));
         };
-        value = storage_view(body, binding, element, length.clone())?;
+        value = storage_view(body, resource, element, length.clone())?;
         if scalar_storage {
             value = body.index(value, Body::number(0))?;
         }
@@ -3491,10 +3575,7 @@ fn bind_input(
                 Expr::Integer(i64::try_from(*n).map_err(|_| error("input extent exceeds i64"))?)
             } else {
                 Expr::Scalar(ScalarExpr::BufferLength {
-                    source: ScalarSource::Binding {
-                        set: binding.set,
-                        binding: binding.binding,
-                    },
+                    source: resource,
                     stride: storage_elem_stride(
                         input.ty.elem_type().ok_or_else(|| error("input element missing"))?,
                     )
@@ -3512,7 +3593,7 @@ fn bind_input(
         };
         None
     } else {
-        input_host_value(&input, ty, 0)?
+        input_host_value(&input, resource, ty, 0)?
     };
     inputs.push(input);
     Ok((value, host))
@@ -3520,7 +3601,7 @@ fn bind_input(
 
 fn read_input_length(
     body: &mut Body<'_, '_, '_>,
-    metadata: BindingRef,
+    metadata: ResourceId,
     word: u32,
 ) -> Result<Typed, OptimizeError> {
     let ty = Body::number(0).ty;
@@ -3535,6 +3616,7 @@ fn read_input_length(
 
 fn input_host_value(
     input: &EntryInput,
+    source: ResourceId,
     ty: &Type,
     offset: u32,
 ) -> Result<Option<ScalarExpr>, OptimizeError> {
@@ -3547,7 +3629,7 @@ fn input_host_value(
             return Ok(None);
         };
         return (0..lanes)
-            .map(|i| input_host_value(input, tensor.elem, offset + i as u32 * bytes))
+            .map(|i| input_host_value(input, source, tensor.elem, offset + i as u32 * bytes))
             .collect::<Result<Option<Vec<_>>, _>>()
             .map(|fields| fields.map(ScalarExpr::Tuple));
     }
@@ -3560,7 +3642,7 @@ fn input_host_value(
         return fields
             .iter()
             .enumerate()
-            .map(|(i, ty)| input_host_value(input, ty, offset + layout.member_offsets[i]))
+            .map(|(i, ty)| input_host_value(input, source, ty, offset + layout.member_offsets[i]))
             .collect::<Result<Option<Vec<_>>, _>>()
             .map(|fields| fields.map(ScalarExpr::Tuple));
     }
@@ -3571,19 +3653,12 @@ fn input_host_value(
         Type::Constructed(TypeName::Float(32), _) => ScalarType::F32,
         _ => return Ok(None),
     };
-    let source = if let Some(slot) = input.push_constant() {
-        ScalarSource::PushConstant {
-            name: input.name.clone(),
-            offset: slot.offset,
-        }
-    } else if let Some(binding) = input.storage_binding().or_else(|| input.uniform_binding()) {
-        ScalarSource::Binding {
-            set: binding.set,
-            binding: binding.binding,
-        }
-    } else {
+    if input.push_constant().is_none()
+        && input.storage_binding().is_none()
+        && input.uniform_binding().is_none()
+    {
         return Ok(None);
-    };
+    }
     Ok(Some(if input.host.device_produced {
         ScalarExpr::Read { source, offset, ty }
     } else {

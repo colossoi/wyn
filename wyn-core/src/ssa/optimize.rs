@@ -5,10 +5,10 @@ use super::types::{
     ConstantValue, FuncBody, InstId, InstKind, PlaceInfo, PlaceOrigin, ValueId, ValueRef, WynFunction,
 };
 use crate::builtins::{by_id, Purity};
-use crate::host::{Binding, BufferUsage, ModuleInterface, Pipeline, ScalarSource};
+use crate::host::{Binding, BufferUsage, ModuleInterface, Pipeline, ResourceId};
 use crate::op::{BinaryOperator, OpTag};
 use crate::types::{array_view_buffer, is_array_variant_view, is_virtual_array, Type, TypeExt, TypeName};
-use crate::{BindingRef, LookupMap, LookupSet};
+use crate::{LookupMap, LookupSet};
 use std::collections::HashMap;
 
 /// Prepare concrete storage introduced during SSA lowering.
@@ -26,41 +26,20 @@ pub fn optimize(mut program: Elaborated) -> Optimized {
     program.retag()
 }
 
-fn stable_storage(module: &ModuleInterface) -> LookupMap<&str, LookupSet<BindingRef>> {
+fn stable_storage(module: &ModuleInterface) -> LookupMap<&str, LookupSet<ResourceId>> {
     let graph = &module.frame_graph;
-    let resources: LookupMap<_, _> = graph
-        .resources
-        .iter()
-        .enumerate()
-        .flat_map(|(id, resource)| {
-            resource.bindings.iter().filter_map(move |binding| {
-                Some(((binding.pipeline_index, binding.set?, binding.binding?), id))
-            })
-        })
-        .collect();
-
     // Buffer joins and loop carries can supply a second descriptor for the
     // same allocation at dispatch time. Keep their resources out of this proof.
-    let joins = module.buffer_joins.iter().flat_map(|join| {
-        std::iter::once(&join.binding).chain(join.source.bindings()).map(|source| (join.pipeline, source))
-    });
+    let joins = module
+        .buffer_joins
+        .iter()
+        .flat_map(|join| std::iter::once(&join.binding).chain(join.source.bindings()));
     let carries = module.dispatch_loops.iter().flat_map(|region| {
         region.carried.iter().flat_map(|carry| {
-            std::iter::once(&carry.binding)
-                .chain(carry.initial.bindings())
-                .chain(carry.next.bindings())
-                .map(|source| (region.pipeline, source))
+            std::iter::once(&carry.binding).chain(carry.initial.bindings()).chain(carry.next.bindings())
         })
     });
-    let mut rebound = LookupSet::new();
-    for (pipeline, source) in joins.chain(carries) {
-        let ScalarSource::Binding { set, binding } = *source else {
-            return LookupMap::new();
-        };
-        if let Some(&resource) = resources.get(&(pipeline, set, binding)) {
-            rebound.insert(resource);
-        }
-    }
+    let rebound: LookupSet<_> = joins.chain(carries).copied().collect();
 
     let mut stable = LookupMap::new();
     for pass in &graph.passes {
@@ -74,21 +53,26 @@ fn stable_storage(module: &ModuleInterface) -> LookupMap<&str, LookupSet<Binding
         let bindings = pass
             .reads
             .iter()
-            .filter(|access| !writes.contains(&access.resource) && !rebound.contains(&access.resource))
-            .filter_map(|access| graph.resources.get(access.resource))
-            .flat_map(|resource| &resource.bindings)
-            .filter(|binding| binding.pipeline_index == pass.pipeline_index)
-            .filter_map(|binding| {
-                let Binding::StorageBuffer {
-                    set,
-                    binding,
-                    usage: BufferUsage::Intermediate,
-                    ..
-                } = pipeline.bindings.get(binding.binding_index)?
-                else {
+            .filter_map(|access| {
+                let id = ResourceId(access.resource);
+                if writes.contains(&access.resource) || rebound.contains(&id) {
                     return None;
-                };
-                Some(BindingRef::new(*set, *binding))
+                }
+                let resource = graph.resources.get(access.resource)?;
+                resource
+                    .bindings
+                    .iter()
+                    .any(|binding| {
+                        binding.pipeline_index == pass.pipeline_index
+                            && matches!(
+                                pipeline.bindings.get(binding.binding_index),
+                                Some(Binding::StorageBuffer {
+                                    usage: BufferUsage::Intermediate,
+                                    ..
+                                })
+                            )
+                    })
+                    .then_some(id)
             })
             .collect::<LookupSet<_>>();
         if !bindings.is_empty() {
@@ -204,7 +188,7 @@ fn materialize_dynamic_index(
     }
 }
 
-fn prepare_values(body: &mut FuncBody, stable: &LookupSet<BindingRef>) {
+fn prepare_values(body: &mut FuncBody, stable: &LookupSet<ResourceId>) {
     // Concrete storage views carry authored writes, not optional copy elision.
     // Normalize them here, alongside the other representation lowering.
     for node in body.inner.insts.values_mut() {
@@ -226,7 +210,7 @@ fn prepare_values(body: &mut FuncBody, stable: &LookupSet<BindingRef>) {
 }
 
 /// A projection can read the original place while its contents are stable.
-fn forward_aggregate_reads(body: &mut FuncBody, stable: &LookupSet<BindingRef>) {
+fn forward_aggregate_reads(body: &mut FuncBody, stable: &LookupSet<ResourceId>) {
     let mut stable_reads = HashMap::new();
     if !stable.is_empty()
         && !body.inner.insts.values().any(|node| matches!(node.data, InstKind::Call { .. }))

@@ -11,8 +11,9 @@ use crate::memory_ir::{
     BodyRole, Definition, Operation, OperationId, Region, RegionEdge, RegionId, UseSite, ValueRef,
 };
 use crate::op::{BinaryOperator, UnaryOperator};
+use crate::types;
 use crate::LookupMap;
-use egglog_engine::{RawValues, Value, Write};
+use egglog_engine::{Value, Write};
 use std::mem::take;
 
 impl Body {
@@ -28,7 +29,7 @@ impl Body {
         let output = ValueRef::Result(producer, 0);
         let name = query.name(self.graph.names[&output])?;
         let ty = self.graph.ir.operations[producer].result_types[0];
-        let result_primitive = query.fields("ScalarInfo", ty)?[0];
+        query.fields("ScalarInfo", ty)?;
         let fallback_name = query.name(self.graph.names[&fallback])?;
         let Some(&(first_condition, _)) = conditions.first() else {
             return Err(output_error("shared loop has no demand predicates"));
@@ -46,7 +47,7 @@ impl Body {
                     let slot = steps.len() as i64;
                     let operation = sink.add("DerivedOperation", (key, 94_i64, slot))?;
                     let result = sink.add("DerivedValue", (key, 94_i64, slot))?;
-                    sink.set_value_type(result, bool_type)?;
+                    sink.set_value_type(result, bool_type, types::bool_type())?;
                     let output = Name::Value(result);
                     let code = Code::Scalar(code);
                     let id = ir::operation_at(&mut sink, WireOperationId(operation), code.clone(), inputs)?;
@@ -75,7 +76,8 @@ impl Body {
                 };
                 let guard = sink.add("DerivedOperation", (key, 94_i64, -1_i64))?;
                 let inside = sink.add("DerivedValue", (key, 94_i64, -1_i64))?;
-                sink.set_value_type(inside, ty)?;
+                let native = sink.declared_type(name)?;
+                sink.set_value_type(inside, ty, native)?;
                 let inner = Name::Value(inside);
                 let inner_name = inner.fact(&mut sink)?;
                 sink.set_output(key, 0_i64, inner_name)?;
@@ -83,7 +85,6 @@ impl Body {
                     ir::operation_at(&mut sink, WireOperationId(guard), Code::Branch, &[predicate])?;
                 ir::outputs(&mut sink, branch, &[Name::Value(name)])?;
                 let mut arms = Vec::new();
-                let return_type = sink.add("ReturnScalar", result_primitive)?;
                 for (slot, value) in [inner, Name::Value(fallback_name)].into_iter().enumerate() {
                     let slot = slot as i64;
                     let arm = sink.add("DerivedRegion", (key, 94_i64, slot))?;
@@ -91,7 +92,6 @@ impl Body {
                     sink.add("FlowScope", arm)?;
                     ir::parameters(&mut sink, WireRegionId(arm), &[])?;
                     ir::yields(&mut sink, WireRegionId(arm), &[value])?;
-                    sink.set("RegionReturnType", (arm, 0_i64), return_type)?;
                     sink.set_control(guard, slot, arm);
                     arms.push(arm);
                 }
@@ -233,8 +233,6 @@ impl Body {
             return Ok(());
         }
         let query = Query(graph);
-        let index = |slot: usize| graph.base_to_value(slot as i64);
-        let mut rows = Vec::new();
         let mut destinations = LookupMap::new();
         let mut region_yields = Vec::new();
         for (region, origins) in &self.joined_yields {
@@ -245,11 +243,6 @@ impl Body {
                 let origin = self.graph.regions[origin];
                 destinations.insert(origin, (target, base));
                 let size = query.0.yield_count(origin);
-                for slot in 0..size {
-                    if let Some(ty) = query.lookup("RegionReturnType", (origin, slot))? {
-                        rows.push(("RegionReturnType", vec![target, index(base + slot as usize)], ty));
-                    }
-                }
                 base += size as usize;
             }
             region_yields.push((
@@ -285,10 +278,6 @@ impl Body {
             }
             for (region, values) in region_yields {
                 sink.set_yields(region, values)?;
-            }
-            for (table, keys, value) in rows {
-                sink.remove(table, RawValues(keys.clone()))?;
-                sink.set(table, RawValues(keys), value)?;
             }
             for (operation, certificate) in certificates {
                 sink.add_certificate(CertificateSite::Operation(operation), certificate);

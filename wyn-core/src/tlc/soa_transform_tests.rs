@@ -1,4 +1,6 @@
+use crate::destination::Destinations;
 use crate::tlc::soa::*;
+use crate::tlc::Producer;
 use crate::types;
 
 fn i32_ty() -> Type<TypeName> {
@@ -129,14 +131,13 @@ fn value(ids: &mut TermIdSource, ty: Type<TypeName>, kind: TermKind) -> Term {
 fn call(ids: &mut TermIdSource, reference: VarRef, args: Vec<Term>, ty: Type<TypeName>) -> Term {
     let func_ty = tlc::curried_function_type(args.iter().map(|arg| &arg.ty), &ty);
     let func = value(ids, func_ty, TermKind::Var(reference));
-    value(
-        ids,
-        ty,
-        TermKind::App {
+    {
+        let operation = Producer::Call {
             func: Box::new(func),
             args,
-        },
-    )
+        };
+        Term::produce(ids, ty, Span::generated(), operation)
+    }
 }
 
 fn builtin(id: crate::builtins::BuiltinId) -> VarRef {
@@ -147,11 +148,14 @@ fn builtin(id: crate::builtins::BuiltinId) -> VarRef {
 /// In particular, projections and calls must already agree
 /// with their operands, and duplicated uses must have distinct term IDs.
 fn lower_checked(term: Term, ids: &mut TermIdSource, symbols: &mut SymbolTable) -> Term {
-    fn check(term: &Term, ids: &mut std::collections::HashSet<TermId>) {
+    fn check(term: &Term, ids: &mut std::collections::HashSet<TermId>, destinations: &Destinations) {
         assert!(ids.insert(term.id), "duplicate term ID: {:?}", term.id);
         assert_eq!(term.ty, soa_type(&term.ty));
         match &term.kind {
-            TermKind::Tuple(fields) => {
+            TermKind::Produce {
+                operation: Producer::Product(fields),
+                ..
+            } => {
                 assert_eq!(
                     term.ty,
                     tuple_ty(fields.iter().map(|field| field.ty.clone()).collect())
@@ -171,25 +175,41 @@ fn lower_checked(term: Term, ids: &mut TermIdSource, symbols: &mut SymbolTable) 
                 assert_eq!(*name_ty, rhs.ty);
                 assert_eq!(term.ty, body.ty);
             }
-            TermKind::App { func, args } => {
-                assert!(args.iter().all(|arg| !matches!(arg.kind, TermKind::Soac(_))));
+            TermKind::Produce {
+                operation: Producer::Call { func, args },
+                ..
+            } => {
+                assert!(args.iter().all(|arg| !matches!(
+                    arg.kind,
+                    TermKind::Produce {
+                        operation: Producer::Soac(_),
+                        ..
+                    }
+                )));
                 assert_eq!(
                     func.ty,
                     tlc::curried_function_type(args.iter().map(|arg| &arg.ty), &term.ty)
                 );
             }
-            TermKind::ArrayExpr(ArrayExpr::Literal(elements)) => {
+            TermKind::Produce {
+                operation: Producer::Array(ArrayExpr::Literal(elements)),
+                ..
+            } => {
                 let elem_ty = term.ty.elem_type().expect("literal is an array");
                 for element in elements {
                     assert_eq!(&element.ty, elem_ty);
                 }
             }
-            TermKind::ArrayExpr(ArrayExpr::Zip(_)) => panic!("standalone zip survived"),
+            TermKind::Produce {
+                operation: Producer::Array(ArrayExpr::Zip(_)),
+                ..
+            } => panic!("standalone zip survived"),
             TermKind::Lambda(lam) => {
-                assert_eq!(lam.ret_ty, lam.body.ty);
+                let result = destinations.ty(&lam.destination).unwrap();
+                assert_eq!(result, &lam.body.ty);
                 assert_eq!(
                     term.ty,
-                    tlc::curried_function_type(lam.params.iter().map(|(_, ty)| ty), &lam.ret_ty)
+                    tlc::curried_function_type(lam.params.iter().map(|(_, ty)| ty), result)
                 );
             }
             TermKind::Loop {
@@ -207,20 +227,21 @@ fn lower_checked(term: Term, ids: &mut TermIdSource, symbols: &mut SymbolTable) 
             }
             _ => {}
         }
-        term.for_each_child(&mut |child| check(child, ids));
+        term.for_each_child(&mut |child| check(child, ids, destinations));
     }
+    ids.destinations.rewrite_types(&mut soa_type);
     let result = SoaTransformer {
         term_ids: ids,
         symbols,
     }
     .rewrite_owned(term);
-    check(&result, &mut std::collections::HashSet::new());
+    check(&result, &mut std::collections::HashSet::new(), &ids.destinations);
     result
 }
 
 fn count_calls(term: &Term, reference: VarRef) -> usize {
     let mut count = usize::from(
-        matches!(&term.kind, TermKind::App { func, .. } if matches!(&func.kind, TermKind::Var(r) if *r == reference)),
+        matches!(&term.kind, TermKind::Produce { operation: Producer::Call { func, .. }, .. } if matches!(&func.kind, TermKind::Var(r) if *r == reference)),
     );
     term.for_each_child(&mut |child| count += count_calls(child, reference));
     count
@@ -294,11 +315,10 @@ fn literal_distribution_handles_empty_and_nested_elements_without_repeating_call
         let producer = VarRef::Symbol(symbols.alloc("element".into()));
         let elements = (0..len).map(|_| call(&mut ids, producer, vec![], elem_ty.clone())).collect();
         let ty = array_ty(elem_ty, len);
-        let term = value(
-            &mut ids,
-            ty.clone(),
-            TermKind::ArrayExpr(ArrayExpr::Literal(elements)),
-        );
+        let term = {
+            let operation = Producer::Array(ArrayExpr::Literal(elements));
+            Term::produce(&mut ids, ty.clone(), Span::generated(), operation)
+        };
         let result = lower_checked(term, &mut ids, &mut symbols);
         assert_eq!(result.ty, soa_type(&ty));
         assert_eq!(count_calls(&result, producer), len);
@@ -312,14 +332,13 @@ fn standalone_zip_components_use_their_own_array_types() {
     let a = value(&mut ids, i32_ty(), TermKind::IntLit("1".into()));
     let b = value(&mut ids, f32_ty(), TermKind::FloatLit(2.0));
     let ty = array_ty(tuple_ty(vec![i32_ty(), f32_ty()]), 1);
-    let term = value(
-        &mut ids,
-        ty.clone(),
-        TermKind::ArrayExpr(ArrayExpr::Zip(vec![
+    let term = {
+        let operation = Producer::Array(ArrayExpr::Zip(vec![
             ArrayExpr::Literal(vec![a]),
             ArrayExpr::Literal(vec![b]),
-        ])),
-    );
+        ]));
+        Term::produce(&mut ids, ty.clone(), Span::generated(), operation)
+    };
     let result = lower_checked(term, &mut ids, &mut symbols);
     assert_eq!(result.ty, soa_type(&ty));
 }
@@ -329,11 +348,8 @@ fn storage_backed_tuple_arrays_keep_direct_indexing_and_updates() {
     let mut ids = TermIdSource::new();
     let mut symbols = SymbolTable::new();
     let elem_ty = tuple_ty(vec![i32_ty(), f32_ty()]);
-    let storage_ty = types::view_array_with_size(
-        &elem_ty,
-        size_ty(4),
-        types::buffer_tag(crate::BindingRef::new(0, 0)),
-    );
+    let storage_ty =
+        types::view_array_with_size(&elem_ty, size_ty(4), types::buffer_tag(wyn_host::ResourceId(0)));
     let source = VarRef::Symbol(symbols.alloc("storage".into()));
     let array = value(&mut ids, storage_ty.clone(), TermKind::Var(source));
     let index = value(&mut ids, i32_ty(), TermKind::IntLit("0".into()));
@@ -366,7 +382,13 @@ fn storage_backed_tuple_arrays_keep_direct_indexing_and_updates() {
     );
     let result = lower_checked(term, &mut ids, &mut symbols);
     assert_eq!(result.ty, storage_ty);
-    assert!(matches!(result.kind, TermKind::App { .. }));
+    assert!(matches!(
+        result.kind,
+        TermKind::Produce {
+            operation: Producer::Call { .. },
+            ..
+        }
+    ));
     assert_eq!(count_calls(&result, builtin(catalog().known().array_with)), 1);
 }
 
@@ -389,7 +411,10 @@ fn uninitialized_arrays_keep_builtin_identity_in_every_component() {
         assert_eq!(result.ty, soa_type(&ty));
         fn leaves(term: &Term) -> usize {
             match &term.kind {
-                TermKind::Tuple(fields) => fields.iter().map(leaves).sum(),
+                TermKind::Produce {
+                    operation: Producer::Product(fields),
+                    ..
+                } => fields.iter().map(leaves).sum(),
                 TermKind::Var(reference) if *reference == builtin(catalog().known().uninit) => 1,
                 _ => panic!("uninit must stay a typed builtin"),
             }
@@ -455,27 +480,36 @@ fn map_input_and_callback_metadata_follow_nested_array_lowering() {
     let input_ty = array_ty(row_ty.clone(), 2);
     let row = value(&mut ids, row_ty.clone(), TermKind::Var(VarRef::Symbol(param)));
     let body = call(&mut ids, builtin(catalog().known().length), vec![row], i32_ty());
-    let term = value(
-        &mut ids,
-        array_ty(i32_ty(), 2),
-        TermKind::Soac(tlc::SoacOp::Map {
+    let term = {
+        let operation = Producer::Soac(tlc::SoacOp::Map {
             lam: tlc::SoacBody {
-                lam: tlc::Lambda {
-                    params: vec![(param, row_ty.clone())],
-                    body: Box::new(body),
-                    ret_ty: i32_ty(),
+                lam: {
+                    let destination = ids.destinations.alloc((i32_ty()).clone());
+                    tlc::Lambda {
+                        params: vec![(param, row_ty.clone())],
+                        body: Box::new(body),
+                        destination,
+                    }
                 },
                 data: (),
             },
             inputs: vec![ArrayExpr::Var(VarRef::Symbol(input), input_ty.clone())],
-        }),
-    );
+        });
+        Term::produce(&mut ids, array_ty(i32_ty(), 2), Span::generated(), operation)
+    };
     let result = lower_checked(term.clone(), &mut ids, &mut symbols);
-    let TermKind::Soac(tlc::SoacOp::Map { lam, inputs, .. }) = result.kind else {
+    let TermKind::Produce {
+        operation: Producer::Soac(tlc::SoacOp::Map { lam, inputs, .. }),
+        ..
+    } = result.kind
+    else {
         panic!("map")
     };
     assert_eq!(lam.lam.params[0].1, soa_type(&row_ty));
-    assert_eq!(lam.lam.ret_ty, lam.lam.body.ty);
+    assert_eq!(
+        ids.destinations.ty(&lam.lam.destination).unwrap(),
+        &lam.lam.body.ty
+    );
     assert_eq!(inputs[0].array_type(), soa_type(&input_ty));
 
     // A consumer of the map must stay inside its lambda, with the original
@@ -502,10 +536,22 @@ fn map_input_and_callback_metadata_follow_nested_array_lowering() {
     let TermKind::Let { rhs, body, .. } = lam.body.kind else {
         panic!("map binding")
     };
-    assert!(matches!(rhs.kind, TermKind::Soac(_)));
+    assert!(matches!(
+        rhs.kind,
+        TermKind::Produce {
+            operation: Producer::Soac(_),
+            ..
+        }
+    ));
     let TermKind::Let { rhs, .. } = body.kind else {
         panic!("consumer binding")
     };
-    assert!(matches!(rhs.kind, TermKind::App { .. }));
+    assert!(matches!(
+        rhs.kind,
+        TermKind::Produce {
+            operation: Producer::Call { .. },
+            ..
+        }
+    ));
     assert_eq!(count_calls(&rhs, consume), 1);
 }

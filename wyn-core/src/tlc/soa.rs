@@ -22,6 +22,7 @@ use super::{
 use crate::ast::{Span, TypeName};
 use crate::builtins::catalog;
 use crate::tlc;
+use crate::tlc::Producer;
 use crate::types::TypeExt;
 use crate::SymbolTable;
 use polytype::Type;
@@ -130,7 +131,10 @@ impl SoaTransformer<'_, '_> {
                 let result = self.distribute_index(&array, &index, &term.ty, span);
                 Some(bindings.finish(result, self.term_ids))
             }
-            TermKind::App { func, args } => {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Call { func, args },
+            } => {
                 let id = tlc::var_term_builtin_id(func, self.symbols)?;
                 if (id == known.array_with || id == known.array_with_in_place)
                     && args.len() == 3
@@ -163,10 +167,14 @@ impl SoaTransformer<'_, '_> {
             {
                 Some(self.distribute_uninit(&term.ty, span))
             }
-            TermKind::ArrayExpr(array @ ArrayExpr::Zip(_)) => Some(self.array_value(array, &term.ty, span)),
-            TermKind::ArrayExpr(ArrayExpr::Literal(elements))
-                if matches!(term.ty, Type::Constructed(TypeName::Tuple(_), _)) =>
-            {
+            TermKind::Produce {
+                destination: _,
+                operation: Producer::Array(array @ ArrayExpr::Zip(_)),
+            } => Some(self.array_value(array, &term.ty, span)),
+            TermKind::Produce {
+                destination,
+                operation: Producer::Array(ArrayExpr::Literal(elements)),
+            } if matches!(term.ty, Type::Constructed(TypeName::Tuple(_), _)) => {
                 Some(self.literal_value(elements, &term.ty, span))
             }
             _ => None,
@@ -252,10 +260,10 @@ impl SoaTransformer<'_, '_> {
         }
         let elements =
             elements.iter().map(|element| clone_term_with_fresh_ids(element, self.term_ids)).collect();
-        self.term(
+        self.producer(
             result_ty.clone(),
             span,
-            TermKind::ArrayExpr(ArrayExpr::Literal(elements)),
+            Producer::Array(ArrayExpr::Literal(elements)),
         )
     }
 
@@ -288,8 +296,12 @@ impl SoaTransformer<'_, '_> {
             ArrayExpr::Literal(elements) if matches!(ty, Type::Constructed(TypeName::Tuple(_), _)) => {
                 self.literal_value(elements, ty, span)
             }
-            _ => self.term(ty.clone(), span, TermKind::ArrayExpr(array.clone())),
+            _ => self.producer(ty.clone(), span, Producer::Array(array.clone())),
         }
+    }
+
+    fn producer(&mut self, ty: Type<TypeName>, span: Span, operation: Producer) -> Term {
+        Term::produce(self.term_ids, ty, span, operation)
     }
 
     fn term(&mut self, ty: Type<TypeName>, span: Span, kind: TermKind) -> Term {
@@ -301,7 +313,7 @@ impl SoaTransformer<'_, '_> {
             TypeName::Tuple(fields.len()),
             fields.iter().map(|field| field.ty.clone()).collect(),
         );
-        self.term(ty, span, TermKind::Tuple(fields))
+        self.producer(ty, span, Producer::Product(fields))
     }
 
     fn project(&mut self, tuple: &Term, idx: usize, span: Span) -> Term {
@@ -325,10 +337,10 @@ impl SoaTransformer<'_, '_> {
         if args.is_empty() {
             return func;
         }
-        self.term(
+        self.producer(
             result_ty,
             span,
-            TermKind::App {
+            Producer::Call {
                 func: Box::new(func),
                 args,
             },
@@ -345,7 +357,11 @@ impl TermRewriter<Empty, Empty> for SoaTransformer<'_, '_> {
         // A nullary uninit denotes the value itself. Consume its call edge
         // before lowering so distribution happens at the value position,
         // rather than turning the callee into a tuple of component values.
-        if let TermKind::App { func, args } = &term.kind {
+        if let TermKind::Produce {
+            destination: _,
+            operation: Producer::Call { func, args },
+        } = &term.kind
+        {
             if args.is_empty()
                 && tlc::var_term_builtin_id(func, self.symbols) == Some(catalog().known().uninit)
             {
@@ -363,11 +379,29 @@ impl TermRewriter<Empty, Empty> for SoaTransformer<'_, '_> {
         if let Some(replacement) = self.structural_replacement(&term) {
             term = replacement;
         }
-        if let TermKind::App { args, .. } = &mut term.kind {
-            if args.iter().any(|arg| matches!(arg.kind, TermKind::Soac(_))) {
+        if let TermKind::Produce {
+            destination: _,
+            operation: Producer::Call { args, .. },
+        } = &mut term.kind
+        {
+            if args.iter().any(|arg| {
+                matches!(
+                    arg.kind,
+                    TermKind::Produce {
+                        destination: _,
+                        operation: Producer::Soac(_)
+                    }
+                )
+            }) {
                 let mut bindings = Bindings::new();
                 crate::map_in_place(args, |arg| {
-                    if matches!(arg.kind, TermKind::Soac(_)) {
+                    if matches!(
+                        arg.kind,
+                        TermKind::Produce {
+                            destination: _,
+                            operation: Producer::Soac(_)
+                        }
+                    ) {
                         bindings.name(arg, "_anf", self.symbols, self.term_ids)
                     } else {
                         arg
@@ -395,6 +429,7 @@ impl TermRewriter<Empty, Empty> for SoaTransformer<'_, '_> {
 /// 2. Converts standalone Zip to tuple construction.
 /// 3. Names SOAC application arguments and flattens nested let RHSs.
 pub fn normalize_soacs(mut program: Monomorphized) -> SoacsAnfNormalized {
+    program.term_ids.destinations.rewrite_types(&mut soa_type);
     let mut transformer = SoaTransformer {
         term_ids: &mut program.term_ids,
         symbols: &mut program.symbols,
