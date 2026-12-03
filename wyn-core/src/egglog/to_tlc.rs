@@ -80,7 +80,7 @@ impl Decode<'_> {
         self.vector(id)?.iter().map(|v| self.term(*v, ids)).collect()
     }
 
-    fn term(&self, id: TermId, ids: &mut tlc::TermIdSource) -> Result<TlcTerm, OptimizeError> {
+    pub(super) fn term(&self, id: TermId, ids: &mut tlc::TermIdSource) -> Result<TlcTerm, OptimizeError> {
         let ("Typed", [ty, expr]) = self.app(id)? else {
             return Err(invalid("typed expression"));
         };

@@ -1,5 +1,5 @@
 //! Extract host-visible entries and lower their bodies into destination-passing SSA.
-use super::{HostPrepared, OptimizeError, Program};
+use super::{graphics, scalar, HostPrepared, OptimizeError, Program};
 use crate::ast::Span;
 use crate::flow::ExecutionModel;
 use crate::host::{
@@ -20,9 +20,10 @@ use wyn_base::IdSource;
 
 pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<Elaborated, OptimizeError> {
     // One minimum-cost extraction over all ProgramEntry rows, sharing the term DAG.
-    let scalar = super::scalar::lower(program.graph, &program.types)?;
+    let mut ids = IdSource::new();
+    let (scalar, graphics) = scalar::lower(program.graph, &program.types, &mut ids)?;
     let (rows, _, dag) = scalar.function_to_dag("ProgramEntry", usize::MAX, false)?;
-    if rows.is_empty() {
+    if rows.is_empty() && graphics.is_empty() {
         return Err(OptimizeError::Output("program has no entries".into()));
     }
     let mut bodies = Vec::with_capacity(rows.len());
@@ -50,7 +51,6 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
     let mut pipeline = ModuleInterface::default();
     let mut entries = Vec::with_capacity(bodies.len());
     let mut functions = Vec::new();
-    let mut ids = IdSource::new();
     let mut function_ids = IdSource::new();
     let mut binding_ids = IdSource::new();
     for (name, result) in bodies {
@@ -61,10 +61,13 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         let mut accesses = crate::LookupMap::default();
         if let Some(value) = result {
             let binding = BindingRef::new(AUTO_STORAGE_SET, binding_ids.next_id());
-            functions.push(
-                scalar_result(name, value, function_ids.next_id(), binding, &mut builder)
-                    .map_err(builder_error)?,
-            );
+            functions.push(scalar_result(
+                name,
+                value,
+                function_ids.next_id(),
+                binding,
+                &mut builder,
+            )?);
             outputs.push(EntryOutput {
                 ty: types::i32(),
                 host: (),
@@ -96,8 +99,8 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                 binding: binding.binding,
             });
         }
-        builder.terminate(Terminator::Return(None)).map_err(builder_error)?;
-        let body = builder.finish().map_err(builder_error)?;
+        builder.terminate(Terminator::Return(None))?;
+        let body = builder.finish()?;
         let local_size = (1, 1, 1);
         pipeline.pipelines.push(Pipeline::Compute(ComputePipeline {
             stages: vec![ComputeStage {
@@ -130,6 +133,7 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
             span: Span::generated(),
         });
     }
+    graphics::publish(graphics, &mut pipeline, &mut entries)?;
     pipeline.frame_graph =
         FrameGraph::from_selected_pipelines(&pipeline.pipelines, &[]).map_err(OptimizeError::Output)?;
     Ok(Elaborated::from_parts(
@@ -155,10 +159,6 @@ fn children<const N: usize>(
         "expected {op} in extracted term, got {}",
         dag.to_string(id)
     )))
-}
-
-fn builder_error(error: BuilderError) -> OptimizeError {
-    OptimizeError::Output(error.to_string())
 }
 
 // The value function returns the extracted literal. Its compute entry writes the host destination.

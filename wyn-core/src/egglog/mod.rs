@@ -1,10 +1,12 @@
 //! The mid-end owns the egglog graph from TLC import through SSA extraction.
+use crate::ssa::builder::BuilderError;
 use crate::PipelineTopologyPolicy;
 use egglog_engine::EGraph;
 use std::marker::PhantomData;
 
 pub mod cost;
 mod from_tlc;
+mod graphics;
 mod scalar;
 mod to_ssa;
 mod to_tlc;
@@ -16,6 +18,8 @@ pub use to_ssa::to_ssa;
 pub enum OptimizeError {
     #[error("egglog optimization: {0}")]
     Engine(#[from] egglog_engine::Error),
+    #[error("SSA lowering: {0}")]
+    Ssa(#[from] BuilderError),
     #[error("unsupported in the egglog mid-end: {0}")]
     Unsupported(&'static str),
     #[error("egglog output: {0}")]

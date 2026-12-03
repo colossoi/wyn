@@ -533,7 +533,10 @@ fn substitute_sym_and_retype<C: Payload, S: Payload>(
 /// leaves have no shader representation. Keep projections of computed values
 /// bound so SOAC inputs retain symbols and producer provenance. Repeating to a
 /// fixed point folds projections exposed by substitution.
-fn normalize_values(mut term: Term, term_ids: &mut TermIdSource) -> (Term, bool) {
+pub(crate) fn normalize_values<C: Payload, S: Payload>(
+    mut term: Term<C, S>,
+    term_ids: &mut TermIdSource,
+) -> (Term<C, S>, bool) {
     let mut any_changed = false;
     loop {
         let (rewritten, changed) = ValueNormalizer { term_ids }.rewrite_owned_tracked(term);
@@ -549,12 +552,12 @@ struct ValueNormalizer<'a> {
     term_ids: &'a mut TermIdSource,
 }
 
-impl TermRewriter<Empty, Empty> for ValueNormalizer<'_> {
-    fn next_term_id(&mut self) -> super::TermId {
+impl<C: Payload, S: Payload> TermRewriter<C, S> for ValueNormalizer<'_> {
+    fn next_term_id(&mut self) -> TermId {
         self.term_ids.next_id()
     }
 
-    fn rewrite_owned_node(&mut self, term: Term) -> (Term, RewriteDecision) {
+    fn rewrite_owned_node(&mut self, term: Term<C, S>) -> (Term<C, S>, RewriteDecision) {
         match term.kind {
             TermKind::Let {
                 name,
@@ -640,7 +643,7 @@ fn contains_static_resource_type(ty: &Type<TypeName>) -> bool {
 /// value. This deliberately excludes ordinary calls, indexing, control flow,
 /// array work, and loops: dropping any of those merely because their result is
 /// unused could discard an effect.
-fn is_structural_value(term: &Term) -> bool {
+fn is_structural_value<C: Payload, S: Payload>(term: &Term<C, S>) -> bool {
     match &term.kind {
         TermKind::Var(_)
         | TermKind::IntLit(_)

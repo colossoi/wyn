@@ -1,18 +1,44 @@
 //! Temporary SSA benchmark boundary: extract native entry roots, then build a fresh
 //! graph containing only the scalar expressions the current destination-passing emitter consumes.
 //! The projected graph can run the existing folding rule without equating native TLC with defaults.
+use super::graphics::{self, GraphicsStage};
 use super::to_tlc::{invalid, Decode};
 use super::OptimizeError;
-use crate::{types, LookupMap, SymbolId};
+use crate::{types, EntryId, LookupMap, SymbolId};
 use egglog_engine::{EGraph, FullState, RawValues, TermId, Value, Write};
+use wyn_base::{IdArena, IdSource};
 
 pub(super) fn lower(
     source: EGraph,
-    types: &wyn_base::IdArena<u32, types::Type>,
-) -> Result<EGraph, OptimizeError> {
+    types: &IdArena<u32, types::Type>,
+    ids: &mut IdSource<EntryId>,
+) -> Result<(EGraph, Vec<GraphicsStage>), OptimizeError> {
     let (rows, _, dag) = source.function_to_dag("ProgramEntry", usize::MAX, false)?;
     drop(source);
     let src = Decode(&dag, types);
+    let mut graphics = Vec::new();
+    let mut scalar_rows = Vec::new();
+    for row in rows {
+        let ("ProgramEntry", [entry]) = src.app(row)? else {
+            return Err(invalid("entry"));
+        };
+        let ("EntryDef", [name, body]) = src.app(*entry)? else {
+            return Err(invalid("entry definition"));
+        };
+        match src.app(*body)? {
+            (stage @ ("VertexBody" | "FragmentStub"), [interface, expr]) => {
+                graphics.push(graphics::lower(
+                    &src,
+                    src.text(*name)?,
+                    stage,
+                    *interface,
+                    *expr,
+                    ids.next_id(),
+                )?);
+            }
+            _ => scalar_rows.push(row),
+        }
+    }
     let mut graph = EGraph::default();
     graph.parse_and_run_program(Some("benchmark scalar schema".into()), include_str!("scalar.egg"))?;
     graph.update(|sink| -> Result<_, egglog_engine::Error> {
@@ -21,10 +47,10 @@ pub(super) fn lower(
             src,
             locals: LookupMap::default(),
         };
-        Ok(projection.entries(&rows))
+        Ok(projection.entries(&scalar_rows))
     })??;
     graph.parse_and_run_program(None, "(run-schedule (saturate constant-folding))")?;
-    Ok(graph)
+    Ok((graph, graphics))
 }
 
 struct Projection<'a, 'db, 'dag> {
