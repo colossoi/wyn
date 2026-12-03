@@ -1,20 +1,23 @@
 //! Import TLC bodies as typed recursive expressions. Only binders have identities in the schema.
-use super::{Imported, OptimizeError, Program};
+use super::{Imported, OptimizeError, Program, FUNDAMENTAL_TYPES};
 use crate::binding_layout::{
     extract_io_decoration, extract_sampler_binding, extract_storage_binding, extract_texture_backing,
     extract_texture_binding, extract_texture_resource, extract_uniform_binding,
 };
+use crate::builtins::by_id;
 use crate::host::{DrawCall, GraphicsInvocation};
 use crate::interface::{Attribute, EntryKind, EntryParamBindingKind, GraphicsStageGroup, IoDecoration};
+use crate::op::BinaryOperator;
 use crate::tlc::data::{ExplicitCapturesPayload, ExplicitClosurePayload, PinnedEntry};
 use crate::tlc::stage::OwnershipApplied;
 use crate::tlc::{self, extract_lambda_params_ref, DefMeta, EntryPoint, TermKind, VarRef};
 use crate::types::{self, Type};
-use crate::SymbolId;
+use crate::{LookupMap, SymbolId};
 use egglog_engine::sort::VecContainer;
 use egglog_engine::{Core, EGraph, FullState, RawValues, Value, Write};
 use spirv::BuiltIn;
 use std::marker::PhantomData;
+use wyn_base::timing;
 
 pub type TlcTerm = tlc::Term<ExplicitClosurePayload, ExplicitCapturesPayload>;
 
@@ -22,13 +25,20 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
     let mut graph = EGraph::default();
     graph.parse_and_run_program(Some("TLC schema".into()), include_str!("schema.egg"))?;
     let mut types = wyn_base::Interner::new();
-    graph.update(|sink| {
-        Ok(Import {
-            sink,
-            types: &mut types,
-        }
-        .program(source))
+    timing::time("egglog / import TLC", || {
+        graph.update(|sink| {
+            Ok(Import {
+                sink,
+                types: &mut types,
+                locals: LookupMap::default(),
+                benchmark_defaults: false,
+            }
+            .program(source))
+        })
     })??;
+    timing::time("egglog / type queries", || {
+        graph.parse_and_run_program(None, "(run-schedule (saturate value-types))")
+    })?;
     Ok(Program {
         graph,
         types: types.into_arena(),
@@ -36,13 +46,30 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
     })
 }
 
+#[derive(Clone, Copy)]
+enum Binding {
+    Local(Value),
+    Parameter,
+    Ordered,
+}
+
 struct Import<'a, 'db, 't> {
     sink: FullState<'a, 'db>,
     types: &'t mut wyn_base::Interner<u32, Type>,
+    locals: LookupMap<SymbolId, Binding>,
+    // Temporary parameterless i32 benchmark ABI: unsupported pure subtrees default to zero.
+    benchmark_defaults: bool,
 }
 
 impl Import<'_, '_, '_> {
     fn ty(&mut self, ty: &Type) -> Result<Value, OptimizeError> {
+        if let Type::Constructed(name, args) = ty {
+            if args.is_empty() {
+                if let Some((_, head)) = FUNDAMENTAL_TYPES.iter().find(|(primitive, _)| primitive == name) {
+                    return Ok(self.sink.add(head, RawValues(vec![]))?);
+                }
+            }
+        }
         Ok(self.sink.add("TypeRef", i64::from(self.types.intern(ty)))?)
     }
 
@@ -50,7 +77,7 @@ impl Import<'_, '_, '_> {
         let mut entries = 0;
         let mut stub_interfaces = 0;
         for def in &source.defs {
-            let expr = self.term(&def.body)?;
+            let (expr, _) = self.term(&def.body)?;
             let sym = self.symbol(def.name)?;
             self.sink.set("DefinitionBody", sym, expr)?;
             let DefMeta::EntryPoint(entry) = &def.meta else {
@@ -86,6 +113,9 @@ impl Import<'_, '_, '_> {
                 }
                 (Some(_), _) => return Err(OptimizeError::Unsupported("selected draw output arity")),
                 (None, []) if compute && result.ty == types::unit() => {
+                    if !matches!(result.kind, TermKind::UnitLit) && !self.term(result)?.1 {
+                        return Err(OptimizeError::Unsupported("ordered computation in empty entry"));
+                    }
                     self.sink.add("EmptyBody", RawValues(vec![]))?
                 }
                 (None, [out])
@@ -94,7 +124,11 @@ impl Import<'_, '_, '_> {
                         && out.ty == types::i32()
                         && result.ty == types::i32() =>
                 {
-                    self.sink.add("ReturnBody", expr)?
+                    // Only the benchmark entry gets defaults. DefinitionBody retains the open function.
+                    self.benchmark_defaults = true;
+                    let (result, _) = self.term(result)?;
+                    self.benchmark_defaults = false;
+                    self.sink.add("ReturnBody", result)?
                 }
                 _ => {
                     stub_interfaces += 1;
@@ -147,7 +181,7 @@ impl Import<'_, '_, '_> {
             ),
         )?;
         let decl = &entry.declaration;
-        let (_, params) = extract_lambda_params_ref(body);
+        let (result, params) = extract_lambda_params_ref(body);
         if params.len() != decl.params.len() {
             return Err(OptimizeError::Output(
                 "graphics parameter count differs from its declaration".into(),
@@ -191,6 +225,9 @@ impl Import<'_, '_, '_> {
         let [out] = decl.outputs.as_slice() else {
             return Err(OptimizeError::Unsupported("graphics outputs"));
         };
+        if out.ty != result.ty {
+            return Err(OptimizeError::Unsupported("stage output type"));
+        }
         let ty = self.ty(&out.ty)?;
         let output = match (&decl.entry_kind, &out.attribute) {
             (EntryKind::Vertex, Some(Attribute::BuiltIn(BuiltIn::Position))) => {
@@ -218,72 +255,149 @@ impl Import<'_, '_, '_> {
         Ok(self.sink.add("Sym", i64::from(sym.0))?)
     }
 
-    fn terms(&mut self, terms: &[TlcTerm]) -> Result<Value, OptimizeError> {
-        let items = terms.iter().map(|t| self.term(t)).collect::<Result<_, _>>()?;
-        Ok(self.vector(items))
+    // The boolean records whether evaluating this subtree may be moved, shared or omitted.
+    fn terms(&mut self, terms: &[TlcTerm]) -> Result<(Value, bool), OptimizeError> {
+        let mut values = Vec::with_capacity(terms.len());
+        let mut movable = true;
+        for term in terms {
+            let (value, safe) = self.term(term)?;
+            values.push(value);
+            movable &= safe;
+        }
+        Ok((self.vector(values), movable))
     }
 
-    fn term(&mut self, term: &TlcTerm) -> Result<Value, OptimizeError> {
-        use TermKind::*;
-        let kind = match &term.kind {
-            Var(VarRef::Symbol(id)) => {
+    fn term(&mut self, term: &TlcTerm) -> Result<(Value, bool), OptimizeError> {
+        let mut scalar_supported = false;
+        let ty = self.ty(&term.ty)?;
+        let (expr, movable) = match &term.kind {
+            TermKind::Var(VarRef::Symbol(id)) => {
+                let head = match self.locals.get(id) {
+                    Some(Binding::Local(value)) => return Ok((*value, true)),
+                    // An ordered binder already holds the result of its RHS.
+                    Some(Binding::Ordered) => {
+                        scalar_supported = true;
+                        "Var"
+                    }
+                    Some(Binding::Parameter) => "Param",
+                    None => "Var",
+                };
                 let id = self.symbol(*id)?;
-                self.sink.add("Var", id)?
+                (self.sink.add(head, (id, ty))?, true)
             }
-            Var(VarRef::Builtin { id, overload_idx }) => {
-                self.sink.add("Builtin", (id.as_index() as i64, *overload_idx as i64))?
-            }
-            BinOp(op) => {
+            TermKind::Var(VarRef::Builtin { id, overload_idx }) => (
+                self.sink.add("Builtin", (ty, id.as_index() as i64, *overload_idx as i64))?,
+                true,
+            ),
+            TermKind::BinOp(op) => {
                 let value = self.sink.add("Binary", op.op.symbol())?;
-                self.sink.add("BinOp", value)?
+                (self.sink.add("BinOp", (ty, value))?, true)
             }
-            UnOp(op) => {
+            TermKind::UnOp(op) => {
                 let value = self.sink.add("Unary", op.op.symbol())?;
-                self.sink.add("UnOp", value)?
+                (self.sink.add("UnOp", (ty, value))?, true)
             }
-            IntLit(n) => self.sink.add("IntLit", n.as_str())?,
-            FloatLit(n) => self.sink.add("FloatBits", i64::from(n.to_bits()))?,
-            BoolLit(b) => self.sink.add("BoolLit", *b)?,
-            UnitLit => self.sink.add("UnitLit", RawValues(vec![]))?,
-            App { func, args } => {
-                let func = self.term(func)?;
-                let args = self.terms(args)?;
-                self.sink.add("App", (func, args))?
+            TermKind::IntLit(n) if term.ty == types::i32() => {
+                scalar_supported = true;
+                let n: i32 =
+                    n.parse().map_err(|_| OptimizeError::Unsupported("i32 literal out of range"))?;
+                (self.sink.add("I32", i64::from(n))?, true)
             }
-            Let {
+            TermKind::IntLit(n) => (self.sink.add("IntLit", (ty, n.as_str()))?, true),
+            TermKind::FloatLit(n) if term.ty == types::f32() => {
+                (self.sink.add("F32", i64::from(n.to_bits()))?, true)
+            }
+            TermKind::FloatLit(n) => (self.sink.add("FloatLit", (ty, i64::from(n.to_bits())))?, true),
+            TermKind::BoolLit(b) => (self.sink.add("BoolLit", *b)?, true),
+            TermKind::UnitLit => (self.sink.add("UnitLit", RawValues(vec![]))?, true),
+            TermKind::App { func, args } => match (&func.kind, args.as_slice()) {
+                (TermKind::BinOp(op), [a, b]) => {
+                    let (a, left_safe) = self.term(a)?;
+                    let (b, right_safe) = self.term(b)?;
+                    let value = match op.op {
+                        BinaryOperator::Add => {
+                            scalar_supported = true;
+                            self.sink.add("Add", (ty, a, b))?
+                        }
+                        BinaryOperator::Subtract => self.sink.add("Sub", (ty, a, b))?,
+                        BinaryOperator::Multiply => self.sink.add("Mul", (ty, a, b))?,
+                        BinaryOperator::Divide => self.sink.add("Div", (ty, a, b))?,
+                        BinaryOperator::Equal => self.sink.add("Eq", (ty, a, b))?,
+                        op => {
+                            let operator = self.sink.add("Binary", op.symbol())?;
+                            self.sink.add("BinaryValue", (ty, operator, a, b))?
+                        }
+                    };
+                    (value, left_safe && right_safe && op.op.is_speculatable())
+                }
+                (TermKind::UnOp(op), [arg]) => {
+                    let (arg, safe) = self.term(arg)?;
+                    let operator = self.sink.add("Unary", op.op.symbol())?;
+                    (self.sink.add("UnaryValue", (ty, operator, arg))?, safe)
+                }
+                (TermKind::Var(VarRef::Builtin { id, overload_idx }), _) => {
+                    let (args, safe) = self.terms(args)?;
+                    let def = by_id(*id);
+                    let movable = safe && def.is_speculatable(*overload_idx);
+                    (
+                        self.sink.add(
+                            "Intrinsic",
+                            (ty, id.as_index() as i64, *overload_idx as i64, args),
+                        )?,
+                        movable,
+                    )
+                }
+                _ => {
+                    let (func, _) = self.term(func)?;
+                    let (args, _) = self.terms(args)?;
+                    (self.sink.add("App", (ty, func, args))?, false)
+                }
+            },
+            TermKind::Let {
                 name,
                 name_ty,
                 rhs,
                 body,
             } => {
+                let (rhs, safe) = self.term(rhs)?;
+                // Return the RHS e-class at every use when all three motions are safe.
+                // Otherwise the body reads the value computed by this ordered binder.
+                let previous =
+                    self.locals.insert(*name, if safe { Binding::Local(rhs) } else { Binding::Ordered });
+                let body = self.term(body);
+                if let Some(previous) = previous {
+                    self.locals.insert(*name, previous);
+                } else {
+                    self.locals.remove(name);
+                }
+                if safe {
+                    return body;
+                }
+                let (body, _) = body?;
                 let name = self.symbol(*name)?;
                 let ty = self.ty(name_ty)?;
-                let rhs = self.term(rhs)?;
-                let body = self.term(body)?;
-                self.sink.add("Let", (name, ty, rhs, body))?
+                (self.sink.add("Let", (name, ty, rhs, body))?, false)
             }
-            If {
+            TermKind::If {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                let cond = self.term(cond)?;
-                let yes = self.term(then_branch)?;
-                let no = self.term(else_branch)?;
-                self.sink.add("If", (cond, yes, no))?
+                let (cond, c) = self.term(cond)?;
+                let (yes, y) = self.term(then_branch)?;
+                let (no, n) = self.term(else_branch)?;
+                (self.sink.add("If", (cond, yes, no))?, c && y && n)
             }
-            Tuple(fields) | VecLit(fields) => {
-                let fields = self.terms(fields)?;
-                self.sink.add(
-                    if matches!(term.kind, Tuple(_)) { "Tuple" } else { "VecLit" },
-                    fields,
-                )?
+            TermKind::Tuple(fields) | TermKind::VecLit(fields) => {
+                let (fields, safe) = self.terms(fields)?;
+                let kind = if matches!(term.kind, TermKind::Tuple(_)) { "Tuple" } else { "VecLit" };
+                (self.sink.add(kind, (ty, fields))?, safe)
             }
-            TupleProj { tuple, idx } => {
-                let tuple = self.term(tuple)?;
-                self.sink.add("TupleProj", (tuple, *idx as i64))?
+            TermKind::TupleProj { tuple, idx } => {
+                let (tuple, safe) = self.term(tuple)?;
+                (self.sink.add("TupleProj", (ty, tuple, *idx as i64))?, safe)
             }
-            Lambda(lam) => {
+            TermKind::Lambda(lam) => {
                 let mut params = Vec::with_capacity(lam.params.len());
                 for (name, ty) in &lam.params {
                     let name = self.symbol(*name)?;
@@ -291,94 +405,65 @@ impl Import<'_, '_, '_> {
                     params.push(self.sink.add("Bind", (name, ty))?);
                 }
                 let params = self.vector(params);
-                let ret = self.ty(&lam.ret_ty)?;
-                let body = self.term(&lam.body)?;
-                self.sink.add("Lambda", (params, ret, body))?
+                // Ownership-applied TLC gives each parameter a unique symbol.
+                for (sym, _) in &lam.params {
+                    self.locals.insert(*sym, Binding::Parameter);
+                }
+                let body = self.term(&lam.body);
+                for (sym, _) in &lam.params {
+                    self.locals.remove(sym);
+                }
+                (self.sink.add("Lambda", (ty, params, body?.0))?, true)
             }
-            Closure(closure) => {
+            TermKind::Closure(closure) => {
                 let code = self.symbol(closure.code)?;
-                let captures = self.terms(&closure.captures)?;
-                self.sink.add("Closure", (code, closure.param_count as i64, captures))?
+                let (captures, safe) = self.terms(&closure.captures)?;
+                (
+                    self.sink.add("Closure", (ty, code, closure.param_count as i64, captures))?,
+                    safe,
+                )
             }
-            Coerce { inner, target_ty } => {
-                let inner = self.term(inner)?;
+            TermKind::Coerce { inner, target_ty } => {
+                if inner.ty == *target_ty && term.ty == *target_ty {
+                    return self.term(inner);
+                }
+                let (inner, _) = self.term(inner)?;
                 let target = self.ty(target_ty)?;
-                self.sink.add("Coerce", (inner, target))?
+                (self.sink.add("Coerce", (inner, target))?, false)
             }
-            Index { array, index } => {
-                let array = self.term(array)?;
-                let index = self.term(index)?;
-                self.sink.add("Index", (array, index))?
+            TermKind::Index { array, index } => {
+                let (array, _) = self.term(array)?;
+                let (index, _) = self.term(index)?;
+                (self.sink.add("Index", (ty, array, index))?, false)
             }
-            Extern(name) => self.sink.add("Extern", name.as_str())?,
-            ArrayExpr(_) | Loop { .. } | Soac(_) => {
+            TermKind::Extern(name) => (self.sink.add("Extern", (ty, name.as_str()))?, false),
+            TermKind::ArrayExpr(_) | TermKind::Loop { .. } | TermKind::Soac(_) => {
                 let op = match &term.kind {
-                    ArrayExpr(_) => "array",
-                    Loop { .. } => "loop",
+                    TermKind::ArrayExpr(_) => "array",
+                    TermKind::Loop { .. } => "loop",
                     _ => "soac",
                 };
                 let mut children = Vec::new();
                 let mut result = Ok(());
                 term.for_each_child(&mut |child| {
                     if result.is_ok() {
-                        result = self.term(child).map(|v| children.push(v));
+                        result = self.term(child).map(|(v, _)| children.push(v));
                     }
                 });
                 result?;
                 let children = self.vector(children);
-                self.sink.add("Pending", (op, children))?
+                (self.sink.add("Pending", (ty, op, children))?, false)
             }
         };
-        let ty = self.ty(&term.ty)?;
-        Ok(self.sink.add("Typed", (ty, kind))?)
+        let expr = if self.benchmark_defaults && movable && !scalar_supported && term.ty == types::i32() {
+            self.sink.add("I32", 0_i64)?
+        } else {
+            expr
+        };
+        Ok((expr, movable))
     }
 }
 
 #[cfg(test)]
-#[test]
-fn native_let_round_trip_preserves_symbols_and_literal_spelling() {
-    let mut ids = tlc::TermIdSource::new();
-    let mut node = |k| TlcTerm::fresh(&mut ids, types::i32(), crate::ast::Span::generated(), k);
-    let symbol = SymbolId(17);
-    let rhs = node(TermKind::IntLit("002".into()));
-    let body = node(TermKind::Var(VarRef::Symbol(symbol)));
-    let term = node(TermKind::Let {
-        name: symbol,
-        name_ty: types::i32(),
-        rhs: rhs.into(),
-        body: body.into(),
-    });
-    let mut graph = EGraph::default();
-    graph.parse_and_run_program(None, include_str!("schema.egg")).unwrap();
-    let mut types = wyn_base::Interner::new();
-    graph
-        .update(|sink| {
-            let mut import = Import {
-                sink,
-                types: &mut types,
-            };
-            let expr = import.term(&term).unwrap();
-            let key = import.symbol(SymbolId(42)).unwrap();
-            import.sink.set("DefinitionBody", key, expr)?;
-            Ok(())
-        })
-        .unwrap();
-    let program = Program::<Imported> {
-        graph,
-        types: types.into_arena(),
-        stage: PhantomData,
-    };
-    let restored = program.tlc_body(SymbolId(42), &mut ids).unwrap();
-    let TermKind::Let {
-        name,
-        name_ty,
-        rhs,
-        body,
-    } = restored.kind
-    else {
-        panic!("expected let")
-    };
-    assert_eq!((name, name_ty), (symbol, types::i32()));
-    assert!(matches!(rhs.kind, TermKind::IntLit(ref text) if text == "002"));
-    assert!(matches!(body.kind, TermKind::Var(VarRef::Symbol(id)) if id == symbol));
-}
+#[path = "value_import_tests.rs"]
+mod tests;

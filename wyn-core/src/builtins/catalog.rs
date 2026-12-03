@@ -86,6 +86,12 @@ pub struct BuiltinDef {
 }
 
 impl BuiltinDef {
+    /// Whether this overload may be duplicated, deferred or eliminated on value operands.
+    pub(crate) fn is_speculatable(&self, overload: usize) -> bool {
+        self.raw.purity == Purity::Pure
+            && self.overloads().get(overload).is_some_and(|o| o.lowering.is_speculatable())
+    }
+
     pub fn intrinsic_source_names(&self) -> &'static [&'static str] {
         self.raw.intrinsic_source_names
     }

@@ -1,8 +1,8 @@
 //! Emit the selected direct draw from its extracted stage interfaces and vertex expression.
-use super::from_tlc::TlcTerm;
-use super::to_tlc::{invalid, Decode};
+use super::extract::{invalid, Decode};
 use super::OptimizeError;
 use crate::ast::Span;
+use crate::builtins::catalog;
 use crate::flow::ExecutionModel;
 use crate::host::{
     Access, Binding, BufferLen, DrawCall, GraphicsInvocation, GraphicsPipeline, GraphicsStage as HostStage,
@@ -14,15 +14,13 @@ use crate::interface::publish::{
 use crate::interface::{
     BindingExposure, EntryInputKind, EntryOutputDestination, EntryOutputKind, IoDecoration, StorageAccess,
 };
-use crate::op::OpTag;
+use crate::op::{BinaryOperator, OpTag};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::layout::{storage_value_type, type_byte_size};
 use crate::ssa::types::{ConstantValue, EntryPoint as ShaderEntry, InstKind, Terminator, ValueRef};
-use crate::tlc::inline::normalize_values;
-use crate::tlc::{extract_lambda_params_ref, TermIdSource, TermKind, VarRef, WalkDecision};
 use crate::types::{self, canonical_storage_buffer_ty, TypeExt};
 use crate::{BindingRef, EntryId, LookupMap, LookupSet, ResourceAccess, SymbolId};
-use egglog_engine::TermId;
+use egglog_engine::{Term, TermId};
 use spirv::BuiltIn;
 
 pub(super) struct GraphicsStage {
@@ -52,10 +50,17 @@ pub(super) fn lower(
         first_vertex: src.u32(*first_vertex)?,
         first_instance: src.u32(*first_instance)?,
     };
-    let mut term_ids = TermIdSource::new();
-    let term = src.term(expr, &mut term_ids)?;
-    let term = if kind == "VertexBody" { normalize_values(term, &mut term_ids).0 } else { term };
-    let (body, params) = extract_lambda_params_ref(&term);
+    let mut body = expr;
+    let mut params = Vec::new();
+    while let ("Lambda", [_, binders, inner]) = src.app(body)? {
+        for binder in src.vector(*binders)? {
+            let ("Bind", [sym, _]) = src.app(*binder)? else {
+                return Err(invalid("parameter binder"));
+            };
+            params.push(src.symbol(*sym)?);
+        }
+        body = *inner;
+    }
     let inputs = src.vector(*inputs)?.iter().map(|id| input(src, *id)).collect::<Result<Vec<_>, _>>()?;
     if params.len() != inputs.len() {
         return Err(invalid("stage parameter arity"));
@@ -63,12 +68,15 @@ pub(super) fn lower(
     let mut builder = FuncBuilder::new(inputs.iter().map(|i| i.ty.clone()).collect(), types::unit());
     let (model, suffix, output_ty, destination, target, value) = match (kind, src.app(*output)?) {
         ("VertexBody", ("Position", [ty])) => {
-            let mut locals = params
-                .iter()
-                .enumerate()
-                .map(|(i, (sym, _))| (*sym, builder.get_param(i).into()))
-                .collect();
-            let value = vertex_value(body, &mut builder, &mut locals)?;
+            let locals =
+                params.iter().enumerate().map(|(i, sym)| (*sym, builder.get_param(i).into())).collect();
+            let value = Vertex {
+                src,
+                builder: &mut builder,
+                params: locals,
+                values: LookupMap::default(),
+            }
+            .value(body)?;
             (
                 ExecutionModel::Vertex,
                 "vertex",
@@ -81,7 +89,7 @@ pub(super) fn lower(
         ("FragmentStub", ("ColorTarget", [ty, target])) => {
             // Temporary fragment placeholder. Publish its actual color attachment and descriptor layout.
             let ty = src.ty(*ty)?;
-            if *ty != types::vec(4, types::f32()) {
+            if ty != types::vec(4, types::f32()) {
                 return Err(OptimizeError::Unsupported("fragment placeholder color type"));
             }
             let black = InstKind::Op {
@@ -100,9 +108,6 @@ pub(super) fn lower(
         }
         _ => return Err(invalid("stage output")),
     };
-    if output_ty != &body.ty {
-        return Err(invalid("stage output type"));
-    }
     let slot = builder.new_place(output_ty.clone());
     builder.push_void_inst(InstKind::OutputSlot {
         index: 0,
@@ -111,16 +116,23 @@ pub(super) fn lower(
     builder.push_void_inst(InstKind::Store { place: slot, value })?;
     builder.terminate(Terminator::Return(None))?;
     let mut referenced = LookupSet::default();
-    body.walk(&mut |term: &TlcTerm| {
-        if let TermKind::Var(VarRef::Symbol(sym)) = term.kind {
-            referenced.insert(sym);
+    let mut seen = LookupSet::default();
+    let mut work = vec![body];
+    while let Some(id) = work.pop() {
+        if seen.insert(id) {
+            if let Term::App(head, children) = src.0.get(id) {
+                if let ("Param", [sym, _]) = (head.as_str(), children.as_slice()) {
+                    referenced.insert(src.symbol(*sym)?);
+                } else {
+                    work.extend(children.iter().copied());
+                }
+            }
         }
-        WalkDecision::Recurse
-    });
+    }
     let accesses = inputs
         .iter()
         .zip(&params)
-        .filter_map(|(input, (symbol, _))| {
+        .filter_map(|(input, symbol)| {
             let slot = input.descriptor_binding()?;
             (input.storage_binding().is_none() || referenced.contains(symbol))
                 .then_some((slot, ResourceAccess::Read))
@@ -134,7 +146,7 @@ pub(super) fn lower(
         parameter_inputs: (0..inputs.len()).map(|i| vec![i]).collect(),
         inputs,
         outputs: vec![EntryOutput {
-            ty: output_ty.clone(),
+            ty: output_ty,
             host: OutputHost {
                 target,
                 ..Default::default()
@@ -159,7 +171,7 @@ fn input(src: &Decode<'_>, id: TermId) -> Result<EntryInput, OptimizeError> {
         return Err(invalid("shader parameter"));
     };
     let logical = src.ty(*ty)?;
-    let mut ty = storage_value_type(&canonical_storage_buffer_ty(logical));
+    let mut ty = storage_value_type(&canonical_storage_buffer_ty(&logical));
     let mut host = InputHost::default();
     let kind = match src.app(*kind)? {
         ("BuiltinInput", [n]) => {
@@ -180,7 +192,7 @@ fn input(src: &Decode<'_>, id: TermId) -> Result<EntryInput, OptimizeError> {
                     let Some(size) = ty.array_size() else {
                         return Err(invalid("storage array size"));
                     };
-                    host.length = type_byte_size(&storage_value_type(logical))
+                    host.length = type_byte_size(&storage_value_type(&logical))
                         .map(|bytes| BufferLen::Fixed { bytes: bytes.into() });
                     ty = types::view_array_with_size(elem, size.clone(), types::buffer_tag(binding));
                     EntryInputKind::Storage {
@@ -204,68 +216,103 @@ fn input(src: &Decode<'_>, id: TermId) -> Result<EntryInput, OptimizeError> {
     })
 }
 
-/// Lower the pure operations used by the fullscreen vertex callback. Both arms of an eager select
-/// must be literals, so moving their evaluation cannot introduce a side effect or a trap.
-fn vertex_value(
-    term: &TlcTerm,
-    builder: &mut FuncBuilder,
-    locals: &mut LookupMap<SymbolId, ValueRef>,
-) -> Result<ValueRef, OptimizeError> {
-    let inst = match &term.kind {
-        TermKind::Var(VarRef::Symbol(sym)) => {
-            let Some(value) = locals.get(sym) else {
-                return Err(invalid("bound vertex variable"));
-            };
+/// Only the speculatable operations of the selected vertex can enter this SSA value cache.
+struct Vertex<'a, 'dag> {
+    src: &'a Decode<'dag>,
+    builder: &'a mut FuncBuilder,
+    params: LookupMap<SymbolId, ValueRef>,
+    values: LookupMap<TermId, ValueRef>,
+}
+
+impl Vertex<'_, '_> {
+    fn value(&mut self, id: TermId) -> Result<ValueRef, OptimizeError> {
+        if let Some(value) = self.values.get(&id) {
             return Ok(*value);
         }
-        TermKind::Let { name, rhs, body, .. } => {
-            let value = vertex_value(rhs, builder, locals)?;
-            locals.insert(*name, value);
-            return vertex_value(body, builder, locals);
-        }
-        TermKind::IntLit(n) if term.ty == types::i32() => {
-            return Ok(ValueRef::Const(ConstantValue::I32(
-                n.parse().map_err(|_| invalid("i32 literal"))?,
-            )))
-        }
-        TermKind::FloatLit(n) => return Ok(ValueRef::Const(ConstantValue::from_f32(*n))),
-        TermKind::App { func, args } => {
-            let tag = match &func.kind {
-                TermKind::BinOp(op) => OpTag::BinOp(op.op),
-                TermKind::Var(VarRef::Builtin { id, overload_idx }) => OpTag::Intrinsic {
-                    id: *id,
-                    overload_idx: *overload_idx,
-                },
-                _ => return Err(OptimizeError::Unsupported("vertex callee")),
-            };
-            let operands =
-                args.iter().map(|arg| vertex_value(arg, builder, locals)).collect::<Result<_, _>>()?;
-            InstKind::Op { tag, operands }
-        }
-        TermKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } if matches!(then_branch.kind, TermKind::FloatLit(_))
-            && matches!(else_branch.kind, TermKind::FloatLit(_)) =>
-        {
-            InstKind::select(
-                vertex_value(else_branch, builder, locals)?,
-                vertex_value(then_branch, builder, locals)?,
-                vertex_value(cond, builder, locals)?,
-            )
-        }
-        TermKind::VecLit(fields) => {
-            let operands =
-                fields.iter().map(|f| vertex_value(f, builder, locals)).collect::<Result<_, _>>()?;
-            InstKind::Op {
-                tag: OpTag::Vector,
-                operands,
+        let src = self.src;
+        let (inst, ty) = match src.app(id)? {
+            ("Param", [sym, _]) => {
+                let Some(value) = self.params.get(&src.symbol(*sym)?) else {
+                    return Err(invalid("vertex parameter"));
+                };
+                return Ok(*value);
             }
-        }
-        _ => return Err(OptimizeError::Unsupported("vertex expression")),
-    };
-    Ok(builder.push_inst(inst, term.ty.clone())?.into())
+            ("I32", [n]) => {
+                return Ok(ValueRef::Const(ConstantValue::I32(
+                    i32::try_from(src.number(*n)?).map_err(|_| invalid("i32 literal"))?,
+                )))
+            }
+            ("F32", [n]) => {
+                return Ok(ValueRef::Const(ConstantValue::from_f32(f32::from_bits(
+                    src.u32(*n)?,
+                ))))
+            }
+            ("Eq", [ty, a, b]) => (
+                InstKind::Op {
+                    tag: OpTag::BinOp(BinaryOperator::Equal),
+                    operands: vec![self.value(*a)?, self.value(*b)?],
+                },
+                src.ty(*ty)?,
+            ),
+            ("Intrinsic", [ty, id, overload, args]) => {
+                let Some(def) = catalog().defs().get(src.usize(*id)?) else {
+                    return Err(invalid("builtin"));
+                };
+                let overload_idx = src.usize(*overload)?;
+                if !def.is_speculatable(overload_idx) {
+                    return Err(OptimizeError::Unsupported("non-speculatable vertex intrinsic"));
+                }
+                let operands =
+                    src.vector(*args)?.iter().map(|v| self.value(*v)).collect::<Result<_, _>>()?;
+                (
+                    InstKind::Op {
+                        tag: OpTag::Intrinsic {
+                            id: def.id,
+                            overload_idx,
+                        },
+                        operands,
+                    },
+                    src.ty(*ty)?,
+                )
+            }
+            ("If", [cond, yes, no]) if src.app(*yes)?.0 == "F32" && src.app(*no)?.0 == "F32" => (
+                InstKind::select(self.value(*no)?, self.value(*yes)?, self.value(*cond)?),
+                types::f32(),
+            ),
+            ("VecLit", [ty, fields]) => {
+                let operands =
+                    src.vector(*fields)?.iter().map(|v| self.value(*v)).collect::<Result<_, _>>()?;
+                (
+                    InstKind::Op {
+                        tag: OpTag::Vector,
+                        operands,
+                    },
+                    src.ty(*ty)?,
+                )
+            }
+            ("TupleProj", [_, tuple, index]) => {
+                let ("Tuple", [_, fields]) = src.app(*tuple)? else {
+                    return Err(invalid("vertex tuple"));
+                };
+                let index = src.usize(*index)?;
+                let fields = src.vector(*fields)?;
+                let Some(selected) = fields.get(index) else {
+                    return Err(invalid("vertex tuple field"));
+                };
+                // The current vertex ABI packages position with unit. Only unit fields can be discarded.
+                for (i, &field) in fields.iter().enumerate() {
+                    if i != index && src.app(field)?.0 != "UnitLit" {
+                        return Err(OptimizeError::Unsupported("discarded vertex tuple field"));
+                    }
+                }
+                return self.value(*selected);
+            }
+            _ => return Err(OptimizeError::Unsupported("vertex expression")),
+        };
+        let value = self.builder.push_inst(inst, ty)?.into();
+        self.values.insert(id, value);
+        Ok(value)
+    }
 }
 
 pub(super) fn publish(

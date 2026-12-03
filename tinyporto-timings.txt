@@ -2,3 +2,5 @@
 3.953 s | df9b9544 imported typed placeholders and emitted 31 named stub entry points.
 4.498 s | Native recursive TLC expressions and symbol IDs, Rust-interned TypeRef, fresh scalar graph at SSA export.
 4.683 s | Lowered the first reflection vertex from egglog with its real graphics interface and host draw; 30 entry bodies still stubbed.
+2.823 s | Median of three release wyn builds: constructor-typed value DAG, TypeOf queries, scalar folding and vertex extraction in the primary egglog graph.
+2.860 s | Median of three release wyn builds: native fundamental type constructors, TypeRef for remaining types, TypeOf queries on the value DAG.

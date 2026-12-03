@@ -1,18 +1,34 @@
 //! The mid-end owns the egglog graph from TLC import through SSA extraction.
 use crate::ssa::builder::BuilderError;
+use crate::types::TypeName;
 use crate::PipelineTopologyPolicy;
 use egglog_engine::EGraph;
 use std::marker::PhantomData;
 
 pub mod cost;
+mod extract;
 mod from_tlc;
 mod graphics;
-mod scalar;
 mod to_ssa;
-mod to_tlc;
 
 pub use from_tlc::{from_tlc, TlcTerm};
 pub use to_ssa::to_ssa;
+
+const FUNDAMENTAL_TYPES: &[(TypeName, &str)] = &[
+    (TypeName::Bool, "TyBool"),
+    (TypeName::Int(8), "TyI8"),
+    (TypeName::Int(16), "TyI16"),
+    (TypeName::Int(32), "TyI32"),
+    (TypeName::Int(64), "TyI64"),
+    (TypeName::UInt(8), "TyU8"),
+    (TypeName::UInt(16), "TyU16"),
+    (TypeName::UInt(32), "TyU32"),
+    (TypeName::UInt(64), "TyU64"),
+    (TypeName::Float(16), "TyF16"),
+    (TypeName::Float(32), "TyF32"),
+    (TypeName::Float(64), "TyF64"),
+    (TypeName::Unit, "TyUnit"),
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum OptimizeError {
@@ -65,9 +81,10 @@ pub fn optimize(program: Program<Fused>) -> Result<Program<Optimized>, OptimizeE
 }
 
 pub fn optimize_with_policy(
-    program: Program<Fused>,
+    mut program: Program<Fused>,
     _policy: ScalarOptimization,
 ) -> Result<Program<Optimized>, OptimizeError> {
+    program.graph.parse_and_run_program(None, "(run-schedule (saturate scalar-folding))")?;
     Ok(program.advance())
 }
 
@@ -123,7 +140,7 @@ fn standalone_constant_folding() {
     use egglog_engine::CommandOutput;
     let mut graph = EGraph::default();
     let program = concat!(
-        include_str!("scalar.egg"),
+        include_str!("schema.egg"),
         "\n",
         include_str!("tests/constant_folding.egg")
     );
@@ -131,5 +148,5 @@ fn standalone_constant_folding() {
     let Some(CommandOutput::ExtractBest(dag, _, term)) = output.last() else {
         panic!("expected an extracted entry");
     };
-    assert_eq!(dag.to_string(*term), r#"(EntryDef "main" (ReturnBody (Int 5)))"#);
+    assert_eq!(dag.to_string(*term), r#"(EntryDef "main" (ReturnBody (I32 5)))"#);
 }

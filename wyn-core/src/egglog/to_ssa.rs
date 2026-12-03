@@ -1,5 +1,6 @@
 //! Extract host-visible entries and lower their bodies into destination-passing SSA.
-use super::{graphics, scalar, HostPrepared, OptimizeError, Program};
+use super::extract::{invalid, Decode};
+use super::{graphics, HostPrepared, OptimizeError, Program};
 use crate::ast::Span;
 use crate::flow::ExecutionModel;
 use crate::host::{
@@ -14,36 +15,63 @@ use crate::ssa::context::BackendGlobal;
 use crate::ssa::stage::Elaborated;
 use crate::ssa::types::{ConstantValue, EntryPoint, Function, InstKind, Terminator, ValueRef};
 use crate::{types, BindingRef, CodegenTarget, FunctionId, ResourceAccess};
-use egglog_engine::{ast::Literal, Term, TermDag, TermId};
+use egglog_engine::CommandOutput;
 use std::num::NonZeroU32;
-use wyn_base::IdSource;
+use wyn_base::{timing, IdSource};
 
 pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<Elaborated, OptimizeError> {
     // One minimum-cost extraction over all ProgramEntry rows, sharing the term DAG.
     let mut ids = IdSource::new();
-    let (scalar, graphics) = scalar::lower(program.graph, &program.types, &mut ids)?;
-    let (rows, _, dag) = scalar.function_to_dag("ProgramEntry", usize::MAX, false)?;
-    if rows.is_empty() && graphics.is_empty() {
+    if log::log_enabled!(target: "wyn_core::egglog::tables", log::Level::Debug) {
+        if let CommandOutput::PrintAllFunctionsSize(rows) = program.graph.print_size(None)? {
+            for (name, size) in rows {
+                log::debug!(target: "wyn_core::egglog::tables", "{name} {size}");
+            }
+        }
+    }
+    let (rows, _, dag) = timing::time("egglog / extract entries", || {
+        program.graph.function_to_dag("ProgramEntry", usize::MAX, false)
+    })?;
+    drop(program.graph);
+    let src = Decode(&dag, &program.types);
+    if rows.is_empty() {
         return Err(OptimizeError::Output("program has no entries".into()));
     }
     let mut bodies = Vec::with_capacity(rows.len());
+    let mut graphics = Vec::new();
     for row in rows {
-        let [entry] = children(&dag, row, "ProgramEntry")?;
-        let [name, body] = children(&dag, entry, "EntryDef")?;
-        let Term::Lit(Literal::String(name)) = dag.get(name) else {
-            return Err(OptimizeError::Output("expected entry name".into()));
+        let ("ProgramEntry", [entry]) = src.app(row)? else {
+            return Err(invalid("entry"));
         };
-        log::trace!("extracted {}", dag.to_string(entry));
-        let result = match dag.get(body) {
-            Term::App(op, args) if op == "EmptyBody" && args.is_empty() => None,
-            _ => {
-                let [expr] = children(&dag, body, "ReturnBody")?;
-                let [number] = children(&dag, expr, "Int")?;
-                let Term::Lit(Literal::Int(value)) = dag.get(number) else {
-                    return Err(OptimizeError::Output("expected integer literal".into()));
+        let ("EntryDef", [name, body]) = src.app(*entry)? else {
+            return Err(invalid("entry definition"));
+        };
+        let name = src.text(*name)?;
+        let result = match src.app(*body)? {
+            ("EmptyBody", []) | ("StubBody", [_]) => None,
+            ("ReturnBody", [expr]) => {
+                let ("I32", [number]) = src.app(*expr)? else {
+                    return Err(OptimizeError::Unsupported(
+                        "scalar result requires a folded i32 literal",
+                    ));
                 };
-                Some(i32::try_from(*value).map_err(|_| OptimizeError::Unsupported("result outside i32"))?)
+                Some(i32::try_from(src.number(*number)?).map_err(|_| invalid("i32 result"))?)
             }
+            (stage @ ("VertexBody" | "FragmentStub"), [interface, expr]) => {
+                if stage == "VertexBody" {
+                    log::trace!("extracted vertex {}", dag.to_string(row));
+                }
+                graphics.push(graphics::lower(
+                    &src,
+                    name,
+                    stage,
+                    *interface,
+                    *expr,
+                    ids.next_id(),
+                )?);
+                continue;
+            }
+            _ => return Err(invalid("entry body")),
         };
         bodies.push((name, result));
     }
@@ -88,8 +116,8 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
             uses.record(0, Access::WriteOnly);
             accesses.insert(binding, ResourceAccess::Write);
             pipeline.source_results.push(SourceResultBinding {
-                entry: name.clone(),
-                name: name.clone(),
+                entry: name.to_owned(),
+                name: name.to_owned(),
                 kind: ResultKind::Value,
                 layout: ResultLayout::Scalar(ResultScalar::I32),
                 shape: Default::default(),
@@ -104,8 +132,8 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         let local_size = (1, 1, 1);
         pipeline.pipelines.push(Pipeline::Compute(ComputePipeline {
             stages: vec![ComputeStage {
-                entry_point: name.clone(),
-                owner: name.clone(),
+                entry_point: name.to_owned(),
+                owner: name.to_owned(),
                 workgroup_size: local_size,
                 dispatch_size: DispatchSize::Fixed {
                     x: 1,
@@ -121,7 +149,7 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         }));
         entries.push(EntryPoint {
             id: ids.next_id(),
-            name: name.clone(),
+            name: name.to_owned(),
             body,
             execution_model: ExecutionModel::Compute { local_size },
             inputs: vec![],
@@ -141,24 +169,6 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         entries,
         BackendGlobal { pipeline, target },
     ))
-}
-
-fn children<const N: usize>(
-    dag: &TermDag,
-    id: TermId,
-    op: &'static str,
-) -> Result<[TermId; N], OptimizeError> {
-    if let Term::App(name, args) = dag.get(id) {
-        if name == op {
-            if let Ok(children) = args.as_slice().try_into() {
-                return Ok(children);
-            }
-        }
-    }
-    Err(OptimizeError::Output(format!(
-        "expected {op} in extracted term, got {}",
-        dag.to_string(id)
-    )))
 }
 
 // The value function returns the extracted literal. Its compute entry writes the host destination.
