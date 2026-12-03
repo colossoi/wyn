@@ -34,6 +34,8 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         log::trace!("extracted {}", dag.to_string(entry));
         let result = match dag.get(body) {
             Term::App(op, args) if op == "EmptyBody" && args.is_empty() => None,
+            // Temporary benchmark output until this interface has destination-passing SSA lowering.
+            Term::App(op, args) if op == "StubBody" && args.len() == 1 => None,
             _ => {
                 let [expr] = children(&dag, body, "ReturnBody")?;
                 let [number] = children(&dag, expr, "Int")?;

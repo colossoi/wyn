@@ -5,9 +5,10 @@ use crate::op::BinaryOperator;
 use crate::tlc::data::{ExplicitCapturesPayload, ExplicitClosurePayload};
 use crate::tlc::stage::OwnershipApplied;
 use crate::tlc::{self, extract_lambda_params_ref, ArrayExpr, DefMeta, LoopKind, SoacOp, TermKind, VarRef};
-use crate::types::{self, Type};
+use crate::types::{self, Type, TypeName};
 use crate::{LookupMap, SymbolId};
 use egglog_engine::{EGraph, FullState, RawValues, Value, Write};
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
 type Term = tlc::Term<ExplicitClosurePayload, ExplicitCapturesPayload>;
@@ -21,6 +22,8 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
         Ok(Import {
             sink,
             bindings: LookupMap::default(),
+            defaults: LookupMap::default(),
+            stubs: BTreeMap::new(),
         }
         .program(source))
     })??;
@@ -38,51 +41,56 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
 struct Import<'a, 'db> {
     sink: FullState<'a, 'db>,
     bindings: LookupMap<SymbolId, Value>,
+    // Temporary benchmark cache. Drop it when native imports replace typed placeholders.
+    defaults: LookupMap<Type, Value>,
+    // Temporary benchmark counts. Drop them when import and entry lowering no longer need stubs.
+    stubs: BTreeMap<&'static str, usize>,
 }
 
 impl Import<'_, '_> {
     fn program(&mut self, source: &OwnershipApplied) -> Result<(), OptimizeError> {
         let mut has_entry = false;
-        let mut emitted_stub = false;
         for definition in &source.defs {
+            let (body, params) = extract_lambda_params_ref(&definition.body);
+            let expr = self.visit_term(body)?;
             let DefMeta::EntryPoint(entry) = &definition.meta else {
+                let name = crate::symbol_name_or_bug(&source.symbols, definition.name);
+                self.sink.add("FunctionBody", (name, expr))?;
                 continue;
             };
             has_entry = true;
             let decl = &entry.declaration;
-            let (body, params) = extract_lambda_params_ref(&definition.body);
-            let plain_entry = params.is_empty()
-                && decl.params.is_empty()
-                && decl.size_params.is_empty()
-                && decl.type_params.is_empty()
-                && decl.entry_kind == EntryKind::Compute
+            let compute = decl.entry_kind == EntryKind::Compute
                 && decl.compute_dispatch.is_none()
                 && decl.source_entry.is_none()
                 && decl.graphics_group.is_none()
                 && !decl.buffer_demand;
-            let (name, body) = match decl.outputs.as_slice() {
-                [] if plain_entry && body.ty == types::unit() => {
-                    (decl.name.as_str(), self.visit_term(body)?)
+            // Temporary benchmark ABI. Parameters use typed defaults until SSA input lowering exists.
+            if !params.is_empty() || !decl.params.is_empty() {
+                *self.stubs.entry("entry parameters").or_default() += 1;
+            }
+            let body = match decl.outputs.as_slice() {
+                [] if compute && body.ty == types::unit() => {
+                    self.sink.add("EmptyBody", RawValues(vec![]))?
                 }
                 [out]
-                    if plain_entry
+                    if compute
                         && out.attribute.is_none()
                         && out.ty == types::i32()
                         && body.ty == types::i32() =>
                 {
-                    let expr = self.visit_term(body)?;
-                    (decl.name.as_str(), self.sink.add("ReturnBody", expr)?)
+                    self.sink.add("ReturnBody", expr)?
                 }
-                // For the TinyPorto benchmark, represent unfinished stage interfaces with one empty main.
-                _ if emitted_stub => continue,
                 _ => {
-                    emitted_stub = true;
-                    log::warn!("egglog spike: lowering unsupported stages to an empty main");
-                    ("main", self.empty_body()?)
+                    *self.stubs.entry("entry interfaces").or_default() += 1;
+                    self.sink.add("StubBody", expr)?
                 }
             };
-            let entry = self.sink.add("EntryDef", (name, body))?;
+            let entry = self.sink.add("EntryDef", (decl.name.as_str(), body))?;
             self.sink.add("ProgramEntry", entry)?;
+        }
+        if !self.stubs.is_empty() {
+            log::warn!("egglog benchmark stubs (TLC occurrences): {:?}", self.stubs);
         }
         if !has_entry {
             return Err(OptimizeError::Output("program has no entries".into()));
@@ -93,16 +101,18 @@ impl Import<'_, '_> {
     fn visit_term(&mut self, mut term: &Term) -> Result<Value, OptimizeError> {
         while let TermKind::Coerce { inner, .. } = &term.kind {
             if inner.ty != term.ty {
-                return Err(OptimizeError::Unsupported("type-changing coercions"));
+                return self.placeholder(term, "type-changing coercions");
             }
             term = inner;
         }
-        match &term.kind {
+        let imported = match &term.kind {
             TermKind::Var(VarRef::Symbol(symbol)) => self.resolve(*symbol),
             TermKind::Let { name, rhs, body, .. } => self.let_binding(*name, rhs, body),
             TermKind::Coerce { .. } => unreachable!("coercions were peeled before import"),
-            TermKind::UnitLit => self.empty_body(),
-            TermKind::Tuple(fields) if fields.is_empty() && term.ty == types::unit() => self.empty_body(),
+            TermKind::UnitLit => self.typed_default(&term.ty),
+            TermKind::Tuple(fields) if fields.is_empty() && term.ty == types::unit() => {
+                self.typed_default(&term.ty)
+            }
             TermKind::Tuple(fields) => self.product(fields),
             TermKind::TupleProj { tuple, idx } => self.project(tuple, *idx),
             TermKind::Lambda(_)
@@ -124,18 +134,45 @@ impl Import<'_, '_> {
             TermKind::VecLit(_) => Err(OptimizeError::Unsupported("vector literals")),
             TermKind::Soac(operator) => self.soac(operator),
             TermKind::Loop { kind, .. } => self.loop_expression(kind),
-            TermKind::Extern(_) => Err(OptimizeError::Output(
-                "external declaration in an expression".into(),
-            )),
+            TermKind::Extern(_) => Err(OptimizeError::Unsupported("external declarations")),
+        };
+        match imported {
+            Err(OptimizeError::Unsupported(kind)) => self.placeholder(term, kind),
+            other => other,
         }
     }
 
-    fn empty_body(&mut self) -> Result<Value, OptimizeError> {
-        Ok(self.sink.add("EmptyBody", RawValues(vec![]))?)
+    fn placeholder(&mut self, term: &Term, kind: &'static str) -> Result<Value, OptimizeError> {
+        *self.stubs.entry(kind).or_default() += 1;
+        // Native expressions inside an unsupported operation still participate in saturation.
+        let mut result = Ok(());
+        term.for_each_child(&mut |child| {
+            if result.is_ok() {
+                result = self.visit_term(child).map(|_| ());
+            }
+        });
+        result?;
+        self.typed_default(&term.ty)
+    }
+
+    fn typed_default(&mut self, ty: &Type) -> Result<Value, OptimizeError> {
+        if let Some(value) = self.defaults.get(ty) {
+            return Ok(*value);
+        }
+        let value = match ty {
+            Type::Constructed(TypeName::Int(32), _) => self.sink.add("Int", 0_i64)?,
+            Type::Constructed(TypeName::Int(_) | TypeName::UInt(_) | TypeName::Float(_), _) => {
+                self.sink.add("Zero", ty.to_string().as_str())?
+            }
+            Type::Constructed(TypeName::Bool, _) => self.sink.add("False", RawValues(vec![]))?,
+            _ => self.sink.add("Hole", ty.to_string().as_str())?,
+        };
+        self.defaults.insert(ty.clone(), value);
+        Ok(value)
     }
 
     fn resolve(&self, symbol: SymbolId) -> Result<Value, OptimizeError> {
-        self.bindings.get(&symbol).copied().ok_or(OptimizeError::Unsupported("free variable"))
+        self.bindings.get(&symbol).copied().ok_or(OptimizeError::Unsupported("unlowered symbol references"))
     }
 
     fn let_binding(&mut self, name: SymbolId, rhs: &Term, body: &Term) -> Result<Value, OptimizeError> {

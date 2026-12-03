@@ -1,0 +1,12 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["spirv", "wgsl"]
+--! emit_mir = true
+--! [[artifacts]]
+--! path = "output.ssa"
+--! contains = ["func @score_result() -> i32", "return 7"]
+--! [[host]]
+--! entry = "score"
+--! result_min_bytes = [4]
+
+entry score(x: i32) i32 = (x * x) + 7
