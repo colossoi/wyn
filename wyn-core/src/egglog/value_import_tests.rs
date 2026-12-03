@@ -89,7 +89,7 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
     let sort = graph.get_sort_by_name("Region").unwrap();
     for (root, expected, count) in [(roots[0], [0, 0], 1), (roots[1], [0, 1], 2)] {
         let (dag, root, _) = graph.extract_value(sort, root).unwrap();
-        let src = Decode(&dag, &types);
+        let src = Decode(&dag, &types, &graph);
         let counter = AtomicI32::new(0);
         let plan = src.schedule(root).unwrap();
         let mut values = LookupMap::default();
@@ -158,7 +158,7 @@ fn fundamental_types_round_trip_without_arena_slots() {
     let sort = graph.get_sort_by_name("Type").unwrap();
     for (value, head, ty) in values {
         let (dag, root, _) = graph.extract_value(sort, value).unwrap();
-        let src = Decode(&dag, &arena);
+        let src = Decode(&dag, &arena, &graph);
         assert_eq!(src.app(root).unwrap(), (*head, &[][..]));
         assert_eq!(src.ty(root).unwrap(), ty);
     }

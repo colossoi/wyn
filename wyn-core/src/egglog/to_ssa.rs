@@ -1,24 +1,39 @@
 //! Extract host-visible entries and lower their bodies into destination-passing SSA.
+use super::destinations::Representation;
 use super::extract::{invalid, Decode};
-use super::values::lower_region;
+use super::values::{lower_region, Destination};
 use super::{graphics, HostPrepared, OptimizeError, Program};
 use crate::ast::Span;
 use crate::flow::ExecutionModel;
 use crate::host::{
-    Access, Binding, BufferLen, BufferUsage, ComputePipeline, ComputeStage, DispatchSize, FrameGraph,
-    ModuleInterface, Pipeline, ResultKind, ResultLayout, ResultScalar, SourceResultBinding,
+    Access, Binding, BufferLen, BufferUsage, ComputePipeline, ComputeStage, DispatchSize, Expr, FrameGraph,
+    ModuleInterface, Pipeline, ResultKind, ResultShape, SourceResultBinding,
 };
-use crate::interface::lowering::AUTO_STORAGE_SET;
-use crate::interface::{BindingExposure, EntryOutput, EntryOutputKind};
+use crate::interface::results::result_layout_with_storage;
+use crate::interface::{
+    BindingExposure, EntryInput, EntryInputKind, EntryOutput, EntryOutputKind, StorageAccess,
+};
 use crate::op::{OpTag, PureViewSource};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::context::BackendGlobal;
 use crate::ssa::stage::Elaborated;
 use crate::ssa::types::{ConstantValue, EntryPoint, Function, InstKind, Terminator, ValueRef};
-use crate::{types, BindingRef, CodegenTarget, FunctionId, ResourceAccess};
+use crate::types::{self, TypeExt};
+use crate::{BindingRef, CodegenTarget, FunctionId, ResourceAccess};
 use egglog_engine::{CommandOutput, TermId};
 use std::num::NonZeroU32;
 use wyn_base::{timing, IdSource};
+
+enum ComputeBody {
+    Empty,
+    Unit(TermId),
+    Scalar(TermId),
+    Array {
+        symbol: TermId,
+        input: TermId,
+        region: TermId,
+    },
+}
 
 pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<Elaborated, OptimizeError> {
     // One minimum-cost extraction over all ProgramEntry rows, sharing the term DAG.
@@ -33,8 +48,8 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
     let (rows, _, dag) = timing::time("egglog / extract entries", || {
         program.graph.function_to_dag("ProgramEntry", usize::MAX, false)
     })?;
-    drop(program.graph);
-    let src = Decode(&dag, &program.types);
+    let _lower = timing::span("egglog / lower entries to SSA");
+    let src = Decode(&dag, &program.types, &program.graph);
     if rows.is_empty() {
         return Err(OptimizeError::Output("program has no entries".into()));
     }
@@ -48,10 +63,18 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
             return Err(invalid("entry definition"));
         };
         let name = src.text(*name)?;
+        if src.app(*body)?.0 == "BufferBody" {
+            log::trace!("extracted array entry {}", dag.to_string(row));
+        }
         let result = match src.app(*body)? {
-            ("EmptyBody", []) | ("StubBody", [_]) => None,
-            ("ReturnBody", [region]) => Some((*region, true)),
-            ("UnitBody", [region]) => Some((*region, false)),
+            ("EmptyBody", []) | ("StubBody", [_]) => ComputeBody::Empty,
+            ("ReturnBody", [region]) => ComputeBody::Scalar(*region),
+            ("UnitBody", [region]) => ComputeBody::Unit(*region),
+            ("BufferBody", [symbol, input, region]) => ComputeBody::Array {
+                symbol: *symbol,
+                input: *input,
+                region: *region,
+            },
             (stage @ ("VertexBody" | "FragmentStub"), [interface, expr]) => {
                 if stage == "VertexBody" {
                     log::trace!("extracted vertex {}", dag.to_string(row));
@@ -75,53 +98,118 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
     let mut entries = Vec::with_capacity(bodies.len());
     let mut functions = Vec::new();
     let mut function_ids = IdSource::new();
-    let mut binding_ids = IdSource::new();
     for (name, result) in bodies {
         let mut builder = FuncBuilder::new(vec![], types::unit());
+        let mut inputs = Vec::new();
+        let mut dispatch_x = 1;
         let mut outputs = Vec::new();
         let mut bindings = Vec::new();
         let mut uses = crate::host::StageBindingUses::default();
         let mut accesses = crate::LookupMap::default();
-        if let Some((region, false)) = result {
-            if lower_region(&src, region, &mut builder, Default::default())?.is_some() {
+        if let ComputeBody::Unit(region) = result {
+            let (_, _, result) = src.region_parts(region)?;
+            if !matches!(src.app(result)?, ("UnitLit", [])) {
                 return Err(invalid("unit entry result"));
             }
-        }
-        if let Some((region, true)) = result {
-            let binding = BindingRef::new(AUTO_STORAGE_SET, binding_ids.next_id());
-            functions.push(scalar_result(
-                name,
+            lower_region(
                 &src,
                 region,
-                function_ids.next_id(),
-                binding,
                 &mut builder,
-            )?);
+                Default::default(),
+                Destination::Discard,
+            )?;
+        }
+        if matches!(result, ComputeBody::Scalar(_) | ComputeBody::Array { .. }) {
+            let Representation::Buffer { binding, length } = src.entry_output(name)? else {
+                return Err(invalid("compute output buffer"));
+            };
+            let (output_ty, shape) = match result {
+                ComputeBody::Array {
+                    symbol,
+                    input,
+                    region,
+                } => {
+                    let ("ShaderParam", [input_name, ty, storage]) = src.app(input)? else {
+                        return Err(invalid("array parameter"));
+                    };
+                    let ("StorageInput", [set, slot]) = src.app(*storage)? else {
+                        return Err(invalid("array input binding"));
+                    };
+                    let input_binding = BindingRef::new(src.u32(*set)?, src.u32(*slot)?);
+                    let input_name = src.text(*input_name)?;
+                    let ty = src.ty(*ty)?;
+                    let Some(size) = ty.array_size() else {
+                        return Err(invalid("map input size"));
+                    };
+                    let view_ty = types::view_array_with_size(
+                        &types::i32(),
+                        size.clone(),
+                        types::buffer_tag(input_binding),
+                    );
+                    builder = FuncBuilder::new(vec![view_ty.clone()], types::unit());
+                    inputs.push(EntryInput {
+                        name: input_name.into(),
+                        ty: view_ty,
+                        host: (),
+                        kind: EntryInputKind::Storage {
+                            exposure: BindingExposure::Host(input_binding),
+                            access: StorageAccess::ReadOnly,
+                        },
+                    });
+                    let source = buffer_view(&mut builder, input_binding, length)?;
+                    let params = [(src.symbol(symbol)?, source)].into_iter().collect();
+                    let out = buffer_view(&mut builder, binding, length)?;
+                    lower_region(&src, region, &mut builder, params, Destination::Buffer(out))?;
+                    bindings.push(buffer(
+                        input_name.into(),
+                        input_binding,
+                        length,
+                        Access::ReadOnly,
+                        BufferUsage::Input,
+                    ));
+                    uses.record(0, Access::ReadOnly);
+                    accesses.insert(input_binding, ResourceAccess::Read);
+                    dispatch_x = length;
+                    (
+                        types::sized_array(length as usize, types::i32()),
+                        ResultShape::Rectangular(vec![Expr::Integer(i64::from(length))]),
+                    )
+                }
+                ComputeBody::Scalar(region) if length == 1 => {
+                    functions.push(scalar_result(
+                        name,
+                        &src,
+                        region,
+                        function_ids.next_id(),
+                        binding,
+                        &mut builder,
+                    )?);
+                    (types::i32(), ResultShape::default())
+                }
+                _ => return Err(invalid("compute result layout")),
+            };
             outputs.push(EntryOutput {
-                ty: types::i32(),
+                ty: output_ty.clone(),
                 host: (),
                 kind: EntryOutputKind::Storage {
                     exposure: BindingExposure::Host(binding),
                 },
             });
-            bindings.push(Binding::StorageBuffer {
-                set: binding.set,
-                binding: binding.binding,
-                access: Access::WriteOnly,
-                usage: BufferUsage::Output,
-                name: format!("{name}_output"),
-                resource: None,
-                length: Some(BufferLen::Fixed { bytes: 4 }),
-                members: vec![],
-            });
-            uses.record(0, Access::WriteOnly);
+            uses.record(bindings.len(), Access::WriteOnly);
+            bindings.push(buffer(
+                format!("{name}_output"),
+                binding,
+                length,
+                Access::WriteOnly,
+                BufferUsage::Output,
+            ));
             accesses.insert(binding, ResourceAccess::Write);
             pipeline.source_results.push(SourceResultBinding {
                 entry: name.to_owned(),
                 name: name.to_owned(),
                 kind: ResultKind::Value,
-                layout: ResultLayout::Scalar(ResultScalar::I32),
-                shape: Default::default(),
+                layout: result_layout_with_storage(&output_ty, &output_ty),
+                shape,
                 result: 0,
                 pipeline_index: pipeline.pipelines.len(),
                 set: binding.set,
@@ -137,7 +225,7 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                 owner: name.to_owned(),
                 workgroup_size: local_size,
                 dispatch_size: DispatchSize::Fixed {
-                    x: 1,
+                    x: dispatch_x,
                     y: 1,
                     z: 1,
                     explicit: false,
@@ -146,15 +234,15 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                 uses,
             }],
             bindings,
-            default_total_threads: NonZeroU32::new(1),
+            default_total_threads: NonZeroU32::new(dispatch_x),
         }));
         entries.push(EntryPoint {
             id: ids.next_id(),
             name: name.to_owned(),
             body,
             execution_model: ExecutionModel::Compute { local_size },
-            inputs: vec![],
-            parameter_inputs: vec![],
+            parameter_inputs: (0..inputs.len()).map(|i| vec![i]).collect(),
+            inputs,
             outputs,
             storage_bindings: vec![],
             stage_descriptor_storage_accesses: accesses.clone(),
@@ -181,9 +269,15 @@ fn scalar_result(
     binding: BindingRef,
     entry: &mut FuncBuilder,
 ) -> Result<Function, OptimizeError> {
-    let literal = |n| ValueRef::Const(ConstantValue::I32(n));
     let mut function = FuncBuilder::new(vec![], types::i32());
-    let Some(value) = lower_region(src, region, &mut function, Default::default())? else {
+    let Some(value) = lower_region(
+        src,
+        region,
+        &mut function,
+        Default::default(),
+        Destination::Virtual,
+    )?
+    else {
         return Err(invalid("i32 result"));
     };
     function.terminate(Terminator::Return(Some(value)))?;
@@ -194,17 +288,11 @@ fn scalar_result(
         },
         types::i32(),
     )?;
-    let view = entry.push_inst(
-        InstKind::Op {
-            tag: OpTag::StorageView(PureViewSource::Storage(binding)),
-            operands: vec![literal(0), literal(1)],
-        },
-        types::view_array_of(&types::i32(), types::buffer_tag(binding)),
-    )?;
+    let view = buffer_view(entry, binding, 1)?;
     let slot = entry.new_place(types::i32());
     entry.push_void_inst(InstKind::ViewIndex {
-        view: view.into(),
-        index: literal(0),
+        view,
+        index: ValueRef::Const(ConstantValue::I32(0)),
         result: slot,
     })?;
     entry.push_void_inst(InstKind::Store {
@@ -218,4 +306,37 @@ fn scalar_result(
         span: Span::generated(),
         linkage_name: None,
     })
+}
+
+fn buffer(name: String, binding: BindingRef, length: u32, access: Access, usage: BufferUsage) -> Binding {
+    Binding::StorageBuffer {
+        set: binding.set,
+        binding: binding.binding,
+        access,
+        usage,
+        name,
+        resource: None,
+        length: Some(BufferLen::Fixed {
+            bytes: u64::from(length) * 4,
+        }),
+        members: vec![],
+    }
+}
+
+fn buffer_view(
+    builder: &mut FuncBuilder,
+    binding: BindingRef,
+    length: u32,
+) -> Result<ValueRef, OptimizeError> {
+    let view = builder.push_inst(
+        InstKind::Op {
+            tag: OpTag::StorageView(PureViewSource::Storage(binding)),
+            operands: vec![
+                ValueRef::Const(ConstantValue::U32(0)),
+                ValueRef::Const(ConstantValue::U32(length)),
+            ],
+        },
+        types::view_array_of(&types::i32(), types::buffer_tag(binding)),
+    )?;
+    Ok(view.into())
 }

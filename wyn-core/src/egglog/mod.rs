@@ -4,8 +4,10 @@ use crate::types::TypeName;
 use crate::PipelineTopologyPolicy;
 use egglog_engine::EGraph;
 use std::marker::PhantomData;
+use wyn_base::timing;
 
 pub mod cost;
+mod destinations;
 mod extract;
 mod from_tlc;
 mod graphics;
@@ -86,7 +88,9 @@ pub fn optimize_with_policy(
     mut program: Program<Fused>,
     _policy: ScalarOptimization,
 ) -> Result<Program<Optimized>, OptimizeError> {
-    program.graph.parse_and_run_program(None, "(run-schedule (saturate scalar-folding))")?;
+    timing::time("egglog / scalar folding", || {
+        program.graph.parse_and_run_program(None, "(run-schedule (saturate scalar-folding))")
+    })?;
     Ok(program.advance())
 }
 
@@ -98,11 +102,14 @@ pub fn place(
 }
 
 pub fn place_with_cost_model(
-    program: Program<Optimized>,
+    mut program: Program<Optimized>,
     _topology: PipelineTopologyPolicy,
     costs: cost::CostModel,
 ) -> Result<Program<Placed>, OptimizeError> {
     costs.validate().map_err(|message| OptimizeError::Output(message.into()))?;
+    timing::time("egglog / destinations", || {
+        destinations::assign(&mut program.graph)
+    })?;
     Ok(program.advance())
 }
 

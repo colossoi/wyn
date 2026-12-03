@@ -1,6 +1,7 @@
 //! Emit the selected direct draw from its extracted stage interfaces and vertex expression.
+use super::destinations::Representation;
 use super::extract::{invalid, Decode};
-use super::values::lower_region;
+use super::values::{lower_region, Destination};
 use super::OptimizeError;
 use crate::ast::Span;
 use crate::flow::ExecutionModel;
@@ -71,50 +72,47 @@ pub(super) fn lower(
         return Err(invalid("stage parameter arity"));
     }
     let mut builder = FuncBuilder::new(inputs.iter().map(|i| i.ty.clone()).collect(), types::unit());
-    let (model, suffix, output_ty, destination, target, value) = match (kind, src.app(*output)?) {
-        ("VertexBody", ("Position", [ty])) => {
-            let locals =
-                params.iter().enumerate().map(|(i, sym)| (*sym, builder.get_param(i).into())).collect();
-            let Some(value) = lower_region(src, body, &mut builder, locals)? else {
-                return Err(invalid("vertex position"));
-            };
-            (
-                ExecutionModel::Vertex,
-                "vertex",
-                src.ty(*ty)?,
-                EntryOutputDestination::BuiltIn(BuiltIn::Position),
-                None,
-                value,
-            )
-        }
-        ("FragmentStub", ("ColorTarget", [ty, target])) => {
-            // Temporary fragment placeholder. Publish its actual color attachment and descriptor layout.
-            let ty = src.ty(*ty)?;
-            if ty != types::vec(4, types::f32()) {
-                return Err(OptimizeError::Unsupported("fragment placeholder color type"));
-            }
-            let black = InstKind::Op {
-                tag: OpTag::Vector,
-                operands: vec![ValueRef::Const(ConstantValue::from_f32(0.0)); 4],
-            };
-            let value = builder.push_inst(black, ty.clone())?.into();
-            (
-                ExecutionModel::Fragment,
-                "fragment",
-                ty,
-                EntryOutputDestination::Location(0),
-                Some(src.text(*target)?.to_owned()),
-                value,
-            )
-        }
+    let (model, suffix, output_ty, destination, target) = match (kind, src.app(*output)?) {
+        ("VertexBody", ("Position", [ty])) => (
+            ExecutionModel::Vertex,
+            "vertex",
+            src.ty(*ty)?,
+            EntryOutputDestination::BuiltIn(BuiltIn::Position),
+            None,
+        ),
+        ("FragmentStub", ("ColorTarget", [ty, target])) => (
+            ExecutionModel::Fragment,
+            "fragment",
+            src.ty(*ty)?,
+            EntryOutputDestination::Location(0),
+            Some(src.text(*target)?.to_owned()),
+        ),
         _ => return Err(invalid("stage output")),
+    };
+    let Representation::OutputParameter(0) = src.entry_output(name)? else {
+        return Err(invalid("stage output parameter zero"));
     };
     let slot = builder.new_place(output_ty.clone());
     builder.push_void_inst(InstKind::OutputSlot {
         index: 0,
         result: slot,
     })?;
-    builder.push_void_inst(InstKind::Store { place: slot, value })?;
+    if matches!(model, ExecutionModel::Vertex) {
+        let locals =
+            params.iter().enumerate().map(|(i, sym)| (*sym, builder.get_param(i).into())).collect();
+        lower_region(src, body, &mut builder, locals, Destination::Place(slot))?;
+    } else {
+        // Temporary fragment placeholder. Publish its actual color attachment and descriptor layout.
+        if output_ty != types::vec(4, types::f32()) {
+            return Err(OptimizeError::Unsupported("fragment placeholder color type"));
+        }
+        let black = InstKind::Op {
+            tag: OpTag::Vector,
+            operands: vec![ValueRef::Const(ConstantValue::from_f32(0.0)); 4],
+        };
+        let value = builder.push_inst(black, output_ty.clone())?.into();
+        builder.push_void_inst(InstKind::Store { place: slot, value })?;
+    }
     builder.terminate(Terminator::Return(None))?;
     let mut referenced = LookupSet::default();
     let mut seen = LookupSet::default();

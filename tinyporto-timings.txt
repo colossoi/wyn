@@ -5,3 +5,4 @@
 2.823 s | Median of three release wyn builds: constructor-typed value DAG, TypeOf queries, scalar folding and vertex extraction in the primary egglog graph.
 2.860 s | Median of three release wyn builds: native fundamental type constructors, TypeRef for remaining types, TypeOf queries on the value DAG.
 3.127 s | Median of three release wyn builds: region-owned evaluation events, direct result operands and partial-order scheduling replace sequencing lets.
+3.122 s | Median of three release wyn builds: event-output destinations and conditional forwarding in egglog, with virtual scalar returns.

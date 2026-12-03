@@ -49,6 +49,7 @@
         (ApplyBinary BinaryOp)
         (ConvertTo Type)
         (IndexAt)
+        (Map Expr) ; unary function applied once per input element
         (Choose Region Region)
         ; Strict operands are init and iterable/bound. The body is activated per iteration.
         (ForEach Binder Binder Region)
@@ -76,14 +77,56 @@
 (datatype ShaderOutput (Position Type) (ColorTarget Type String))
 (datatype Draw (DirectDraw i64 i64 i64 i64))
 (datatype StageInterface (StageDef String i64 Draw Parameters ShaderOutput))
-(datatype Body (EmptyBody) (UnitBody Region) (ReturnBody Region) (StubBody Region)
+(datatype Body (EmptyBody) (UnitBody Region) (ReturnBody Region) (BufferBody SymbolId Parameter Region) (StubBody Region)
     (VertexBody StageInterface Region) (FragmentStub StageInterface Region))
 (datatype Entry (EntryDef String Body))
 (relation ProgramEntry (Entry))
 (function DefinitionBody (SymbolId) Region :no-merge)
 
+; A destination belongs to an execution output. Scalar Exprs implicitly produce virtual values.
+(datatype DestId (Dest i64))
+(datatype ResourceId (Resource i64 i64)) ; descriptor set and binding
+(sort Dimensions (Vec i64))
+(datatype Destination
+    (Virtual)
+    (BufferView ResourceId i64 Dimensions Dimensions) ; element offset, shape, element strides
+    (OutputParameter i64)
+    (Discard))
+(function OutputDest (EventId i64) DestId :no-merge)
+(function DestRep (DestId) Destination :no-merge)
+; The actual supplied by the host/stage ABI for an entry result.
+(function EntryOutput (String i64) Destination :no-merge)
+(relation ForwardDest (EventId i64 EventId i64))
+
+; A single local producer returned directly has no intervening observations.
+(relation TerminalOutput (Region EventId i64))
+(relation FormalOutput (EventId i64))
+(ruleset destination-boundaries)
+(rule ((= r (RegionDef events orders (Result id j))) (= ev (Eval id op args ts))
+       (= events (set-of ev)))
+      ((TerminalOutput r id j)) :ruleset destination-boundaries)
+(rule ((= f (Lambda t ps r)) (TerminalOutput r id j))
+      ((FormalOutput id j)) :ruleset destination-boundaries)
+(rule ((= b (BufferBody sym p r)) (TerminalOutput r id j))
+      ((FormalOutput id j)) :ruleset destination-boundaries)
+(rule ((= b (ReturnBody r)) (TerminalOutput r id j))
+      ((FormalOutput id j)) :ruleset destination-boundaries)
+(rule ((= ev (Eval outer (Choose yes no) args ts)) (= 1 (vec-length ts)) (TerminalOutput yes id j))
+      ((ForwardDest outer 0 id j)) :ruleset destination-boundaries)
+(rule ((= ev (Eval outer (Choose yes no) args ts)) (= 1 (vec-length ts)) (TerminalOutput no id j))
+      ((ForwardDest outer 0 id j)) :ruleset destination-boundaries)
+
+(ruleset destination-forwarding)
+(rule ((ForwardDest outer i inner j) (= d (OutputDest outer i)))
+      ((set (OutputDest inner j) d)) :ruleset destination-forwarding)
+
 (function TypeOf (Expr) Type :no-merge)
 (ruleset value-types)
+; TLC lifts map callbacks into named definitions. Make the function value a direct operand.
+(rewrite (Map (Var f t)) (Map callback)
+    :when ((= r (DefinitionBody f)) (= r (RegionDef events orders callback))
+           (= 0 (set-length events)) (= callback (Lambda t params body)))
+    :ruleset value-types :subsume)
 (rule ((= e (Result id slot)) (= ev (Eval id op args ts)))
       ((set (TypeOf e) (vec-get ts slot))) :ruleset value-types)
 (rule ((= e (Param s t))) ((set (TypeOf e) t)) :ruleset value-types)

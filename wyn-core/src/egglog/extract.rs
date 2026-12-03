@@ -2,13 +2,17 @@
 use super::{OptimizeError, FUNDAMENTAL_TYPES};
 use crate::types::Type;
 use crate::SymbolId;
-use egglog_engine::{ast::Literal, Term, TermDag, TermId};
+use egglog_engine::{ast::Literal, EGraph, Term, TermDag, TermId};
 
 pub(super) fn invalid(expected: &str) -> OptimizeError {
     OptimizeError::Output(format!("expected {expected} in extracted egglog term"))
 }
 
-pub(super) struct Decode<'a>(pub &'a TermDag, pub &'a wyn_base::IdArena<u32, Type>);
+pub(super) struct Decode<'a>(
+    pub &'a TermDag,
+    pub &'a wyn_base::IdArena<u32, Type>,
+    pub &'a EGraph,
+);
 
 impl Decode<'_> {
     pub(super) fn ty(&self, id: TermId) -> Result<Type, OptimizeError> {

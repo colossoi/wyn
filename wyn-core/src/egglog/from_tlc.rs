@@ -6,15 +6,16 @@ use crate::binding_layout::{
 };
 use crate::builtins::by_id;
 use crate::host::{DrawCall, GraphicsInvocation};
+use crate::interface::lowering::AUTO_STORAGE_SET;
 use crate::interface::{Attribute, EntryKind, EntryParamBindingKind, GraphicsStageGroup, IoDecoration};
 use crate::op::BinaryOperator;
 use crate::tlc::data::{ExplicitCapturesPayload, ExplicitClosurePayload, PinnedEntry};
 use crate::tlc::stage::OwnershipApplied;
 use crate::tlc::{
-    self, extract_lambda_params_ref, ArrayExpr, DefMeta, EntryPoint, LoopKind, TermKind, VarRef,
+    self, extract_lambda_params_ref, ArrayExpr, DefMeta, EntryPoint, LoopKind, SoacOp, TermKind, VarRef,
 };
-use crate::types::{self, Type};
-use crate::{LookupMap, SymbolId};
+use crate::types::{self, Type, TypeExt, TypeName};
+use crate::{BindingRef, LookupMap, SymbolId};
 use egglog_engine::sort::{SetContainer, VecContainer};
 use egglog_engine::{Core, EGraph, FullState, RawValues, Value, Write};
 use spirv::BuiltIn;
@@ -25,9 +26,19 @@ use wyn_base::timing;
 
 pub type TlcTerm = tlc::Term<ExplicitClosurePayload, ExplicitCapturesPayload>;
 
+fn fixed_i32_len(ty: &Type) -> Option<i64> {
+    let Type::Constructed(TypeName::Size(n), _) = ty.array_size()? else {
+        return None;
+    };
+    (ty.elem_type()? == &types::i32()).then_some(*n as i64)
+}
+
 pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, OptimizeError> {
-    let mut graph = EGraph::default();
-    graph.parse_and_run_program(Some("TLC schema".into()), include_str!("schema.egg"))?;
+    let mut graph = timing::time("egglog / initialize", || -> Result<_, OptimizeError> {
+        let mut graph = EGraph::default();
+        graph.parse_and_run_program(Some("TLC schema".into()), include_str!("schema.egg"))?;
+        Ok(graph)
+    })?;
     let mut types = wyn_base::Interner::new();
     timing::time("egglog / import TLC", || {
         graph.update(|sink| {
@@ -98,6 +109,7 @@ impl Import<'_, '_, '_> {
     }
 
     fn program(&mut self, source: &OwnershipApplied) -> Result<(), OptimizeError> {
+        let mut bindings = source.global_context.auto_storage_binding_ids.clone();
         let mut entries = 0;
         let mut stub_interfaces = 0;
         for def in &source.defs {
@@ -109,7 +121,7 @@ impl Import<'_, '_, '_> {
             };
             entries += 1;
             let decl = &entry.declaration;
-            let (result, _) = extract_lambda_params_ref(&def.body);
+            let (result, params) = extract_lambda_params_ref(&def.body);
             let compute = decl.entry_kind == EntryKind::Compute
                 && decl.compute_dispatch.is_none()
                 && decl.source_entry.is_none()
@@ -122,6 +134,7 @@ impl Import<'_, '_, '_> {
                 .as_ref()
                 .and_then(|group| Some((group, source.symbols.get(group.root)?.as_str())))
                 .filter(|(group, owner)| group.operation == 0 && *owner == "tinyporto_frame");
+            let name = decl.name.as_str();
             let body = match (selected, decl.outputs.as_slice()) {
                 (Some((group, owner)), [_]) => {
                     let interface = self.graphics_interface(entry, &def.body, group, owner)?;
@@ -133,6 +146,8 @@ impl Import<'_, '_, '_> {
                         }
                         _ => return Err(OptimizeError::Unsupported("non-graphics stage in selected draw")),
                     };
+                    let actual = self.sink.add("OutputParameter", 0_i64)?;
+                    self.sink.set("EntryOutput", (name, 0_i64), actual)?;
                     self.sink.add(kind, (interface, expr))?
                 }
                 (Some(_), _) => return Err(OptimizeError::Unsupported("selected draw output arity")),
@@ -159,7 +174,41 @@ impl Import<'_, '_, '_> {
                         self.benchmark_defaults = false;
                         region
                     };
+                    self.buffer_output(name, BindingRef::new(AUTO_STORAGE_SET, bindings.next_id()), 1)?;
                     self.sink.add("ReturnBody", region)?
+                }
+                (None, [out])
+                    if compute
+                        && out.attribute.is_none()
+                        && fixed_i32_len(&out.ty).is_some()
+                        && matches!(&result.kind, TermKind::Soac(SoacOp::Map { .. })) =>
+                {
+                    let ([(sym, ty)], [input]) = (params.as_slice(), decl.params.as_slice()) else {
+                        return Err(OptimizeError::Unsupported("fixed map entry with multiple inputs"));
+                    };
+                    let Some(len) = fixed_i32_len(ty) else {
+                        return Err(OptimizeError::Unsupported("fixed i32 map input"));
+                    };
+                    if Some(len) != fixed_i32_len(&out.ty) || !(1..=65535).contains(&len) {
+                        return Err(OptimizeError::Unsupported("fixed map dispatch extent"));
+                    }
+                    let [Some(p)] = entry.data.param_bindings.as_slice() else {
+                        return Err(OptimizeError::Unsupported(
+                            "fixed map input without pinned storage",
+                        ));
+                    };
+                    let EntryParamBindingKind::Single { binding, .. } = p.kind else {
+                        return Err(OptimizeError::Unsupported("split fixed map input"));
+                    };
+                    let storage = self.sink.add(
+                        "StorageInput",
+                        (i64::from(binding.set), i64::from(binding.binding)),
+                    )?;
+                    let ty = self.ty(ty)?;
+                    let param = self.sink.add("ShaderParam", (input.name.as_str(), ty, storage))?;
+                    self.buffer_output(name, BindingRef::new(AUTO_STORAGE_SET, bindings.next_id()), len)?;
+                    let sym = self.symbol(*sym)?;
+                    self.sink.add("BufferBody", (sym, param, result_region))?
                 }
                 _ => {
                     stub_interfaces += 1;
@@ -175,6 +224,17 @@ impl Import<'_, '_, '_> {
         if stub_interfaces > 0 {
             log::warn!("egglog benchmark: {stub_interfaces} stub entry interfaces");
         }
+        Ok(())
+    }
+
+    fn buffer_output(&mut self, name: &str, binding: BindingRef, length: i64) -> Result<(), OptimizeError> {
+        let resource = self.sink.add("Resource", (i64::from(binding.set), i64::from(binding.binding)))?;
+        let n = self.sink.base_to_value(length);
+        let one = self.sink.base_to_value(1_i64);
+        let shape = self.vector(vec![n]);
+        let strides = self.vector(vec![one]);
+        let view = self.sink.add("BufferView", (resource, 0_i64, shape, strides))?;
+        self.sink.set("EntryOutput", (name, 0_i64), view)?;
         Ok(())
     }
 
@@ -411,6 +471,42 @@ impl Import<'_, '_, '_> {
         Ok(self.operands(&items))
     }
 
+    fn pending(&mut self, term: &TlcTerm) -> Result<Operand, OptimizeError> {
+        let name = if matches!(term.kind, TermKind::Soac(_)) { "soac" } else { "array" };
+        // Pending operators have no emitter. Their callbacks must not execute at definition.
+        let mut children = Vec::new();
+        let mut result = Ok(());
+        term.for_each_child(&mut |child| {
+            if result.is_ok() {
+                result = self.region(child).map(|region| children.push(region));
+            }
+        });
+        result?;
+        let children = self.operands(&children);
+        let op = self.sink.add("PendingOp", (name, children.value))?;
+        let args = Operand {
+            value: self.vector(vec![]),
+            latest: children.latest,
+        };
+        self.event(op, args, &term.ty)
+    }
+
+    fn variable(&mut self, sym: SymbolId, ty: Value) -> Result<Operand, OptimizeError> {
+        let head = match self.locals.get(&sym).copied() {
+            Some(Binding::Local(v)) => {
+                self.capture(v.latest);
+                return Ok(v);
+            }
+            Some(Binding::Parameter) => "Param",
+            None => "Var",
+        };
+        let sym = self.symbol(sym)?;
+        Ok(Operand {
+            value: self.sink.add(head, (sym, ty))?,
+            latest: None,
+        })
+    }
+
     fn term(&mut self, term: &TlcTerm) -> Result<Operand, OptimizeError> {
         let mut scalar_supported = false;
         let ty = self.ty(&term.ty)?;
@@ -418,16 +514,11 @@ impl Import<'_, '_, '_> {
         let value = match &term.kind {
             TermKind::Var(VarRef::Symbol(id))
             | TermKind::ArrayExpr(ArrayExpr::Var(VarRef::Symbol(id), _)) => {
-                let head = match self.locals.get(id).copied() {
-                    Some(Binding::Local(v)) => {
-                        self.capture(v.latest);
-                        return Ok(v);
-                    }
-                    Some(Binding::Parameter) => "Param",
-                    None => "Var",
-                };
-                let id = self.symbol(*id)?;
-                self.sink.add(head, (id, ty))?
+                let operand = self.variable(*id, ty)?;
+                if matches!(self.locals.get(id), Some(Binding::Local(_))) {
+                    return Ok(operand);
+                }
+                operand.value
             }
             TermKind::Var(VarRef::Builtin { id, overload_idx }) => {
                 self.sink.add("Builtin", (ty, id.as_index() as i64, *overload_idx as i64))?
@@ -632,24 +723,29 @@ impl Import<'_, '_, '_> {
                 }
                 return self.event(op, args, &term.ty);
             }
-            TermKind::ArrayExpr(_) | TermKind::Soac(_) => {
-                let name = if matches!(term.kind, TermKind::Soac(_)) { "soac" } else { "array" };
-                // Pending operators have no emitter. Their callbacks must not execute at definition.
-                let mut children = Vec::new();
-                let mut result = Ok(());
-                term.for_each_child(&mut |child| {
-                    if result.is_ok() {
-                        result = self.region(child).map(|region| children.push(region));
-                    }
-                });
-                result?;
-                let children = self.operands(&children);
-                let op = self.sink.add("PendingOp", (name, children.value))?;
-                let args = Operand {
-                    value: self.vector(vec![]),
-                    latest: children.latest,
+            TermKind::Soac(SoacOp::Map { lam, inputs }) => {
+                let ([ArrayExpr::Var(VarRef::Symbol(input), input_ty)], [(_, element_ty)]) =
+                    (inputs.as_slice(), lam.lam.params.as_slice())
+                else {
+                    return self.pending(term);
                 };
+                if fixed_i32_len(input_ty).is_none()
+                    || *element_ty != types::i32()
+                    || lam.lam.ret_ty != types::i32()
+                    || !lam.data.captures.is_empty()
+                {
+                    return self.pending(term);
+                }
+                let input_ty = self.ty(input_ty)?;
+                let arg = self.variable(*input, input_ty)?;
+                let callback = self.term(&lam.lam.body)?;
+                let op = self.sink.add("Map", callback.value)?;
+                let mut args = self.operands(&[arg]);
+                args.latest = args.latest.max(callback.latest);
                 return self.event(op, args, &term.ty);
+            }
+            TermKind::ArrayExpr(_) | TermKind::Soac(_) => {
+                return self.pending(term);
             }
         };
         let value = if self.benchmark_defaults
