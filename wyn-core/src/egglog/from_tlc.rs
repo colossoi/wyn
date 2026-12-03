@@ -1,274 +1,264 @@
-//! Import owned TLC into composable egglog expressions in one graph update.
+//! Import TLC bodies as typed recursive expressions. Only binders have identities in the schema.
 use super::{Imported, OptimizeError, Program};
 use crate::interface::EntryKind;
-use crate::op::BinaryOperator;
 use crate::tlc::data::{ExplicitCapturesPayload, ExplicitClosurePayload};
 use crate::tlc::stage::OwnershipApplied;
-use crate::tlc::{self, extract_lambda_params_ref, ArrayExpr, DefMeta, LoopKind, SoacOp, TermKind, VarRef};
-use crate::types::{self, Type, TypeName};
-use crate::{LookupMap, SymbolId};
-use egglog_engine::{EGraph, FullState, RawValues, Value, Write};
-use std::collections::BTreeMap;
+use crate::tlc::{self, extract_lambda_params_ref, DefMeta, TermKind, VarRef};
+use crate::types::{self, Type};
+use crate::SymbolId;
+use egglog_engine::sort::VecContainer;
+use egglog_engine::{Core, EGraph, FullState, RawValues, Value, Write};
 use std::marker::PhantomData;
 
-type Term = tlc::Term<ExplicitClosurePayload, ExplicitCapturesPayload>;
-type SourceArray = ArrayExpr<ExplicitClosurePayload, ExplicitCapturesPayload>;
-type Operator = SoacOp<ExplicitClosurePayload, ExplicitCapturesPayload>;
+pub type TlcTerm = tlc::Term<ExplicitClosurePayload, ExplicitCapturesPayload>;
 
 pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, OptimizeError> {
     let mut graph = EGraph::default();
-    graph.parse_and_run_program(Some("mid-end schema".into()), include_str!("schema.egg"))?;
+    graph.parse_and_run_program(Some("TLC schema".into()), include_str!("schema.egg"))?;
+    let mut types = wyn_base::Interner::new();
     graph.update(|sink| {
         Ok(Import {
             sink,
-            bindings: LookupMap::default(),
-            defaults: LookupMap::default(),
-            stubs: BTreeMap::new(),
+            types: &mut types,
         }
         .program(source))
     })??;
-    if log::log_enabled!(log::Level::Trace) {
-        for output in graph.parse_and_run_program(None, "(print-function ProgramEntry)")? {
-            log::trace!("{output}");
-        }
-    }
     Ok(Program {
         graph,
+        types: types.into_arena(),
         stage: PhantomData,
     })
 }
 
-struct Import<'a, 'db> {
+struct Import<'a, 'db, 't> {
     sink: FullState<'a, 'db>,
-    bindings: LookupMap<SymbolId, Value>,
-    // Temporary benchmark cache. Drop it when native imports replace typed placeholders.
-    defaults: LookupMap<Type, Value>,
-    // Temporary benchmark counts. Drop them when import and entry lowering no longer need stubs.
-    stubs: BTreeMap<&'static str, usize>,
+    types: &'t mut wyn_base::Interner<u32, Type>,
 }
 
-impl Import<'_, '_> {
+impl Import<'_, '_, '_> {
+    fn ty(&mut self, ty: &Type) -> Result<Value, OptimizeError> {
+        Ok(self.sink.add("TypeRef", i64::from(self.types.intern(ty)))?)
+    }
+
     fn program(&mut self, source: &OwnershipApplied) -> Result<(), OptimizeError> {
-        let mut has_entry = false;
-        for definition in &source.defs {
-            let (body, params) = extract_lambda_params_ref(&definition.body);
-            let expr = self.visit_term(body)?;
-            let DefMeta::EntryPoint(entry) = &definition.meta else {
-                let name = crate::symbol_name_or_bug(&source.symbols, definition.name);
-                self.sink.add("FunctionBody", (name, expr))?;
+        let mut entries = 0;
+        let mut stub_interfaces = 0;
+        for def in &source.defs {
+            let expr = self.term(&def.body)?;
+            let sym = self.symbol(def.name)?;
+            self.sink.set("DefinitionBody", sym, expr)?;
+            let DefMeta::EntryPoint(entry) = &def.meta else {
                 continue;
             };
-            has_entry = true;
+            entries += 1;
             let decl = &entry.declaration;
+            let (result, _) = extract_lambda_params_ref(&def.body);
             let compute = decl.entry_kind == EntryKind::Compute
                 && decl.compute_dispatch.is_none()
                 && decl.source_entry.is_none()
                 && decl.graphics_group.is_none()
                 && !decl.buffer_demand;
-            // Temporary benchmark ABI. Parameters use typed defaults until SSA input lowering exists.
-            if !params.is_empty() || !decl.params.is_empty() {
-                *self.stubs.entry("entry parameters").or_default() += 1;
-            }
             let body = match decl.outputs.as_slice() {
-                [] if compute && body.ty == types::unit() => {
+                [] if compute && result.ty == types::unit() => {
                     self.sink.add("EmptyBody", RawValues(vec![]))?
                 }
                 [out]
                     if compute
                         && out.attribute.is_none()
                         && out.ty == types::i32()
-                        && body.ty == types::i32() =>
+                        && result.ty == types::i32() =>
                 {
                     self.sink.add("ReturnBody", expr)?
                 }
                 _ => {
-                    *self.stubs.entry("entry interfaces").or_default() += 1;
+                    stub_interfaces += 1;
                     self.sink.add("StubBody", expr)?
                 }
             };
             let entry = self.sink.add("EntryDef", (decl.name.as_str(), body))?;
             self.sink.add("ProgramEntry", entry)?;
         }
-        if !self.stubs.is_empty() {
-            log::warn!("egglog benchmark stubs (TLC occurrences): {:?}", self.stubs);
-        }
-        if !has_entry {
+        if entries == 0 {
             return Err(OptimizeError::Output("program has no entries".into()));
+        }
+        if stub_interfaces > 0 {
+            log::warn!("egglog benchmark: {stub_interfaces} stub entry interfaces");
         }
         Ok(())
     }
 
-    fn visit_term(&mut self, mut term: &Term) -> Result<Value, OptimizeError> {
-        while let TermKind::Coerce { inner, .. } = &term.kind {
-            if inner.ty != term.ty {
-                return self.placeholder(term, "type-changing coercions");
+    fn vector(&mut self, data: Vec<Value>) -> Value {
+        self.sink.container_to_value(VecContainer {
+            data,
+            do_rebuild: true,
+        })
+    }
+
+    fn symbol(&mut self, sym: SymbolId) -> Result<Value, OptimizeError> {
+        Ok(self.sink.add("Sym", i64::from(sym.0))?)
+    }
+
+    fn terms(&mut self, terms: &[TlcTerm]) -> Result<Value, OptimizeError> {
+        let items = terms.iter().map(|t| self.term(t)).collect::<Result<_, _>>()?;
+        Ok(self.vector(items))
+    }
+
+    fn term(&mut self, term: &TlcTerm) -> Result<Value, OptimizeError> {
+        use TermKind::*;
+        let kind = match &term.kind {
+            Var(VarRef::Symbol(id)) => {
+                let id = self.symbol(*id)?;
+                self.sink.add("Var", id)?
             }
-            term = inner;
-        }
-        let imported = match &term.kind {
-            TermKind::Var(VarRef::Symbol(symbol)) => self.resolve(*symbol),
-            TermKind::Let { name, rhs, body, .. } => self.let_binding(*name, rhs, body),
-            TermKind::Coerce { .. } => unreachable!("coercions were peeled before import"),
-            TermKind::UnitLit => self.typed_default(&term.ty),
-            TermKind::Tuple(fields) if fields.is_empty() && term.ty == types::unit() => {
-                self.typed_default(&term.ty)
+            Var(VarRef::Builtin { id, overload_idx }) => {
+                self.sink.add("Builtin", (id.as_index() as i64, *overload_idx as i64))?
             }
-            TermKind::Tuple(fields) => self.product(fields),
-            TermKind::TupleProj { tuple, idx } => self.project(tuple, *idx),
-            TermKind::Lambda(_)
-            | TermKind::BinOp(_)
-            | TermKind::UnOp(_)
-            | TermKind::Var(VarRef::Builtin { .. }) => {
-                Err(OptimizeError::Unsupported("callable expressions"))
+            BinOp(op) => {
+                let value = self.sink.add("Binary", op.op.symbol())?;
+                self.sink.add("BinOp", value)?
             }
-            TermKind::Closure(_) => Err(OptimizeError::Unsupported("closures and their captures")),
-            TermKind::App { func, args } => self.apply(func, args, &term.ty),
-            TermKind::IntLit(_) | TermKind::FloatLit(_) | TermKind::BoolLit(_) => self.literal(term),
-            TermKind::If {
+            UnOp(op) => {
+                let value = self.sink.add("Unary", op.op.symbol())?;
+                self.sink.add("UnOp", value)?
+            }
+            IntLit(n) => self.sink.add("IntLit", n.as_str())?,
+            FloatLit(n) => self.sink.add("FloatBits", i64::from(n.to_bits()))?,
+            BoolLit(b) => self.sink.add("BoolLit", *b)?,
+            UnitLit => self.sink.add("UnitLit", RawValues(vec![]))?,
+            App { func, args } => {
+                let func = self.term(func)?;
+                let args = self.terms(args)?;
+                self.sink.add("App", (func, args))?
+            }
+            Let {
+                name,
+                name_ty,
+                rhs,
+                body,
+            } => {
+                let name = self.symbol(*name)?;
+                let ty = self.ty(name_ty)?;
+                let rhs = self.term(rhs)?;
+                let body = self.term(body)?;
+                self.sink.add("Let", (name, ty, rhs, body))?
+            }
+            If {
                 cond,
                 then_branch,
                 else_branch,
-            } => self.branch(cond, then_branch, else_branch),
-            TermKind::ArrayExpr(array) => self.array(array),
-            TermKind::Index { array, index } => self.index(array, index),
-            TermKind::VecLit(_) => Err(OptimizeError::Unsupported("vector literals")),
-            TermKind::Soac(operator) => self.soac(operator),
-            TermKind::Loop { kind, .. } => self.loop_expression(kind),
-            TermKind::Extern(_) => Err(OptimizeError::Unsupported("external declarations")),
+            } => {
+                let cond = self.term(cond)?;
+                let yes = self.term(then_branch)?;
+                let no = self.term(else_branch)?;
+                self.sink.add("If", (cond, yes, no))?
+            }
+            Tuple(fields) | VecLit(fields) => {
+                let fields = self.terms(fields)?;
+                self.sink.add(
+                    if matches!(term.kind, Tuple(_)) { "Tuple" } else { "VecLit" },
+                    fields,
+                )?
+            }
+            TupleProj { tuple, idx } => {
+                let tuple = self.term(tuple)?;
+                self.sink.add("TupleProj", (tuple, *idx as i64))?
+            }
+            Lambda(lam) => {
+                let mut params = Vec::with_capacity(lam.params.len());
+                for (name, ty) in &lam.params {
+                    let name = self.symbol(*name)?;
+                    let ty = self.ty(ty)?;
+                    params.push(self.sink.add("Bind", (name, ty))?);
+                }
+                let params = self.vector(params);
+                let ret = self.ty(&lam.ret_ty)?;
+                let body = self.term(&lam.body)?;
+                self.sink.add("Lambda", (params, ret, body))?
+            }
+            Closure(closure) => {
+                let code = self.symbol(closure.code)?;
+                let captures = self.terms(&closure.captures)?;
+                self.sink.add("Closure", (code, closure.param_count as i64, captures))?
+            }
+            Coerce { inner, target_ty } => {
+                let inner = self.term(inner)?;
+                let target = self.ty(target_ty)?;
+                self.sink.add("Coerce", (inner, target))?
+            }
+            Index { array, index } => {
+                let array = self.term(array)?;
+                let index = self.term(index)?;
+                self.sink.add("Index", (array, index))?
+            }
+            Extern(name) => self.sink.add("Extern", name.as_str())?,
+            ArrayExpr(_) | Loop { .. } | Soac(_) => {
+                let op = match &term.kind {
+                    ArrayExpr(_) => "array",
+                    Loop { .. } => "loop",
+                    _ => "soac",
+                };
+                let mut children = Vec::new();
+                let mut result = Ok(());
+                term.for_each_child(&mut |child| {
+                    if result.is_ok() {
+                        result = self.term(child).map(|v| children.push(v));
+                    }
+                });
+                result?;
+                let children = self.vector(children);
+                self.sink.add("Pending", (op, children))?
+            }
         };
-        match imported {
-            Err(OptimizeError::Unsupported(kind)) => self.placeholder(term, kind),
-            other => other,
-        }
+        let ty = self.ty(&term.ty)?;
+        Ok(self.sink.add("Typed", (ty, kind))?)
     }
+}
 
-    fn placeholder(&mut self, term: &Term, kind: &'static str) -> Result<Value, OptimizeError> {
-        *self.stubs.entry(kind).or_default() += 1;
-        // Native expressions inside an unsupported operation still participate in saturation.
-        let mut result = Ok(());
-        term.for_each_child(&mut |child| {
-            if result.is_ok() {
-                result = self.visit_term(child).map(|_| ());
-            }
-        });
-        result?;
-        self.typed_default(&term.ty)
-    }
-
-    fn typed_default(&mut self, ty: &Type) -> Result<Value, OptimizeError> {
-        if let Some(value) = self.defaults.get(ty) {
-            return Ok(*value);
-        }
-        let value = match ty {
-            Type::Constructed(TypeName::Int(32), _) => self.sink.add("Int", 0_i64)?,
-            Type::Constructed(TypeName::Int(_) | TypeName::UInt(_) | TypeName::Float(_), _) => {
-                self.sink.add("Zero", ty.to_string().as_str())?
-            }
-            Type::Constructed(TypeName::Bool, _) => self.sink.add("False", RawValues(vec![]))?,
-            _ => self.sink.add("Hole", ty.to_string().as_str())?,
-        };
-        self.defaults.insert(ty.clone(), value);
-        Ok(value)
-    }
-
-    fn resolve(&self, symbol: SymbolId) -> Result<Value, OptimizeError> {
-        self.bindings.get(&symbol).copied().ok_or(OptimizeError::Unsupported("unlowered symbol references"))
-    }
-
-    fn let_binding(&mut self, name: SymbolId, rhs: &Term, body: &Term) -> Result<Value, OptimizeError> {
-        let rhs = self.visit_term(rhs)?;
-        let previous = self.bindings.insert(name, rhs);
-        let result = self.visit_term(body);
-        match previous {
-            Some(value) => {
-                self.bindings.insert(name, value);
-            }
-            None => {
-                self.bindings.remove(&name);
-            }
-        }
-        result
-    }
-
-    fn product(&mut self, _fields: &[Term]) -> Result<Value, OptimizeError> {
-        Err(OptimizeError::Unsupported("products"))
-    }
-
-    fn project(&mut self, _tuple: &Term, _index: usize) -> Result<Value, OptimizeError> {
-        Err(OptimizeError::Unsupported("projections"))
-    }
-
-    fn apply(&mut self, function: &Term, arguments: &[Term], ty: &Type) -> Result<Value, OptimizeError> {
-        if let (TermKind::BinOp(op), [lhs, rhs]) = (&function.kind, arguments) {
-            if op.op == BinaryOperator::Add && *ty == types::i32() {
-                let lhs = self.visit_term(lhs)?;
-                let rhs = self.visit_term(rhs)?;
-                return Ok(self.sink.add("Add", (lhs, rhs))?);
-            }
-        }
-        Err(OptimizeError::Unsupported("function application"))
-    }
-
-    fn literal(&mut self, term: &Term) -> Result<Value, OptimizeError> {
-        if let TermKind::IntLit(text) = &term.kind {
-            if term.ty == types::i32() {
-                let value: i32 =
-                    text.parse().map_err(|_| OptimizeError::Output("invalid i32 literal".into()))?;
-                return Ok(self.sink.add("Int", i64::from(value))?);
-            }
-        }
-        Err(OptimizeError::Unsupported("scalar literal"))
-    }
-
-    fn branch(
-        &mut self,
-        _cond: &Term,
-        _then_branch: &Term,
-        _else_branch: &Term,
-    ) -> Result<Value, OptimizeError> {
-        Err(OptimizeError::Unsupported("conditional expressions"))
-    }
-
-    fn index(&mut self, _array: &Term, _index: &Term) -> Result<Value, OptimizeError> {
-        Err(OptimizeError::Unsupported("array indexing"))
-    }
-
-    fn array(&mut self, array: &SourceArray) -> Result<Value, OptimizeError> {
-        match array {
-            ArrayExpr::Var(VarRef::Symbol(symbol), _) => self.resolve(*symbol),
-            ArrayExpr::Var(VarRef::Builtin { .. }, _) => {
-                Err(OptimizeError::Output("builtin used as an array".into()))
-            }
-            ArrayExpr::Literal(_) => Err(OptimizeError::Unsupported("array literals")),
-            ArrayExpr::Zip(_) => Err(OptimizeError::Unsupported("zipped arrays")),
-            ArrayExpr::Range { .. } => Err(OptimizeError::Unsupported("ranges")),
-        }
-    }
-
-    fn soac(&mut self, operator: &Operator) -> Result<Value, OptimizeError> {
-        match operator {
-            SoacOp::Map { .. } => Err(OptimizeError::Unsupported("map")),
-            SoacOp::Reduce { .. } => Err(OptimizeError::Unsupported("reduce")),
-            SoacOp::Scan { .. } => Err(OptimizeError::Unsupported("scan")),
-            SoacOp::Filter { .. } => Err(OptimizeError::Unsupported("filter")),
-            SoacOp::Scatter { .. } => Err(OptimizeError::Unsupported("scatter with its destination")),
-            SoacOp::ReduceByIndex { .. } => Err(OptimizeError::Unsupported(
-                "indexed reduction with its destination",
-            )),
-            SoacOp::BucketScatter { .. } => {
-                Err(OptimizeError::Unsupported("bucket scatter with its destination"))
-            }
-        }
-    }
-
-    fn loop_expression(
-        &mut self,
-        kind: &LoopKind<ExplicitClosurePayload, ExplicitCapturesPayload>,
-    ) -> Result<Value, OptimizeError> {
-        match kind {
-            LoopKind::ForRange { .. } => Err(OptimizeError::Unsupported("counted loops")),
-            LoopKind::For { .. } => Err(OptimizeError::Unsupported("array iteration")),
-            LoopKind::While { .. } => Err(OptimizeError::Unsupported("while loops")),
-        }
-    }
+#[cfg(test)]
+#[test]
+fn native_let_round_trip_preserves_symbols_and_literal_spelling() {
+    let mut ids = tlc::TermIdSource::new();
+    let mut node = |k| TlcTerm::fresh(&mut ids, types::i32(), crate::ast::Span::generated(), k);
+    let symbol = SymbolId(17);
+    let rhs = node(TermKind::IntLit("002".into()));
+    let body = node(TermKind::Var(VarRef::Symbol(symbol)));
+    let term = node(TermKind::Let {
+        name: symbol,
+        name_ty: types::i32(),
+        rhs: rhs.into(),
+        body: body.into(),
+    });
+    let mut graph = EGraph::default();
+    graph.parse_and_run_program(None, include_str!("schema.egg")).unwrap();
+    let mut types = wyn_base::Interner::new();
+    graph
+        .update(|sink| {
+            let mut import = Import {
+                sink,
+                types: &mut types,
+            };
+            let expr = import.term(&term).unwrap();
+            let key = import.symbol(SymbolId(42)).unwrap();
+            import.sink.set("DefinitionBody", key, expr)?;
+            Ok(())
+        })
+        .unwrap();
+    let program = Program::<Imported> {
+        graph,
+        types: types.into_arena(),
+        stage: PhantomData,
+    };
+    let restored = program.tlc_body(SymbolId(42), &mut ids).unwrap();
+    let TermKind::Let {
+        name,
+        name_ty,
+        rhs,
+        body,
+    } = restored.kind
+    else {
+        panic!("expected let")
+    };
+    assert_eq!((name, name_ty), (symbol, types::i32()));
+    assert!(matches!(rhs.kind, TermKind::IntLit(ref text) if text == "002"));
+    assert!(matches!(body.kind, TermKind::Var(VarRef::Symbol(id)) if id == symbol));
 }

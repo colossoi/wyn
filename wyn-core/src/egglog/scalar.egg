@@ -1,0 +1,8 @@
+; Temporary scalar SSA lowering vocabulary, after extracting native TLC.
+(datatype Scalar (Int i64) (Add Scalar Scalar))
+(datatype Body (EmptyBody) (ReturnBody Scalar))
+(datatype Entry (EntryDef String Body))
+(relation ProgramEntry (Entry))
+
+(ruleset constant-folding)
+(rewrite (Add (Int a) (Int b)) (Int (+ a b)) :ruleset constant-folding)

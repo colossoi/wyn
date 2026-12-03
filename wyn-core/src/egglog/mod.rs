@@ -5,9 +5,11 @@ use std::marker::PhantomData;
 
 pub mod cost;
 mod from_tlc;
+mod scalar;
 mod to_ssa;
+mod to_tlc;
 
-pub use from_tlc::from_tlc;
+pub use from_tlc::{from_tlc, TlcTerm};
 pub use to_ssa::to_ssa;
 
 #[derive(Debug, thiserror::Error)]
@@ -22,6 +24,7 @@ pub enum OptimizeError {
 
 pub struct Program<Stage> {
     graph: EGraph,
+    types: wyn_base::IdArena<u32, crate::types::Type>,
     stage: PhantomData<Stage>,
 }
 
@@ -29,6 +32,7 @@ impl<Stage> Program<Stage> {
     fn advance<Next>(self) -> Program<Next> {
         Program {
             graph: self.graph,
+            types: self.types,
             stage: PhantomData,
         }
     }
@@ -57,10 +61,9 @@ pub fn optimize(program: Program<Fused>) -> Result<Program<Optimized>, OptimizeE
 }
 
 pub fn optimize_with_policy(
-    mut program: Program<Fused>,
+    program: Program<Fused>,
     _policy: ScalarOptimization,
 ) -> Result<Program<Optimized>, OptimizeError> {
-    program.graph.parse_and_run_program(None, "(run-schedule (saturate constant-folding))")?;
     Ok(program.advance())
 }
 
@@ -116,7 +119,7 @@ fn standalone_constant_folding() {
     use egglog_engine::CommandOutput;
     let mut graph = EGraph::default();
     let program = concat!(
-        include_str!("schema.egg"),
+        include_str!("scalar.egg"),
         "\n",
         include_str!("tests/constant_folding.egg")
     );

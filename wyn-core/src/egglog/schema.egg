@@ -1,26 +1,40 @@
-(datatype Expr
-    (Int i64)
-    ; Temporary benchmark values for TLC types without native expression lowering.
-    (Zero String)
-    (False)
-    (Hole String)
-    (Add Expr Expr))
+; Native, unoptimized TLC expressions. Symbols retain TLC identity across scopes.
+(datatype SymbolId (Sym i64))
+(datatype BinaryOp (Binary String))
+(datatype UnaryOp (Unary String))
 
-(datatype Body
-    (EmptyBody)
-    (ReturnBody Expr)
-    ; Temporary until the exporter supports this entry interface.
-    (StubBody Expr))
+; Opaque handle into the compilation-local Rust table of TLC types.
+(datatype Type (TypeRef i64))
 
-(datatype Entry
-    (EntryDef String Body))
+(sort Expr)
+(sort Exprs (Vec Expr))
+(datatype Binder (Bind SymbolId Type))
+(sort Binders (Vec Binder))
+(datatype ExprKind
+    (Var SymbolId)
+    (Builtin i64 i64)
+    (BinOp BinaryOp)
+    (UnOp UnaryOp)
+    (IntLit String)
+    (FloatBits i64)
+    (BoolLit bool)
+    (UnitLit)
+    (App Expr Exprs)
+    (Let SymbolId Type Expr Expr)
+    (If Expr Expr Expr)
+    (Tuple Exprs)
+    (TupleProj Expr i64)
+    (Lambda Binders Type Expr)
+    (Closure SymbolId i64 Exprs)
+    (Coerce Expr Type)
+    (VecLit Exprs)
+    (Index Expr Expr)
+    (Extern String)
+    ; Temporary for complex operators. Their native children remain visible to egglog.
+    (Pending String Exprs))
+(constructor Typed (Type ExprKind) Expr)
 
+(datatype Body (EmptyBody) (ReturnBody Expr) (StubBody Expr))
+(datatype Entry (EntryDef String Body))
 (relation ProgramEntry (Entry))
-(relation FunctionBody (String Expr))
-
-(ruleset constant-folding)
-
-(rewrite
-    (Add (Int a) (Int b))
-    (Int (+ a b))
-    :ruleset constant-folding)
+(function DefinitionBody (SymbolId) Expr :no-merge)

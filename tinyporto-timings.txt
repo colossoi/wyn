@@ -1,0 +1,3 @@
+3.304 s | Empty-entry spike collapsed unsupported TinyPorto stages into one empty main.
+3.953 s | df9b9544 imported typed placeholders and emitted 31 named stub entry points.
+4.498 s | Native recursive TLC expressions and symbol IDs, Rust-interned TypeRef, fresh scalar graph at SSA export.

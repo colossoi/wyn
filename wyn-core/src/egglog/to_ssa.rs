@@ -20,7 +20,8 @@ use wyn_base::IdSource;
 
 pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<Elaborated, OptimizeError> {
     // One minimum-cost extraction over all ProgramEntry rows, sharing the term DAG.
-    let (rows, _, dag) = program.graph.function_to_dag("ProgramEntry", usize::MAX, false)?;
+    let scalar = super::scalar::lower(program.graph, &program.types)?;
+    let (rows, _, dag) = scalar.function_to_dag("ProgramEntry", usize::MAX, false)?;
     if rows.is_empty() {
         return Err(OptimizeError::Output("program has no entries".into()));
     }
@@ -34,8 +35,6 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         log::trace!("extracted {}", dag.to_string(entry));
         let result = match dag.get(body) {
             Term::App(op, args) if op == "EmptyBody" && args.is_empty() => None,
-            // Temporary benchmark output until this interface has destination-passing SSA lowering.
-            Term::App(op, args) if op == "StubBody" && args.len() == 1 => None,
             _ => {
                 let [expr] = children(&dag, body, "ReturnBody")?;
                 let [number] = children(&dag, expr, "Int")?;
