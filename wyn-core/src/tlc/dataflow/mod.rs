@@ -1,8 +1,7 @@
 //! Shared structural flow analysis; arithmetic remains in TLC.
-pub(super) mod edit;
-pub(super) mod ir;
-use super::query::Query;
-use super::OptimizeError;
+mod query;
+use self::query::Query;
+use crate::egglog::OptimizeError;
 use crate::tlc::{
     self, ArrayExpr, Family, LoopKind, Payload, Program, SoacOp, Term, TermId, TermKind, VarRef,
     WalkDecision,
@@ -280,8 +279,7 @@ impl Dataflow {
     }
 
     fn fresh(&mut self, sink: &mut FullState<'_, '_>) -> Result<Value, Error> {
-        let region = sink.add("RegionId", 0i64)?;
-        let value = sink.add("SourceTerm", (region, self.next))?;
+        let value = sink.add("SourceTerm", self.next)?;
         self.next += 1;
         Ok(value)
     }
@@ -631,5 +629,4 @@ pub(crate) fn reference_paths<C: Payload, S: Payload>(term: &Term<C, S>) -> Vec<
     references
 }
 #[cfg(test)]
-#[path = "dataflow_tests.rs"]
 mod tests;

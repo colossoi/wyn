@@ -6,6 +6,7 @@
 pub mod anf;
 mod bindings;
 pub mod data;
+mod dataflow;
 mod dce;
 pub mod defunctionalize;
 mod from_ast;

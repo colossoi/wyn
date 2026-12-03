@@ -1,0 +1,19 @@
+(datatype Expr
+    (Int i64)
+    (Add Expr Expr))
+
+(datatype Body
+    (EmptyBody)
+    (ReturnBody Expr))
+
+(datatype Entry
+    (EntryDef String Body))
+
+(relation ProgramEntry (Entry))
+
+(ruleset constant-folding)
+
+(rewrite
+    (Add (Int a) (Int b))
+    (Int (+ a b))
+    :ruleset constant-folding)

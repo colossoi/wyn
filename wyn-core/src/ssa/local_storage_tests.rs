@@ -30,7 +30,7 @@ fn storage_validation_requires_initialization_on_every_incoming_path() {
             .parse_and_run_program(
                 None,
                 concat!(
-                    include_str!("../egglog/flow.egg"),
+                    include_str!("../tlc/dataflow/flow.egg"),
                     "\n",
                     include_str!("local_storage.egg")
                 ),
@@ -187,7 +187,7 @@ fn allocation_reachability_is_limited_to_eligible_webs_and_respects_backedges() 
         .parse_and_run_program(
             None,
             concat!(
-                include_str!("../egglog/flow.egg"),
+                include_str!("../tlc/dataflow/flow.egg"),
                 "\n",
                 include_str!("local_storage.egg")
             ),

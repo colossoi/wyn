@@ -17,7 +17,6 @@ use super::{
 use crate::ast;
 use crate::ast::Span;
 use crate::builtins;
-use crate::egglog::dataflow::{projected_symbol_path, reference_paths, Dataflow, Origin};
 use crate::err_type_at;
 use crate::error;
 use crate::error::CompilerError;
@@ -25,6 +24,7 @@ use crate::host;
 use crate::interface::lowering::AUTO_STORAGE_SET;
 use crate::interface::{self, Attribute, EntryKind};
 use crate::op;
+use crate::tlc::dataflow::{projected_symbol_path, reference_paths, Dataflow, Origin};
 use crate::types;
 use crate::types::{Diet, Type, TypeExt, TypeName, TypeScheme};
 use crate::BindingRef;

@@ -1,0 +1,7 @@
+(let $sum (Add (Int 2) (Int 3)))
+(let $main (EntryDef "main" (ReturnBody $sum)))
+(ProgramEntry $main)
+
+(run-schedule (saturate constant-folding))
+(check (= $sum (Int 5)))
+(extract $main)

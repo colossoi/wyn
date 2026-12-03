@@ -5,7 +5,7 @@
 //! live definitions and all of their tree allocations move through unchanged.
 
 use super::{Def, DefMeta, Family};
-use crate::egglog::dataflow::reference_paths;
+use crate::tlc::dataflow::reference_paths;
 use crate::{LookupMap, SymbolId};
 
 #[cfg(test)]

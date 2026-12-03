@@ -1,15 +1,5 @@
-; Identities shared by the fusion, expression, and block layers.
-(datatype RegionKey (RegionId i64))
-(datatype OperationKey (OperationId i64))
-; Scoped source identities are shared directly by planning and scalar admission.
-(datatype SourceValue
-  (SourceTerm RegionKey i64)
-  (SourceFormal RegionKey i64)
-  (SourceGlobal i64)
-  (FlowNode i64)
-  (FlowRegion RegionKey))
-; Stable import order is only used for deterministic choices, never as a value wrapper.
-(function SourceOrdinal (SourceValue) i64 :no-merge)
+; TLC term occurrences and SSA control-flow points for liveness analysis.
+(datatype SourceValue (SourceTerm i64) (SourceGlobal i64) (FlowNode i64))
 
 ; A value's forwarding identity is distinct from evaluating its occurrence.
 (ruleset flow-forward)
@@ -76,22 +66,6 @@
 (rule ((= child (SourceAlias value)) (= symbol (FlowStructuralInput child)))
       ((set (FlowStructuralInput value) symbol)) :ruleset source-summary)
 (relation FlowOperand (SourceValue SourceValue))
-; Selected-value dependencies carry lexical requirements independently of execution.
-(relation FlowScopeRequirement (SourceValue RegionKey))
-(rule ((FlowOperand value child) (FlowScopeRequirement child scope))
-      ((FlowScopeRequirement value scope)) :ruleset source-summary)
-; Lexical scope ancestry uses the source graph's region identities.
-(ruleset flow-scopes)
-(relation FlowScope (RegionKey))
-(relation FlowScopeParent (RegionKey RegionKey))
-(relation FlowScopeAncestor (RegionKey RegionKey))
-(function FlowScopeContains (RegionKey RegionKey) bool :merge (or old new))
-(rule ((FlowScope scope)) ((FlowScopeAncestor scope scope)) :ruleset flow-scopes)
-(rule ((FlowScopeParent child parent) (FlowScopeAncestor ancestor parent))
-      ((FlowScopeAncestor ancestor child)) :ruleset flow-scopes)
-(rule ((FlowScopeAncestor ancestor scope)) ((set (FlowScopeContains ancestor scope) true)) :ruleset flow-scopes)
-; Placement adds reference edges without changing the source dependency proofs.
-(relation FlowReferenceEdge (SourceValue SourceValue))
 (relation FlowChoice (SourceValue SourceValue SourceValue))
 (relation FlowRead (SourceValue SourceValue))
 (datatype FlowPath (FlowEnd) (FlowAt i64 FlowPath))
@@ -133,38 +107,3 @@
 ; Demand follows required evaluation edges, never borrowed producer references.
 (relation FlowDemand (SourceValue SourceValue))
 (rule ((FlowDemand root parent) (FlowEvaluation parent child)) ((FlowDemand root child)) :ruleset flow-evaluation)
-(relation FlowEffect (SourceValue SourceValue))
-(rule ((FlowEvaluation parent child)) ((FlowEffect parent child)) :ruleset source-summary)
-(rule ((FlowCall parent child)) ((FlowEffect parent child)) :ruleset source-summary)
-(relation FlowReach (SourceValue SourceValue))
-(rule ((FlowReach root parent) (FlowEffect parent child)) ((FlowReach root child)) :ruleset flow-evaluation)
-
-; Structural value proofs are saturated by clients that need exact forwarding.
-(ruleset flow-structure)
-; Forwarding keeps occurrence boundaries: captures are bindings, not aliases.
-; Projection alone does not equate whole values.
-(relation FlowProjection (SourceValue SourceValue i64))
-(relation FlowForward (SourceValue SourceValue))
-(relation SourceArrayPart (SourceValue i64 SourceValue))
-(rule ((= source (SourceAlias value))) ((FlowForward value source)) :ruleset flow-structure)
-(rule ((= (SourceProjection value) (ProjectionInfo source i))) ((FlowProjection value source i)) :ruleset flow-structure)
-(rule ((FlowProjection e tuple i) (SourceArrayPart tuple i field))
-      ((FlowForward e field)) :ruleset flow-structure)
-(rule ((FlowProjection e tuple i) (SourceField tuple i field))
-      ((FlowForward e field)) :ruleset flow-structure)
-(rule ((FlowProjection e tuple i) (FlowForward tuple inner))
-      ((FlowProjection e inner i)) :ruleset flow-structure)
-
-; Canonical values equate captures and resolved fields for shape/bounds proofs.
-; They never merge SourceValue occurrences or grant permission to move evaluation.
-(sort FlowValue)
-(constructor FlowValueOf (SourceValue) FlowValue)
-(relation FlowBinary (FlowValue String FlowValue FlowValue))
-(relation FlowField (FlowValue i64 FlowValue))
-(relation FlowProject (FlowValue FlowValue i64))
-(relation FlowBranch (FlowValue FlowValue FlowValue))
-(rule ((= a (SourceAlias s))) ((union (FlowValueOf s) (FlowValueOf a))) :ruleset flow-structure)
-(rule ((SourceField s i a)) ((FlowField (FlowValueOf s) i (FlowValueOf a))) :ruleset flow-structure)
-(rule ((= (SourceProjection s) (ProjectionInfo a i)))
-      ((FlowProject (FlowValueOf s) (FlowValueOf a) i)) :ruleset flow-structure)
-(rule ((FlowProject s a i) (FlowField a i v)) ((union s v)) :ruleset flow-structure)

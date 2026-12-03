@@ -1,5 +1,5 @@
+use super::query::Query;
 use super::{reference_paths, Dataflow, Value};
-use crate::egglog::query::Query;
 use crate::tlc::{self, DefMeta};
 use crate::{ast_type_holes, compile_thru_frontend, SymbolId, SymbolTable};
 use egglog_engine::Write;

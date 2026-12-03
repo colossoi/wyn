@@ -154,7 +154,7 @@ pub(crate) fn contains_view(ty: &Type) -> bool {
 impl Dataflow {
     pub fn memory(body: &FuncBody) -> Result<Self, egglog_engine::Error> {
         let mut graph = EGraph::default();
-        graph.parse_and_run_program(None, include_str!("../egglog/flow.egg"))?;
+        graph.parse_and_run_program(None, include_str!("../tlc/dataflow/flow.egg"))?;
         graph.parse_and_run_program(None, include_str!("storage.egg"))?;
         graph.update(|mut sink| {
             for (v, info) in &body.inner.values {
