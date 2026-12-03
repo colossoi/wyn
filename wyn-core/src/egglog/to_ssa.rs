@@ -101,7 +101,13 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
     for (name, result) in bodies {
         let mut builder = FuncBuilder::new(vec![], types::unit());
         let mut inputs = Vec::new();
-        let mut dispatch_x = 1;
+        let launch = src.launch(name)?;
+        log::trace!(
+            "launch {name}: {} groups of {}, {:?}",
+            launch.groups,
+            launch.width,
+            launch.traversal
+        );
         let mut outputs = Vec::new();
         let mut bindings = Vec::new();
         let mut uses = crate::host::StageBindingUses::default();
@@ -117,6 +123,7 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                 &mut builder,
                 Default::default(),
                 Destination::Discard,
+                Some(launch.traversal),
             )?;
         }
         if matches!(result, ComputeBody::Scalar(_) | ComputeBody::Array { .. }) {
@@ -159,7 +166,14 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                     let source = buffer_view(&mut builder, input_binding, length)?;
                     let params = [(src.symbol(symbol)?, source)].into_iter().collect();
                     let out = buffer_view(&mut builder, binding, length)?;
-                    lower_region(&src, region, &mut builder, params, Destination::Buffer(out))?;
+                    lower_region(
+                        &src,
+                        region,
+                        &mut builder,
+                        params,
+                        Destination::Buffer(out),
+                        Some(launch.traversal),
+                    )?;
                     bindings.push(buffer(
                         input_name.into(),
                         input_binding,
@@ -169,7 +183,6 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                     ));
                     uses.record(0, Access::ReadOnly);
                     accesses.insert(input_binding, ResourceAccess::Read);
-                    dispatch_x = length;
                     (
                         types::sized_array(length as usize, types::i32()),
                         ResultShape::Rectangular(vec![Expr::Integer(i64::from(length))]),
@@ -218,14 +231,14 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         }
         builder.terminate(Terminator::Return(None))?;
         let body = builder.finish()?;
-        let local_size = (1, 1, 1);
+        let local_size = (launch.width, 1, 1);
         pipeline.pipelines.push(Pipeline::Compute(ComputePipeline {
             stages: vec![ComputeStage {
                 entry_point: name.to_owned(),
                 owner: name.to_owned(),
                 workgroup_size: local_size,
                 dispatch_size: DispatchSize::Fixed {
-                    x: dispatch_x,
+                    x: launch.groups,
                     y: 1,
                     z: 1,
                     explicit: false,
@@ -234,7 +247,7 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                 uses,
             }],
             bindings,
-            default_total_threads: NonZeroU32::new(dispatch_x),
+            default_total_threads: launch.groups.checked_mul(launch.width).and_then(NonZeroU32::new),
         }));
         entries.push(EntryPoint {
             id: ids.next_id(),
@@ -276,6 +289,7 @@ fn scalar_result(
         &mut function,
         Default::default(),
         Destination::Virtual,
+        None,
     )?
     else {
         return Err(invalid("i32 result"));

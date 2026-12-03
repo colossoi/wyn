@@ -6,3 +6,5 @@
 2.860 s | Median of three release wyn builds: native fundamental type constructors, TypeRef for remaining types, TypeOf queries on the value DAG.
 3.127 s | Median of three release wyn builds: region-owned evaluation events, direct result operands and partial-order scheduling replace sequencing lets.
 3.122 s | Median of three release wyn builds: event-output destinations and conditional forwarding in egglog, with virtual scalar returns.
+3.187 s | b325eb73 median of three release wyn builds: lower fixed-size unary i32 maps directly into the result buffer.
+3.092 s | Median of three release wyn builds: egglog launch planning, multi-event destination forwarding, and private intermediates for unfused maps.

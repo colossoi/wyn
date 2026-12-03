@@ -98,12 +98,15 @@
 (function EntryOutput (String i64) Destination :no-merge)
 (relation ForwardDest (EventId i64 EventId i64))
 
-; A single local producer returned directly has no intervening observations.
+; The importer certifies a final event only when the other region members must precede it.
+(relation RunsLast (Region EventId))
 (relation TerminalOutput (Region EventId i64))
 (relation FormalOutput (EventId i64))
 (ruleset destination-boundaries)
 (rule ((= r (RegionDef events orders (Result id j))) (= ev (Eval id op args ts))
        (= events (set-of ev)))
+      ((TerminalOutput r id j)) :ruleset destination-boundaries)
+(rule ((RunsLast r id) (= r (RegionDef events orders (Result id j))))
       ((TerminalOutput r id j)) :ruleset destination-boundaries)
 (rule ((= f (Lambda t ps r)) (TerminalOutput r id j))
       ((FormalOutput id j)) :ruleset destination-boundaries)
@@ -119,6 +122,30 @@
 (ruleset destination-forwarding)
 (rule ((ForwardDest outer i inner j) (= d (OutputDest outer i)))
       ((set (OutputDest inner j) d)) :ruleset destination-forwarding)
+
+(datatype Traversal (InvocationX) (SerialRange))
+(datatype Launch (Launch1D i64 i64 Traversal)) ; workgroup count, workgroup width, indexing policy
+(function EntryLaunch (String) Launch :no-merge)
+(ruleset execution-geometry)
+(rule ((ProgramEntry (EntryDef name (BufferBody sym p (RegionDef events orders ret))))
+       (= (BufferView res offset shape strides) (EntryOutput name 0))
+       (= n (vec-get shape 0)) (= 1 (set-length events)) (<= n 65535))
+      ((set (EntryLaunch name) (Launch1D n 1 (InvocationX)))) :ruleset execution-geometry)
+; A complete intermediate lives in one invocation. Separate maps each traverse their own range.
+(rule ((ProgramEntry (EntryDef name (BufferBody sym p (RegionDef events orders ret))))
+       (> (set-length events) 1))
+      ((set (EntryLaunch name) (Launch1D 1 1 (SerialRange)))) :ruleset execution-geometry)
+(rule ((ProgramEntry (EntryDef name (BufferBody sym p r)))
+       (= (BufferView res offset shape strides) (EntryOutput name 0)) (> (vec-get shape 0) 65535))
+      ((set (EntryLaunch name) (Launch1D 1 1 (SerialRange)))) :ruleset execution-geometry)
+(rule ((ProgramEntry (EntryDef name (EmptyBody))))
+      ((set (EntryLaunch name) (Launch1D 1 1 (SerialRange)))) :ruleset execution-geometry)
+(rule ((ProgramEntry (EntryDef name (UnitBody r))))
+      ((set (EntryLaunch name) (Launch1D 1 1 (SerialRange)))) :ruleset execution-geometry)
+(rule ((ProgramEntry (EntryDef name (ReturnBody r))))
+      ((set (EntryLaunch name) (Launch1D 1 1 (SerialRange)))) :ruleset execution-geometry)
+(rule ((ProgramEntry (EntryDef name (StubBody r))))
+      ((set (EntryLaunch name) (Launch1D 1 1 (SerialRange)))) :ruleset execution-geometry)
 
 (function TypeOf (Expr) Type :no-merge)
 (ruleset value-types)

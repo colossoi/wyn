@@ -100,7 +100,7 @@ pub(super) fn lower(
     if matches!(model, ExecutionModel::Vertex) {
         let locals =
             params.iter().enumerate().map(|(i, sym)| (*sym, builder.get_param(i).into())).collect();
-        lower_region(src, body, &mut builder, locals, Destination::Place(slot))?;
+        lower_region(src, body, &mut builder, locals, Destination::Place(slot), None)?;
     } else {
         // Temporary fragment placeholder. Publish its actual color attachment and descriptor layout.
         if output_ty != types::vec(4, types::f32()) {

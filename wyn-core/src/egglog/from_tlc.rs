@@ -26,6 +26,13 @@ use wyn_base::timing;
 
 pub type TlcTerm = tlc::Term<ExplicitClosurePayload, ExplicitCapturesPayload>;
 
+fn returns_map(mut term: &TlcTerm) -> bool {
+    while let TermKind::Let { body, .. } = &term.kind {
+        term = body;
+    }
+    matches!(term.kind, TermKind::Soac(SoacOp::Map { .. }))
+}
+
 fn fixed_i32_len(ty: &Type) -> Option<i64> {
     let Type::Constructed(TypeName::Size(n), _) = ty.array_size()? else {
         return None;
@@ -84,6 +91,7 @@ struct OpenRegion {
     capture: Option<i64>,
     events: BTreeSet<Value>,
     orders: BTreeSet<Value>,
+    sinks: BTreeSet<i64>,
 }
 
 struct Import<'a, 'db, 't> {
@@ -181,7 +189,7 @@ impl Import<'_, '_, '_> {
                     if compute
                         && out.attribute.is_none()
                         && fixed_i32_len(&out.ty).is_some()
-                        && matches!(&result.kind, TermKind::Soac(SoacOp::Map { .. })) =>
+                        && returns_map(result) =>
                 {
                     let ([(sym, ty)], [input]) = (params.as_slice(), decl.params.as_slice()) else {
                         return Err(OptimizeError::Unsupported("fixed map entry with multiple inputs"));
@@ -189,7 +197,7 @@ impl Import<'_, '_, '_> {
                     let Some(len) = fixed_i32_len(ty) else {
                         return Err(OptimizeError::Unsupported("fixed i32 map input"));
                     };
-                    if Some(len) != fixed_i32_len(&out.ty) || !(1..=65535).contains(&len) {
+                    if Some(len) != fixed_i32_len(&out.ty) || !(1..=i64::from(u32::MAX)).contains(&len) {
                         return Err(OptimizeError::Unsupported("fixed map dispatch extent"));
                     }
                     let [Some(p)] = entry.data.param_bindings.as_slice() else {
@@ -409,6 +417,11 @@ impl Import<'_, '_, '_> {
     }
 
     fn finish_region(&mut self, child: OpenRegion, result: Operand) -> Result<Operand, OptimizeError> {
+        // A finite DAG with one sink puts every other member before that sink.
+        // Tracking only known dependency edges can leave extra candidates, which is conservative.
+        let exit = result
+            .latest
+            .filter(|id| child.events.len() > 1 && child.sinks.len() == 1 && child.sinks.contains(id));
         let events = self.sink.container_to_value(SetContainer {
             data: child.events,
             do_rebuild: true,
@@ -417,8 +430,13 @@ impl Import<'_, '_, '_> {
             data: child.orders,
             do_rebuild: true,
         });
+        let region = self.sink.add("RegionDef", (events, orders, result.value))?;
+        if let Some(last) = exit {
+            let id = self.sink.add("Ev", last)?;
+            self.sink.add("RunsLast", (region, id))?;
+        }
         Ok(Operand {
-            value: self.sink.add("RegionDef", (events, orders, result.value))?,
+            value: region,
             latest: child.capture,
         })
     }
@@ -441,7 +459,12 @@ impl Import<'_, '_, '_> {
         };
         let event = self.sink.add("Eval", (id, op, args.value, types))?;
         self.region.events.insert(event);
+        self.region.sinks.insert(n);
+        if let Some(producer) = args.latest {
+            self.region.sinks.remove(&producer);
+        }
         if let Some(prev) = self.region.last.filter(|p| Some(*p) != args.latest) {
+            self.region.sinks.remove(&prev);
             let prev = self.sink.add("Ev", prev)?;
             self.region.orders.insert(self.sink.add("MustPrecede", (prev, id))?);
         }

@@ -1,0 +1,3 @@
+entry two_passes(xs: [64]i32) [64]i32 =
+  let adjusted = map(|x: i32| x + 1, xs) in
+  map(|x: i32| x * 2, adjusted)

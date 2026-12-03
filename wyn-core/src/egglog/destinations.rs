@@ -109,7 +109,50 @@ fn decode(db: &ReadState<'_, '_>, value: Value) -> Result<Representation, Optimi
     Ok(Representation::Buffer { binding, length })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Traversal {
+    InvocationX,
+    SerialRange,
+}
+
+pub(super) struct Launch {
+    pub groups: u32,
+    pub width: u32,
+    pub traversal: Traversal,
+}
+
 impl Decode<'_> {
+    pub(super) fn launch(&self, name: &str) -> Result<Launch, OptimizeError> {
+        self.2.read(|db| {
+            let Some(plan) = db.lookup("EntryLaunch", name)? else {
+                return Err(invalid("entry launch plan"));
+            };
+            let mut parts = None;
+            db.enodes_for_eclass("Launch1D", plan, |node| {
+                parts = Some((
+                    db.value_to_base::<i64>(node.children[0]),
+                    db.value_to_base::<i64>(node.children[1]),
+                    node.children[2],
+                ));
+            })?;
+            let Some((groups, width, mode)) = parts else {
+                return Err(invalid("1D launch"));
+            };
+            let traversal = if db.eclass_of("InvocationX", RawValues(vec![]))? == Some(mode) {
+                Traversal::InvocationX
+            } else if db.eclass_of("SerialRange", RawValues(vec![]))? == Some(mode) {
+                Traversal::SerialRange
+            } else {
+                return Err(invalid("map traversal policy"));
+            };
+            Ok(Launch {
+                groups: u32::try_from(groups).map_err(|_| invalid("launch group count"))?,
+                width: u32::try_from(width).map_err(|_| invalid("launch width"))?,
+                traversal,
+            })
+        })
+    }
+
     pub(super) fn entry_output(&self, name: &str) -> Result<Representation, OptimizeError> {
         self.2.read(|db| {
             let Some(rep) = db.lookup("EntryOutput", (name, 0_i64))? else {

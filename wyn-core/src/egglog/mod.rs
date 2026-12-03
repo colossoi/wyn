@@ -118,11 +118,14 @@ pub fn schedule(program: Program<Placed>) -> Result<Program<Scheduled>, Optimize
 }
 
 pub fn schedule_with_cost_model(
-    program: Program<Placed>,
+    mut program: Program<Placed>,
     _subgroups: bool,
     costs: cost::CostModel,
 ) -> Result<Program<Scheduled>, OptimizeError> {
     costs.validate().map_err(|message| OptimizeError::Output(message.into()))?;
+    timing::time("egglog / execution geometry", || {
+        program.graph.parse_and_run_program(None, "(run-schedule execution-geometry)")
+    })?;
     Ok(program.advance())
 }
 
