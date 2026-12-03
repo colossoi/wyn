@@ -1,5 +1,6 @@
 //! Extract host-visible entries and lower their bodies into destination-passing SSA.
 use super::extract::{invalid, Decode};
+use super::values::lower_region;
 use super::{graphics, HostPrepared, OptimizeError, Program};
 use crate::ast::Span;
 use crate::flow::ExecutionModel;
@@ -10,12 +11,12 @@ use crate::host::{
 use crate::interface::lowering::AUTO_STORAGE_SET;
 use crate::interface::{BindingExposure, EntryOutput, EntryOutputKind};
 use crate::op::{OpTag, PureViewSource};
-use crate::ssa::builder::{BuilderError, FuncBuilder};
+use crate::ssa::builder::FuncBuilder;
 use crate::ssa::context::BackendGlobal;
 use crate::ssa::stage::Elaborated;
 use crate::ssa::types::{ConstantValue, EntryPoint, Function, InstKind, Terminator, ValueRef};
 use crate::{types, BindingRef, CodegenTarget, FunctionId, ResourceAccess};
-use egglog_engine::CommandOutput;
+use egglog_engine::{CommandOutput, TermId};
 use std::num::NonZeroU32;
 use wyn_base::{timing, IdSource};
 
@@ -49,14 +50,8 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         let name = src.text(*name)?;
         let result = match src.app(*body)? {
             ("EmptyBody", []) | ("StubBody", [_]) => None,
-            ("ReturnBody", [expr]) => {
-                let ("I32", [number]) = src.app(*expr)? else {
-                    return Err(OptimizeError::Unsupported(
-                        "scalar result requires a folded i32 literal",
-                    ));
-                };
-                Some(i32::try_from(src.number(*number)?).map_err(|_| invalid("i32 result"))?)
-            }
+            ("ReturnBody", [region]) => Some((*region, true)),
+            ("UnitBody", [region]) => Some((*region, false)),
             (stage @ ("VertexBody" | "FragmentStub"), [interface, expr]) => {
                 if stage == "VertexBody" {
                     log::trace!("extracted vertex {}", dag.to_string(row));
@@ -87,11 +82,17 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         let mut bindings = Vec::new();
         let mut uses = crate::host::StageBindingUses::default();
         let mut accesses = crate::LookupMap::default();
-        if let Some(value) = result {
+        if let Some((region, false)) = result {
+            if lower_region(&src, region, &mut builder, Default::default())?.is_some() {
+                return Err(invalid("unit entry result"));
+            }
+        }
+        if let Some((region, true)) = result {
             let binding = BindingRef::new(AUTO_STORAGE_SET, binding_ids.next_id());
             functions.push(scalar_result(
                 name,
-                value,
+                &src,
+                region,
                 function_ids.next_id(),
                 binding,
                 &mut builder,
@@ -171,17 +172,21 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
     ))
 }
 
-// The value function returns the extracted literal. Its compute entry writes the host destination.
+// The value function evaluates the extracted region. Its compute entry writes the host destination.
 fn scalar_result(
     name: &str,
-    value: i32,
+    src: &Decode<'_>,
+    region: TermId,
     id: FunctionId,
     binding: BindingRef,
     entry: &mut FuncBuilder,
-) -> Result<Function, BuilderError> {
+) -> Result<Function, OptimizeError> {
     let literal = |n| ValueRef::Const(ConstantValue::I32(n));
     let mut function = FuncBuilder::new(vec![], types::i32());
-    function.terminate(Terminator::Return(Some(literal(value))))?;
+    let Some(value) = lower_region(src, region, &mut function, Default::default())? else {
+        return Err(invalid("i32 result"));
+    };
+    function.terminate(Terminator::Return(Some(value)))?;
     let result = entry.push_inst(
         InstKind::Op {
             tag: OpTag::Call(id),

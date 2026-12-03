@@ -1,6 +1,4 @@
 (let $sum (Add (TyI32) (I32 2) (I32 3)))
-(let $main (EntryDef "main" (ReturnBody $sum)))
-(ProgramEntry $main)
 
 ; The outer Mul nodes are distinct on insertion. Only the inner Add has a rewrite.
 (let $x (Param (Sym 10) (TyI32)))
@@ -16,4 +14,4 @@
 (check (= $left $right))
 (check (= $sum (I32 5)))
 (check (= (TypeOf (I32 5)) (TyI32)))
-(extract $main)
+(extract $sum)

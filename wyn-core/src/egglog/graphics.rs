@@ -1,8 +1,8 @@
 //! Emit the selected direct draw from its extracted stage interfaces and vertex expression.
 use super::extract::{invalid, Decode};
+use super::values::lower_region;
 use super::OptimizeError;
 use crate::ast::Span;
-use crate::builtins::catalog;
 use crate::flow::ExecutionModel;
 use crate::host::{
     Access, Binding, BufferLen, DrawCall, GraphicsInvocation, GraphicsPipeline, GraphicsStage as HostStage,
@@ -14,12 +14,12 @@ use crate::interface::publish::{
 use crate::interface::{
     BindingExposure, EntryInputKind, EntryOutputDestination, EntryOutputKind, IoDecoration, StorageAccess,
 };
-use crate::op::{BinaryOperator, OpTag};
+use crate::op::OpTag;
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::layout::{storage_value_type, type_byte_size};
 use crate::ssa::types::{ConstantValue, EntryPoint as ShaderEntry, InstKind, Terminator, ValueRef};
 use crate::types::{self, canonical_storage_buffer_ty, TypeExt};
-use crate::{BindingRef, EntryId, LookupMap, LookupSet, ResourceAccess, SymbolId};
+use crate::{BindingRef, EntryId, LookupSet, ResourceAccess};
 use egglog_engine::{Term, TermId};
 use spirv::BuiltIn;
 
@@ -52,7 +52,12 @@ pub(super) fn lower(
     };
     let mut body = expr;
     let mut params = Vec::new();
-    while let ("Lambda", [_, binders, inner]) = src.app(body)? {
+    loop {
+        let (_, _, result) = src.region_parts(body)?;
+        let ("Lambda", [_, binders, inner]) = src.app(result)? else {
+            break;
+        };
+        src.pure_result(body)?;
         for binder in src.vector(*binders)? {
             let ("Bind", [sym, _]) = src.app(*binder)? else {
                 return Err(invalid("parameter binder"));
@@ -70,13 +75,9 @@ pub(super) fn lower(
         ("VertexBody", ("Position", [ty])) => {
             let locals =
                 params.iter().enumerate().map(|(i, sym)| (*sym, builder.get_param(i).into())).collect();
-            let value = Vertex {
-                src,
-                builder: &mut builder,
-                params: locals,
-                values: LookupMap::default(),
-            }
-            .value(body)?;
+            let Some(value) = lower_region(src, body, &mut builder, locals)? else {
+                return Err(invalid("vertex position"));
+            };
             (
                 ExecutionModel::Vertex,
                 "vertex",
@@ -214,105 +215,6 @@ fn input(src: &Decode<'_>, id: TermId) -> Result<EntryInput, OptimizeError> {
         host,
         kind,
     })
-}
-
-/// Only the speculatable operations of the selected vertex can enter this SSA value cache.
-struct Vertex<'a, 'dag> {
-    src: &'a Decode<'dag>,
-    builder: &'a mut FuncBuilder,
-    params: LookupMap<SymbolId, ValueRef>,
-    values: LookupMap<TermId, ValueRef>,
-}
-
-impl Vertex<'_, '_> {
-    fn value(&mut self, id: TermId) -> Result<ValueRef, OptimizeError> {
-        if let Some(value) = self.values.get(&id) {
-            return Ok(*value);
-        }
-        let src = self.src;
-        let (inst, ty) = match src.app(id)? {
-            ("Param", [sym, _]) => {
-                let Some(value) = self.params.get(&src.symbol(*sym)?) else {
-                    return Err(invalid("vertex parameter"));
-                };
-                return Ok(*value);
-            }
-            ("I32", [n]) => {
-                return Ok(ValueRef::Const(ConstantValue::I32(
-                    i32::try_from(src.number(*n)?).map_err(|_| invalid("i32 literal"))?,
-                )))
-            }
-            ("F32", [n]) => {
-                return Ok(ValueRef::Const(ConstantValue::from_f32(f32::from_bits(
-                    src.u32(*n)?,
-                ))))
-            }
-            ("Eq", [ty, a, b]) => (
-                InstKind::Op {
-                    tag: OpTag::BinOp(BinaryOperator::Equal),
-                    operands: vec![self.value(*a)?, self.value(*b)?],
-                },
-                src.ty(*ty)?,
-            ),
-            ("Intrinsic", [ty, id, overload, args]) => {
-                let Some(def) = catalog().defs().get(src.usize(*id)?) else {
-                    return Err(invalid("builtin"));
-                };
-                let overload_idx = src.usize(*overload)?;
-                if !def.is_speculatable(overload_idx) {
-                    return Err(OptimizeError::Unsupported("non-speculatable vertex intrinsic"));
-                }
-                let operands =
-                    src.vector(*args)?.iter().map(|v| self.value(*v)).collect::<Result<_, _>>()?;
-                (
-                    InstKind::Op {
-                        tag: OpTag::Intrinsic {
-                            id: def.id,
-                            overload_idx,
-                        },
-                        operands,
-                    },
-                    src.ty(*ty)?,
-                )
-            }
-            ("If", [cond, yes, no]) if src.app(*yes)?.0 == "F32" && src.app(*no)?.0 == "F32" => (
-                InstKind::select(self.value(*no)?, self.value(*yes)?, self.value(*cond)?),
-                types::f32(),
-            ),
-            ("VecLit", [ty, fields]) => {
-                let operands =
-                    src.vector(*fields)?.iter().map(|v| self.value(*v)).collect::<Result<_, _>>()?;
-                (
-                    InstKind::Op {
-                        tag: OpTag::Vector,
-                        operands,
-                    },
-                    src.ty(*ty)?,
-                )
-            }
-            ("TupleProj", [_, tuple, index]) => {
-                let ("Tuple", [_, fields]) = src.app(*tuple)? else {
-                    return Err(invalid("vertex tuple"));
-                };
-                let index = src.usize(*index)?;
-                let fields = src.vector(*fields)?;
-                let Some(selected) = fields.get(index) else {
-                    return Err(invalid("vertex tuple field"));
-                };
-                // The current vertex ABI packages position with unit. Only unit fields can be discarded.
-                for (i, &field) in fields.iter().enumerate() {
-                    if i != index && src.app(field)?.0 != "UnitLit" {
-                        return Err(OptimizeError::Unsupported("discarded vertex tuple field"));
-                    }
-                }
-                return self.value(*selected);
-            }
-            _ => return Err(OptimizeError::Unsupported("vertex expression")),
-        };
-        let value = self.builder.push_inst(inst, ty)?.into();
-        self.values.insert(id, value);
-        Ok(value)
-    }
 }
 
 pub(super) fn publish(

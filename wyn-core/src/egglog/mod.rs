@@ -9,7 +9,9 @@ pub mod cost;
 mod extract;
 mod from_tlc;
 mod graphics;
+mod region;
 mod to_ssa;
+mod values;
 
 pub use from_tlc::{from_tlc, TlcTerm};
 pub use to_ssa::to_ssa;
@@ -148,5 +150,5 @@ fn standalone_constant_folding() {
     let Some(CommandOutput::ExtractBest(dag, _, term)) = output.last() else {
         panic!("expected an extracted entry");
     };
-    assert_eq!(dag.to_string(*term), r#"(EntryDef "main" (ReturnBody (I32 5)))"#);
+    assert_eq!(dag.to_string(*term), "(I32 5)");
 }
