@@ -107,6 +107,7 @@ pub(in crate::egglog) fn lower_region(
         traversal,
         None,
         src.storage_for(Activation::Invocation)?,
+        LookupMap::default(),
     )
 }
 
@@ -128,6 +129,7 @@ pub(super) fn lower_region_with_arrays(
         traversal,
         Some(arrays),
         src.storage_for(Activation::Dispatch)?,
+        LookupMap::default(),
     )
 }
 
@@ -140,6 +142,7 @@ fn emit_region(
     traversal: Option<Traversal>,
     arrays: Option<&mut Arrays>,
     placement: StoragePlacement,
+    values: LookupMap<TermId, ValueRef>,
 ) -> Result<Option<ValueRef>, OptimizeError> {
     let output = Values {
         calls: &mut Vec::new(),
@@ -151,7 +154,7 @@ fn emit_region(
         src,
         builder,
         params,
-        values: LookupMap::default(),
+        values,
         results: LookupMap::default(),
         reusable: LookupMap::default(),
     }
@@ -329,6 +332,13 @@ impl Values<'_, '_> {
         Ok(result)
     }
 
+    fn storage_index_address(&self, site: TermId, slot: TermId) -> Result<(PlaceId, TermId), OptimizeError> {
+        match self.results.get(&(site, self.src.usize(slot)?)) {
+            Some(&Output::IndexedAddress(place, ty)) => Ok((place, ty)),
+            _ => Err(invalid("planned storage index address")),
+        }
+    }
+
     fn storage_index(
         &mut self,
         base: TermId,
@@ -341,12 +351,19 @@ impl Values<'_, '_> {
         let (ty, parent) = match self.src.app(base)? {
             ("Param", [_, ty]) => (*ty, None),
             ("Result", [site, slot]) => {
-                let Some(&Output::IndexedAddress(place, ty)) =
-                    self.results.get(&(*site, self.src.usize(*slot)?))
-                else {
-                    return Err(invalid("planned storage index address"));
-                };
+                let (place, ty) = self.storage_index_address(*site, *slot)?;
                 (ty, Some(place))
+            }
+            ("TupleProj", [row, tuple, field]) => {
+                let ("Result", [site, slot]) = self.src.app(*tuple)? else {
+                    return Err(invalid("planned storage index tuple"));
+                };
+                let (place, _) = self.storage_index_address(*site, *slot)?;
+                let result = self.builder.new_place(storage_value_type(&self.src.ty(*row)?));
+                let index = ValueRef::Const(ConstantValue::U32(self.src.u32(*field)?));
+                self.builder
+                    .push_void_inst_with_span(InstKind::PlaceIndex { place, index, result }, span)?;
+                (*row, Some(result))
             }
             _ => return Err(invalid("planned storage index base")),
         };
@@ -1414,6 +1431,7 @@ impl Values<'_, '_> {
                 None,
                 self.arrays.as_deref_mut(),
                 src.callback_storage(self.placement)?,
+                LookupMap::default(),
             )?
             .ok_or_else(|| invalid("scatter index and value"))?;
             let Type::Constructed(TypeName::Tuple(2), fields) = builder.func().value_ref_type(pair) else {
@@ -1497,6 +1515,7 @@ impl Values<'_, '_> {
                     None,
                     self.arrays.as_deref_mut(),
                     src.callback_storage(self.placement)?,
+                    LookupMap::default(),
                 )?
                 .ok_or_else(|| invalid("indexed reduction result"))?;
                 let place = target.at(builder, index, element)?;
@@ -1743,6 +1762,7 @@ impl Values<'_, '_> {
                 None,
                 self.arrays.as_deref_mut(),
                 src.callback_storage(self.placement)?,
+                LookupMap::default(),
             )?
             .ok_or_else(|| invalid("combiner result"))?;
             store(builder, accumulator, next)?;
@@ -1899,6 +1919,7 @@ impl Values<'_, '_> {
                     None,
                     self.arrays.as_deref_mut(),
                     src.callback_storage(self.placement)?,
+                    LookupMap::default(),
                 )?
                 .ok_or_else(|| invalid("filter predicate"))?;
                 let header = builder.current_block().ok_or_else(|| invalid("filter block"))?;
@@ -1940,6 +1961,12 @@ impl Values<'_, '_> {
                     }
                     CollectiveTarget::Product(_) => Destination::Virtual,
                 };
+                let uploads = self
+                    .arrays
+                    .as_ref()
+                    .and_then(|arrays| arrays.map_uploads.get(&event))
+                    .cloned()
+                    .unwrap_or_default();
                 let element = emit_region(
                     src,
                     last.1,
@@ -1949,6 +1976,7 @@ impl Values<'_, '_> {
                     None,
                     self.arrays.as_deref_mut(),
                     src.callback_storage(self.placement)?,
+                    uploads,
                 )?;
                 if let Destination::Virtual = target {
                     output.store(

@@ -175,8 +175,9 @@ independent CLI builds (2 is also supported). The runner removes the previous
 shader before each repeat and requires identical error/warning lines (elapsed-time
 status messages are excluded). The first shader
 is validated normally; byte equality ensures repeats have the same contents.
-`spirv_min_block_phis = 2` requires at least two phi instructions in one block,
-so `scan_determinism.wyn` cannot pass after losing the structure it exercises.
+`scan_determinism.wyn` checks that the scan uses a parallel, staged workgroup
+implementation. Its explicit loop exercises phi ordering: `spirv_min_block_phis = 2`
+requires two phi instructions in one block across the repeated builds.
 
 `vector_constant_math.wyn` groups shader coverage for the constant-folding
 examples; their expected numerical constants remain unit assertions.

@@ -94,3 +94,6 @@
 5.913 s | Release wyn build on unchanged TinyPorto, live-region use analysis and removal of saved-element update lowering, run 1 of 3.
 5.302 s | Release wyn build on unchanged TinyPorto, live-region use analysis and removal of saved-element update lowering, run 2 of 3.
 5.279 s | Release wyn build on unchanged TinyPorto, live-region use analysis and removal of saved-element update lowering, run 3 of 3.
+6.178 s | Release wyn build on unchanged TinyPorto, shared demand-driven integer bounds for loop capacity and immutable updates, run 1 of 3.
+5.399 s | Release wyn build on unchanged TinyPorto, shared demand-driven integer bounds for loop capacity and immutable updates, run 2 of 3.
+5.441 s | Release wyn build on unchanged TinyPorto, shared demand-driven integer bounds for loop capacity and immutable updates, run 3 of 3.

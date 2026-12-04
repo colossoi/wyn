@@ -41,6 +41,7 @@ pub(super) struct PhysicalPlan {
     fixed_carries: LookupMap<TermId, Vec<CarryExtent>>,
     loop_predicates: LookupMap<TermId, TermId>,
     host_loop_uploads: LookupMap<TermId, Vec<(TermId, TermId)>>,
+    host_map_uploads: LookupMap<TermId, Vec<(TermId, TermId, TermId)>>,
 }
 
 pub(super) struct CallableFunction {
@@ -84,6 +85,8 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
     let carry_path_sort = graph.get_sort_by_name("CarryPath").ok_or_else(|| invalid("carry path sort"))?;
     let host_loop_sort =
         graph.get_sort_by_name("HostLoopValue").ok_or_else(|| invalid("host loop value sort"))?;
+    let host_scalar_sort =
+        graph.get_sort_by_name("HostScalarTransfer").ok_or_else(|| invalid("host scalar transfer sort"))?;
     let extractor = Extractor::compute_costs_from_rootsorts(
         Some(vec![
             entry_sort.clone(),
@@ -95,6 +98,7 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
             carry_path_sort.clone(),
             packed_sort.clone(),
             host_loop_sort.clone(),
+            host_scalar_sort.clone(),
         ]),
         graph,
         TreeAdditiveCostModel::default(),
@@ -265,6 +269,20 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
     for uploads in physical.host_loop_uploads.values_mut() {
         uploads.sort_unstable_by_key(|&(event, _)| event);
     }
+    let mut uploads = Vec::with_capacity(graph.get_size("HostMapUpload"));
+    graph.function_entries("HostMapUpload", |row| {
+        uploads.push((row.inputs[0], row.inputs[1], row.inputs[2], row.output));
+    })?;
+    for (region, event, value, upload) in uploads {
+        physical.host_map_uploads.entry(extract(region, region_sort.clone())?).or_default().push((
+            extract(event, event_sort.clone())?,
+            extract(value, expr_sort.clone())?,
+            extract(upload, host_scalar_sort.clone())?,
+        ));
+    }
+    for uploads in physical.host_map_uploads.values_mut() {
+        uploads.sort_unstable();
+    }
     let mut ranges = LookupMap::default();
     graph.constructor_enodes("SourceRange", |row| {
         let [module, start, end] = row.children else {
@@ -383,6 +401,10 @@ impl Decode<'_> {
 
     pub(super) fn host_loop_uploads(&self, region: TermId) -> &[(TermId, TermId)] {
         self.physical.host_loop_uploads.get(&region).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn host_map_uploads(&self, region: TermId) -> &[(TermId, TermId, TermId)] {
+        self.physical.host_map_uploads.get(&region).map_or(&[], Vec::as_slice)
     }
 
     pub(super) fn loop_predicate(&self, event: TermId) -> Option<TermId> {

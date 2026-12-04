@@ -190,6 +190,10 @@ pub fn prepare_host(
 ) -> Result<Program<HostPrepared>, OptimizeError> {
     timing::time("egglog / physical planning", || {
         program.graph.parse_and_run_program(
+            Some("integer bounds".into()),
+            include_str!("integer_bounds.egg"),
+        )?;
+        program.graph.parse_and_run_program(
             Some("conditional backing".into()),
             include_str!("conditional_plan.egg"),
         )?;
@@ -201,7 +205,8 @@ pub fn prepare_host(
             (
                 "egglog / carry and collection layouts",
                 "(run-schedule (saturate carry-extents) carry-candidates (saturate choose-carry) \
-                 backing-candidates choose-backing (saturate collection-candidates) choose-collection \
+                 backing-candidates choose-backing (saturate integer-bounds) \
+                 (saturate collection-candidates) choose-collection \
                  array-join-candidates (saturate plan-conditional-results))",
             ),
             (

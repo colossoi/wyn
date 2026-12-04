@@ -34,6 +34,7 @@ pub(in crate::egglog) struct Arrays {
     pub skipped_reduction_map: Option<TermId>,
     pub input_extent: Option<(ValueRef, ScalarExpr)>,
     pub loop_uploads: LookupMap<TermId, LoopUpload>,
+    pub map_uploads: LookupMap<TermId, LookupMap<TermId, ValueRef>>,
     pub scan_phase: Option<super::scan::Phase>,
     pub scan_map: Option<super::scan::Map>,
     pub flat_layouts: LookupMap<ValueRef, FlatLayout>,

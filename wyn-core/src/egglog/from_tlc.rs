@@ -219,6 +219,9 @@ impl Import<'_, '_, '_> {
             .is_some()
         {
             self.sink.add("StridedProductType", value)?;
+            if matches!(unwrapped, Type::Constructed(TypeName::Tuple(_), _)) {
+                self.sink.add("StorageIndexTuple", value)?;
+            }
         }
         if ty.array_rank() == Some(1)
             && matches!(

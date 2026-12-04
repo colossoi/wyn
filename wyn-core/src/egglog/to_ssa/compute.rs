@@ -9,7 +9,6 @@ use crate::egglog::OptimizeError;
 use crate::egglog::collections::collection_element;
 use crate::egglog::destinations::Traversal;
 use crate::egglog::extract::{Decode, LengthPublication, invalid};
-use crate::egglog::region::Event;
 use crate::flow::ExecutionModel;
 use crate::host::{
     Access, ComputePipeline, ComputeStage, DispatchSize, Expr, ModuleInterface, Pipeline, ResultKind,
@@ -45,38 +44,19 @@ fn extent_expr(count: ScalarExpr) -> Expr {
     }
 }
 
-fn upload_loop_value(
+fn upload_scalar(
     src: &Decode<'_>,
     plan: TermId,
     stage: &str,
     arrays: &mut Arrays,
     builder: &mut FuncBuilder,
     module: &mut ModuleInterface,
-) -> Result<LoopUpload, OptimizeError> {
-    let (count, value, ty, element) = match src.app(plan)? {
-        ("UploadCount", [_, symbol]) => {
-            let (value, ty) =
-                arrays.scalar_parameter(src.symbol(*symbol)?).ok_or_else(|| invalid("host loop count"))?;
-            (true, value, ty, types::i32())
-        }
-        ("UploadLoopResult", [event, result]) => {
-            let ("Eval", [id, op, args, types]) = src.app(*event)? else {
-                return Err(invalid("host loop evaluation"));
-            };
-            let [element] = src.vector(*types)? else {
-                return Err(invalid("host loop scalar result"));
-            };
-            let event = Event {
-                id: *id,
-                op: *op,
-                args: *args,
-                types: *types,
-            };
-            let (value, ty) = scalar::lower_loop_result(src, arrays, event, *result)?;
-            (false, value, ty, src.ty(*element)?)
-        }
-        _ => return Err(invalid("host loop upload plan")),
+) -> Result<ValueRef, OptimizeError> {
+    let ("UploadScalar", [events, result, element]) = src.app(plan)? else {
+        return Err(invalid("host scalar transfer"));
     };
+    let (value, ty) = scalar::lower_transfer(src, arrays, *events, *result)?;
+    let element = src.ty(*element)?;
     let binding = arrays.scratch_binding(&element, ScalarExpr::U32(1))?;
     let output = view(builder, binding, &element, ValueRef::Const(ConstantValue::U32(1)))?;
     let local =
@@ -92,7 +72,7 @@ fn upload_loop_value(
         value,
         replaces_dispatch: false,
     });
-    Ok(if count { LoopUpload::Count(local) } else { LoopUpload::Result(local) })
+    Ok(local)
 }
 
 pub(super) fn lower(
@@ -155,6 +135,7 @@ pub(super) fn lower(
         skipped_reduction_map: None,
         input_extent: None,
         loop_uploads: LookupMap::default(),
+        map_uploads: LookupMap::default(),
         scan_phase: None,
         scan_map: None,
         flat_layouts: LookupMap::default(),
@@ -269,8 +250,20 @@ pub(super) fn lower(
         });
     }
     for &(event, upload) in src.host_loop_uploads(body) {
-        let value = upload_loop_value(src, upload, &shader_name, &mut arrays, &mut builder, module)?;
-        arrays.loop_uploads.insert(event, value);
+        let (kind, [transfer]) = src.app(upload)? else {
+            return Err(invalid("host loop upload"));
+        };
+        let value = upload_scalar(src, *transfer, &shader_name, &mut arrays, &mut builder, module)?;
+        let upload = match kind {
+            "UploadCount" => LoopUpload::Count(value),
+            "UploadLoopResult" => LoopUpload::Result(value),
+            _ => return Err(invalid("host loop upload kind")),
+        };
+        arrays.loop_uploads.insert(event, upload);
+    }
+    for &(event, expression, transfer) in src.host_map_uploads(body) {
+        let value = upload_scalar(src, transfer, &shader_name, &mut arrays, &mut builder, module)?;
+        arrays.map_uploads.entry(event).or_default().insert(expression, value);
     }
     let host_result =
         if src.executes_on_host(name)? { Some(scalar::lower(src, body, &arrays)?) } else { None };
