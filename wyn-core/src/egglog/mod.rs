@@ -166,11 +166,17 @@ pub fn prepare_host(
                 array-join-candidates (saturate plan-conditional-results))",
         )
     })?;
+    timing::time("egglog / packed bucket results", || {
+        program.graph.parse_and_run_program(Some("packed bucket results".into()), include_str!("bucket_plan.egg"))
+    })?;
     timing::time("egglog / host execution", || {
         program.graph.parse_and_run_program(Some("host execution".into()), include_str!("host_plan.egg"))
     })?;
     timing::time("egglog / partial evaluation reuse", || {
         program.graph.parse_and_run_program(Some("partial reuse".into()), include_str!("partial_reuse.egg"))
+    })?;
+    timing::time("egglog / texture read demand", || {
+        program.graph.parse_and_run_program(Some("texture read demand".into()), include_str!("texture_reads.egg"))
     })?;
     Ok(program.advance())
 }

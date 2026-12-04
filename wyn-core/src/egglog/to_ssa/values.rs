@@ -737,6 +737,25 @@ impl Values<'_, '_> {
                 let ("Var", [sym, _]) = src.app(*callee)? else {
                     return Err(invalid("named function"));
                 };
+                if let Some(linked) = src.linked.get(sym) {
+                    if linked.params.len() != args.len() {
+                        return Err(invalid("linked function call arity"));
+                    }
+                    let mut operands = Vec::with_capacity(args.len());
+                    for (&arg, parameter) in args.iter().zip(&linked.params) {
+                        let value = self.value(arg)?;
+                        operands.push(storage_cast(self.builder, value, parameter)?);
+                    }
+                    let value = self.builder.push_evaluation(
+                        InstKind::Op {
+                            tag: OpTag::Call(linked.id),
+                            operands,
+                        },
+                        linked.result.clone(),
+                        span,
+                    )?;
+                    return Ok(Some(Output::Value(value.into()).deliver(to, self.builder)?));
+                }
                 let Some(&definition) = src.definitions.get(sym) else {
                     return Err(invalid("imported function definition"));
                 };
@@ -802,6 +821,9 @@ impl Values<'_, '_> {
                     return Err(invalid("builtin overload"));
                 };
                 let known = catalog().known();
+                if def.id == known.texture_load && src.event_has_plan(event.id, "DiscardTextureRead")? {
+                    return Ok(None);
+                }
                 if def.raw.purity != Purity::Effectful
                     && !matches!(
                         overload.lowering,
@@ -831,7 +853,7 @@ impl Values<'_, '_> {
                         return Err(invalid("array layout operand"));
                     };
                     let transpose = def.id == known.transpose;
-                    if transpose && !src.layout_event(event.id, "TerminalLayout")? {
+                    if transpose && !src.event_has_plan(event.id, "TerminalLayout")? {
                         return Err(OptimizeError::Unsupported("nonterminal transpose consumers"));
                     }
                     return Ok(Some(self.transform_layout(event.id, args[0], *array, transpose, to)?));
@@ -1604,7 +1626,7 @@ impl Values<'_, '_> {
         if let Some(Traversal::RectangularMap(width)) = self.traversal {
             return self.rectangular_map(event, callbacks, inputs, captures, array_type, to, Some(width));
         }
-        if self.arrays.is_some() && self.src.layout_event(event, "FlattenStorageForLayout")? {
+        if self.arrays.is_some() && self.src.event_has_plan(event, "FlattenStorageForLayout")? {
             return self.rectangular_map(event, callbacks, inputs, captures, array_type, to, None);
         }
         let src = self.src;

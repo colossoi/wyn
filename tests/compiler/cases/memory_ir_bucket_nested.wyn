@@ -4,7 +4,7 @@
 --! warnings = []
 --! [[artifacts]]
 --! path = "output.wynhost"
---! contains = [":source-name \"nested_buckets\""]
+--! contains = [":source-name \"nested_buckets\"", ":segmented-rank 3"]
 
 -- Bucket items themselves may have variable-width payloads.
 entry nested_buckets(n:i32) ([][][]i32,[]u32,u32) =

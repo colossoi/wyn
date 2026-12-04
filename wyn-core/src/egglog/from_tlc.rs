@@ -45,6 +45,21 @@ fn fixed_i32_len(ty: &Type) -> Option<i64> {
     (ty.elem_type()? == &types::i32()).then_some(*n as i64)
 }
 
+// Linked arrays cross the shader ABI by value, with their declared dimensions.
+fn linked_value_type(ty: &Type) -> Type {
+    let Type::Constructed(name, args) = ty else {
+        return ty.clone();
+    };
+    let mut args = args.iter().map(linked_value_type).collect::<Vec<_>>();
+    if let (TypeName::Array, [_, variant, dims @ .., buffer]) = (name, args.as_mut_slice()) {
+        if !dims.is_empty() && dims.iter().all(|dim| matches!(dim, Type::Constructed(TypeName::Size(_), _))) {
+            *variant = types::array_variant_composite();
+            *buffer = types::no_buffer();
+        }
+    }
+    Type::Constructed(name.clone(), args)
+}
+
 pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, OptimizeError> {
     let mut graph = timing::time("egglog / initialize", || -> Result<_, OptimizeError> {
         let mut graph = EGraph::default();
@@ -233,6 +248,8 @@ impl Import<'_, '_, '_> {
         self.sink.add("ViewSliceBuiltin", catalog().known().slice.as_index() as i64)?;
         let known = catalog().known();
         self.sink.add("LengthBuiltin", known.length.as_index() as i64)?;
+        self.sink.add("RecordUpdateBuiltin", known.record_with.as_index() as i64)?;
+        self.sink.add("TextureLoadBuiltin", known.texture_load.as_index() as i64)?;
         for builtin in [
             known.array_with,
             known.array_with_in_place,
@@ -1184,7 +1201,10 @@ impl Import<'_, '_, '_> {
                 let args = self.vector(vec![array.value, index.value]);
                 return self.event(op, args, &term.ty, term.span);
             }
-            TermKind::Extern(name) => self.sink.add("Extern", (ty, name.as_str()))?,
+            TermKind::Extern(name) => {
+                let signature = self.ty(&linked_value_type(&term.ty))?;
+                self.sink.add("Extern", (signature, name.as_str()))?
+            }
             TermKind::Loop {
                 loop_var,
                 loop_var_ty,

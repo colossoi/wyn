@@ -2,7 +2,7 @@
 use super::{FUNDAMENTAL_TYPES, OptimizeError};
 use crate::ast::Span;
 use crate::types::{Type, TypeExt};
-use crate::{LookupMap, SymbolId};
+use crate::{FunctionId, LookupMap, SymbolId};
 use egglog_engine::extract::{Extractor, TreeAdditiveCostModel};
 use egglog_engine::{Core, EGraph, Read, Term, TermDag, TermId, ast::Literal};
 use wyn_module_graph::{ModuleId, TextRange};
@@ -27,6 +27,7 @@ pub(super) struct PhysicalPlan {
     outputs: LookupMap<(TermId, usize), TermId>,
     publications: LookupMap<(TermId, usize), TermId>,
     output_capacities: LookupMap<(TermId, usize), TermId>,
+    packed_buckets: LookupMap<(TermId, usize), TermId>,
     capacities: LookupMap<TermId, TermId>,
     logical_lengths: LookupMap<TermId, TermId>,
     event_lengths: LookupMap<TermId, TermId>,
@@ -39,10 +40,17 @@ pub(super) struct PhysicalPlan {
     fixed_carries: LookupMap<TermId, Vec<CarryExtent>>,
 }
 
+pub(super) struct LinkedFunction {
+    pub id: FunctionId,
+    pub params: Vec<Type>,
+    pub result: Type,
+}
+
 // The extractor computes costs once. Entries and helper definitions share one term DAG.
 pub(super) struct Extracted {
     pub entries: Vec<TermId>,
     pub definitions: LookupMap<TermId, TermId>,
+    pub linked_definitions: Vec<TermId>,
     pub dag: TermDag,
     pub spans: LookupMap<TermId, Span>,
     pub reused_partials: LookupMap<i64, i64>,
@@ -64,6 +72,9 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
     let event_sort = graph.get_sort_by_name("EventId").ok_or_else(|| invalid("event identity sort"))?;
     let size_sort = graph.get_sort_by_name("Extent").ok_or_else(|| invalid("symbolic extent sort"))?;
     let expr_sort = graph.get_sort_by_name("Expr").ok_or_else(|| invalid("expression sort"))?;
+    let Some(packed_sort) = graph.get_sort_by_name("PackedLayout") else {
+        return Err(invalid("packed layout sort"));
+    };
     let carry_path_sort =
         graph.get_sort_by_name("CarryPath").ok_or_else(|| invalid("carry path sort"))?;
     let extractor = Extractor::compute_costs_from_rootsorts(
@@ -75,6 +86,7 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
             publication_sort.clone(),
             extent_sort.clone(),
             carry_path_sort.clone(),
+            packed_sort.clone(),
         ]),
         graph,
         TreeAdditiveCostModel::default(),
@@ -104,11 +116,18 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
             extract(body, region_sort.clone())?,
         );
     }
+    let mut linked_roots = Vec::with_capacity(graph.get_size("LinkedDefinition"));
+    graph.constructor_enodes("LinkedDefinition", |row| linked_roots.push(row.children[0]))?;
+    let linked_definitions = linked_roots
+        .into_iter()
+        .map(|symbol| extract(symbol, symbol_sort.clone()))
+        .collect::<Result<_, _>>()?;
     let mut physical = PhysicalPlan::default();
     for (table, sort, map) in [
         ("PlannedOutput", producer_sort, &mut physical.outputs),
         ("PublishedLength", publication_sort, &mut physical.publications),
         ("PublishedCapacity", extent_sort, &mut physical.output_capacities),
+        ("PackedBucketLayout", packed_sort, &mut physical.packed_buckets),
     ] {
         let mut rows = Vec::with_capacity(graph.get_size(table));
         graph.function_entries(table, |row| {
@@ -227,6 +246,7 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
     Ok(Extracted {
         entries,
         definitions,
+        linked_definitions,
         dag,
         spans,
         reused_partials,
@@ -240,6 +260,7 @@ pub(super) struct Decode<'a> {
     pub types: &'a wyn_base::IdArena<u32, Type>,
     pub graph: &'a EGraph,
     pub definitions: &'a LookupMap<TermId, TermId>,
+    pub linked: &'a LookupMap<TermId, LinkedFunction>,
     pub reused_partials: &'a LookupMap<i64, i64>,
     pub physical: &'a PhysicalPlan,
 }
@@ -277,6 +298,10 @@ impl Decode<'_> {
 
     pub(super) fn allocation_extent(&self, event: TermId) -> Option<TermId> {
         self.physical.capacities.get(&event).copied()
+    }
+
+    pub(super) fn packed_bucket(&self, entry: TermId, slot: usize) -> Option<TermId> {
+        self.physical.packed_buckets.get(&(entry, slot)).copied()
     }
 
     pub(super) fn planned_length(&self, value: TermId) -> Option<TermId> {

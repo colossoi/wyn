@@ -12,5 +12,7 @@
 (rule ((LoopLiveEvent id) (LoopEventInput id i v)) ((LoopUsedAt v (LoopArgument id i))) :ruleset loop-liveness)
 (rule ((LoopLiveEvent id) (LoopCallee id i v)) ((LoopUsedAt v (LoopTarget id i))) :ruleset loop-liveness)
 (rule ((LoopLive parent) (LoopInput parent i v)) ((LoopUsedAt v (LoopOperand parent i))) :ruleset loop-liveness)
+(rule ((LoopLive parent) (LoopProjectionBase parent v))
+      ((LoopUsedAt v (LoopOperand parent 0))) :ruleset loop-liveness)
 (rule ((LoopUsedAt v site)) ((LoopLive v) (set (LoopFirstUse v) site)) :ruleset loop-liveness)
 (rule ((LoopUsedAt v site) (= first (LoopFirstUse v)) (!= first site)) ((LoopMultipleUses v)) :ruleset loop-liveness)

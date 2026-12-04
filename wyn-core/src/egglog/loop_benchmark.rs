@@ -92,6 +92,7 @@ pub(super) fn measure_extraction(program: &Program<HostPrepared>) -> Result<(), 
         types: &program.types,
         graph,
         definitions: &Default::default(),
+        linked: &Default::default(),
         reused_partials: &Default::default(),
         physical: &Default::default(),
     };

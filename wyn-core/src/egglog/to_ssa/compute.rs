@@ -34,6 +34,7 @@ pub(super) mod memory;
 pub(super) mod reduction;
 pub(super) mod scalar;
 pub(super) mod scan;
+mod packed;
 
 fn extent_expr(count: ScalarExpr) -> Expr {
     match count {
@@ -243,7 +244,12 @@ pub(super) fn lower(
             types::strip_existentials(&ty).elem_type()
         });
         let flat_layout = arrays.flat_layouts.get(&value).cloned();
-        let (count, length, shape) = if let Some(element) = element {
+        let mut packed_type = None;
+        let (count, length, shape) = if let Some(plan) = src.packed_bucket(entry, i) {
+            let (ty, live, length, shape) = packed::publish(src, &mut arrays, &mut builder, plan, value, binding)?;
+            packed_type = Some(ty);
+            (live, length, shape)
+        } else if let Some(element) = element {
             let source = types::array_view_buffer(&physical);
             let extent = src.published_capacity(entry, i)?;
             let count = if matches!(src.app(extent)?, ("LayoutExtent", [])) {
@@ -351,7 +357,9 @@ pub(super) fn lower(
                 ResultShape::default(),
             )
         };
-        let (layout_ty, storage_ty) = if flat_layout.is_some() {
+        let (layout_ty, storage_ty) = if let Some(ty) = packed_type {
+            (ty.clone(), ty)
+        } else if flat_layout.is_some() {
             (physical.clone(), physical.clone())
         } else if let Some(element) = element.filter(|element| element.is_array()) {
             let ty = types::strip_existentials(&ty);

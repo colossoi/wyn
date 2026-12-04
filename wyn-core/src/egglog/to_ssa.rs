@@ -1,6 +1,6 @@
 //! Extract host-visible entries and lower their bodies into destination-passing SSA.
 use super::destinations::Representation;
-use super::extract::{Decode, extract_program, invalid};
+use super::extract::{Decode, LinkedFunction, extract_program, invalid};
 use super::{HostPrepared, OptimizeError, Program};
 use crate::ast::Span;
 use crate::flow::ExecutionModel;
@@ -58,12 +58,16 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         types: &program.types,
         graph: &program.graph,
         definitions: &extracted.definitions,
+        linked: &Default::default(),
         reused_partials: &extracted.reused_partials,
         physical: &extracted.physical,
     };
     if extracted.entries.is_empty() {
         return Err(OptimizeError::Output("program has no entries".into()));
     }
+    let mut function_ids = IdSource::new();
+    let (mut functions, linked) = declare_linked_functions(&src, &extracted.linked_definitions, &mut function_ids)?;
+    let src = Decode { linked: &linked, ..src };
     let mut bodies = Vec::with_capacity(extracted.entries.len());
     let mut graphics = Vec::new();
     let mut pipeline = ModuleInterface::default();
@@ -129,8 +133,6 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
     }
     bodies.sort_unstable_by_key(|(name, _)| *name);
 
-    let mut functions = Vec::new();
-    let mut function_ids = IdSource::new();
     for (name, result) in bodies {
         let mut builder = FuncBuilder::new(vec![], types::unit());
         let mut inputs = Vec::new();
@@ -316,6 +318,42 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         entries,
         BackendGlobal { pipeline, target },
     ))
+}
+
+fn declare_linked_functions(
+    src: &Decode<'_>,
+    symbols: &[TermId],
+    ids: &mut IdSource<FunctionId>,
+) -> Result<(Vec<Function>, LookupMap<TermId, LinkedFunction>), OptimizeError> {
+    let mut functions = Vec::with_capacity(symbols.len());
+    let mut linked = LookupMap::default();
+    let mut symbols = symbols
+        .iter()
+        .map(|&sym| Ok((src.symbol(sym)?.0, sym)))
+        .collect::<Result<Vec<_>, OptimizeError>>()?;
+    symbols.sort_unstable();
+    for (_, sym) in symbols {
+        let Some(&definition) = src.definitions.get(&sym) else {
+            return Err(invalid("linked function definition"));
+        };
+        let ("Extern", [ty, name]) = src.app(src.pure_result(definition)?)? else {
+            return Err(invalid("linked function declaration"));
+        };
+        let name = src.text(*name)?;
+        let (params, result) = types::extract_function_signature(&src.ty(*ty)?);
+        let mut builder = FuncBuilder::new(params.clone(), result.clone());
+        builder.terminate(Terminator::Unreachable)?;
+        let id = ids.next_id();
+        functions.push(Function {
+            id,
+            name: name.to_owned(),
+            body: builder.finish()?,
+            span: Span::generated(),
+            linkage_name: Some(name.to_owned()),
+        });
+        linked.insert(sym, LinkedFunction { id, params, result });
+    }
+    Ok((functions, linked))
 }
 
 // A pinned input that reads an earlier result of the same source entry refers to the

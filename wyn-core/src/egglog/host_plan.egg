@@ -49,6 +49,8 @@
       ((HostEventDemand e)) :ruleset host-planning)
 (rule ((HostValueDemand value) (LoopInput value slot child))
       ((HostValueDemand child)) :ruleset host-planning)
+(rule ((HostValueDemand value) (LoopProjectionBase value child))
+      ((HostValueDemand child)) :ruleset host-planning)
 (rule ((HostEventDemand e) (= e (Eval id op args ts)) (LoopEventInput id i arg))
       ((HostValueDemand arg)) :ruleset host-planning)
 (rule ((HostEventDemand e) (= e (Eval id op args ts)))

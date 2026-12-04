@@ -387,7 +387,7 @@ impl Decode<'_> {
         self.graph.read(|db| Ok(db.contains("ExecuteOnHost", name)?))
     }
 
-    pub(super) fn layout_event(&self, event: TermId, relation: &str) -> Result<bool, OptimizeError> {
+    pub(super) fn event_has_plan(&self, event: TermId, relation: &str) -> Result<bool, OptimizeError> {
         let id = self.event_number(event)?;
         self.graph.read(|db| {
             let Some(event) = db.eclass_of("Ev", id)? else {

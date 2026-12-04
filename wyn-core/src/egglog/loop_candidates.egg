@@ -8,6 +8,14 @@
 (rule ((= p (TupleProj t (Tuple vt xs) i)) (>= i 0) (< i (vec-length xs))
        (= field (vec-get xs i)) (= t (TypeOf field)))
       ((LoopProjectField p field)) :ruleset loop-candidates)
+; Project either the replacement or the untouched field of the original record.
+(rule ((= p (TupleProj t (Intrinsic rt id overload args) i)) (RecordUpdateBuiltin id)
+       (= 3 (vec-length args)) (= (I32 i) (vec-get args 1))
+       (= field (vec-get args 2)) (= t (TypeOf field)))
+      ((LoopProjectField p field)) :ruleset loop-candidates)
+(rule ((= p (TupleProj t (Intrinsic rt id overload args) i)) (RecordUpdateBuiltin id)
+       (= 3 (vec-length args)) (= (I32 updated) (vec-get args 1)) (!= i updated))
+      ((LoopProjectField p (TupleProj t (vec-get args 0) i))) :ruleset loop-candidates)
 ; A projection demands one lane of a component-wise operation. Both operands must be vectors.
 (rule ((= p (TupleProj t (Add vt a b) i)) (= vt (TypeOf a)) (= vt (TypeOf b)) (!= vt t))
       ((LoopProjectLanes p)) :ruleset loop-candidates)
