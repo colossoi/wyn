@@ -67,7 +67,6 @@ fn required_atomic_order_survives_erasure_of_the_value_dependency() {
                 sink,
                 types: &mut types,
                 locals: LookupMap::default(),
-                benchmark_defaults: false,
                 next_event: 0,
                 region: OpenRegion::default(),
             };
@@ -147,7 +146,6 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
                 sink,
                 types: &mut types,
                 locals: LookupMap::default(),
-                benchmark_defaults: false,
                 next_event: 0,
                 region: OpenRegion::default(),
             };
@@ -223,7 +221,6 @@ fn fundamental_types_round_trip_without_arena_slots() {
                 sink,
                 types: &mut types,
                 locals: LookupMap::default(),
-                benchmark_defaults: false,
                 next_event: 0,
                 region: OpenRegion::default(),
             };

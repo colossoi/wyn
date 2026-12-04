@@ -38,6 +38,11 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
     };
     let mut entry_roots = Vec::with_capacity(graph.get_size("ProgramEntry"));
     graph.constructor_enodes("ProgramEntry", |row| entry_roots.push(row.children[0]))?;
+    let mut order = LookupMap::default();
+    graph.function_entries("EntryOrder", |row| {
+        order.insert(row.inputs[0], graph.value_to_base::<i64>(row.output));
+    })?;
+    entry_roots.sort_by_key(|e| order.get(e).copied());
     let entries =
         entry_roots.into_iter().map(|root| extract(root, entry_sort.clone())).collect::<Result<_, _>>()?;
     let mut roots = Vec::with_capacity(graph.get_size("DefinitionBody"));

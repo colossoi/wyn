@@ -19,7 +19,7 @@ use crate::ssa::context::BackendGlobal;
 use crate::ssa::stage::Elaborated;
 use crate::ssa::types::{ConstantValue, EntryPoint, Function, InstKind, Terminator, ValueRef};
 use crate::types::{self, TypeExt};
-use crate::{BindingRef, CodegenTarget, FunctionId, ResourceAccess};
+use crate::{BindingRef, CodegenTarget, FunctionId, LookupMap, ResourceAccess};
 use egglog_engine::{CommandOutput, TermId};
 use std::num::NonZeroU32;
 use wyn_base::{timing, IdSource};
@@ -58,6 +58,12 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
     }
     let mut bodies = Vec::with_capacity(extracted.entries.len());
     let mut graphics = Vec::new();
+    let mut pipeline = ModuleInterface::default();
+    let mut entries = Vec::new();
+    let mut next_binding = 0;
+    program.graph.function_entries("FirstScratchBinding", |r| {
+        next_binding = program.graph.value_to_base::<i64>(r.output) as u32
+    })?;
     for &entry in &extracted.entries {
         let ("EntryDef", [name, body]) = src.app(entry)? else {
             return Err(invalid("entry definition"));
@@ -67,7 +73,7 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
             log::trace!("extracted array entry {}", src.dag.to_string(entry));
         }
         let result = match src.app(*body)? {
-            ("EmptyBody", []) | ("StubBody", [_]) => ComputeBody::Empty,
+            ("EmptyBody", []) => ComputeBody::Empty,
             ("ReturnBody", [region]) => ComputeBody::Scalar(*region),
             ("UnitBody", [region]) => ComputeBody::Unit(*region),
             ("BufferBody", [symbol, input, region]) => ComputeBody::Array {
@@ -75,6 +81,24 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                 input: *input,
                 region: *region,
             },
+            ("KernelBody", [owner, inputs, outputs, expr]) => {
+                graphics::publish(std::mem::take(&mut graphics), &mut pipeline, &mut entries)?;
+                entries.push(
+                    super::compute::lower(
+                        &src,
+                        name,
+                        src.text(*owner)?,
+                        *inputs,
+                        *outputs,
+                        *expr,
+                        ids.next_id(),
+                        &mut pipeline,
+                        &mut next_binding,
+                    )
+                    .map_err(|e| OptimizeError::Output(format!("{name}: {e}")))?,
+                );
+                continue;
+            }
             (stage @ ("VertexBody" | "FragmentBody"), [interface, expr]) => {
                 if stage == "VertexBody" {
                     log::trace!("extracted vertex {}", src.dag.to_string(entry));
@@ -94,8 +118,7 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         bodies.push((name, result));
     }
     bodies.sort_unstable_by_key(|(name, _)| *name);
-    let mut pipeline = ModuleInterface::default();
-    let mut entries = Vec::with_capacity(bodies.len());
+
     let mut functions = Vec::new();
     let mut function_ids = IdSource::new();
     for (name, result) in bodies {
@@ -264,8 +287,8 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         });
     }
     graphics::publish(graphics, &mut pipeline, &mut entries)?;
-    pipeline.frame_graph =
-        FrameGraph::from_selected_pipelines(&pipeline.pipelines, &[]).map_err(OptimizeError::Output)?;
+    connect_stage_buffers(&mut pipeline)?;
+
     drop(_lower);
     if std::env::var_os("WYN_EGGLOG_PROFILE").is_some() {
         super::loop_benchmark::measure_extraction(&program)?;
@@ -278,6 +301,81 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         entries,
         BackendGlobal { pipeline, target },
     ))
+}
+
+// A pinned input that reads an earlier result of the same source entry refers to the
+// producer's allocation. Preserve that identity for both descriptors and indirect draws.
+fn connect_stage_buffers(pipeline: &mut ModuleInterface) -> Result<(), OptimizeError> {
+    let mut producers = LookupMap::default();
+    for stage in &mut pipeline.pipelines {
+        let (owner, bindings) = match stage {
+            Pipeline::Compute(p) => (p.stages[0].owner.as_str(), &mut p.bindings),
+            Pipeline::Graphics(p) => (p.stages[0].owner.as_str(), &mut p.bindings),
+        };
+        for binding in bindings {
+            if let Binding::StorageBuffer {
+                set,
+                binding,
+                name,
+                resource,
+                usage,
+                ..
+            } = binding
+            {
+                let key = (owner.to_owned(), BindingRef::new(*set, *binding));
+                match usage {
+                    BufferUsage::Output => {
+                        let producer = resource.clone().unwrap_or_else(|| name.clone());
+                        producers.insert(key, producer);
+                    }
+                    BufferUsage::Input => {
+                        if let Some(producer) = producers.get(&key) {
+                            *resource = Some(producer.clone());
+                            *usage = BufferUsage::Intermediate;
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+    }
+    let mut frame_graph =
+        FrameGraph::from_selected_pipelines(&pipeline.pipelines, &[]).map_err(OptimizeError::Output)?;
+    // Concrete aliases are known here, including reads between writes to a render target.
+    let mut writers = LookupMap::<(&str, usize), usize>::default();
+    let mut readers = LookupMap::<(&str, usize), Vec<usize>>::default();
+    for index in 0..frame_graph.passes.len() {
+        let pass = &frame_graph.passes[index];
+        let owner = match &pipeline.pipelines[pass.pipeline_index] {
+            Pipeline::Compute(compute) => compute.stages[pass.stage_index].owner.as_str(),
+            Pipeline::Graphics(graphics) => {
+                graphics.stages.first().ok_or_else(|| invalid("draw stage"))?.owner.as_str()
+            }
+        };
+        let mut before = Vec::new();
+        for access in &pass.reads {
+            let key = (owner, access.resource);
+            if let Some(&writer) = writers.get(&key) {
+                before.push(writer);
+            }
+            readers.entry(key).or_default().push(index);
+        }
+        for access in &pass.writes {
+            let key = (owner, access.resource);
+            if let Some(writer) = writers.insert(key, index).filter(|&writer| writer != index) {
+                before.push(writer);
+            }
+            before.extend(
+                readers.remove(&key).unwrap_or_default().into_iter().filter(|&reader| reader != index),
+            );
+        }
+        let dependencies = &mut frame_graph.passes[index].depends_on;
+        dependencies.extend(before);
+        dependencies.sort_unstable();
+        dependencies.dedup();
+    }
+    pipeline.frame_graph = frame_graph;
+    Ok(())
 }
 
 // The value function evaluates the extracted region. Its compute entry writes the host destination.

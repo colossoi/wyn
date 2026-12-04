@@ -155,8 +155,12 @@ impl Decode<'_> {
     }
 
     pub(super) fn entry_output(&self, name: &str) -> Result<Representation, OptimizeError> {
+        self.entry_output_at(name, 0)
+    }
+
+    pub(super) fn entry_output_at(&self, name: &str, slot: i64) -> Result<Representation, OptimizeError> {
         self.graph.read(|db| {
-            let Some(rep) = db.lookup("EntryOutput", (name, 0_i64))? else {
+            let Some(rep) = db.lookup("EntryOutput", (name, slot))? else {
                 return Err(invalid("entry output destination"));
             };
             decode(&db, rep)

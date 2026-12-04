@@ -1,4 +1,5 @@
 //! Emit the scheduled members of a region and read its return value.
+use super::compute::memory::{view, Arrays};
 use super::destinations::{Representation, Traversal};
 use super::extract::{invalid, Decode};
 use super::region::Event;
@@ -64,8 +65,21 @@ pub(super) fn lower_region(
     actual: Destination,
     traversal: Option<Traversal>,
 ) -> Result<Option<ValueRef>, OptimizeError> {
+    lower_region_with_arrays(src, body, builder, params, actual, traversal, None)
+}
+
+pub(super) fn lower_region_with_arrays(
+    src: &Decode<'_>,
+    body: TermId,
+    builder: &mut FuncBuilder,
+    params: LookupMap<SymbolId, ValueRef>,
+    actual: Destination,
+    traversal: Option<Traversal>,
+    arrays: Option<&mut Arrays>,
+) -> Result<Option<ValueRef>, OptimizeError> {
     let output = Values {
         calls: &mut Vec::new(),
+        arrays,
         traversal,
         actual,
         src,
@@ -96,6 +110,7 @@ enum LoopTest {
 /// Pure expressions have a dominance-scoped cache. Event results belong to one activation.
 struct Values<'a, 'dag> {
     calls: &'a mut Vec<TermId>,
+    arrays: Option<&'a mut Arrays>,
     src: &'a Decode<'dag>,
     traversal: Option<Traversal>,
     actual: Destination,
@@ -159,7 +174,43 @@ impl Values<'_, '_> {
                 let [ty] = types else {
                     return Err(invalid("map output type"));
                 };
-                Ok(Some(self.map(src.vector(*callbacks)?, *input, *ty, to)?))
+                Ok(Some(self.map(
+                    event.id,
+                    src.vector(*callbacks)?,
+                    *input,
+                    &[],
+                    *ty,
+                    to,
+                    false,
+                )?))
+            }
+            (("CapturedMap", [callback]), [input, captures @ ..]) => {
+                let [ty] = types else {
+                    return Err(invalid("map result"));
+                };
+                Ok(Some(self.map(
+                    event.id,
+                    &[*callback],
+                    *input,
+                    captures,
+                    *ty,
+                    to,
+                    false,
+                )?))
+            }
+            (("Filter", [pred]), [input, captures @ ..]) => {
+                let [ty] = types else {
+                    return Err(invalid("filter result"));
+                };
+                Ok(Some(self.map(
+                    event.id,
+                    &[*pred],
+                    *input,
+                    captures,
+                    *ty,
+                    to,
+                    true,
+                )?))
             }
             (("Choose", [yes, no]), [cond]) => {
                 let cond = self.value(*cond)?;
@@ -308,6 +359,7 @@ impl Values<'_, '_> {
                     src,
                     builder: self.builder,
                     calls: self.calls,
+                    arrays: self.arrays.as_deref_mut(),
                     params,
                     values: LookupMap::default(),
                     results: LookupMap::default(),
@@ -339,6 +391,8 @@ impl Values<'_, '_> {
                     )
                     && def.id != known.texture_load
                     && def.id != known.texture_sample
+                    && def.id != known.array_with
+                    && def.id != known.array_with_in_place
                     && def.id != known.length
                 {
                     return Err(OptimizeError::Output(format!(
@@ -346,7 +400,26 @@ impl Values<'_, '_> {
                         def.raw.surface_name
                     )));
                 }
-                let operands = args.iter().map(|id| self.value(*id)).collect::<Result<_, _>>()?;
+                let operands: Vec<_> = args.iter().map(|id| self.value(*id)).collect::<Result<_, _>>()?;
+                if def.id == known.length && operands.len() == 1 {
+                    let v = operands[0];
+                    let ty = self.builder.func().value_ref_type(v);
+                    if ty.array_variant().is_some_and(types::is_array_variant_view) {
+                        let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+                        let len = self
+                            .builder
+                            .push_inst(
+                                InstKind::Op {
+                                    tag: OpTag::StorageViewLen,
+                                    operands: vec![v],
+                                },
+                                uint,
+                            )?
+                            .into();
+                        let len = integer_cast(self.builder, len, &types::i32())?;
+                        return Ok(Some(Output::Value(len).deliver(to, self.builder)?));
+                    }
+                }
                 let inst = InstKind::Op {
                     tag: OpTag::Intrinsic {
                         id: def.id,
@@ -381,8 +454,32 @@ impl Values<'_, '_> {
         body: TermId,
         init: ValueRef,
     ) -> Result<Output, OptimizeError> {
-        let (acc_sym, acc_ty) = self.src.binder(binder)?;
-        if self.builder.func().value_ref_type(init) != acc_ty {
+        let (acc_sym, declared) = self.src.binder(binder)?;
+        let physical = self.builder.func().value_ref_type(init);
+        let array = if let (Some(arrays), Some(_), Some(elem)) = (
+            self.arrays.as_deref_mut(),
+            types::array_view_buffer(&physical),
+            physical.elem_type(),
+        ) {
+            let len = self
+                .builder
+                .push_inst(
+                    InstKind::Op {
+                        tag: OpTag::StorageViewLen,
+                        operands: vec![init],
+                    },
+                    Type::Constructed(TypeName::UInt(32), vec![]),
+                )?
+                .into();
+            let owned = arrays.allocate(self.builder, binder, elem, len)?;
+            copy_array(self.builder, init, owned, elem, len)?;
+            Some((owned, elem.clone(), len))
+        } else {
+            None
+        };
+        let init = array.as_ref().map_or(init, |c| c.0);
+        let acc_ty = self.builder.func().value_ref_type(init);
+        if array.is_none() && physical != declared {
             return Err(OptimizeError::Unsupported("loop-carried representation change"));
         }
         let header = self.builder.create_block();
@@ -460,6 +557,12 @@ impl Values<'_, '_> {
             return Err(invalid("loop body value"));
         };
         let next_acc = next.value(self.builder)?;
+        let next_acc = if let Some((owned, elem, len)) = array {
+            copy_array(self.builder, next_acc, owned, &elem, len)?;
+            owned
+        } else {
+            next_acc
+        };
         if self.builder.func().value_ref_type(next_acc) != acc_ty {
             return Err(invalid("loop body result type"));
         }
@@ -492,72 +595,176 @@ impl Values<'_, '_> {
 
     fn map(
         &mut self,
+        event: TermId,
         callbacks: &[TermId],
         input: TermId,
+        captures: &[TermId],
         array_type: TermId,
         to: Destination,
+        filter: bool,
     ) -> Result<Output, OptimizeError> {
         let src = self.src;
+        let captured = captures.iter().map(|c| self.value(*c)).collect::<Result<Vec<_>, _>>()?;
         let mut steps = Vec::with_capacity(callbacks.len());
         for &callback in callbacks {
-            let ("Lambda", [_, binders, body]) = src.app(callback)? else {
-                return Err(invalid("map function"));
+            let (params, body) = match src.app(callback)? {
+                ("Var", [sym, _]) => src.function_body(
+                    *src.definitions.get(sym).ok_or_else(|| invalid("callback definition"))?,
+                )?,
+                ("Lambda", [_, binders, body]) => (
+                    src.vector(*binders)?.iter().map(|b| src.binder(*b)).collect::<Result<Vec<_>, _>>()?,
+                    *body,
+                ),
+                _ => return Err(invalid("map callback")),
             };
-            let [binder] = src.vector(*binders)? else {
-                return Err(invalid("unary map"));
-            };
-            let ("Bind", [sym, ty]) = src.app(*binder)? else {
-                return Err(invalid("map element binder"));
-            };
-            src.pure_result(*body)?;
-            steps.push((src.symbol(*sym)?, src.ty(*ty)?, *body));
+            if params.len() != 1 + captured.len() {
+                return Err(invalid("callback capture arity"));
+            }
+            steps.push((params, body));
         }
-        let Some((last, prefix)) = steps.split_last() else {
-            return Err(invalid("empty map callbacks"));
-        };
-        let (_, element, _) = prefix.first().unwrap_or(last);
-        let (last_sym, _, last_body) = last;
+        let (last, prefix) = steps.split_last().ok_or_else(|| invalid("map callback"))?;
+        let element = &steps[0].0[0].1;
         let array = src.ty(array_type)?;
-        let Some(Type::Constructed(TypeName::Size(n), _)) = array.array_size() else {
-            return Err(invalid("fixed map extent"));
+        let array = types::strip_existentials(&array);
+        let output_element = array.elem_type().ok_or_else(|| invalid("map element type"))?;
+        let input_value = self.value(input)?;
+        let input_ty = self.builder.func().value_ref_type(input_value);
+        let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+        let length = if let Some(Type::Constructed(TypeName::Size(n), _)) = input_ty.array_size() {
+            ValueRef::Const(ConstantValue::U32(
+                u32::try_from(*n).map_err(|_| invalid("map extent"))?,
+            ))
+        } else if input_ty.array_variant().is_some_and(types::is_array_variant_virtual) {
+            let ty = input_ty.elem_type().ok_or_else(|| invalid("range element"))?.clone();
+            let len = self
+                .builder
+                .push_inst(
+                    InstKind::Op {
+                        tag: OpTag::Project { index: 2 },
+                        operands: vec![input_value],
+                    },
+                    ty,
+                )?
+                .into();
+            integer_cast(self.builder, len, &uint)?
+        } else if input_ty.array_variant().is_some_and(types::is_array_variant_view) {
+            self.builder
+                .push_inst(
+                    InstKind::Op {
+                        tag: OpTag::StorageViewLen,
+                        operands: vec![input_value],
+                    },
+                    uint.clone(),
+                )?
+                .into()
+        } else {
+            return Err(invalid("sized map input"));
         };
-        let Some(output_element) = array.elem_type() else {
-            return Err(invalid("map output element"));
-        };
-        let length = u32::try_from(*n).map_err(|_| invalid("map extent"))?;
-        let private = match src.app(input)? {
-            ("Result", [id, slot]) => match self.results.get(&(*id, src.usize(*slot)?)) {
-                Some(Output::PrivateArray(place)) => Some(*place),
-                _ => None,
-            },
-            _ => None,
-        };
-        let input = match private {
-            Some(place) => ArrayPlace::Local(place),
-            None => ArrayPlace::Value(self.value(input)?),
-        };
-        let (output, result) = match (to, self.traversal) {
-            (Destination::Buffer(view), _) => (ArrayPlace::Value(view), Output::Delivered(to)),
-            (Destination::Virtual, Some(Traversal::SerialRange)) => {
+        let input = ArrayPlace::Value(input_value);
+        let (output, result) = match to {
+            Destination::Buffer(view) => (ArrayPlace::Value(view), Output::Delivered(to)),
+            Destination::Place(place) => (ArrayPlace::Local(place), Output::Delivered(to)),
+            Destination::Virtual if self.arrays.is_some() => {
+                let Some(arrays) = self.arrays.as_deref_mut() else {
+                    return Err(invalid("kernel array allocator"));
+                };
+                let v = arrays.allocate(self.builder, event, output_element, length)?;
+                (ArrayPlace::Value(v), Output::Value(v))
+            }
+            Destination::Virtual => {
+                let Some(Type::Constructed(TypeName::Size(n), _)) = array.array_size() else {
+                    return Err(OptimizeError::Unsupported("dynamic intermediate map destination"));
+                };
                 let place = self.builder.new_place(types::sized_array(*n, output_element.clone()));
                 self.builder.push_void_inst(InstKind::Alloca { result: place })?;
                 (ArrayPlace::Local(place), Output::PrivateArray(place))
             }
-            _ => return Err(OptimizeError::Unsupported("map destination for this traversal")),
+            Destination::Discard => return Err(invalid("map destination")),
         };
-        let emit = |builder: &mut FuncBuilder, index| {
+        let compact = if filter {
+            let p = self.builder.new_place(uint.clone());
+            self.builder.push_void_inst(InstKind::Alloca { result: p })?;
+            self.builder.push_void_inst(InstKind::Store {
+                place: p,
+                value: ValueRef::Const(ConstantValue::U32(0)),
+            })?;
+            Some(p)
+        } else {
+            None
+        };
+        let mut emit = |builder: &mut FuncBuilder, index| {
             let mut value = input.read(builder, index, element)?;
-            for (sym, _, body) in prefix {
-                let params = [(*sym, value)].into_iter().collect();
-                let Some(next) = lower_region(src, *body, builder, params, Destination::Virtual, None)?
-                else {
-                    return Err(invalid("map callback result"));
-                };
-                value = next;
+            for (params, body) in prefix {
+                let values = params
+                    .iter()
+                    .map(|(sym, _)| *sym)
+                    .zip(std::iter::once(value).chain(captured.iter().copied()))
+                    .collect();
+                value = lower_region(src, *body, builder, values, Destination::Virtual, None)?
+                    .ok_or_else(|| invalid("map callback result"))?;
             }
-            let target = output.at(builder, index, output_element)?;
-            let params = [(*last_sym, value)].into_iter().collect();
-            lower_region(src, *last_body, builder, params, Destination::Place(target), None)?;
+            let values = last
+                .0
+                .iter()
+                .map(|(sym, _)| *sym)
+                .zip(std::iter::once(value).chain(captured.iter().copied()))
+                .collect();
+            if let Some(counter) = compact {
+                let predicate = lower_region_with_arrays(
+                    src,
+                    last.1,
+                    builder,
+                    values,
+                    Destination::Virtual,
+                    None,
+                    self.arrays.as_deref_mut(),
+                )?
+                .ok_or_else(|| invalid("filter predicate"))?;
+                let header = builder.current_block().ok_or_else(|| invalid("filter block"))?;
+                let keep = builder.create_block();
+                let end = builder.create_block();
+                builder.set_control_header(header, ControlHeader::Selection { merge: end });
+                builder.terminate(Terminator::CondBranch {
+                    cond: predicate,
+                    then_target: keep,
+                    then_args: vec![],
+                    else_target: end,
+                    else_args: vec![],
+                })?;
+                builder.switch_to_block(keep)?;
+                let n = builder.push_inst(InstKind::Load { place: counter }, uint.clone())?.into();
+                let place = output.at(builder, n, output_element)?;
+                builder.push_void_inst(InstKind::Store { place, value })?;
+                let next = builder
+                    .push_inst(
+                        InstKind::Op {
+                            tag: OpTag::BinOp(BinaryOperator::Add),
+                            operands: vec![n, ValueRef::Const(ConstantValue::U32(1))],
+                        },
+                        uint.clone(),
+                    )?
+                    .into();
+                builder.push_void_inst(InstKind::Store {
+                    place: counter,
+                    value: next,
+                })?;
+                builder.terminate(Terminator::Branch {
+                    target: end,
+                    args: vec![],
+                })?;
+                builder.switch_to_block(end)?;
+            } else {
+                let target = output.at(builder, index, output_element)?;
+                lower_region_with_arrays(
+                    src,
+                    last.1,
+                    builder,
+                    values,
+                    Destination::Place(target),
+                    None,
+                    self.arrays.as_deref_mut(),
+                )?;
+            }
             Ok(())
         };
         match self.traversal {
@@ -577,8 +784,13 @@ impl Values<'_, '_> {
                     .into();
                 emit(self.builder, index)?;
             }
-            Some(Traversal::SerialRange) => serial_range(self.builder, length, emit)?,
-            None => return Err(invalid("scheduled map traversal")),
+            Some(Traversal::SerialRange) | None => serial_range(self.builder, length, emit)?,
+        }
+        if let (Some(counter), Output::Value(v)) = (compact, result) {
+            let binding = types::array_view_buffer(&self.builder.func().value_ref_type(v))
+                .ok_or_else(|| invalid("filter output binding"))?;
+            let len = self.builder.push_inst(InstKind::Load { place: counter }, uint)?.into();
+            return Ok(Output::Value(view(self.builder, binding, output_element, len)?));
         }
         Ok(result)
     }
@@ -730,23 +942,40 @@ impl Values<'_, '_> {
                     src.ty(*ty)?,
                 )
             }
-            ("Tuple", [ty, fields]) => {
-                let operands =
-                    src.vector(*fields)?.iter().map(|v| self.value(*v)).collect::<Result<_, _>>()?;
+            ("RangeValue", [ty, args]) => {
+                let args = src.vector(*args)?;
+                let operands: Vec<_> = args.iter().map(|v| self.value(*v)).collect::<Result<_, _>>()?;
                 (
                     InstKind::Op {
-                        tag: OpTag::Tuple,
+                        tag: OpTag::ArrayRange {
+                            has_step: operands.len() == 3,
+                        },
                         operands,
                     },
                     src.ty(*ty)?,
                 )
             }
-            ("VecLit", [ty, fields]) => {
+            ("Tuple", [ty, fields]) => {
+                let operands: Vec<_> =
+                    src.vector(*fields)?.iter().map(|v| self.value(*v)).collect::<Result<_, _>>()?;
+                let mut ty = src.ty(*ty)?;
+                if let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) = &mut ty {
+                    *fields = operands.iter().map(|v| self.builder.func().value_ref_type(*v)).collect();
+                }
+                (
+                    InstKind::Op {
+                        tag: OpTag::Tuple,
+                        operands,
+                    },
+                    ty,
+                )
+            }
+            (head @ ("VecLit" | "ArrayLit"), [ty, fields]) => {
                 let operands =
                     src.vector(*fields)?.iter().map(|v| self.value(*v)).collect::<Result<_, _>>()?;
                 (
                     InstKind::Op {
-                        tag: OpTag::Vector,
+                        tag: if head == "ArrayLit" { OpTag::ArrayLit } else { OpTag::Vector },
                         operands,
                     },
                     src.ty(*ty)?,
@@ -781,21 +1010,35 @@ impl Values<'_, '_> {
 }
 
 #[derive(Clone, Copy)]
-enum ArrayPlace {
+pub(super) enum ArrayPlace {
     Value(ValueRef),
     Local(PlaceId),
 }
 
 impl ArrayPlace {
-    fn read(
+    pub(super) fn read(
         self,
         builder: &mut FuncBuilder,
         index: ValueRef,
         element: &Type,
     ) -> Result<ValueRef, OptimizeError> {
         if let Self::Value(value @ ValueRef::Ssa(id)) = self {
-            if builder.func().value_type(id).array_variant().is_some_and(types::is_array_variant_composite)
+            if builder
+                .func()
+                .value_type(id)
+                .array_variant()
+                .is_some_and(|v| types::is_array_variant_composite(v) || types::is_array_variant_virtual(v))
             {
+                let index = if builder
+                    .func()
+                    .value_type(id)
+                    .array_variant()
+                    .is_some_and(types::is_array_variant_virtual)
+                {
+                    integer_cast(builder, index, element)?
+                } else {
+                    index
+                };
                 return Ok(builder
                     .push_inst(
                         InstKind::Op {
@@ -811,7 +1054,7 @@ impl ArrayPlace {
         Ok(builder.push_inst(InstKind::Load { place }, element.clone())?.into())
     }
 
-    fn at(
+    pub(super) fn at(
         self,
         builder: &mut FuncBuilder,
         index: ValueRef,
@@ -826,9 +1069,44 @@ impl ArrayPlace {
     }
 }
 
-fn serial_range(
+fn copy_array(
+    b: &mut FuncBuilder,
+    src: ValueRef,
+    dst: ValueRef,
+    elem: &Type,
+    len: ValueRef,
+) -> Result<(), OptimizeError> {
+    serial_range(b, len, |b, i| {
+        let value = ArrayPlace::Value(src).read(b, i, elem)?;
+        let place = ArrayPlace::Value(dst).at(b, i, elem)?;
+        b.push_void_inst(InstKind::Store { place, value })?;
+        Ok(())
+    })
+}
+
+fn integer_cast(builder: &mut FuncBuilder, value: ValueRef, ty: &Type) -> Result<ValueRef, OptimizeError> {
+    let actual = builder.func().value_ref_type(value);
+    if &actual == ty {
+        return Ok(value);
+    }
+    let (Type::Constructed(from, _), Type::Constructed(to, _)) = (&actual, ty) else {
+        return Err(invalid("integer conversion"));
+    };
+    let id = catalog().conversion(to, from).ok_or_else(|| invalid("integer conversion"))?;
+    Ok(builder
+        .push_inst(
+            InstKind::Op {
+                tag: OpTag::Intrinsic { id, overload_idx: 0 },
+                operands: vec![value],
+            },
+            ty.clone(),
+        )?
+        .into())
+}
+
+pub(super) fn serial_range(
     builder: &mut FuncBuilder,
-    length: u32,
+    length: ValueRef,
     emit: impl FnOnce(&mut FuncBuilder, ValueRef) -> Result<(), OptimizeError>,
 ) -> Result<(), OptimizeError> {
     let uint = Type::Constructed(TypeName::UInt(32), vec![]);
@@ -854,7 +1132,7 @@ fn serial_range(
         .push_inst(
             InstKind::Op {
                 tag: OpTag::BinOp(BinaryOperator::Less),
-                operands: vec![index, literal(length)],
+                operands: vec![index, length],
             },
             types::bool_type(),
         )?

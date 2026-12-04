@@ -6,6 +6,7 @@ use egglog_engine::EGraph;
 use std::marker::PhantomData;
 use wyn_base::timing;
 
+mod compute;
 pub mod cost;
 mod destinations;
 mod extract;

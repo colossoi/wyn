@@ -110,7 +110,8 @@ def main():
     ssa = profile["lowered_ssa"]
     print("Full default loop:", ", ".join(profile["rule_reports"]))
     print(f"{profile['roots']['definitions']} imported definitions, {tables['VertexBody']['rows']} real vertex "
-          f"and {tables['FragmentBody']['rows']} real fragment bodies, {tables['StubBody']['rows']} placeholders. "
+          f"{tables['FragmentBody']['rows']} real fragment and {tables.get('KernelBody', {}).get('rows', 0)} real compute bodies, "
+          f"{tables.get('StubBody', {}).get('rows', 0)} placeholders. "
           f"Separate SSA diagnostic {ssa['complete']}/{ssa['attempted']}.")
     print("wyn build seconds", [round(r["seconds"], 4) for r in records["wall"]])
     print("median seconds", round(statistics.median(r["seconds"] for r in records["wall"]), 4))
