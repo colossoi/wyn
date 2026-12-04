@@ -10,19 +10,6 @@
 (function UseConflict (Expr) bool :merge (or old new))
 (relation SoleUse (Expr LoopUse))
 
-; Plans that depend on a particular body require an unambiguous live shape.
-; The witness is a separate sort so equal Region e-classes cannot hide divergence.
-(datatype PlanningBody (BodyShape Events Orders Expr))
-(relation PlanningRegionDemand (Region))
-(function FirstPlanningBody (Region) PlanningBody :merge old)
-(function PlanningBodyConflict (Region) bool :merge (or old new))
-(rule ((PlanningRegionDemand region) (= region (RegionDef events orders result)))
-      ((set (FirstPlanningBody region) (BodyShape events orders result))
-       (set (PlanningBodyConflict region) false)) :ruleset planning-uses)
-(rule ((PlanningRegionDemand region) (= region (RegionDef events orders result))
-       (= first (FirstPlanningBody region)) (!= first (BodyShape events orders result)))
-      ((set (PlanningBodyConflict region) true)) :ruleset planning-uses)
-
 (rule ((SoleUseDemand value) (ActiveEventInput e slot value) (= e (Eval id op args types)))
       ((PlanningUse value (LoopArgument id slot))) :ruleset planning-uses)
 
@@ -179,3 +166,49 @@
        (ExecutionGroup region events (AtomicIndexed map count buckets op)))
       ((set (EntryLaunch name) (Launch1D 1 64 (AtomicIndexed map count buckets op))))
       :ruleset indexed-group-scheduling)
+
+
+; A closed compaction at the start of a kernel can publish its data and count
+; to a later dispatch. Match the consumer edge without requiring a fixed suffix.
+(ruleset dispatch-candidates)
+(ruleset dispatch-scheduling)
+(datatype DispatchStep
+    (CompactDispatch i64 i64 i64)
+    (ScanChunksDispatch i64)
+    (ScanCarriesDispatch i64))
+(sort DispatchSteps (Vec DispatchStep))
+(datatype TransferLength (TransferDeviceCount) (TransferCapacity))
+(datatype DispatchPlan (DispatchChain DispatchSteps TransferLength))
+(function EntryDispatches (String) DispatchPlan :no-merge)
+(relation FilterHandoffCandidate (String Region EventId Expr i64))
+(function FilterHasPredecessor (Region EventId) bool :merge (or old new))
+(rule ((GeneratedStages) (AutomaticGrid name) (KernelReturnRegion name region slots)
+       (ActiveRegionMember region filter)
+       (= filter (Eval id (Filter callback) (vec-of (RangeValue ty bounds)) types))
+       (= 2 (vec-length bounds)) (= (I32 0) (vec-get bounds 0))
+       (= (I32 count) (vec-get bounds 1)) (>= count 0)
+       (CollectionRank (vec-get types 0) 1) (ScalarArrayType ty)
+       (ActiveRegionMember region consumer)
+       (= consumer (Eval consumer-id (CapturedMap f) inputs results))
+       (ActiveEventInput consumer slot (Result id 0)) (> slot 0))
+      ((FilterHandoffCandidate name region id callback count)
+       (PlanningRegionDemand region) (set (FilterHasPredecessor region id) false))
+      :ruleset dispatch-candidates)
+(rule ((FilterHandoffCandidate name region id callback count)
+       (= region (RegionDef events orders value)) (= edge (MustPrecede before id))
+       (set-contains orders edge))
+      ((set (FilterHasPredecessor region id) true)) :ruleset dispatch-candidates)
+(rule ((FilterHandoffCandidate name region id callback count) (= id (Ev number))
+       (= false (FilterHasPredecessor region id)) (= false (PlanningBodyConflict region))
+       (ParallelMapCallback callback) (= (Launch1D 1 1 (SerialRange)) (EntryLaunch name)))
+      ((set (EntryDispatches name)
+            (DispatchChain (vec-of (CompactDispatch number count 128)) (TransferDeviceCount))))
+      :ruleset dispatch-scheduling)
+
+; Chunks publish their carries, which the next dispatch scans in place.
+; The final entry reads those carries and applies them to the scan output.
+(rule ((= (Launch1D groups width (StagedScan)) (EntryLaunch name)))
+      ((set (EntryDispatches name)
+            (DispatchChain (vec-of (ScanChunksDispatch width) (ScanCarriesDispatch width))
+                           (TransferCapacity))))
+      :ruleset dispatch-scheduling)

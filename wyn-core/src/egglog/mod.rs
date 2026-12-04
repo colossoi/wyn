@@ -190,10 +190,6 @@ pub fn prepare_host(
 ) -> Result<Program<HostPrepared>, OptimizeError> {
     timing::time("egglog / physical planning", || {
         program.graph.parse_and_run_program(
-            Some("integer bounds".into()),
-            include_str!("integer_bounds.egg"),
-        )?;
-        program.graph.parse_and_run_program(
             Some("conditional backing".into()),
             include_str!("conditional_plan.egg"),
         )?;
@@ -205,13 +201,34 @@ pub fn prepare_host(
             (
                 "egglog / carry and collection layouts",
                 "(run-schedule (saturate carry-extents) carry-candidates (saturate choose-carry) \
-                 backing-candidates choose-backing (saturate integer-bounds) \
+                 backing-candidates choose-backing)",
+            ),
+            (
+                "egglog / integer bounds",
+                "(run-schedule stream-bounds-demand (saturate integer-bounds))",
+            ),
+            (
+                "egglog / collection and conditional layouts",
+                "(run-schedule \
                  (saturate collection-candidates) choose-collection \
                  array-join-candidates (saturate plan-conditional-results))",
             ),
             (
                 "egglog / nested index plans",
                 "(run-schedule (saturate storage-index-planning))",
+            ),
+            (
+                "egglog / dispatch scheduling",
+                "(run-schedule dispatch-scheduling)",
+            ),
+            (
+                "egglog / virtual array planning",
+                "(run-schedule stream-fold-analysis (saturate stream-fold-plans))",
+            ),
+            (
+                "egglog / execution group legality",
+                "(run-schedule execution-group-demand (saturate planning-bodies) \
+                 (saturate execution-group-legality) execution-group-selection stream-fold-group-selection)",
             ),
             ("egglog / update deferral", "(run-schedule update-deferral)"),
             (
@@ -220,6 +237,28 @@ pub fn prepare_host(
             ),
         ] {
             timing::time(label, || program.graph.parse_and_run_program(None, schedule))?;
+        }
+        if timing::enabled() {
+            for table in [
+                "FilterHandoffCandidate",
+                "EntryDispatches",
+                "SliceWindowCandidate",
+                "VirtualMapCandidate",
+                "ValidSliceWindow",
+                "ProducerUses",
+                "FoldUses",
+                "StreamFoldConsumer",
+                "StreamableMap",
+                "VirtualMap",
+                "GroupPlacement",
+                "CanPlaceGroupAt",
+                "StreamFoldGroup",
+            ] {
+                eprintln!(
+                    "egglog planning rows / {table}: {}",
+                    program.graph.get_size(table)
+                );
+            }
         }
         Ok::<(), OptimizeError>(())
     })?;
@@ -248,3 +287,7 @@ pub fn with_timings<T>(verbose: bool, f: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 #[path = "schema_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "execution_groups_tests.rs"]
+mod execution_groups_tests;

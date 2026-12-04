@@ -62,7 +62,7 @@ pub(super) fn run(program: &mut Program<Fused>) -> Result<(), OptimizeError> {
     Ok(())
 }
 
-fn saturate(graph: &mut EGraph, rules: &str) -> Result<(), OptimizeError> {
+pub(super) fn saturate(graph: &mut EGraph, rules: &str) -> Result<(), OptimizeError> {
     let start = Instant::now();
     let profile = env::var_os("WYN_EGGLOG_PROFILE").is_some();
     let mut matches = 0;

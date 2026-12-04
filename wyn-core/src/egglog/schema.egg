@@ -155,6 +155,7 @@
 (function SharedConditionalMap (EventId) ConditionalMapInputs :no-merge)
 (relation MapInputParameter (EventId SymbolId))
 (relation StorageArrayType (Type))
+(relation LocalArrayValueType (Type))
 (relation StorageShaderParameter (SymbolId))
 (relation ConsumingShaderParameter (SymbolId))
 (relation FixedScalarArrayLength (Type i64))

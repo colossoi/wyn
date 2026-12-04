@@ -153,6 +153,9 @@ impl Import<'_, '_, '_> {
         if ty.array_variant().is_some_and(types::is_array_variant_view) {
             self.sink.add("StorageArrayType", value)?;
         }
+        if ty.array_variant().is_some_and(types::is_array_variant_composite) {
+            self.sink.add("LocalArrayValueType", value)?;
+        }
         let unwrapped = types::strip_existentials(ty);
         if unwrapped.is_array() || types::as_soa_tuple(unwrapped).is_some() {
             self.sink.add("CollectionType", value)?;

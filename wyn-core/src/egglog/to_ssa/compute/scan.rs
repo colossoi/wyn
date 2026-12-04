@@ -1,12 +1,11 @@
 //! Bind the three dispatches of an egglog-selected parallel prefix.
-use super::memory::{Arrays, view};
-use super::reduction::{ReductionMap, grid_count, grid_dispatch, physical_length};
 use super::super::graphics::bind_inputs;
 use super::super::values::{
-    ArrayPlace, Destination, callback_body, lower_pure_value, lower_region_with_arrays,
-    workgroup_geometry,
+    ArrayPlace, Destination, callback_body, lower_pure_value, lower_region_with_arrays, workgroup_geometry,
 };
-use crate::{BindingRef, EntryId, LookupMap, ResourceAccess, SymbolId};
+use super::dispatch::{ArrayTransfer, Length, Step};
+use super::memory::{Arrays, view};
+use super::reduction::{ReductionMap, grid_count, grid_dispatch};
 use crate::ast::Span;
 use crate::egglog::OptimizeError;
 use crate::egglog::collections::collection_element;
@@ -17,6 +16,7 @@ use crate::interface::publish::EntryPoint;
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::{ConstantValue, Terminator, ValueRef};
 use crate::types::{self, Type, TypeExt, TypeName};
+use crate::{BindingRef, EntryId, LookupMap, ResourceAccess, SymbolId};
 use egglog_engine::TermId;
 use wyn_base::IdSource;
 
@@ -64,6 +64,8 @@ pub(super) fn prepare(
     module: &mut ModuleInterface,
     ids: &mut IdSource<EntryId>,
     width: u32,
+    steps: &[Step],
+    length_source: Length,
 ) -> Result<Plan, OptimizeError> {
     let map_number = src.fused_scan_map(name)?;
     let mut scan = None;
@@ -134,7 +136,8 @@ pub(super) fn prepare(
     let scan_element = &scan_element;
     let count = arrays.input_length(symbol)?.ok_or_else(|| invalid("staged scan extent"))?;
     let groups = grid_count(arrays.grid, &count, width);
-    let carries = arrays.scratch_binding(scan_element, groups.clone())?;
+    let transfer = ArrayTransfer::allocate(arrays, scan_element, groups.clone(), length_source)?;
+    let carries = transfer.binding();
     let dispatch = grid_dispatch(arrays.grid, count.clone(), groups);
     let uint = Type::Constructed(TypeName::UInt(32), vec![]);
     let chunk_name = format!("{name}_chunks");
@@ -169,19 +172,24 @@ pub(super) fn prepare(
     };
     arrays.scan_map = epilogue;
     arrays.skipped_reduction_map = producer.map(|(event, ..)| event);
-    let mut stages = Vec::with_capacity(2);
-    for (chunks, stage_name) in [(true, chunk_name), (false, format!("{name}_carries"))] {
+    let mut stages = Vec::with_capacity(steps.len());
+    for step in steps {
+        let (chunks, stage_name, width) = match *step {
+            Step::ScanChunks(width) => (true, chunk_name.clone(), width),
+            Step::ScanCarries(width) => (false, format!("{name}_carries"), width),
+            Step::Compact { .. } => return Err(invalid("scan dispatch step")),
+        };
         let mut builder = FuncBuilder::new(
             arrays.inputs.iter().map(|i| i.ty.clone()).collect(),
             types::unit(),
         );
         let (locals, mut accesses) = bind_inputs(src, &mut builder, &arrays.inputs, params, region)?;
-        let scratch_count = if chunks {
-            workgroup_geometry(&mut builder, arrays.grid)?.1
+        let scratch = if chunks {
+            let scratch_count = workgroup_geometry(&mut builder, arrays.grid)?.1;
+            transfer.output(&mut builder, scratch_count)?
         } else {
-            physical_length(&mut builder, carries)?
+            transfer.input(&mut builder)?
         };
-        let scratch = view(&mut builder, carries, scan_element, scratch_count)?;
         let phase_dispatch = if chunks {
             let count = length(&mut builder)?;
             arrays.fold_input = Some(view(&mut builder, input, element, count)?);
@@ -256,8 +264,7 @@ pub(super) fn prepare(
     }
     let len = length(apply)?;
     let result = view(apply, output, scan_element, len)?;
-    let groups = workgroup_geometry(apply, arrays.grid)?.1;
-    let scratch = view(apply, carries, scan_element, groups)?;
+    let scratch = transfer.input(apply)?;
     arrays.fold_input = Some(result);
     arrays.scan_phase = Some(Phase::Apply {
         width,

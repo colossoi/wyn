@@ -26,8 +26,11 @@ mod bucket;
 mod indexed;
 #[path = "rectangular.rs"]
 mod rectangular;
+#[path = "stream.rs"]
+mod stream;
 #[path = "subgroups.rs"]
 mod subgroups;
+use stream::VirtualArray;
 
 /// Actual output of one invocation in this SSA function.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,11 +44,14 @@ pub(in crate::egglog) enum Destination {
 #[derive(Clone, Copy)]
 enum Output {
     Value(ValueRef),
+    VirtualArray(VirtualArray),
     PrivateArray(PlaceId, ValueRef),
     Scratch(ArrayPlace),
     IndexedAddress(PlaceId, TermId),
     Delivered(Destination),
 }
+
+type EventResults = LookupMap<(TermId, usize), Output>;
 
 impl Output {
     fn value(self, builder: &mut FuncBuilder) -> Result<ValueRef, OptimizeError> {
@@ -58,12 +64,15 @@ impl Output {
                 builder.record_length(value, length);
                 Ok(value)
             }
-            Self::IndexedAddress(..) | Self::Delivered(_) => Err(invalid("virtual result")),
+            Self::VirtualArray(_) | Self::IndexedAddress(..) | Self::Delivered(_) => {
+                Err(invalid("virtual result"))
+            }
         }
     }
 
     fn deliver(self, to: Destination, builder: &mut FuncBuilder) -> Result<Self, OptimizeError> {
         match (self, to) {
+            (Self::VirtualArray(_), Destination::Virtual) => Ok(self),
             (_, Destination::Discard) => Ok(Self::Delivered(to)),
             (
                 Self::Value(_) | Self::PrivateArray(..) | Self::Scratch(_) | Self::IndexedAddress(..),
@@ -163,7 +172,9 @@ fn emit_region(
         Some(output @ (Output::Value(_) | Output::PrivateArray(..) | Output::Scratch(_))) => {
             Ok(Some(output.value(builder)?))
         }
-        Some(Output::IndexedAddress(..)) => Err(invalid("indexed address escaped its region")),
+        Some(Output::IndexedAddress(..) | Output::VirtualArray(_)) => {
+            Err(invalid("local result escaped its region"))
+        }
         Some(Output::Delivered(_)) => Ok(None),
         None if matches!(actual, Destination::Place(_) | Destination::Buffer(_)) => {
             Err(invalid("value for output place"))
@@ -217,8 +228,9 @@ pub(super) fn lower_reduction_chunk(
         results: LookupMap::default(),
         reusable: LookupMap::default(),
     };
-    let output =
-        values.event(event, Destination::Virtual)?.ok_or_else(|| invalid("partial reduction result"))?;
+    let output = values
+        .event(event, Destination::Virtual, &[])?
+        .ok_or_else(|| invalid("partial reduction result"))?;
     output.value(builder)
 }
 
@@ -243,7 +255,7 @@ struct Values<'a, 'dag> {
     builder: &'a mut FuncBuilder,
     params: LookupMap<SymbolId, ValueRef>,
     values: LookupMap<TermId, ValueRef>,
-    results: LookupMap<(TermId, usize), Output>,
+    results: EventResults,
     reusable: LookupMap<i64, ValueRef>,
 }
 
@@ -254,6 +266,10 @@ impl Values<'_, '_> {
             return Err(invalid("event result in enclosing activation"));
         }
         for event in &schedule.events {
+            // A fused traversal delivers each member's result at the first fold.
+            if self.results.contains_key(&(event.id, 0)) {
+                continue;
+            }
             if let Some(Traversal::AtomicIndexed(plan)) = self.traversal {
                 if self.src.event_number(event.id)? == plan.map {
                     self.bind_index_mapper(event)?;
@@ -278,20 +294,7 @@ impl Values<'_, '_> {
             if self.arrays.as_ref().is_some_and(|arrays| arrays.skipped_reduction_map == Some(event.id)) {
                 continue;
             }
-            let target = match self.src.vector(event.types)? {
-                [] => Destination::Discard,
-                [_] => match self.src.output_dest(event.id, 0)? {
-                    Representation::Virtual => Destination::Virtual,
-                    Representation::OutputParameter(0) => self.actual,
-                    Representation::Discard => Destination::Discard,
-                    _ => {
-                        return Err(OptimizeError::Unsupported(
-                            "event destination outside the current ABI",
-                        ));
-                    }
-                },
-                _ => return Err(OptimizeError::Unsupported("multi-result event")),
-            };
+            let target = self.event_destination(*event)?;
             let number = if self.src.reused_partials.is_empty() {
                 None
             } else {
@@ -304,7 +307,7 @@ impl Values<'_, '_> {
             let value = if let Some(value) = reusable {
                 Some(Output::Value(value).deliver(target, self.builder)?)
             } else {
-                self.event(*event, target)?
+                self.event(*event, target, &schedule.events)?
             };
             if let (Some(id), Some(Output::Value(value))) = (number, value) {
                 self.reusable.insert(id, value);
@@ -330,6 +333,21 @@ impl Values<'_, '_> {
             self.results.remove(&(event.id, 0));
         }
         Ok(result)
+    }
+
+    fn event_destination(&self, event: Event) -> Result<Destination, OptimizeError> {
+        match self.src.vector(event.types)? {
+            [] => Ok(Destination::Discard),
+            [_] => match self.src.output_dest(event.id, 0)? {
+                Representation::Virtual => Ok(Destination::Virtual),
+                Representation::OutputParameter(0) => Ok(self.actual),
+                Representation::Discard => Ok(Destination::Discard),
+                _ => Err(OptimizeError::Unsupported(
+                    "event destination outside the current ABI",
+                )),
+            },
+            _ => Err(OptimizeError::Unsupported("multi-result event")),
+        }
     }
 
     fn storage_index_address(
@@ -454,7 +472,15 @@ impl Values<'_, '_> {
         Ok(ArrayPlace::Value(self.value(term)?))
     }
 
-    fn event(&mut self, event: Event, to: Destination) -> Result<Option<Output>, OptimizeError> {
+    fn event(
+        &mut self,
+        event: Event,
+        to: Destination,
+        members: &[Event],
+    ) -> Result<Option<Output>, OptimizeError> {
+        if let Some(&value) = self.arrays.as_ref().and_then(|arrays| arrays.prefix_results.get(&event.id)) {
+            return Ok(Some(Output::Value(value).deliver(to, self.builder)?));
+        }
         let src = self.src;
         let span = src.spans.get(&event.id).copied();
         let args = src.vector(event.args)?;
@@ -463,6 +489,16 @@ impl Values<'_, '_> {
             (("Map", [callbacks]), [input]) => {
                 if src.event_has_plan(event.id, "ElideScratchMap")? {
                     return Ok(None);
+                }
+                if src.event_has_plan(event.id, "VirtualMap")? {
+                    let [mapper] = src.vector(*callbacks)? else {
+                        return Err(invalid("streamed map mapper"));
+                    };
+                    let array = VirtualArray::Map {
+                        input: *input,
+                        mapper: *mapper,
+                    };
+                    return Ok(Some(Output::VirtualArray(array).deliver(to, self.builder)?));
                 }
                 let [ty] = types else {
                     return Err(invalid("map output type"));
@@ -523,6 +559,9 @@ impl Values<'_, '_> {
                 )?))
             }
             ((head @ ("Reduce" | "Scan"), [callback]), [neutral, input, captures @ ..]) => {
+                if let ("Reduce", Some(array)) = (head, VirtualArray::lookup(src, &self.results, *input)?) {
+                    return Ok(Some(self.fold_stream(event, array, members, to)?));
+                }
                 let [ty] = types else {
                     return Err(invalid("collective result type"));
                 };
@@ -1064,6 +1103,13 @@ impl Values<'_, '_> {
                     }));
                 }
                 let operands: Vec<_> = args.iter().map(|id| self.value(*id)).collect::<Result<_, _>>()?;
+                if def.id == known.slice && src.event_has_plan(event.id, "VirtualSlice")? {
+                    let ([base, start, end], [array_type]) = (operands.as_slice(), types) else {
+                        return Err(invalid("local slice operands"));
+                    };
+                    let slice = VirtualArray::slice(self.builder, *base, *start, *end, *array_type)?;
+                    return Ok(Some(Output::VirtualArray(slice).deliver(to, self.builder)?));
+                }
                 if def.id == known.transpose || def.id == known.flatten {
                     let [array] = operands.as_slice() else {
                         return Err(invalid("array layout operand"));
@@ -1661,8 +1707,8 @@ impl Values<'_, '_> {
                 Some(input) => ArrayPlace::Value(input),
                 None => self.array_place(input)?,
             };
-        let neutral = self.value(neutral)?;
         let length = input.length(self.builder)?;
+        let neutral = self.value(neutral)?;
         if let Some(phase) = self.arrays.as_ref().and_then(|arrays| arrays.scan_phase) {
             let combine = |builder: &mut FuncBuilder, left, right| {
                 let locals = params
@@ -3276,7 +3322,7 @@ fn workgroup_prefix(
     Ok(builder.push_inst(InstKind::Load { place: acc }, element.clone())?.into())
 }
 
-fn cooperative_filter(
+pub(super) fn cooperative_filter(
     builder: &mut FuncBuilder,
     width: u32,
     input: ArrayPlace,

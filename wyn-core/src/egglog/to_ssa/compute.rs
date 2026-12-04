@@ -30,6 +30,8 @@ use memory::{Arrays, LoopUpload, bytes, view};
 use std::num::NonZeroU32;
 use wyn_base::IdSource;
 
+mod dispatch;
+mod filter;
 pub(super) mod memory;
 mod packed;
 pub(super) mod reduction;
@@ -129,6 +131,7 @@ pub(super) fn lower(
         grid: launch.grid,
         scratch: vec![],
         next: *next,
+        prefix_results: LookupMap::default(),
         fold_input: None,
         partial_reduction_inputs: LookupMap::default(),
         reduction_map: None,
@@ -180,6 +183,7 @@ pub(super) fn lower(
         }
     }
     let mut prefix = Vec::new();
+    let generated = dispatch::plan(src, name)?;
     if let Traversal::StagedFold(width) = traversal {
         let phase = reduction::chunks(
             src,
@@ -201,6 +205,9 @@ pub(super) fn lower(
         prefix.push((phase.entry, phase.dispatch));
     }
     if let Traversal::StagedScan(width) = traversal {
+        let Some(generated) = generated else {
+            return Err(invalid("generated scan dispatches"));
+        };
         let plan = scan::prepare(
             src,
             name,
@@ -212,6 +219,8 @@ pub(super) fn lower(
             module,
             ids,
             width,
+            &generated.steps,
+            generated.length,
         )?;
         accesses.remove(&plan.input);
         for (binding, access) in plan.accesses {
@@ -219,10 +228,32 @@ pub(super) fn lower(
         }
         prefix.extend(plan.stages);
         dispatch = plan.dispatch;
+    } else if let Some(generated) = generated {
+        for step in generated.steps {
+            let dispatch::Step::Compact {
+                event,
+                capacity,
+                width,
+            } = step
+            else {
+                return Err(invalid("compute dispatch step"));
+            };
+            prefix.push(filter::compact(
+                src,
+                name,
+                body,
+                &mut builder,
+                &mut arrays,
+                ids.next_id(),
+                event,
+                capacity,
+                width,
+                generated.length,
+            )?);
+        }
     }
     if let Some(symbol) = src.kernel_length_input(name)? {
-        let Some(input) = arrays.parameters.get(&symbol).and_then(|&index| arrays.inputs.get(index))
-        else {
+        let Some(input) = arrays.parameters.get(&symbol).and_then(|&index| arrays.inputs.get(index)) else {
             return Err(invalid("kernel length parameter"));
         };
         let value = memory::input_length_expr(input)?;
@@ -531,6 +562,9 @@ pub(super) fn lower(
                 .cloned(),
         );
         let entry = phase_entry;
+        let ExecutionModel::Compute { local_size } = entry.execution_model else {
+            return Err(invalid("compute prefix model"));
+        };
         stages.push(ComputeStage {
             entry_point: entry.name.clone(),
             owner: owner.into(),

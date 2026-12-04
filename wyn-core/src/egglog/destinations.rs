@@ -1,20 +1,38 @@
 //! Assign logical destinations after value optimization, before SSA extraction.
 use super::OptimizeError;
 use super::extract::{Decode, invalid};
+use super::optimization;
 use crate::ssa::types::AtomicOp;
-use crate::{BindingRef, SymbolId};
-use egglog_engine::sort::VecContainer;
+use crate::{BindingRef, LookupSet, SymbolId};
+use egglog_engine::sort::{SetContainer, VecContainer};
 use egglog_engine::{Core, EGraph, RawValues, Read, ReadState, TermId, Value};
 use wyn_base::timing;
 
 pub(super) fn assign(graph: &mut EGraph) -> Result<(), OptimizeError> {
     graph.parse_and_run_program(None, "(run-schedule (saturate destination-boundaries))")?;
+    graph.parse_and_run_program(
+        Some("planning bodies".into()),
+        include_str!("planning_bodies.egg"),
+    )?;
     graph.parse_and_run_program(Some("local planning".into()), include_str!("local_planning.egg"))?;
-    timing::time("egglog / planning candidates", || {
-        graph.parse_and_run_program(None, "(run-schedule (saturate planning-candidates))")
-    })?;
+    graph.parse_and_run_program(Some("integer bounds".into()), include_str!("integer_bounds.egg"))?;
+    graph.parse_and_run_program(
+        Some("execution groups".into()),
+        include_str!("execution_groups.egg"),
+    )?;
+    graph.parse_and_run_program(Some("virtual arrays".into()), include_str!("virtual_arrays.egg"))?;
+    for (label, rules) in [
+        ("egglog / planning candidates", "planning-candidates"),
+        ("egglog / dispatch candidates", "dispatch-candidates"),
+        ("egglog / virtual array candidates", "virtual-array-candidates"),
+    ] {
+        timing::time(label, || optimization::saturate(graph, rules))?;
+    }
     timing::time("egglog / planning uses", || {
-        graph.parse_and_run_program(None, "(run-schedule (saturate planning-uses))")
+        graph.parse_and_run_program(
+            None,
+            "(run-schedule (saturate planning-bodies) (saturate planning-uses))",
+        )
     })?;
     timing::time("egglog / planning legality", || {
         graph.parse_and_run_program(None, "(run-schedule (saturate planning-legality))")
@@ -513,6 +531,24 @@ impl Decode<'_> {
                 return Err(invalid("layout transform producer"));
             };
             Ok(db.contains(relation, event)?)
+        })
+    }
+
+    pub(super) fn stream_fold_group(&self, event: TermId) -> Result<Option<LookupSet<i64>>, OptimizeError> {
+        let number = self.event_number(event)?;
+        self.graph.read(|db| {
+            let Some(event) = db.eclass_of("Ev", number)? else {
+                return Err(invalid("streamed reduction event"));
+            };
+            let Some(group) = db.lookup("StreamFoldGroup", event)? else {
+                return Ok(None);
+            };
+            let Some(group) = db.value_to_container::<SetContainer>(group) else {
+                return Err(invalid("streamed reduction group"));
+            };
+            Ok(Some(
+                group.data.iter().map(|&member| db.value_to_base::<i64>(member)).collect(),
+            ))
         })
     }
 

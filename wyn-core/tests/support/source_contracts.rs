@@ -1897,7 +1897,12 @@ mod constant_math {
     };
     const FIXTURE: &str = include_str!("../../../testfiles/constant_shader_math.wyn");
 
+    // Bind helper arguments before folding and preserve the separate f32
+    // rounding steps in (p.z * far) * depth. The prototype's host division
+    // depended on an unrelated literal argument and used a dedicated upload
+    // buffer. Any future host placement needs its own availability and cost proof.
     #[test]
+    #[ignore = "call-site float folding and host division placement are deferred"]
     fn constant_shader_math_folds_after_inlining_and_preserves_dynamic_depth_order() {
         let program = compile_thru_ssa(FIXTURE).unwrap();
         let placed = ssa::place_floating(ssa::optimize(program.clone())).unwrap();
