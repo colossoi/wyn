@@ -133,7 +133,6 @@ pub(super) fn lower(
         partial_reduction_inputs: LookupMap::default(),
         reduction_map: None,
         skipped_reduction_map: None,
-        input_extent: None,
         loop_uploads: LookupMap::default(),
         map_uploads: LookupMap::default(),
         scan_phase: None,
@@ -222,20 +221,20 @@ pub(super) fn lower(
         dispatch = plan.dispatch;
     }
     if let Some(symbol) = src.kernel_length_input(name)? {
-        let input = locals.get(&symbol).copied().ok_or_else(|| invalid("kernel length parameter"))?;
-        let value = arrays.input_length(symbol)?.ok_or_else(|| invalid("planned kernel input extent"))?;
+        let Some(input) = arrays.parameters.get(&symbol).and_then(|&index| arrays.inputs.get(index))
+        else {
+            return Err(invalid("kernel length parameter"));
+        };
+        let value = memory::input_length_expr(input)?;
+        let input_binding = input.storage_binding().ok_or_else(|| invalid("kernel length binding"))?;
+        let element = input.ty.elem_type().cloned().ok_or_else(|| invalid("kernel length element"))?;
         let uint = Type::Constructed(TypeName::UInt(32), vec![]);
         let one = ValueRef::Const(ConstantValue::U32(1));
         let zero = ValueRef::Const(ConstantValue::U32(0));
         let binding = arrays.scratch_binding(&uint, ScalarExpr::U32(1))?;
         let extent = view(&mut builder, binding, &uint, one)?;
         let length = ArrayPlace::Value(extent).read(&mut builder, zero, &uint)?;
-        arrays.input_extent = Some((length, value.clone()));
-        let ty = builder.func().value_ref_type(input);
-        let input_binding =
-            types::array_view_buffer(&ty).ok_or_else(|| invalid("kernel length binding"))?;
-        let element = ty.elem_type().ok_or_else(|| invalid("kernel length element"))?;
-        let bounded = view(&mut builder, input_binding, element, length)?;
+        let bounded = view(&mut builder, input_binding, &element, length)?;
         locals.insert(symbol, bounded);
         module.scalar_tasks.push(ScalarTask {
             stage: shader_name.clone(),

@@ -541,6 +541,24 @@ impl Decode<'_> {
         })
     }
 
+    pub(super) fn storage_column_array(&self, event: TermId) -> Result<Option<&Type>, OptimizeError> {
+        let id = self.event_number(event)?;
+        let slot = self.graph.read(|db| {
+            let Some(site) = db.eclass_of("Ev", id)? else {
+                return Err(invalid("storage column event"));
+            };
+            Ok(db.lookup("StorageColumnArray", site)?.map(|value| db.value_to_base::<i64>(value)))
+        })?;
+        let Some(slot) = slot else {
+            return Ok(None);
+        };
+        let slot = u32::try_from(slot).map_err(|_| invalid("storage column type slot"))?;
+        let Some(ty) = self.types.get(slot) else {
+            return Err(invalid("storage column array type"));
+        };
+        Ok(Some(ty))
+    }
+
     pub(super) fn event_number(&self, id: TermId) -> Result<i64, OptimizeError> {
         let ("Ev", [number]) = self.app(id)? else {
             return Err(invalid("event identity"));

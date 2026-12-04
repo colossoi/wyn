@@ -831,7 +831,7 @@ mod source_host_output {
     use super::*;
     use std::collections::BTreeSet;
     use wyn_core::host::{
-        Allocation, Binding, Expr, FrameGraph, Operation, Pipeline, Program, ShaderFormat,
+        Allocation, Binding, Expr, FrameGraph, Operation, Pipeline, Program, ScalarSource, ShaderFormat,
     };
     use wyn_core::lower_ssa_to_wgsl_with_program;
     fn compile(source: &str) -> Program {
@@ -1158,6 +1158,51 @@ mod source_host_output {
         }
     }
     #[test]
+    fn scatter_reuses_only_exclusive_destinations() {
+        let program = compile(
+            r#"
+            entry observing(xs: []i32) []i32 =
+                scatter(xs, [0], [7])
+            entry observing_after(xs: []i32) i32 =
+                let ys = scatter(xs, [0], [7]) in ys[0] + xs[0]
+            entry live_alias(xs: *[]i32) i32 =
+                let alias = xs in let ys = scatter(xs, [0], [7]) in ys[0] + alias[0]
+            entry overlapping_input(xs: *[]i32) []i32 =
+                scatter(xs, xs, xs)
+            entry exclusive(xs: *[]i32) []i32 =
+                scatter(xs, [0], [7])
+            "#,
+        );
+        for (name, reuses_input) in [
+            ("observing", false),
+            ("observing_after", false),
+            ("live_alias", false),
+            ("overlapping_input", false),
+            ("exclusive", true),
+        ] {
+            let entry = program.entries.iter().find(|entry| entry.name == name).expect("source entry");
+            assert_eq!(entry.inputs.len(), 1, "{name} input buffers");
+            let input = entry.inputs.first().expect("one input buffer");
+            let mut reads_input = false;
+            let mut writes_input = false;
+            for operation in &entry.operations {
+                let Operation::Dispatch { pipeline, stage, .. } = operation else {
+                    continue;
+                };
+                let Pipeline::Compute(compute) = &program.interface.pipelines[*pipeline] else {
+                    panic!("compute dispatch");
+                };
+                let uses = &compute.stages[*stage].uses;
+                let is_input = |&binding| program.binding_resource(*pipeline, binding).unwrap() == *input;
+                reads_input |= uses.reads.iter().any(is_input);
+                writes_input |= uses.writes.iter().any(is_input);
+            }
+            assert!(reads_input || writes_input, "{name} must access the input buffer");
+            assert_eq!(writes_input, reuses_input, "{name} destination reuse");
+        }
+    }
+
+    #[test]
     fn graphics_aliases_preserve_host_buffer_identity() {
         // The exhaustive spellings stop at stage extraction. These two in-process
         // compilations check the final allocation and scheduling contract as well.
@@ -1185,17 +1230,11 @@ mod source_host_output {
             assert_eq!(entry.inputs.len(), 2, "generated buffers must remain internal");
             assert_eq!(entry.results.len(), 1, "only the render target is returned");
             assert!(entry.inputs.contains(&entry.results[0]), "borrowed render target");
-            assert_eq!(entry.allocations().count(), if computed { 2 } else { 0 });
-            let captured = if computed {
-                let Allocation::Buffer { resource, .. } = *entry.allocations().find(|allocation| matches!(allocation, Allocation::Buffer { bytes, .. } if !matches!(bytes, Expr::Integer(_)))).unwrap() else {
-                    panic!("computed capture needs one buffer")
-                };
-                assert!(!entry.inputs.contains(&resource));
-                resource
-            } else {
+            let input = *entry.inputs.iter().find(|id| **id != entry.results[0]).unwrap();
+            if !computed {
+                assert!(entry.allocations().next().is_none(), "direct capture borrows its buffer");
                 assert!(entry.operations.iter().all(|op| matches!(op, Operation::Draw { .. })));
-                *entry.inputs.iter().find(|id| **id != entry.results[0]).unwrap()
-            };
+            }
             let draws = entry
                 .operations
                 .iter()
@@ -1212,6 +1251,7 @@ mod source_host_output {
                 panic!("graphics pipeline")
             };
             assert_eq!(graphics.stages.len(), 2);
+            let mut captured = None;
             for stage in &graphics.stages {
                 let buffers = stage
                     .uses
@@ -1220,14 +1260,26 @@ mod source_host_output {
                     .filter(|&&binding| matches!(graphics.bindings[binding], Binding::StorageBuffer { .. }))
                     .map(|&binding| program.binding_resource(*pipeline, binding).unwrap())
                     .collect::<Vec<_>>();
-                assert_eq!(
-                    buffers,
-                    [captured],
-                    "{:?} capture, computed={computed}",
-                    stage.stage
-                );
+                let [buffer] = buffers.as_slice() else {
+                    panic!("one {:?} capture, computed={computed}", stage.stage);
+                };
+                assert_eq!(*captured.get_or_insert(*buffer), *buffer, "shared graphics capture");
             }
+            let captured = captured.unwrap();
             if computed {
+                assert!(!entry.inputs.contains(&captured));
+                let Some(bytes) = entry.allocations().find_map(|allocation| match allocation {
+                    Allocation::Buffer { resource, bytes } if *resource == captured => Some(bytes),
+                    _ => None,
+                }) else {
+                    panic!("computed capture needs a backing allocation");
+                };
+                let mut sizes_from_input = false;
+                bytes.clone().reads_mut(&mut |source, _| {
+                    assert_eq!(*source, ScalarSource::Resource(input));
+                    sizes_from_input = true;
+                });
+                assert!(sizes_from_input, "computed capture capacity uses the input extent");
                 assert!(
                     entry.operations[..*draw].iter().any(|op| {
                         let Operation::Dispatch { pipeline, stage, .. } = op else {
@@ -1242,6 +1294,8 @@ mod source_host_output {
                     }),
                     "the captured buffer must be produced before the draw"
                 );
+            } else {
+                assert_eq!(captured, input, "direct capture keeps the input binding");
             }
         }
     }

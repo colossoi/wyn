@@ -32,7 +32,6 @@ pub(in crate::egglog) struct Arrays {
     pub partial_reduction_inputs: LookupMap<TermId, ValueRef>,
     pub reduction_map: Option<super::reduction::ReductionMap>,
     pub skipped_reduction_map: Option<TermId>,
-    pub input_extent: Option<(ValueRef, ScalarExpr)>,
     pub loop_uploads: LookupMap<TermId, LoopUpload>,
     pub map_uploads: LookupMap<TermId, LookupMap<TermId, ValueRef>>,
     pub scan_phase: Option<super::scan::Phase>,
@@ -236,13 +235,14 @@ impl Arrays {
         let Some(input) = self.parameters.get(&symbol).map(|&i| &self.inputs[i]) else {
             return Ok(None);
         };
-        if let Some(n) = fixed_collection_size(&input.ty) {
-            let n = u32::try_from(n).map_err(|_| invalid("input extent"))?;
-            return Ok(Some(ScalarExpr::U32(n)));
-        }
-        let binding = input.storage_binding().ok_or_else(|| invalid("extent input binding"))?;
-        let element = input.ty.elem_type().ok_or_else(|| invalid("extent input element"))?;
-        Ok(Some(self.capacity(binding, element)?))
+        Ok(Some(match input_length_expr(input)? {
+            length @ ScalarExpr::BufferLength { .. } => ScalarExpr::Apply {
+                op: "to-u32".into(),
+                ty: ScalarType::I32,
+                args: vec![length],
+            },
+            length => length,
+        }))
     }
 
     pub(super) fn scalar_parameter(&self, symbol: SymbolId) -> Option<(ScalarExpr, ScalarType)> {
@@ -348,26 +348,23 @@ impl Arrays {
             ty: ScalarType::U32,
         })
     }
+}
 
-    pub(super) fn capacity(
-        &self,
-        binding: BindingRef,
-        element: &Type,
-    ) -> Result<ScalarExpr, OptimizeError> {
-        let stride = storage_elem_stride(&storage_value_type(element))
-            .ok_or_else(|| invalid("source element stride"))?;
-        Ok(ScalarExpr::Apply {
-            op: "to-u32".into(),
-            ty: ScalarType::I32,
-            args: vec![ScalarExpr::BufferLength {
-                source: ScalarSource::Binding {
-                    set: binding.set,
-                    binding: binding.binding,
-                },
-                stride,
-            }],
-        })
+pub(super) fn input_length_expr(input: &EntryInput) -> Result<ScalarExpr, OptimizeError> {
+    if let Some(n) = fixed_collection_size(&input.ty) {
+        return Ok(ScalarExpr::U32(u32::try_from(n).map_err(|_| invalid("input extent"))?));
     }
+    let binding = input.storage_binding().ok_or_else(|| invalid("extent input binding"))?;
+    let element = input.ty.elem_type().ok_or_else(|| invalid("extent input element"))?;
+    let stride = storage_elem_stride(&storage_value_type(element))
+        .ok_or_else(|| invalid("source element stride"))?;
+    Ok(ScalarExpr::BufferLength {
+        source: ScalarSource::Binding {
+            set: binding.set,
+            binding: binding.binding,
+        },
+        stride,
+    })
 }
 
 pub(super) fn scalar_type(ty: &Type) -> Result<ScalarType, OptimizeError> {

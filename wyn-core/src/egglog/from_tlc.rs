@@ -1242,6 +1242,19 @@ impl Import<'_, '_, '_> {
                     let op = self.sink.add("Unary", op.op.symbol())?;
                     self.sink.add("UnaryValue", (ty, op, arg.value))?
                 }
+                (TermKind::Var(VarRef::Builtin { id, overload_idx }), [arg])
+                    if *id == catalog().known().length
+                        && matches!(&arg.kind, TermKind::Var(VarRef::Symbol(symbol))
+                            if matches!(self.locals.get(symbol), Some(Binding::Parameter))) =>
+                {
+                    // The length of a bound array is a value of its descriptor.
+                    let args = self.terms(args)?;
+                    latest = args.latest;
+                    self.sink.add(
+                        "Intrinsic",
+                        (ty, id.as_index() as i64, *overload_idx as i64, args.value),
+                    )?
+                }
                 (TermKind::Var(VarRef::Builtin { id, overload_idx }), _)
                     if by_id(*id).is_speculatable(*overload_idx) =>
                 {

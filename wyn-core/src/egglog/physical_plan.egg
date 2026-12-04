@@ -105,6 +105,22 @@
 (rule ((StorageIndexSite r site base value ty) (= value (TupleProj (TyI32) (Param sym t) slot)))
       ((StorageIndexCoordinate value)) :ruleset storage-index-planning)
 
+; TLC projects columns from product collections. A buffered map stores rows,
+; so address the selected field within a row instead of projecting the view.
+(relation StorageColumnBase (EventId Expr))
+(function StorageColumnArray (EventId) i64 :no-merge)
+(rule ((StorageIndexSite r site column index ty) (SharedScalar ty)
+       (= column (TupleProj column-type base field)))
+      ((StorageColumnBase site base)) :ruleset storage-index-planning)
+(rule ((StorageColumnBase site column) (= column (TupleProj column-type base field)))
+      ((StorageColumnBase site base)) :ruleset storage-index-planning)
+(rule ((StorageColumnBase site (Result producer 0)) (StorageIndexSite r site column index ty)
+       (KernelReturnRegion name r count) (ActiveRegionMember r map)
+       (= map (Eval producer op args types)) (RectangularMapEvent producer callback domain product)
+       (CollectionRank product 1) (StridedArrayType product) (= product (TypeRef array-type))
+       (= scope (StorageFor (DispatchStorage))) (= (CollectionBuffer) (CollectionStorageFor producer scope)))
+      ((set (StorageColumnArray site) array-type)) :ruleset storage-index-planning)
+
 (relation StorageIndexTuple (Type))
 (relation StorageIndexStep (Region EventId i64))
 (relation StorageIndexLink (Expr EventId))

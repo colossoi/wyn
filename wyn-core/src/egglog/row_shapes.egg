@@ -53,6 +53,9 @@
       :ruleset row-shapes)
 (rule ((ShapeOperand x e) (= e (Result id 0)) (= ev (Eval id (ConvertTo ty) args types)))
       ((ShapeOperand x (vec-get args 0))) :ruleset row-shapes)
+(rule ((ShapeOperand x e) (= e (Intrinsic (TyI32) builtin ov (vec-of (Param sym t))))
+       (LengthBuiltin builtin) (RuntimeCollectionType t))
+      ((RowExtentParam x sym)) :ruleset row-shapes)
 
 (rule ((RowCallback f n) (= f (Lambda ty ps body))) ((RowCallbackBody f ps body n)) :ruleset row-shapes)
 (rule ((RowCallback f n) (= f (Var sym ft)) (= r (DefinitionBody sym))

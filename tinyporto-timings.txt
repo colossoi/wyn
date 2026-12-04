@@ -97,3 +97,6 @@
 6.178 s | Release wyn build on unchanged TinyPorto, shared demand-driven integer bounds for loop capacity and immutable updates, run 1 of 3.
 5.399 s | Release wyn build on unchanged TinyPorto, shared demand-driven integer bounds for loop capacity and immutable updates, run 2 of 3.
 5.441 s | Release wyn build on unchanged TinyPorto, shared demand-driven integer bounds for loop capacity and immutable updates, run 3 of 3.
+6.278 s | Release wyn build on unchanged TinyPorto, direct storage scatter, shared captured extents, host input length upload, and buffered tuple indexing, run 1 of 3.
+5.870 s | Release wyn build on unchanged TinyPorto, direct storage scatter, shared captured extents, host input length upload, and buffered tuple indexing, run 2 of 3.
+5.492 s | Release wyn build on unchanged TinyPorto, direct storage scatter, shared captured extents, host input length upload, and buffered tuple indexing, run 3 of 3.

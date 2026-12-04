@@ -332,7 +332,11 @@ impl Values<'_, '_> {
         Ok(result)
     }
 
-    fn storage_index_address(&self, site: TermId, slot: TermId) -> Result<(PlaceId, TermId), OptimizeError> {
+    fn storage_index_address(
+        &self,
+        site: TermId,
+        slot: TermId,
+    ) -> Result<(PlaceId, TermId), OptimizeError> {
         match self.results.get(&(site, self.src.usize(slot)?)) {
             Some(&Output::IndexedAddress(place, ty)) => Ok((place, ty)),
             _ => Err(invalid("planned storage index address")),
@@ -389,6 +393,52 @@ impl Values<'_, '_> {
         } else {
             Ok(Output::IndexedAddress(result, result_type))
         }
+    }
+
+    fn storage_column_index(
+        &mut self,
+        mut base: TermId,
+        index: TermId,
+        array: &Type,
+        target: TermId,
+        span: Option<Span>,
+    ) -> Result<Output, OptimizeError> {
+        let mut fields = Vec::new();
+        while let ("TupleProj", [_, parent, field]) = self.src.app(base)? {
+            fields.push(self.src.u32(*field)?);
+            base = *parent;
+        }
+        let Some(row) = collection_element(types::strip_existentials(array)) else {
+            return Err(invalid("planned storage column row type"));
+        };
+        let mut physical = storage_value_type(&row);
+        let mut place = self.builder.new_place(physical.clone());
+        let view = self.value(base)?;
+        let index = self.value(index)?;
+        self.builder.push_void_inst_with_span(
+            InstKind::ViewIndex {
+                view,
+                index,
+                result: place,
+            },
+            span,
+        )?;
+        for field in fields.into_iter().rev() {
+            let Type::Constructed(TypeName::Tuple(_), types) = &physical else {
+                return Err(invalid("planned storage column tuple"));
+            };
+            let Some(field_ty) = types.get(field as usize) else {
+                return Err(invalid("planned storage column field"));
+            };
+            physical = field_ty.clone();
+            let result = self.builder.new_place(physical.clone());
+            let index = ValueRef::Const(ConstantValue::U32(field));
+            self.builder.push_void_inst_with_span(InstKind::PlaceIndex { place, index, result }, span)?;
+            place = result;
+        }
+        let value = self.builder.push_evaluation(InstKind::Load { place }, physical, span)?;
+        let value = storage_cast(self.builder, value.into(), &self.src.ty(target)?)?;
+        Ok(Output::Value(value))
     }
 
     fn array_place(&mut self, term: TermId) -> Result<ArrayPlace, OptimizeError> {
@@ -696,6 +746,10 @@ impl Values<'_, '_> {
                 };
                 if let Some(load) = src.storage_index_load(event.id)? {
                     let output = self.storage_index(*base, *index, *element, load, span)?;
+                    return Ok(Some(output.deliver(to, self.builder)?));
+                }
+                if let Some(array) = src.storage_column_array(event.id)? {
+                    let output = self.storage_column_index(*base, *index, array, *element, span)?;
                     return Ok(Some(output.deliver(to, self.builder)?));
                 }
                 let base = self.array_place(*base)?;
@@ -1402,8 +1456,13 @@ impl Values<'_, '_> {
         let capacity = array_length(self.builder, original)?;
         let array = types::strip_existentials(&array);
         let element = array.elem_type().ok_or_else(|| invalid("scatter element"))?;
-        let (target, result) = self.collection_destination(event, array, element, capacity, to)?;
-        if !scratch {
+        let writes_view = src.event_has_plan(event, "ScatterWritesView")?;
+        let (target, result) = if writes_view {
+            (ArrayPlace::Value(original), Output::Value(original))
+        } else {
+            self.collection_destination(event, array, element, capacity, to)?
+        };
+        if !writes_view && !scratch {
             serial_range(self.builder, capacity, |builder, i| {
                 let value = ArrayPlace::Value(original).read(builder, i, element)?;
                 let place = target.at(builder, i, element)?;
@@ -2197,7 +2256,7 @@ impl Values<'_, '_> {
                     return Err(invalid("builtin"));
                 };
                 let overload_idx = src.usize(*overload)?;
-                if !def.is_speculatable(overload_idx) {
+                if def.id != catalog().known().length && !def.is_speculatable(overload_idx) {
                     return Err(OptimizeError::Unsupported("non-speculatable vertex intrinsic"));
                 }
                 let operands: Vec<_> =

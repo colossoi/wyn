@@ -43,8 +43,18 @@
 (rule ((= false (UseConflict value)) (= site (FirstPlanningUse value)))
       ((SoleUse value site)) :ruleset planning-legality)
 
-; Consuming a buffer is necessary for in-place reuse. Its map must be its
-; only reader, and the replacement must have the same physical element layout.
+; A consuming parameter gives permission to overwrite its storage. Its sole
+; use must be the destination operand, including when it is read by a callback.
+(relation StorageReuseDemand (Region EventId Expr))
+(relation ReusableStorageInput (Region EventId Expr))
+(rule ((StorageReuseDemand region id input))
+      ((SoleUseDemand input) (PlanningRegionDemand region)) :ruleset planning-candidates)
+(rule ((StorageReuseDemand region id input) (= input (Param sym ty))
+       (StorageShaderParameter sym) (ConsumingShaderParameter sym)
+       (= false (PlanningBodyConflict region)) (SoleUse input (LoopArgument id 0)))
+      ((ReusableStorageInput region id input)) :ruleset planning-legality)
+
+; A map must also preserve the physical element layout.
 (relation ReusableMapCandidate (Region Event EventId SymbolId Expr Exprs))
 (relation ReuseCallbackPrefix (Exprs i64))
 (relation ReusableMapInput (Region EventId SymbolId))
@@ -55,16 +65,14 @@
        (> (vec-length callbacks) 0)
        (ActiveRegionMember region ev))
       ((ReusableMapCandidate region ev id sym (Param sym input) callbacks)
-       (ReuseCallbackPrefix callbacks 0) (SoleUseDemand (Param sym input))
-       (PlanningRegionDemand region))
+       (ReuseCallbackPrefix callbacks 0) (StorageReuseDemand region id (Param sym input)))
       :ruleset planning-candidates)
 (rule ((ReuseCallbackPrefix callbacks i) (< i (vec-length callbacks))
        (= (Lambda ty binders (RegionDef events orders result)) (vec-get callbacks i))
        (= 1 (vec-length binders)) (= 0 (set-length events)))
       ((ReuseCallbackPrefix callbacks (+ i 1))) :ruleset planning-candidates)
 (rule ((ReusableMapCandidate region event id sym input callbacks)
-       (ReuseCallbackPrefix callbacks (vec-length callbacks))
-       (= false (PlanningBodyConflict region)) (SoleUse input (LoopArgument id 0)))
+       (ReuseCallbackPrefix callbacks (vec-length callbacks)) (ReusableStorageInput region id input))
       ((ReusableMapInput region id sym)) :ruleset planning-legality)
 (rule ((ProgramEntry (EntryDef name (BufferBody sym input region)))
        (= region (RegionDef events orders (Result id 0)))
@@ -74,6 +82,24 @@
        (KernelReturnRegion name region count)
        (KernelReturnField name slot (Result id 0)) (ReusableMapInput region id sym))
       ((set (BorrowedEntryOutput name slot) sym)) :ruleset planning-legality)
+
+; A top-level scatter has one activation in a serial launch. A scatter nested
+; in a loop could execute repeatedly even when its destination has one use site.
+(relation ScatterReuseCandidate (String Region EventId Expr))
+(relation ReusableScatterInput (String EventId))
+(rule ((KernelReturnRegion name region slots) (AutomaticGrid name)
+       (ActiveRegionMember region ev) (= ev (Eval id (Scatter op count) args types))
+       (ActiveEventInput ev 0 input) (= input (Param sym ty))
+       (StorageArrayType ty) (StorageShaderParameter sym) (ConsumingShaderParameter sym))
+      ((ScatterReuseCandidate name region id input) (StorageReuseDemand region id input))
+      :ruleset planning-candidates)
+(rule ((ScatterReuseCandidate name region id input) (ReusableStorageInput region id input))
+      ((ReusableScatterInput name id)) :ruleset planning-legality)
+
+; Direct scatter writes require exclusive storage and one executing invocation.
+(relation ScatterWritesView (EventId))
+(rule ((ReusableScatterInput name id) (= (Launch1D 1 1 (SerialRange)) (EntryLaunch name)))
+      ((ScatterWritesView id)) :ruleset physical-planning)
 
 (relation IndexedFusionCandidate (Region Event Event EventId EventId Expr Expr i64 i64))
 (relation IndexedCallbackDemand (Expr))
