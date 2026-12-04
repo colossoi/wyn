@@ -1,47 +1,15 @@
 //! Assign logical destinations after value optimization, before SSA extraction.
-use super::extract::{invalid, Decode};
 use super::OptimizeError;
-use crate::{BindingRef, LookupSet};
+use super::extract::{Decode, invalid};
+use crate::{BindingRef, SymbolId};
 use egglog_engine::sort::VecContainer;
-use egglog_engine::{Core, EGraph, RawValues, Read, ReadState, TermId, Value, Write};
+use egglog_engine::{Core, EGraph, RawValues, Read, ReadState, TermId, Value};
 
 pub(super) fn assign(graph: &mut EGraph) -> Result<(), OptimizeError> {
-    graph.parse_and_run_program(None, "(run-schedule (saturate destination-boundaries))")?;
-    // Only roots get fresh destinations. Children inherit the parent's ID, so :no-merge
-    // never has to reconcile a speculative default with a later forwarding decision.
-    let roots = graph.read(|db| -> Result<_, OptimizeError> {
-        let mut assigned = LookupSet::default();
-        db.constructor_enodes("ForwardDest", |row| {
-            assigned.insert((row.children[2], row.children[3]));
-        })?;
-        let mut events = Vec::new();
-        db.constructor_enodes("Eval", |row| events.push((row.children[0], row.children[3])))?;
-        let mut roots = Vec::new();
-        for (id, types) in events {
-            let Some(types) = db.value_to_container::<VecContainer>(types) else {
-                return Err(invalid("event result types"));
-            };
-            for slot in 0..types.data.len() as i64 {
-                // Equivalent region implementations can share a logical output slot.
-                if assigned.insert((id, db.base_to_value(slot))) {
-                    roots.push((id, slot));
-                }
-            }
-        }
-        Ok(roots)
-    })?;
-    graph.update(|mut db| {
-        let register = db.add("Virtual", RawValues(vec![]))?;
-        let formal = db.add("OutputParameter", 0_i64)?;
-        for (n, (event, slot)) in roots.into_iter().enumerate() {
-            let rep = if db.contains("FormalOutput", (event, slot))? { formal } else { register };
-            let dest = db.add("Dest", n as i64)?;
-            db.set("OutputDest", (event, slot), dest)?;
-            db.set("DestRep", dest, rep)?;
-        }
-        Ok(())
-    })?;
-    graph.parse_and_run_program(None, "(run-schedule (saturate destination-forwarding))")?;
+    graph.parse_and_run_program(
+        None,
+        "(run-schedule (saturate destination-boundaries) destination-roots (saturate destination-forwarding))",
+    )?;
     Ok(())
 }
 
@@ -114,15 +82,174 @@ fn decode(db: &ReadState<'_, '_>, value: Value) -> Result<Representation, Optimi
 pub(super) enum Traversal {
     InvocationX,
     SerialRange,
+    GridStride(u32),
+    WorkgroupFold(u32),
+    StagedFold(u32),
+    FoldChunk(u32),
+    WorkgroupScan(u32),
+    StagedScan(u32),
+    WorkgroupFilter(u32),
+    RectangularMap(u32),
 }
 
 pub(super) struct Launch {
     pub groups: u32,
     pub width: u32,
     pub traversal: Traversal,
+    pub grid: Option<(u32, u32, u32)>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Activation {
+    Invocation,
+    Dispatch,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StoragePlacement {
+    Private,
+    Scratch,
+    PrivateFixed,
+}
+
+impl StoragePlacement {
+    fn constructor(self) -> &'static str {
+        match self {
+            Self::Private => "PrivateStorage",
+            Self::Scratch => "ScratchStorage",
+            Self::PrivateFixed => "PrivateFixedStorage",
+        }
+    }
+
+    fn decode(db: &ReadState<'_, '_>, value: Value) -> Result<Self, OptimizeError> {
+        for placement in [Self::Private, Self::Scratch, Self::PrivateFixed] {
+            if db.eclass_of(placement.constructor(), RawValues(vec![]))? == Some(value) {
+                return Ok(placement);
+            }
+        }
+        Err(invalid("storage placement"))
+    }
+}
+
+pub(super) enum CollectionStorage {
+    Array(u32),
+    Components(u32),
+    Buffer,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CarryStorage {
+    Value,
+    View,
+    Owned,
+    Field(u32),
+}
+
+pub(super) enum SharedBacking {
+    Fixed(u32),
+    Selected([u32; 2]),
+    Runtime(SymbolId, u32),
 }
 
 impl Decode<'_> {
+    pub(super) fn storage_for(&self, activation: Activation) -> Result<StoragePlacement, OptimizeError> {
+        let activation = match activation {
+            Activation::Invocation => "InvocationStorage",
+            Activation::Dispatch => "DispatchStorage",
+        };
+        self.graph.read(|db| {
+            let scope = db
+                .eclass_of(activation, RawValues(vec![]))?
+                .ok_or_else(|| invalid("storage activation"))?;
+            let placement = db.lookup("StorageFor", scope)?.ok_or_else(|| invalid("storage plan"))?;
+            StoragePlacement::decode(&db, placement)
+        })
+    }
+
+    pub(super) fn callback_storage(
+        &self,
+        parent: StoragePlacement,
+    ) -> Result<StoragePlacement, OptimizeError> {
+        self.graph.read(|db| {
+            let parent = db
+                .eclass_of(parent.constructor(), RawValues(vec![]))?
+                .ok_or_else(|| invalid("parent storage"))?;
+            let placement =
+                db.lookup("CallbackStorage", parent)?.ok_or_else(|| invalid("callback storage plan"))?;
+            StoragePlacement::decode(&db, placement)
+        })
+    }
+
+    pub(super) fn buffered_expression_scope(&self, scope: StoragePlacement) -> Result<bool, OptimizeError> {
+        self.graph.read(|db| {
+            let scope = db.eclass_of(scope.constructor(), RawValues(vec![]))?
+                .ok_or_else(|| invalid("storage scope"))?;
+            Ok(db.contains("BufferedExpressionScope", scope)?)
+        })
+    }
+
+    pub(super) fn branch_writes_buffer(&self, event: TermId, on_true: bool) -> Result<bool, OptimizeError> {
+        self.graph.read(|db| {
+            let id = db.eclass_of("Ev", self.event_number(event)?)?
+                .ok_or_else(|| invalid("conditional event"))?;
+            Ok(db.contains("BranchWritesBuffer", (id, on_true))?)
+        })
+    }
+
+    pub(super) fn workgroup_map_size(&self, event: TermId) -> Result<u32, OptimizeError> {
+        self.graph.read(|db| {
+            let id = db.eclass_of("Ev", self.event_number(event)?)?
+                .ok_or_else(|| invalid("workgroup map event"))?;
+            let size = db.lookup("WorkgroupMapSize", id)?
+                .ok_or_else(|| invalid("workgroup map size plan"))?;
+            u32::try_from(db.value_to_base::<i64>(size)).map_err(|_| invalid("workgroup map size"))
+        })
+    }
+
+    pub(super) fn collection_storage(
+        &self,
+        event: TermId,
+        scope: StoragePlacement,
+    ) -> Result<CollectionStorage, OptimizeError> {
+        self.graph.read(|db| {
+            let plan = self.scoped_plan(&db, "CollectionStorageFor", event, scope)?
+                .ok_or_else(|| OptimizeError::Output(format!(
+                    "missing collection storage plan for {}",
+                    self.dag.to_string(event)
+                )))?;
+            for (name, storage) in [
+                ("PrivateArray", CollectionStorage::Array as fn(u32) -> _),
+                ("PrivateComponents", CollectionStorage::Components),
+            ] {
+                let mut extent = None;
+                db.enodes_for_eclass(name, plan, |row| {
+                    extent = Some(db.value_to_base::<i64>(row.children[0]));
+                })?;
+                if let Some(n) = extent {
+                    return Ok(storage(u32::try_from(n).map_err(|_| invalid("private collection extent"))?));
+                }
+            }
+            if db.eclass_of("CollectionBuffer", RawValues(vec![]))? == Some(plan) {
+                return Ok(CollectionStorage::Buffer);
+            }
+            Err(invalid("collection storage plan"))
+        })
+    }
+
+    fn scoped_plan(
+        &self,
+        db: &ReadState<'_, '_>,
+        name: &str,
+        event: TermId,
+        scope: StoragePlacement,
+    ) -> Result<Option<Value>, OptimizeError> {
+        let id = db.eclass_of("Ev", self.event_number(event)?)?
+            .ok_or_else(|| invalid("storage event"))?;
+        let scope = db.eclass_of(scope.constructor(), RawValues(vec![]))?
+            .ok_or_else(|| invalid("storage scope"))?;
+        Ok(db.lookup(name, (id, scope))?)
+    }
+
     pub(super) fn launch(&self, name: &str) -> Result<Launch, OptimizeError> {
         self.graph.read(|db| {
             let Some(plan) = db.lookup("EntryLaunch", name)? else {
@@ -139,17 +266,56 @@ impl Decode<'_> {
             let Some((groups, width, mode)) = parts else {
                 return Err(invalid("1D launch"));
             };
+            let width = u32::try_from(width).map_err(|_| invalid("launch width"))?;
             let traversal = if db.eclass_of("InvocationX", RawValues(vec![]))? == Some(mode) {
                 Traversal::InvocationX
             } else if db.eclass_of("SerialRange", RawValues(vec![]))? == Some(mode) {
                 Traversal::SerialRange
+            } else if db.eclass_of("GridStride", RawValues(vec![]))? == Some(mode) {
+                Traversal::GridStride(width)
+            } else if db.eclass_of("WorkgroupFold", RawValues(vec![]))? == Some(mode) {
+                Traversal::WorkgroupFold(width)
+            } else if db.eclass_of("StagedFold", RawValues(vec![]))? == Some(mode) {
+                Traversal::StagedFold(width)
+            } else if db.eclass_of("WorkgroupScan", RawValues(vec![]))? == Some(mode) {
+                Traversal::WorkgroupScan(width)
+            } else if db.eclass_of("StagedScan", RawValues(vec![]))? == Some(mode) {
+                Traversal::StagedScan(width)
+            } else if db.eclass_of("RectangularMap", RawValues(vec![]))? == Some(mode) {
+                Traversal::RectangularMap(width)
+            } else if db.eclass_of("WorkgroupFilter", RawValues(vec![]))? == Some(mode) {
+                Traversal::WorkgroupFilter(width)
             } else {
                 return Err(invalid("map traversal policy"));
             };
+            let grid = if let Some(value) = db.lookup("AuthoredGrid", name)? {
+                let mut dims = None;
+                db.enodes_for_eclass("Grid", value, |node| {
+                    let dim = |i: usize| u32::try_from(db.value_to_base::<i64>(node.children[i])).ok();
+                    dims = Some((dim(0), dim(1), dim(2)));
+                })?;
+                let Some((Some(x), Some(y), Some(z))) = dims else {
+                    return Err(invalid("authored dispatch geometry"));
+                };
+                if [x, y, z].into_iter().any(|n| !(1..=65_535).contains(&n))
+                    || x.checked_mul(y)
+                        .and_then(|xy| xy.checked_mul(z))
+                        .and_then(|count| count.checked_mul(width))
+                        .is_none()
+                {
+                    return Err(OptimizeError::Unsupported(
+                        "authored dispatch grid outside portable limits",
+                    ));
+                }
+                Some((x, y, z))
+            } else {
+                None
+            };
             Ok(Launch {
                 groups: u32::try_from(groups).map_err(|_| invalid("launch group count"))?,
-                width: u32::try_from(width).map_err(|_| invalid("launch width"))?,
+                width,
                 traversal,
+                grid,
             })
         })
     }
@@ -164,6 +330,167 @@ impl Decode<'_> {
                 return Err(invalid("entry output destination"));
             };
             decode(&db, rep)
+        })
+    }
+
+    pub(super) fn loop_storage(
+        &self,
+        event: TermId,
+        scope: StoragePlacement,
+    ) -> Result<CarryStorage, OptimizeError> {
+        self.graph.read(|db| {
+            let storage = self.scoped_plan(&db, "ScopedCarry", event, scope)?
+                .ok_or_else(|| invalid("loop storage plan"))?;
+            if db.eclass_of("ValueCarry", RawValues(vec![]))? == Some(storage) {
+                return Ok(CarryStorage::Value);
+            }
+            if db.eclass_of("ExistingViewCarry", RawValues(vec![]))? == Some(storage) {
+                return Ok(CarryStorage::View);
+            }
+            if db.eclass_of("OwnedViewCarry", RawValues(vec![]))? == Some(storage) {
+                return Ok(CarryStorage::Owned);
+            }
+            let mut field = None;
+            db.enodes_for_eclass("FieldViewCarry", storage, |row| {
+                field = u32::try_from(db.value_to_base::<i64>(row.children[0])).ok();
+            })?;
+            Ok(CarryStorage::Field(
+                field.ok_or_else(|| invalid("loop storage field"))?,
+            ))
+        })
+    }
+
+    pub(super) fn fused_reduction_map(&self, name: &str) -> Result<Option<i64>, OptimizeError> {
+        self.graph.read(|db| {
+            Ok(db.lookup("FusedReductionMap", name)?.map(|value| db.value_to_base::<i64>(value)))
+        })
+    }
+    pub(super) fn fused_scan_map(&self, name: &str) -> Result<Option<i64>, OptimizeError> {
+        self.graph
+            .read(|db| Ok(db.lookup("FusedScanMap", name)?.map(|value| db.value_to_base::<i64>(value))))
+    }
+
+    pub(super) fn kernel_length_input(&self, name: &str) -> Result<Option<SymbolId>, OptimizeError> {
+        self.graph.read(|db| {
+            let Some(symbol) = db.lookup("KernelLengthInput", name)? else {
+                return Ok(None);
+            };
+            let mut id = None;
+            db.enodes_for_eclass("Sym", symbol, |node| {
+                id = u32::try_from(db.value_to_base::<i64>(node.children[0])).ok().map(SymbolId);
+            })?;
+            Ok(Some(id.ok_or_else(|| invalid("kernel input symbol"))?))
+        })
+    }
+
+    pub(super) fn executes_on_host(&self, name: &str) -> Result<bool, OptimizeError> {
+        self.graph.read(|db| Ok(db.contains("ExecuteOnHost", name)?))
+    }
+
+    pub(super) fn layout_event(&self, event: TermId, relation: &str) -> Result<bool, OptimizeError> {
+        let id = self.event_number(event)?;
+        self.graph.read(|db| {
+            let Some(event) = db.eclass_of("Ev", id)? else {
+                return Err(invalid("layout transform producer"));
+            };
+            Ok(db.contains(relation, event)?)
+        })
+    }
+
+    pub(super) fn conditional_backing(
+        &self,
+        event: TermId,
+        scope: StoragePlacement,
+    ) -> Result<Option<SharedBacking>, OptimizeError> {
+        self.graph.read(|db| {
+            let Some(plan) = self.scoped_plan(&db, "ScopedConditionalBacking", event, scope)? else {
+                return Ok(None);
+            };
+            let number = |v| u32::try_from(db.value_to_base::<i64>(v)).ok();
+            let mut result = None;
+            db.enodes_for_eclass("FixedBacking", plan, |row| {
+                result = number(row.children[0]).map(SharedBacking::Fixed);
+            })?;
+            db.enodes_for_eclass("SelectedBacking", plan, |row| {
+                if let (Some(a), Some(b)) = (number(row.children[0]), number(row.children[1])) {
+                    result = Some(SharedBacking::Selected([a, b]));
+                }
+            })?;
+            let mut runtime = None;
+            db.enodes_for_eclass("RuntimeBacking", plan, |row| {
+                runtime = number(row.children[1]).map(|min| (row.children[0], min));
+            })?;
+            if let Some((symbol, min)) = runtime {
+                db.enodes_for_eclass("Sym", symbol, |row| {
+                    result = number(row.children[0]).map(|id| SharedBacking::Runtime(SymbolId(id), min));
+                })?;
+            }
+            Ok(Some(result.ok_or_else(|| invalid("conditional backing plan"))?))
+        })
+    }
+
+    pub(super) fn prefix_choice(&self, event: TermId) -> Result<Option<(SymbolId, bool)>, OptimizeError> {
+        let id = self.event_number(event)?;
+        self.graph.read(|db| {
+            let Some(event) = db.eclass_of("Ev", id)? else {
+                return Err(invalid("conditional prefix event"));
+            };
+            let Some(plan) = db.lookup("PrefixChoicePlan", event)? else {
+                return Ok(None);
+            };
+            let mut args = None;
+            db.enodes_for_eclass("ChoosePrefix", plan, |node| {
+                args = Some((node.children[0], db.value_to_base::<bool>(node.children[1])));
+            })?;
+            let (symbol, on_true) = args.ok_or_else(|| invalid("conditional prefix plan"))?;
+            let mut id = None;
+            db.enodes_for_eclass("Sym", symbol, |node| {
+                id = u32::try_from(db.value_to_base::<i64>(node.children[0])).ok();
+            })?;
+            Ok(Some((
+                SymbolId(id.ok_or_else(|| invalid("conditional prefix input"))?),
+                on_true,
+            )))
+        })
+    }
+
+    pub(super) fn borrows_entry_output(&self, name: &str, slot: usize) -> Result<bool, OptimizeError> {
+        Ok(self.graph.read(|db| db.lookup("BorrowedEntryOutput", (name, slot as i64)))?.is_some())
+    }
+
+    pub(super) fn conditional_map_inputs(
+        &self,
+        event: TermId,
+    ) -> Result<Option<[SymbolId; 3]>, OptimizeError> {
+        let ("Ev", [n]) = self.app(event)? else {
+            return Err(invalid("event ID"));
+        };
+        let id = self.number(*n)?;
+        self.graph.read(|db| {
+            let Some(event) = db.eclass_of("Ev", id)? else {
+                return Err(invalid("event site"));
+            };
+            let Some(plan) = db.lookup("SharedConditionalMap", event)? else {
+                return Ok(None);
+            };
+            let mut args = None;
+            db.enodes_for_eclass("ConditionalMapArgs", plan, |node| {
+                if let [cond, yes, no] = node.children {
+                    args = Some([*cond, *yes, *no]);
+                }
+            })?;
+            let Some(args) = args else {
+                return Err(invalid("conditional map inputs"));
+            };
+            let mut inputs = [SymbolId(0); 3];
+            for (input, symbol) in inputs.iter_mut().zip(args) {
+                let mut n = None;
+                db.enodes_for_eclass("Sym", symbol, |node| {
+                    n = u32::try_from(db.value_to_base::<i64>(node.children[0])).ok();
+                })?;
+                *input = SymbolId(n.ok_or_else(|| invalid("conditional map input symbol"))?);
+            }
+            Ok(Some(inputs))
         })
     }
 

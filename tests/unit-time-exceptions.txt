@@ -59,10 +59,6 @@ wyn_core::egglog::to_ssa::tests::reuse_requires_ownership_pointwise_access_and_n
 wyn_core::egglog::to_ssa::tests::scalar_projection_setup_is_evaluated_inside_its_map
 wyn_core::egglog::to_ssa::tests::selected_grid_dimensions_are_positive
 wyn_core::egglog::to_ssa::tests::varying_collection_emits_shaders_and_host_loop
-wyn_core::ssa::optimize::tests::branch_clamp_reuses_normalization_and_dependent_projection
-wyn_core::ssa::optimize::tests::division_and_remainder_are_reused_from_enclosing_loop_scopes
-wyn_core::ssa::optimize::tests::division_and_remainder_used_by_a_condition_are_reused_in_both_arms
-wyn_core::ssa::optimize::tests::division_reuse_respects_loop_dominance_and_carried_values
 wyn_core::tlc::stage_extract::tests::graphics_aliases_preserve_computed_capture_identity
 wyn_core::tlc::stage_extract::tests::graphics_aliases_preserve_computed_projection_identity
 wyn_core::tlc::stage_extract::tests::graphics_aliases_preserve_input_capture_identity

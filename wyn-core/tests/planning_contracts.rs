@@ -4,7 +4,7 @@ mod pipeline;
 
 use std::collections::BTreeSet;
 use wyn_core::host::{self, Binding, BufferLen, BufferUsage, DispatchSize, Expr, Pipeline};
-use wyn_core::{egglog, lower_ssa_to_wgsl_with_program, CodegenTarget, PipelineTopologyPolicy};
+use wyn_core::{CodegenTarget, PipelineTopologyPolicy, egglog, lower_ssa_to_wgsl_with_program};
 
 #[test]
 fn scheduling_costs_control_collective_launches_after_placement() {
@@ -59,29 +59,64 @@ fn scheduling_costs_control_collective_launches_after_placement() {
 #[test]
 fn parameter_blocks_preserve_aggregate_padding_and_member_alignment() {
     for (source, offsets) in [
-        ("type params={direction:vec3f32}
-          entry main(values:[]f32,frame:params,bias:f32) []f32=map(|v|v*frame.direction.x+bias,values)", vec![0,16]),
-        ("type params={direction:vec4f32}
-          entry main(values:[]f32,frame:params,bias:f32) []f32=map(|v|v*frame.direction.x+bias,values)", vec![0,16]),
-        ("entry main(values:[]f32,head:f32,direction:vec4f32,bias:f32) []f32=map(|v|head+v*direction.x+bias,values)", vec![0,16,32]),
-        ("entry main(values:[]f32,direction:vec3f32,bias:f32) []f32=map(|v|v*direction.x+bias,values)", vec![0,12]),
+        (
+            "type params={direction:vec3f32}
+          entry main(values:[]f32,frame:params,bias:f32) []f32=map(|v|v*frame.direction.x+bias,values)",
+            vec![0, 16],
+        ),
+        (
+            "type params={direction:vec4f32}
+          entry main(values:[]f32,frame:params,bias:f32) []f32=map(|v|v*frame.direction.x+bias,values)",
+            vec![0, 16],
+        ),
+        (
+            "entry main(values:[]f32,head:f32,direction:vec4f32,bias:f32) []f32=map(|v|head+v*direction.x+bias,values)",
+            vec![0, 16, 32],
+        ),
+        (
+            "entry main(values:[]f32,direction:vec3f32,bias:f32) []f32=map(|v|v*direction.x+bias,values)",
+            vec![0, 12],
+        ),
     ] {
         let source = pipeline::source(source);
         let ssa = pipeline::lower(&source, CodegenTarget::Portable);
         let spirv = wyn_core::lower_ssa_to_spirv(ssa.clone()).unwrap();
-        let module = naga::front::spv::Frontend::new(spirv.spirv.into_iter(), &Default::default()).parse().unwrap();
-        let (_, block) = module.global_variables.iter().find(|(_, v)| v.space == naga::AddressSpace::PushConstant).unwrap();
-        let naga::TypeInner::Struct { members, .. } = &module.types[block.ty].inner else { panic!("parameter block"); };
+        let module =
+            naga::front::spv::Frontend::new(spirv.spirv.into_iter(), &Default::default()).parse().unwrap();
+        let (_, block) = module
+            .global_variables
+            .iter()
+            .find(|(_, v)| v.space == naga::AddressSpace::PushConstant)
+            .unwrap();
+        let naga::TypeInner::Struct { members, .. } = &module.types[block.ty].inner else {
+            panic!("parameter block");
+        };
         assert_eq!(members.iter().map(|m| m.offset).collect::<Vec<_>>(), offsets);
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap();
         let wgsl = lower_ssa_to_wgsl_with_program(ssa).unwrap();
         let module = naga::front::wgsl::parse_str(&wgsl.wgsl).unwrap();
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
-        let [Pipeline::Compute(compute)] = wgsl.program.interface.pipelines.as_slice() else { panic!("compute pipeline"); };
-        let blocks = compute.bindings.iter().filter_map(|binding| match binding {
-            Binding::StorageBuffer { members, .. } if !members.is_empty() => Some(members),
-            _ => None,
-        }).collect::<Vec<_>>();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap();
+        let [Pipeline::Compute(compute)] = wgsl.program.interface.pipelines.as_slice() else {
+            panic!("compute pipeline");
+        };
+        let blocks = compute
+            .bindings
+            .iter()
+            .filter_map(|binding| match binding {
+                Binding::StorageBuffer { members, .. } if !members.is_empty() => Some(members),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].iter().map(|m| m.offset).collect::<Vec<_>>(), offsets);
     }
@@ -348,11 +383,13 @@ fn observing_an_intermediate_filter_length_preserves_its_cardinality() {
     );
     for result in &artifact.interface.source_results {
         assert_eq!(result.layout, host::ResultLayout::Scalar(host::ResultScalar::I32));
-        assert!(artifact
-            .compute()
-            .stages
-            .iter()
-            .any(|stage| stage.writes.contains(&artifact.result(result.result))));
+        assert!(
+            artifact
+                .compute()
+                .stages
+                .iter()
+                .any(|stage| stage.writes.contains(&artifact.result(result.result)))
+        );
     }
 }
 
@@ -466,13 +503,26 @@ fn outputs_that_capture_a_total_wait_for_the_collective_barrier() {
         let order = graph.topological_order().unwrap();
         assert_eq!(order.len(), artifact.compute().stages.len());
         let stages = &artifact.compute().stages;
-        let total_buffers: Vec<_> = stages[1].writes.iter().filter(|b| stages[2].reads.contains(b)).collect();
-        assert!(!total_buffers.is_empty(), "consumer reads the completed combine output");
+        let total_buffers: Vec<_> =
+            stages[1].writes.iter().filter(|b| stages[2].reads.contains(b)).collect();
+        assert!(
+            !total_buffers.is_empty(),
+            "consumer reads the completed combine output"
+        );
         for buffer in total_buffers {
-            assert!(!stages[0].reads.contains(buffer), "chunk evaluation cannot read an unfinished total");
+            assert!(
+                !stages[0].reads.contains(buffer),
+                "chunk evaluation cannot read an unfinished total"
+            );
         }
-        let pass = |stage| graph.passes.iter().position(|p| p.pipeline_index == 0 && p.stage_index == stage).unwrap();
-        assert!(depends_on(graph, pass(2), pass(1)), "consumer waits for the combine dispatch: {:?}", graph.passes);
+        let pass = |stage| {
+            graph.passes.iter().position(|p| p.pipeline_index == 0 && p.stage_index == stage).unwrap()
+        };
+        assert!(
+            depends_on(graph, pass(2), pass(1)),
+            "consumer waits for the combine dispatch: {:?}",
+            graph.passes
+        );
         artifact.stages(3);
         assert!(stages[2].writes.contains(&artifact.result(0)));
     }
@@ -560,34 +610,58 @@ fn tiled_outputs_publish_all_results() {
 #[test]
 fn independent_update_scopes_share_a_traversal_and_keep_distinct_exports() {
     for (source, results) in [
-        ("entry main(xs:[4]i32) ([3]i32,[5]i32)=let da=[0,0,0] let db=[1,1,1,1,1] let a=reduce_by_index(da,(+),0,map(|x|x%3,xs),xs) let b=reduce_by_index(db,|a,b|a+b+1,0,map(|x|x%5,xs),xs) in (a,b)", 2),
-        ("entry main(xs:[4]i32) ([4]i32,[3]i32,[3]i32)=let p=scan((+),0,xs) let da=[1,1,1] let db=[2,2,2] let a=reduce_by_index(da,(+),0,map(|x|x%3,p),p) let b=reduce_by_index(db,|a,b|a+b+1,0,map(|x|x%3,p),p) in (p,map(|x|2*x,a),b)", 3),
-        ("entry main() ([2]u32,u32,[2]u32,u32)=let da=[[-1,-1],[-1,-1]] let db=[[-2],[-2]] let (a,ac,ao)=bucket_scatter_2d(da,[[(0,10),(0,11),(1,20)]]) let (b,bc,bo)=bucket_scatter_2d(db,[[(0,30),(0,31),(1,40)]]) in (ac,ao,bc,bo)", 4),
+        (
+            "entry main(xs:[4]i32) ([3]i32,[5]i32)=let da=[0,0,0] let db=[1,1,1,1,1] let a=reduce_by_index(da,(+),0,map(|x|x%3,xs),xs) let b=reduce_by_index(db,|a,b|a+b+1,0,map(|x|x%5,xs),xs) in (a,b)",
+            2,
+        ),
+        (
+            "entry main(xs:[4]i32) ([4]i32,[3]i32,[3]i32)=let p=scan((+),0,xs) let da=[1,1,1] let db=[2,2,2] let a=reduce_by_index(da,(+),0,map(|x|x%3,p),p) let b=reduce_by_index(db,|a,b|a+b+1,0,map(|x|x%3,p),p) in (p,map(|x|2*x,a),b)",
+            3,
+        ),
+        (
+            "entry main() ([2]u32,u32,[2]u32,u32)=let da=[[-1,-1],[-1,-1]] let db=[[-2],[-2]] let (a,ac,ao)=bucket_scatter_2d(da,[[(0,10),(0,11),(1,20)]]) let (b,bc,bo)=bucket_scatter_2d(db,[[(0,30),(0,31),(1,40)]]) in (ac,ao,bc,bo)",
+            4,
+        ),
     ] {
         let artifact = compile(source);
         assert_eq!(artifact.interface.source_results.len(), results);
         let storage = (0..results).map(|i| artifact.result(i)).collect::<BTreeSet<_>>();
         assert_eq!(storage.len(), results, "independent exports cannot alias");
-        for buffer in storage { assert!(artifact.compute().stages.iter().any(|s| s.writes.contains(&buffer))); }
+        for buffer in storage {
+            assert!(artifact.compute().stages.iter().any(|s| s.writes.contains(&buffer)));
+        }
         let shared = if results < 4 {
-            artifact.shader.entry_points.iter().map(|entry| {
-                let mut destinations = BTreeSet::new();
-                visit(&entry.function.body, 0, &mut |statement, _| {
-                    if let naga::Statement::Atomic { pointer, .. } = statement {
-                        if let Some(global) = storage_root(&entry.function, *pointer) {
-                            destinations.insert(global);
+            artifact
+                .shader
+                .entry_points
+                .iter()
+                .map(|entry| {
+                    let mut destinations = BTreeSet::new();
+                    visit(&entry.function.body, 0, &mut |statement, _| {
+                        if let naga::Statement::Atomic { pointer, .. } = statement {
+                            if let Some(global) = storage_root(&entry.function, *pointer) {
+                                destinations.insert(global);
+                            }
                         }
-                    }
-                });
-                destinations.len()
-            }).max().unwrap()
+                    });
+                    destinations.len()
+                })
+                .max()
+                .unwrap()
         } else {
             let counters = [artifact.result(0), artifact.result(2)];
-            artifact.compute().stages.iter().map(|s|
-                counters.iter().filter(|b| s.reads.contains(b) && s.writes.contains(b)).count()
-            ).max().unwrap()
+            artifact
+                .compute()
+                .stages
+                .iter()
+                .map(|s| counters.iter().filter(|b| s.reads.contains(b) && s.writes.contains(b)).count())
+                .max()
+                .unwrap()
         };
-        assert_eq!(shared, 2, "one traversal updates both independent destinations: {source}");
+        assert_eq!(
+            shared, 2,
+            "one traversal updates both independent destinations: {source}"
+        );
     }
 }
 
@@ -651,10 +725,20 @@ fn fixed_length_rows_publish_their_nested_shape() {
     let [result] = artifact.interface.source_results.as_slice() else {
         panic!("one nested result");
     };
-    let rank = match &result.shape {
+    let mut rank = match &result.shape {
         host::ResultShape::Rectangular(dimensions) => dimensions.len(),
         host::ResultShape::Segmented { offsets, .. } => offsets.len() + 1,
     };
+    let host::ResultLayout::Array { element, .. } = &result.layout else {
+        panic!("array result");
+    };
+    let mut payload = element.as_ref();
+    while let host::ResultLayout::Sequence { element, .. } | host::ResultLayout::Array { element, .. } =
+        payload
+    {
+        rank += 1;
+        payload = element;
+    }
     assert_eq!(rank, 2, "the source result keeps both array dimensions");
     assert_eq!(result.kind, host::ResultKind::Value);
     if let host::ResultShape::Segmented { .. } = &result.shape {
@@ -669,20 +753,39 @@ fn fixed_length_rows_publish_their_nested_shape() {
 #[test]
 fn closed_array_regions_distribute_before_physical_placement() {
     for (source, distributed) in [
-        ("entry main(xs:[4]i32,ys:[4]i32,flag:bool) [4]i32=if flag then map(|x|x+1,xs) else map(|y|y+2,ys)", true),
-        ("entry main(xs:[4]i32,ys:[4]i32,flag:bool) [4](i32,i32)=if flag then map(|x|(x,x+1),xs) else map(|y|(y,y+2),ys)", true),
-        ("entry main(xs:[]i32,ys:[]i32,flag:bool) []i32=if flag then map(|x|x+1,xs) else map(|y|y+2,ys)", false),
-        ("entry main(xs:[0]i32,k:i32) [0]i32=if 1/k>0 then map(|x|x+1,xs) else map(|x|x+2,xs)", false),
+        (
+            "entry main(xs:[4]i32,ys:[4]i32,flag:bool) [4]i32=if flag then map(|x|x+1,xs) else map(|y|y+2,ys)",
+            true,
+        ),
+        (
+            "entry main(xs:[4]i32,ys:[4]i32,flag:bool) [4](i32,i32)=if flag then map(|x|(x,x+1),xs) else map(|y|(y,y+2),ys)",
+            true,
+        ),
+        (
+            "entry main(xs:[]i32,ys:[]i32,flag:bool) []i32=if flag then map(|x|x+1,xs) else map(|y|y+2,ys)",
+            false,
+        ),
+        (
+            "entry main(xs:[0]i32,k:i32) [0]i32=if 1/k>0 then map(|x|x+1,xs) else map(|x|x+2,xs)",
+            false,
+        ),
     ] {
         let artifact = compile(source);
         if distributed {
             artifact.stages(1);
             assert_eq!(artifact.shader.entry_points.len(), 1);
             let mut choices = 0;
-            visit(&artifact.shader.entry_points[0].function.body, 0, &mut |statement, _| {
-                choices += usize::from(matches!(statement, naga::Statement::If { .. }));
-            });
-            assert!(choices > 0, "the selected branch stays inside the distributed shader");
+            visit(
+                &artifact.shader.entry_points[0].function.body,
+                0,
+                &mut |statement, _| {
+                    choices += usize::from(matches!(statement, naga::Statement::If { .. }));
+                },
+            );
+            assert!(
+                choices > 0,
+                "the selected branch stays inside the distributed shader"
+            );
         } else {
             assert!(
                 artifact.compute().stages.len() > 1,
@@ -695,14 +798,33 @@ fn closed_array_regions_distribute_before_physical_placement() {
 #[test]
 fn ranked_fusion_preserves_prefix_evaluation_and_retained_rows() {
     for (source, fused, retained) in [
-        ("entry main(dest:*[4][8]i32) ([4][8]i32,[4]u32,u32)=let items:[4][6](i32,i32)=map(|bucket|let offset=bucket*2 let shifted=offset+1 in map(|pair|((shifted+pair)%4,shifted+pair),iota(6)),iota(4)) in bucket_scatter_2d(dest,items)", true, false),
-        ("entry main(dest:*[24][1]i32) ([24][1]i32,[24]u32,u32)=let items:[2][3][4](i32,i32)=map(|i|map(|j|map(|k|((i*3+j)*4+k,100*i+10*j+k),iota(4)),iota(3)),iota(2)) in bucket_scatter_3d(dest,items)", true, false),
-        ("entry main(dest:*[4][8]i32,k:i32) ([4][8]i32,[4]u32,u32)=let items:[4][0](i32,i32)=map(|bucket|let offset=1/k in map(|pair|(bucket,offset+pair),iota(0)),iota(4)) in bucket_scatter_2d(dest,items)", false, false),
-        ("entry main(dest:*[4][8]i32) ([4][6](i32,i32),([4][8]i32,[4]u32,u32))=let items:[4][6](i32,i32)=map(|bucket|map(|pair|((bucket+pair)%4,bucket+pair),iota(6)),iota(4)) in (items,bucket_scatter_2d(dest,items))", false, true),
+        (
+            "entry main(dest:*[4][8]i32) ([4][8]i32,[4]u32,u32)=let items:[4][6](i32,i32)=map(|bucket|let offset=bucket*2 let shifted=offset+1 in map(|pair|((shifted+pair)%4,shifted+pair),iota(6)),iota(4)) in bucket_scatter_2d(dest,items)",
+            true,
+            false,
+        ),
+        (
+            "entry main(dest:*[24][1]i32) ([24][1]i32,[24]u32,u32)=let items:[2][3][4](i32,i32)=map(|i|map(|j|map(|k|((i*3+j)*4+k,100*i+10*j+k),iota(4)),iota(3)),iota(2)) in bucket_scatter_3d(dest,items)",
+            true,
+            false,
+        ),
+        (
+            "entry main(dest:*[4][8]i32,k:i32) ([4][8]i32,[4]u32,u32)=let items:[4][0](i32,i32)=map(|bucket|let offset=1/k in map(|pair|(bucket,offset+pair),iota(0)),iota(4)) in bucket_scatter_2d(dest,items)",
+            false,
+            false,
+        ),
+        (
+            "entry main(dest:*[4][8]i32) ([4][6](i32,i32),([4][8]i32,[4]u32,u32))=let items:[4][6](i32,i32)=map(|bucket|map(|pair|((bucket+pair)%4,bucket+pair),iota(6)),iota(4)) in (items,bucket_scatter_2d(dest,items))",
+            false,
+            true,
+        ),
     ] {
         let artifact = compile(source);
         if retained {
-            assert!(artifact.compute().stages.len() >= 2, "retained rows keep their producer stage");
+            assert!(
+                artifact.compute().stages.len() >= 2,
+                "retained rows keep their producer stage"
+            );
         } else {
             artifact.stages(if fused { 1 } else { 2 });
         }
@@ -727,14 +849,20 @@ fn workgroup_candidates_cover_uniform_control_flow_and_varying_inner_domains() {
     ] {
         let artifact = compile(source);
         artifact.stages(1);
-        assert!(artifact.compute().stages[0].workgroup_size.0 > 1, "parallel work within each segment");
+        assert!(
+            artifact.compute().stages[0].workgroup_size.0 > 1,
+            "parallel work within each segment"
+        );
         let mut barriers = 0;
         for entry in &artifact.shader.entry_points {
             visit(&entry.function.body, 0, &mut |statement, _| {
                 barriers += usize::from(matches!(statement, naga::Statement::ControlBarrier(_)));
             });
         }
-        assert!(barriers > 0, "use cooperative workgroup reduction, not a serial loop per lane: {source}");
+        assert!(
+            barriers > 0,
+            "use cooperative workgroup reduction, not a serial loop per lane: {source}"
+        );
     }
 }
 

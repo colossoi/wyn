@@ -41,3 +41,7 @@ impl CostModel {
         Ok(self)
     }
 }
+
+#[cfg(test)]
+#[path = "cost_tests.rs"]
+mod tests;

@@ -1,0 +1,50 @@
+(ruleset partial-reuse)
+
+; Keep event identities and their ordering edges. Only forward the result of
+; an earlier successful evaluation when it dominates the equivalent event.
+(relation ReusablePartial (EventId Operation Exprs ResultTypes))
+(relation RepeatedPartial (EventId EventId))
+(relation PartialCandidate (EventId))
+(relation DirectOrder (EventId EventId))
+(relation NestedActivation (EventId Region))
+(relation WhileActivation (EventId Region Region))
+(relation PartialBefore (EventId EventId))
+(relation PartialAtEntry (EventId Region))
+
+(rule ((= e (Eval id (ApplyBinary binary) args types)) (= 1 (vec-length types)))
+      ((ReusablePartial id (ApplyBinary binary) args types)) :ruleset partial-reuse)
+(rule ((= e (Eval id (Call (Builtin ty name overload)) args types))
+       (= 1 (vec-length types)) (ReusableBuiltin name overload))
+      ((ReusablePartial id (Call (Builtin ty name overload)) args types)) :ruleset partial-reuse)
+(rule ((ReusablePartial a op args types) (ReusablePartial b op args types) (!= a b))
+      ((RepeatedPartial a b) (PartialCandidate a)) :ruleset partial-reuse)
+
+(rule ((= edge (MustPrecede before after))) ((DirectOrder before after)) :ruleset partial-reuse)
+(rule ((= e (Eval owner (Choose yes no) args types)))
+      ((NestedActivation owner yes) (NestedActivation owner no)) :ruleset partial-reuse)
+(rule ((= e (Eval owner (ForRange a i body) args types)))
+      ((NestedActivation owner body)) :ruleset partial-reuse)
+(rule ((= e (Eval owner (ForEach a i body) args types)))
+      ((NestedActivation owner body)) :ruleset partial-reuse)
+(rule ((= e (Eval owner (WhileLoop a condition body) args types)))
+      ((NestedActivation owner condition) (NestedActivation owner body)
+       (WhileActivation owner condition body)) :ruleset partial-reuse)
+
+(rule ((PartialCandidate a) (DirectOrder a b))
+      ((PartialBefore a b)) :ruleset partial-reuse)
+(rule ((PartialBefore a b) (DirectOrder b c))
+      ((PartialBefore a c)) :ruleset partial-reuse)
+(rule ((PartialBefore a owner) (NestedActivation owner region))
+      ((PartialAtEntry a region)) :ruleset partial-reuse)
+(rule ((PartialAtEntry a region) (RegionMember region b) (= b (Eval id op args types)))
+      ((PartialBefore a id)) :ruleset partial-reuse)
+
+; A while condition executes before the body and executes even for a
+; zero-trip body. Only events in the top-level condition region escape.
+(rule ((WhileActivation owner condition body) (RegionMember condition ev)
+       (PartialCandidate a) (= ev (Eval a op args types)))
+      ((PartialAtEntry a body) (PartialBefore a owner)) :ruleset partial-reuse)
+(rule ((RepeatedPartial a b) (PartialBefore a b) (= a (Ev before)) (= b (Ev after)))
+      ((set (ReusedPartial after) before)) :ruleset partial-reuse)
+
+(run-schedule (saturate partial-reuse))

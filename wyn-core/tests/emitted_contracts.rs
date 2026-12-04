@@ -1137,3 +1137,26 @@ fn empty_dimensions_keep_logical_counts_and_physical_strides() {
         WhlProgram::parse(&whl).unwrap();
     }
 }
+
+#[test]
+fn independent_map_chains_keep_their_own_dispatches_and_results() {
+    let source = "entry first(xs:[64]i32) [64]i32=map(|x|x*3,map(|x:i32|x+1,xs))
+                  entry second(ys:[96]i32) [96]i32=map(|x|x-1,map(|x:i32|x*2,ys))";
+    for program in host_outputs(source) {
+        assert_eq!(program.entries.len(), 2);
+        for (name, input) in [("first", "xs"), ("second", "ys")] {
+            let entry = program.entries.iter().find(|entry| entry.name == name).unwrap();
+            assert_eq!(entry.results.len(), 1);
+            assert_eq!(entry.inputs.len(), 1, "{name}");
+            assert_eq!(
+                program.interface.frame_graph.resources[entry.inputs.first().unwrap().0].name,
+                input
+            );
+            assert_eq!(
+                entry.operations.iter().filter(|op| matches!(op, Operation::Dispatch { .. })).count(),
+                1,
+                "each map chain should fuse independently"
+            );
+        }
+    }
+}

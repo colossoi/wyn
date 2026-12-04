@@ -225,7 +225,7 @@ The main implementation boundaries are:
 | Dependencies, scopes, liveness, and resources | [analysis/dataflow.egg](wyn-core/src/egglog/analysis/dataflow.egg), [analysis/resources.egg](wyn-core/src/egglog/analysis/resources.egg), [flow.egg](wyn-core/src/egglog/flow.egg) |
 | Fusion and scalar simplification | [fusion/graph.egg](wyn-core/src/egglog/fusion/graph.egg), [fusion/mod.rs](wyn-core/src/egglog/fusion/mod.rs), [scalar/simplify.egg](wyn-core/src/egglog/scalar/simplify.egg), [memory.rs](wyn-core/src/egglog/memory.rs) |
 | Shapes, placement, and physical policies | [planning.rs](wyn-core/src/egglog/planning.rs), [planning/graph.egg](wyn-core/src/egglog/planning/graph.egg), [planning/choices.egg](wyn-core/src/egglog/planning/choices.egg), [planning/legality.egg](wyn-core/src/egglog/planning/legality.egg), [planning/execution.egg](wyn-core/src/egglog/planning/execution.egg) |
-| Host preparation and SSA emission | [execution.rs](wyn-core/src/egglog/execution.rs), [host.rs](wyn-core/src/egglog/host.rs), [to_ssa/entry.rs](wyn-core/src/egglog/to_ssa/entry.rs), [to_ssa/kernels.rs](wyn-core/src/egglog/to_ssa/kernels.rs) |
+| Host preparation and SSA emission | [host_plan.egg](wyn-core/src/egglog/host_plan.egg), [to_ssa.rs](wyn-core/src/egglog/to_ssa.rs), [compute.rs](wyn-core/src/egglog/to_ssa/compute.rs) |
 
 Rule schedules separate candidate discovery, availability/effect proofs, legality,
 and selection. Choices that depend on settled costs or blocker facts run after
@@ -293,7 +293,7 @@ GPU-dependent values remain on the device until an orchestration decision requir
 a readback after their writer. Supported branches can select dispatch sequences.
 Direct mode retains authored shader invocations and keeps array work local.
 
-[Host emission](wyn-core/src/egglog/to_ssa/entry.rs) publishes rectangular dimensions
+[Host emission](wyn-core/src/egglog/to_ssa/compute.rs) publishes rectangular dimensions
 or segmented offset buffers alongside the flat payload. Logical lengths remain
 separate from allocation capacities. Shifted result copies run after their producer
 dispatch, and host allocations/readbacks are ordered around the stages supplying

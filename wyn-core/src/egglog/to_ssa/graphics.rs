@@ -1,29 +1,32 @@
 //! Emit direct draws from their extracted stage interfaces and vertex expressions.
-use super::destinations::Representation;
-use super::extract::{invalid, Decode};
-use super::values::{lower_region, Destination};
-use super::OptimizeError;
+use super::values::{lower_region, storage_cast, Destination};
+use crate::{BindingRef, EntryId, LookupMap, LookupSet, ResourceAccess, SymbolId};
 use crate::ast::Span;
 use crate::builtins::catalog;
+use crate::egglog::OptimizeError;
+use crate::egglog::collections::collection_element;
+use crate::egglog::destinations::Representation;
+use crate::egglog::extract::{invalid, Decode};
 use crate::flow::ExecutionModel;
 use crate::host::{
-    Access, Binding, BufferLen, DepthTest, DrawBufferRef, DrawCall, DrawCount, GraphicsInvocation,
-    GraphicsPipeline, GraphicsStage as HostStage, ModuleInterface, Pipeline, ShaderStage,
+    Access, Binding, BlendMode, BufferLen, DepthTest, DrawBufferRef, DrawCall, DrawCount, FragmentState,
+    GraphicsInvocation, GraphicsPipeline, GraphicsStage as HostStage, IndexFormat, ModuleInterface,
+    Pipeline, PrimitiveTopology, ShaderStage,
+};
+use crate::interface::{
+    BindingExposure, EntryInputKind, EntryOutputDestination, EntryOutputKind, IoDecoration,
+    PushConstantSlot, StorageAccess,
 };
 use crate::interface::publish::{
     reconcile_storage_binding_access, EntryInput, EntryOutput, EntryPoint, InputHost,
     ModuleInterfacePublish, OutputHost,
-};
-use crate::interface::{
-    BindingExposure, EntryInputKind, EntryOutputDestination, EntryOutputKind, IoDecoration, StorageAccess,
 };
 use crate::op::{OpTag, PureViewSource};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::layout::{storage_value_type, type_byte_size};
 use crate::ssa::types::{ConstantValue, EntryPoint as ShaderEntry, InstKind, Terminator, ValueRef};
 use crate::types::{self, canonical_storage_buffer_ty, Type, TypeExt, TypeName};
-use crate::{BindingRef, EntryId, LookupMap, LookupSet, ResourceAccess, SymbolId};
-use egglog_engine::{ast::Literal, Term, TermId};
+use egglog_engine::{ast::Literal, Core, Read, Term, TermId};
 use spirv::BuiltIn;
 
 pub(super) struct GraphicsStage {
@@ -44,7 +47,7 @@ pub(super) fn lower(
     let ("StageDef", [owner, ordinal, invocation, inputs, outputs]) = src.app(interface)? else {
         return Err(invalid("stage interface"));
     };
-    let ("Invocation", [draw, depth, write]) = src.app(*invocation)? else {
+    let ("Invocation", [draw, topology, fragment]) = src.app(*invocation)? else {
         return Err(invalid("draw invocation"));
     };
     let draw = match src.app(*draw)? {
@@ -54,35 +57,80 @@ pub(super) fn lower(
             first_vertex: src.u32(*vertex)?,
             first_instance: src.u32(*instance)?,
         },
-        ("IndirectDraw", [name, set, slot, offset, count]) => {
-            let name = src.text(*name)?.to_owned();
-            DrawCall::Indirect {
-                commands: DrawBufferRef {
-                    set: src.u32(*set)?,
-                    binding: src.u32(*slot)?,
-                    resource: Some(name.clone()),
-                    name,
-                    elements: None,
-                },
+        ("IndirectDraw", [commands, offset, count]) => DrawCall::Indirect {
+            commands: draw_buffer(src, *commands)?,
+            offset: u64::try_from(src.number(*offset)?).map_err(|_| invalid("indirect byte offset"))?,
+            draw_count: draw_count(src, *count)?,
+        },
+        ("IndexedDraw", [indices, count, instances, first_index, vertex_offset, first_instance]) => {
+            let (indices, index_format) = draw_indices(src, *indices)?;
+            DrawCall::Indexed {
+                indices,
+                index_format,
+                index_count: draw_count(src, *count)?,
+                instance_count: src.u32(*instances)?,
+                first_index: src.u32(*first_index)?,
+                vertex_offset: i32::try_from(src.number(*vertex_offset)?)
+                    .map_err(|_| invalid("base vertex"))?,
+                first_instance: src.u32(*first_instance)?,
+            }
+        }
+        ("IndexedIndirectDraw", [indices, commands, offset, count]) => {
+            let (indices, index_format) = draw_indices(src, *indices)?;
+            DrawCall::IndexedIndirect {
+                indices,
+                index_format,
+                commands: draw_buffer(src, *commands)?,
                 offset: u64::try_from(src.number(*offset)?).map_err(|_| invalid("indirect byte offset"))?,
-                draw_count: DrawCount::Fixed(src.u32(*count)?),
+                draw_count: draw_count(src, *count)?,
             }
         }
         _ => return Err(invalid("graphics draw")),
     };
-    let mut invocation = GraphicsInvocation {
-        draw,
-        ..Default::default()
+    let topology = match src.app(*topology)? {
+        ("Triangles", []) => PrimitiveTopology::TriangleList,
+        ("TriangleStrip", []) => PrimitiveTopology::TriangleStrip,
+        ("Lines", []) => PrimitiveTopology::LineList,
+        ("LineStrip", []) => PrimitiveTopology::LineStrip,
+        ("Points", []) => PrimitiveTopology::PointList,
+        _ => return Err(invalid("draw topology")),
     };
-    invocation.fragment_state.depth_test = match src.app(*depth)? {
+    let ("DrawFragment", [depth, write, blend, color]) = src.app(*fragment)? else {
+        return Err(invalid("fragment state"));
+    };
+    let depth_test = match src.app(*depth)? {
         ("DepthDisabled", []) => DepthTest::Disabled,
+        ("DepthNever", []) => DepthTest::Never,
+        ("DepthLess", []) => DepthTest::Less,
         ("DepthLessEqual", []) => DepthTest::LessEqual,
+        ("DepthEqual", []) => DepthTest::Equal,
+        ("DepthGreaterEqual", []) => DepthTest::GreaterEqual,
+        ("DepthGreater", []) => DepthTest::Greater,
+        ("DepthAlways", []) => DepthTest::Always,
         _ => return Err(invalid("depth test")),
     };
-    let Term::Lit(Literal::Bool(write)) = src.dag.get(*write) else {
-        return Err(invalid("depth write"));
+    let blend = match src.app(*blend)? {
+        ("BlendReplace", []) => BlendMode::Replace,
+        ("BlendSourceOver", []) => BlendMode::SourceOver,
+        ("BlendAdd", []) => BlendMode::Add,
+        _ => return Err(invalid("blend mode")),
     };
-    invocation.fragment_state.depth_write = *write;
+    let (Term::Lit(Literal::Bool(write)), Term::Lit(Literal::Bool(color))) =
+        (src.dag.get(*write), src.dag.get(*color))
+    else {
+        return Err(invalid("fragment write flags"));
+    };
+    let invocation = GraphicsInvocation {
+        draw,
+        topology,
+        fragment_state: FragmentState {
+            depth_test,
+            depth_write: *write,
+            blend,
+            color_write: *color,
+        },
+        ..Default::default()
+    };
     let (params, body) = src.function_body(expr)?;
     let inputs = src.vector(*inputs)?.iter().map(|id| input(src, *id)).collect::<Result<Vec<_>, _>>()?;
     if params.len() != inputs.len() {
@@ -180,6 +228,83 @@ pub(super) fn lower(
     })
 }
 
+fn draw_buffer(src: &Decode<'_>, id: TermId) -> Result<DrawBufferRef, OptimizeError> {
+    let (name, resource, set, binding) = match src.app(id)? {
+        ("InputDrawBuffer", [name, set, binding]) => (
+            src.text(*name)?.to_owned(),
+            None,
+            src.u32(*set)?,
+            src.u32(*binding)?,
+        ),
+        ("NamedDrawBuffer", [name, resource, set, binding]) => (
+            src.text(*name)?.to_owned(),
+            Some(src.text(*resource)?.to_owned()),
+            src.u32(*set)?,
+            src.u32(*binding)?,
+        ),
+        ("ResultDrawBuffer", [entry, slot]) => {
+            let entry = src.text(*entry)?;
+            let slot = src.number(*slot)?;
+            let (set, binding, has_later) = src.graph.read(|db| -> Result<_, OptimizeError> {
+                let Some(resource) = db.lookup("ComputeOutputBuffer", (entry, slot))? else {
+                    return Err(OptimizeError::Output(format!(
+                        "draw producer {entry} has no buffer for output {slot}"
+                    )));
+                };
+                let mut pair = None;
+                db.enodes_for_eclass("Resource", resource, |node| {
+                    pair = Some((
+                        db.value_to_base::<i64>(node.children[0]),
+                        db.value_to_base::<i64>(node.children[1]),
+                    ));
+                })?;
+                let Some((set, binding)) = pair else {
+                    return Err(invalid("draw descriptor"));
+                };
+                Ok((
+                    u32::try_from(set).map_err(|_| invalid("draw descriptor set"))?,
+                    u32::try_from(binding).map_err(|_| invalid("draw descriptor binding"))?,
+                    db.lookup("ComputeOutputBuffer", (entry, 1_i64))?.is_some(),
+                ))
+            })?;
+            let name = if has_later {
+                format!("{entry}_compute_output_{slot}")
+            } else {
+                format!("{entry}_compute_output")
+            };
+            (name.clone(), Some(name), set, binding)
+        }
+        _ => return Err(invalid("draw buffer")),
+    };
+    Ok(DrawBufferRef {
+        name,
+        resource,
+        set,
+        binding,
+        elements: None,
+    })
+}
+
+fn draw_indices(src: &Decode<'_>, id: TermId) -> Result<(DrawBufferRef, IndexFormat), OptimizeError> {
+    let ("DrawIndices", [buffer, width]) = src.app(id)? else {
+        return Err(invalid("draw index buffer"));
+    };
+    let format = match src.number(*width)? {
+        16 => IndexFormat::Uint16,
+        32 => IndexFormat::Uint32,
+        _ => return Err(invalid("draw index width")),
+    };
+    Ok((draw_buffer(src, *buffer)?, format))
+}
+
+fn draw_count(src: &Decode<'_>, id: TermId) -> Result<DrawCount, OptimizeError> {
+    match src.app(id)? {
+        ("DrawLengthFixed", [count]) => Ok(DrawCount::Fixed(src.u32(*count)?)),
+        ("DrawLengthBuffer", []) => Ok(DrawCount::BufferLength),
+        _ => Err(invalid("draw length")),
+    }
+}
+
 pub(super) fn bind_inputs(
     src: &Decode<'_>,
     builder: &mut FuncBuilder,
@@ -213,7 +338,7 @@ pub(super) fn bind_inputs(
     let mut locals = LookupMap::default();
     let uint = Type::Constructed(TypeName::UInt(32), vec![]);
     let literal = |n| ValueRef::Const(ConstantValue::U32(n));
-    for (i, ((sym, _), input)) in params.iter().zip(inputs).enumerate() {
+    for (i, ((sym, logical), input)) in params.iter().zip(inputs).enumerate() {
         if !referenced.contains(sym) {
             continue;
         }
@@ -235,7 +360,7 @@ pub(super) fn bind_inputs(
                     )?
                     .into(),
             };
-            builder
+            let view = builder
                 .push_inst(
                     InstKind::Op {
                         tag: OpTag::StorageView(PureViewSource::Storage(binding)),
@@ -243,9 +368,19 @@ pub(super) fn bind_inputs(
                     },
                     input.ty.clone(),
                 )?
-                .into()
+                .into();
+            if types::strip_existentials(logical).is_array() {
+                view
+            } else {
+                super::values::ArrayPlace::Value(view).read(builder, literal(0), logical)?
+            }
         } else {
-            builder.get_param(i).into()
+            let value = builder.get_param(i).into();
+            if input.ty.is_array() {
+                value
+            } else {
+                storage_cast(builder, value, logical)?
+            }
         };
         locals.insert(*sym, value);
     }
@@ -283,6 +418,12 @@ pub(super) fn input(src: &Decode<'_>, id: TermId) -> Result<EntryInput, Optimize
         }
     }
     let kind = match src.app(decoration)? {
+        ("PushConstantInput", [offset, size]) => EntryInputKind::PushConstant {
+            slot: PushConstantSlot {
+                offset: src.u32(*offset)?,
+                size: src.u32(*size)?,
+            },
+        },
         ("LocationInput", [n]) => EntryInputKind::Value {
             decoration: Some(IoDecoration::Location(src.u32(*n)?)),
         },
@@ -298,15 +439,19 @@ pub(super) fn input(src: &Decode<'_>, id: TermId) -> Result<EntryInput, Optimize
             let binding = BindingRef::new(src.u32(*set)?, src.u32(*slot)?);
             match kind {
                 "StorageInput" => {
-                    let Some(elem) = ty.elem_type() else {
-                        return Err(invalid("storage array element"));
+                    host.length = type_byte_size(&ty).map(|bytes| BufferLen::Fixed { bytes: bytes.into() });
+                    let (element, count) = if ty.is_array() {
+                        let Some(elem) = collection_element(&ty) else {
+                            return Err(invalid("storage array element"));
+                        };
+                        let Some(size) = ty.array_size() else {
+                            return Err(invalid("storage array size"));
+                        };
+                        (elem, size.clone())
+                    } else {
+                        (ty.clone(), Type::Constructed(TypeName::Size(1), vec![]))
                     };
-                    let Some(size) = ty.array_size() else {
-                        return Err(invalid("storage array size"));
-                    };
-                    host.length = type_byte_size(&storage_value_type(&logical))
-                        .map(|bytes| BufferLen::Fixed { bytes: bytes.into() });
-                    ty = types::view_array_with_size(elem, size.clone(), types::buffer_tag(binding));
+                    ty = types::view_array_with_size(&element, count, types::buffer_tag(binding));
                     EntryInputKind::Storage {
                         exposure: BindingExposure::Host(binding),
                         access: StorageAccess::ReadWrite,

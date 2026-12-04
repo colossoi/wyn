@@ -1483,11 +1483,31 @@ entry composite_constant(index: u32) word64 =
         validate_testfile_wgsl("testfiles/reduce_compute.wyn");
     }
     fn validate_testfile_wgsl(path: &str) {
-        let source =
+        let mut source =
             std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(path))
                 .unwrap();
+        let playground = path.starts_with("testfiles/playground/");
+        if playground {
+            // Playground image functions are called by a fullscreen draw.
+            source.push_str(
+                r#"
+entry playground(target: render_target<vec4f32>, resolution: vec3f32, time: f32, mouse: vec4f32)
+    render_target<vec4f32> =
+  let triangle = rasterize_triangles(direct_draw(3u32, 1u32), |v, _, _|
+    vertex_output(@[
+      if v == 1u32 then 3.0 else -1.0,
+      if v == 2u32 then 3.0 else -1.0,
+      0.0, 1.0], ())) in
+  shade(target, triangle, |_, position, _, _, _| main_image(resolution, time, mouse, position.xy))
+"#,
+            );
+        }
         let wgsl = stacker::grow(16 * 1024 * 1024, || compile_to_wgsl(&source)).unwrap();
         validate_wgsl(&wgsl);
+        if playground {
+            let module = naga::front::wgsl::parse_str(&wgsl).unwrap();
+            assert!(module.entry_points.iter().any(|entry| entry.stage == naga::ShaderStage::Fragment));
+        }
     }
 
     use super::*;

@@ -1,0 +1,374 @@
+//! Resolve the capacities of shader arrays to host expressions and allocate their storage.
+use crate::{BindingRef, LookupMap, SymbolId};
+use crate::builtins::catalog;
+use crate::egglog::OptimizeError;
+use crate::egglog::collections::fixed_collection_size;
+use crate::egglog::extract::{Decode, invalid};
+use crate::host::{BufferLen, Expr, ScalarExpr, ScalarSource, ScalarType};
+use crate::interface::{StorageLayout, StorageRole};
+use crate::interface::lowering::AUTO_STORAGE_SET;
+use crate::interface::publish::{EntryInput, StorageBindingDecl, StorageHost};
+use crate::op::{BinaryOperator, OpTag, PureViewSource};
+use crate::ssa::builder::FuncBuilder;
+use crate::ssa::layout::{block_layout, storage_elem_stride, storage_value_type, type_byte_size};
+use crate::ssa::types::{ConstantValue, InstKind, ValueRef};
+use crate::types::{self, Type, TypeExt, TypeName};
+use egglog_engine::TermId;
+
+pub(in crate::egglog) struct Arrays {
+    pub inputs: Vec<EntryInput>,
+    pub parameters: LookupMap<SymbolId, usize>,
+    pub outputs: LookupMap<TermId, BindingRef>,
+    pub grid: Option<(u32, u32, u32)>,
+    pub scratch: Vec<StorageBindingDecl>,
+    pub next: u32,
+    pub fold_input: Option<ValueRef>,
+    pub partial_reduction_inputs: LookupMap<TermId, ValueRef>,
+    pub reduction_map: Option<super::reduction::ReductionMap>,
+    pub skipped_reduction_map: Option<TermId>,
+    pub input_extent: Option<(ValueRef, ScalarExpr)>,
+    pub scan_phase: Option<super::scan::Phase>,
+    pub scan_map: Option<super::scan::Map>,
+    pub flat_layouts: LookupMap<ValueRef, FlatLayout>,
+}
+
+#[derive(Default, Clone)]
+pub(in crate::egglog) struct ExtentBindings {
+    pub scalar: LookupMap<SymbolId, (ScalarExpr, ScalarType)>,
+    pub lengths: LookupMap<SymbolId, ScalarExpr>,
+    pub capacities: LookupMap<SymbolId, ScalarExpr>,
+    pub field_lengths: LookupMap<(SymbolId, u32), ScalarExpr>,
+    pub field_capacities: LookupMap<(SymbolId, u32), ScalarExpr>,
+}
+
+#[derive(Clone)]
+pub(in crate::egglog) struct FlatLayout {
+    pub extents: Vec<ValueRef>,
+    pub host_extents: Vec<ScalarExpr>,
+    pub count: ScalarExpr,
+}
+
+pub(super) fn bytes(count: ScalarExpr, element: &Type) -> Result<BufferLen, OptimizeError> {
+    let physical = storage_value_type(element);
+    let stride = storage_elem_stride(&physical)
+        .ok_or_else(|| OptimizeError::Output(format!("no fixed storage stride for {physical}")))?;
+    let fixed = match &count {
+        ScalarExpr::U32(count) => Some(u64::from(*count)),
+        ScalarExpr::I32(count) => {
+            Some(u64::try_from(*count).map_err(|_| invalid("nonnegative buffer length"))?)
+        }
+        _ => None,
+    };
+    if let Some(count) = fixed {
+        return Ok(BufferLen::Fixed {
+            bytes: count * u64::from(stride),
+        });
+    }
+    Ok(BufferLen::Computed {
+        bytes: Expr::Multiply(
+            Box::new(Expr::Scalar(count)),
+            Box::new(Expr::Integer(i64::from(stride))),
+        ),
+    })
+}
+
+pub(in crate::egglog) fn view(
+    builder: &mut FuncBuilder,
+    binding: BindingRef,
+    element: &Type,
+    length: ValueRef,
+) -> Result<ValueRef, OptimizeError> {
+    Ok(builder
+        .push_inst(
+            InstKind::Op {
+                tag: OpTag::StorageView(PureViewSource::Storage(binding)),
+                operands: vec![ValueRef::Const(ConstantValue::U32(0)), length],
+            },
+            types::view_array_with_size(
+                &storage_value_type(element),
+                Type::Constructed(TypeName::SizePlaceholder, vec![]),
+                types::buffer_tag(binding),
+            ),
+        )?
+        .into())
+}
+
+impl Arrays {
+    pub(in crate::egglog) fn scratch_view(
+        &mut self,
+        builder: &mut FuncBuilder,
+        elem: &Type,
+        len: ValueRef,
+        count: ScalarExpr,
+    ) -> Result<ValueRef, OptimizeError> {
+        let binding = self.scratch_binding(elem, count)?;
+        view(builder, binding, elem, len)
+    }
+
+    pub(in crate::egglog) fn producer_view(
+        &mut self,
+        builder: &mut FuncBuilder,
+        producer: TermId,
+        elem: &Type,
+        len: ValueRef,
+        count: ScalarExpr,
+    ) -> Result<ValueRef, OptimizeError> {
+        match self.outputs.get(&producer).copied() {
+            Some(binding) => view(builder, binding, elem, len),
+            None => self.scratch_view(builder, elem, len, count),
+        }
+    }
+
+    pub(in crate::egglog) fn planned_extent(
+        &self,
+        src: &Decode<'_>,
+        extent: TermId,
+    ) -> Result<Option<ScalarExpr>, OptimizeError> {
+        self.extent_in_scope(src, extent, &ExtentBindings::default())
+    }
+
+    pub(in crate::egglog) fn extent_in_scope(
+        &self,
+        src: &Decode<'_>,
+        extent: TermId,
+        scope: &ExtentBindings,
+    ) -> Result<Option<ScalarExpr>, OptimizeError> {
+        match src.app(extent)? {
+            ("FixedExtent", [n]) => Ok(Some(ScalarExpr::U32(src.u32(*n)?))),
+            (head @ ("InputExtent" | "InputCapacity"), [symbol]) => {
+                let symbol = src.symbol(*symbol)?;
+                let binding = if head == "InputExtent" { &scope.lengths } else { &scope.capacities };
+                match binding.get(&symbol) {
+                    Some(length) => Ok(Some(length.clone())),
+                    None => self.input_length(symbol),
+                }
+            }
+            (head @ ("FieldExtent" | "FieldCapacity"), [symbol, field]) => {
+                let binding =
+                    if head == "FieldExtent" { &scope.field_lengths } else { &scope.field_capacities };
+                Ok(binding.get(&(src.symbol(*symbol)?, src.u32(*field)?)).cloned())
+            }
+            ("RangeExtent", [value]) => {
+                let Some(value) = super::scalar::planned_extent_value(src, self, scope, *value)? else {
+                    return Ok(None);
+                };
+                Ok(Some(match value {
+                    (ScalarExpr::I32(n), ScalarType::I32) => ScalarExpr::U32(n.max(0) as u32),
+                    (value, ScalarType::I32) => ScalarExpr::Apply {
+                        op: "to-u32".into(),
+                        ty: ScalarType::I32,
+                        args: vec![ScalarExpr::Apply {
+                            op: "max".into(),
+                            ty: ScalarType::I32,
+                            args: vec![value, ScalarExpr::I32(0)],
+                        }],
+                    },
+                    (value, ScalarType::U32) => value,
+                    _ => return Err(invalid("range extent type")),
+                }))
+            }
+            ("SliceExtent", [start, end]) => {
+                let (Some((start, from)), Some((end, to))) = (
+                    super::scalar::planned_extent_value(src, self, scope, *start)?,
+                    super::scalar::planned_extent_value(src, self, scope, *end)?,
+                ) else {
+                    return Ok(None);
+                };
+                if from != to {
+                    return Err(invalid("slice extent operand types"));
+                }
+                let count = ScalarExpr::Apply {
+                    op: "sub".into(),
+                    ty: to,
+                    args: vec![end, start],
+                };
+                Ok(Some(super::scalar::convert((count, to), ScalarType::U32)?))
+            }
+            ("MaximumExtent", [a, b]) => {
+                let (Some(a), Some(b)) = (
+                    self.extent_in_scope(src, *a, scope)?,
+                    self.extent_in_scope(src, *b, scope)?,
+                ) else {
+                    return Ok(None);
+                };
+                Ok(Some(ScalarExpr::Apply {
+                    op: "max".into(),
+                    ty: ScalarType::U32,
+                    args: vec![a, b],
+                }))
+            }
+            ("SelectedExtent", [cond, yes, no]) => {
+                let (Some(cond), Some(yes), Some(no)) = (
+                    super::scalar::planned_extent_value(src, self, scope, *cond)?,
+                    self.extent_in_scope(src, *yes, scope)?,
+                    self.extent_in_scope(src, *no, scope)?,
+                ) else {
+                    return Ok(None);
+                };
+                Ok(Some(ScalarExpr::If {
+                    condition: Box::new(super::scalar::convert(cond, ScalarType::Bool)?),
+                    yes: Box::new(yes),
+                    no: Box::new(no),
+                }))
+            }
+            _ => Err(invalid("planned extent")),
+        }
+    }
+
+    pub(in crate::egglog) fn decode_extent(
+        &self,
+        src: &Decode<'_>,
+        plan: Option<TermId>,
+    ) -> Result<Option<ScalarExpr>, OptimizeError> {
+        plan.map_or(Ok(None), |extent| self.planned_extent(src, extent))
+    }
+
+    pub(super) fn input_length(&self, symbol: SymbolId) -> Result<Option<ScalarExpr>, OptimizeError> {
+        let Some(input) = self.parameters.get(&symbol).map(|&i| &self.inputs[i]) else {
+            return Ok(None);
+        };
+        if let Some(n) = fixed_collection_size(&input.ty) {
+            let n = u32::try_from(n).map_err(|_| invalid("input extent"))?;
+            return Ok(Some(ScalarExpr::U32(n)));
+        }
+        let binding = input.storage_binding().ok_or_else(|| invalid("extent input binding"))?;
+        let element = input.ty.elem_type().ok_or_else(|| invalid("extent input element"))?;
+        Ok(Some(self.capacity(binding, element)?))
+    }
+
+    pub(super) fn scalar_parameter(&self, symbol: SymbolId) -> Option<(ScalarExpr, ScalarType)> {
+        self.scalar_input_field(symbol, &[])
+    }
+
+    pub(super) fn scalar_input_field(
+        &self,
+        symbol: SymbolId,
+        fields: &[u32],
+    ) -> Option<(ScalarExpr, ScalarType)> {
+        let &index = self.parameters.get(&symbol)?;
+        let input = &self.inputs[index];
+        let (source, layout) = if let Some(slot) = input.push_constant() {
+            (
+                ScalarSource::PushConstant {
+                    name: input.name.clone(),
+                    offset: slot.offset,
+                },
+                StorageLayout::Std430,
+            )
+        } else {
+            let binding = input.uniform_binding()?;
+            (
+                ScalarSource::Binding {
+                    set: binding.set,
+                    binding: binding.binding,
+                },
+                StorageLayout::Std140,
+            )
+        };
+        let mut ty = &input.ty;
+        let mut offset = 0;
+        for &index in fields {
+            if ty.is_vec() {
+                ty = ty.elem_type()?;
+                offset += index * type_byte_size(ty)?;
+            } else {
+                let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), members) = ty else {
+                    return None;
+                };
+                let index = index as usize;
+                offset += *block_layout(ty, layout)?.member_offsets.get(index)?;
+                ty = members.get(index)?;
+            }
+        }
+        let ty = scalar_type(ty).ok()?;
+        Some((ScalarExpr::Parameter { source, offset, ty }, ty))
+    }
+
+    pub(in crate::egglog) fn scratch_binding(
+        &mut self,
+        element: &Type,
+        count: ScalarExpr,
+    ) -> Result<BindingRef, OptimizeError> {
+        let binding = BindingRef::new(AUTO_STORAGE_SET, self.next);
+        self.next = self.next.checked_add(1).ok_or_else(|| invalid("available storage binding"))?;
+        self.scratch.push(StorageBindingDecl {
+            binding,
+            role: StorageRole::Intermediate,
+            elem_ty: storage_value_type(element),
+            host: StorageHost {
+                logical_resource: format!("scratch_{}_{}", binding.set, binding.binding),
+                length: bytes(count, element)?,
+            },
+        });
+        Ok(binding)
+    }
+
+    pub(super) fn publish_length(
+        &mut self,
+        builder: &mut FuncBuilder,
+        length: ValueRef,
+        cooperative: bool,
+    ) -> Result<ScalarExpr, OptimizeError> {
+        let ty = Type::Constructed(TypeName::UInt(32), vec![]);
+        let binding = self.scratch_binding(&ty, ScalarExpr::U32(1))?;
+        let one = ValueRef::Const(ConstantValue::U32(1));
+        let zero = ValueRef::Const(ConstantValue::U32(0));
+        let output = view(builder, binding, &ty, one)?;
+        let place = super::super::values::ArrayPlace::Value(output).at(builder, zero, &ty)?;
+        if cooperative {
+            let lane = super::super::values::invocation_value(builder, catalog().known().local_id, &ty)?;
+            let leader = builder.push_inst(
+                InstKind::Op {
+                    tag: OpTag::BinOp(BinaryOperator::Equal),
+                    operands: vec![lane, zero],
+                },
+                types::bool_type(),
+            )?;
+            super::super::values::guard_if(builder, leader.into(), |builder| {
+                super::super::values::store(builder, place, length)
+            })?;
+        } else {
+            super::super::values::store(builder, place, length)?;
+        }
+        Ok(ScalarExpr::Read {
+            source: ScalarSource::Binding {
+                set: binding.set,
+                binding: binding.binding,
+            },
+            offset: 0,
+            ty: ScalarType::U32,
+        })
+    }
+
+    pub(super) fn capacity(
+        &self,
+        binding: BindingRef,
+        element: &Type,
+    ) -> Result<ScalarExpr, OptimizeError> {
+        let stride = storage_elem_stride(&storage_value_type(element))
+            .ok_or_else(|| invalid("source element stride"))?;
+        Ok(ScalarExpr::Apply {
+            op: "to-u32".into(),
+            ty: ScalarType::I32,
+            args: vec![ScalarExpr::BufferLength {
+                source: ScalarSource::Binding {
+                    set: binding.set,
+                    binding: binding.binding,
+                },
+                stride,
+            }],
+        })
+    }
+
+
+}
+
+pub(super) fn scalar_type(ty: &Type) -> Result<ScalarType, OptimizeError> {
+    match ty {
+        Type::Constructed(TypeName::Int(32), _) => Ok(ScalarType::I32),
+        Type::Constructed(TypeName::UInt(32), _) => Ok(ScalarType::U32),
+        Type::Constructed(TypeName::Float(32), _) => Ok(ScalarType::F32),
+        Type::Constructed(TypeName::Bool, _) => Ok(ScalarType::Bool),
+        _ => Err(invalid("host scalar extent type")),
+    }
+}

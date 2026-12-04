@@ -4,6 +4,8 @@
 //! place metadata and exposes exactly the surface the egglog elaborator needs.
 
 use crate::ast::{Span, TypeName};
+use crate::op::OpTag;
+use crate::{BindingRef, LookupMap, ResourceAccess};
 use crate::ssa;
 use crate::ssa::ir::ValueDef;
 use polytype::Type;
@@ -11,15 +13,28 @@ use polytype::Type;
 pub use super::ir::BuilderError;
 use super::types::{
     BlockId, ControlHeader, FuncBody, InstId, InstKind, PlaceId, PlaceInfo, PlaceOrigin, Terminator,
-    ValueId,
+    ValueId, ValueRef,
 };
 use slotmap::SlotMap;
+
+#[derive(Default)]
+struct BufferAccesses {
+    places: LookupMap<PlaceId, BindingRef>,
+    bindings: LookupMap<BindingRef, ResourceAccess>,
+}
+
+enum BufferUse {
+    View(PlaceId, BindingRef),
+    Access(PlaceId, ResourceAccess),
+}
 
 /// Builder for constructing SSA functions.
 pub struct FuncBuilder {
     inner: ssa::ir::FuncBuilder<InstKind, Type<TypeName>>,
     return_ty: Type<TypeName>,
     places: SlotMap<PlaceId, PlaceInfo>,
+    buffer_accesses: Option<BufferAccesses>,
+    lengths: LookupMap<ValueId, ValueRef>,
 }
 
 impl FuncBuilder {
@@ -35,6 +50,8 @@ impl FuncBuilder {
             inner,
             return_ty,
             places: SlotMap::with_key(),
+            buffer_accesses: None,
+            lengths: LookupMap::default(),
         }
     }
 
@@ -95,7 +112,7 @@ impl FuncBuilder {
 
     /// Push an instruction that produces a value.
     pub fn push_inst(&mut self, kind: InstKind, ty: Type<TypeName>) -> Result<ValueId, BuilderError> {
-        self.inner.push_inst(kind, ty)
+        self.push_inst_with_span(kind, ty, None)
     }
 
     /// Emit a scheduled operation whose evaluation must survive use-based cleanup.
@@ -103,8 +120,9 @@ impl FuncBuilder {
         &mut self,
         kind: InstKind,
         ty: Type<TypeName>,
+        span: Option<Span>,
     ) -> Result<ValueId, BuilderError> {
-        let value = self.push_inst(kind, ty)?;
+        let value = self.push_inst_with_span(kind, ty, span)?;
         let ValueDef::Inst { inst } = self.func().values[value].def else {
             unreachable!("push_inst returned a parameter")
         };
@@ -119,12 +137,30 @@ impl FuncBuilder {
         ty: Type<TypeName>,
         span: Option<Span>,
     ) -> Result<ValueId, BuilderError> {
-        self.inner.push_inst_with_span(kind, ty, span)
+        let load = match &kind {
+            InstKind::Load { place } => Some(*place),
+            _ => None,
+        };
+        let length = match &kind {
+            InstKind::Op {
+                tag: OpTag::StorageView(_) | OpTag::ArrayRange { .. },
+                operands,
+            } => operands.get(1).copied(),
+            _ => None,
+        };
+        let value = self.inner.push_inst_with_span(kind, ty, span)?;
+        if let Some(place) = load {
+            self.record_buffer_use(BufferUse::Access(place, ResourceAccess::Read));
+        }
+        if let Some(length) = length {
+            self.lengths.insert(value, length);
+        }
+        Ok(value)
     }
 
     /// Push an instruction that produces no value (e.g., Store).
     pub fn push_void_inst(&mut self, kind: InstKind) -> Result<InstId, BuilderError> {
-        self.inner.push_void_inst(kind)
+        self.push_void_inst_with_span(kind, None)
     }
 
     /// Push a void instruction with a source span attached.
@@ -133,7 +169,53 @@ impl FuncBuilder {
         kind: InstKind,
         span: Option<Span>,
     ) -> Result<InstId, BuilderError> {
-        self.inner.push_void_inst_with_span(kind, span)
+        let access = self.buffer_accesses.as_ref().and_then(|_| match &kind {
+            InstKind::ViewIndex { view, result, .. } => {
+                crate::types::array_view_buffer(&self.func().value_ref_type(*view))
+                    .map(|binding| BufferUse::View(*result, binding))
+            }
+            InstKind::Store { place, .. } => Some(BufferUse::Access(*place, ResourceAccess::Write)),
+            _ => None,
+        });
+        let id = self.inner.push_void_inst_with_span(kind, span)?;
+        if let Some(access) = access {
+            self.record_buffer_use(access);
+        }
+        Ok(id)
+    }
+
+    pub(crate) fn track_buffer_accesses(&mut self) {
+        self.buffer_accesses.get_or_insert_with(BufferAccesses::default);
+    }
+
+    pub(crate) fn take_buffer_accesses(&mut self) -> LookupMap<BindingRef, ResourceAccess> {
+        self.buffer_accesses.take().map_or_else(LookupMap::default, |access| access.bindings)
+    }
+
+    fn record_buffer_use(&mut self, event: BufferUse) {
+        let Some(accesses) = &mut self.buffer_accesses else {
+            return;
+        };
+        match event {
+            BufferUse::View(place, binding) => {
+                accesses.places.insert(place, binding);
+            }
+            BufferUse::Access(place, access) => {
+                if let Some(&binding) = accesses.places.get(&place) {
+                    accesses.bindings.entry(binding).and_modify(|old| *old = old.merge(access)).or_insert(access);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record_length(&mut self, value: ValueRef, length: ValueRef) {
+        if let ValueRef::Ssa(value) = value {
+            self.lengths.insert(value, length);
+        }
+    }
+
+    pub(crate) fn recorded_length(&self, value: ValueRef) -> Option<ValueRef> {
+        self.lengths.get(&value.as_ssa()?).copied()
     }
 
     /// Set the terminator for the current block.
@@ -209,3 +291,7 @@ impl FuncBuilder {
         self.inner.func_mut().blocks[block].control_header = Some(control);
     }
 }
+
+#[cfg(test)]
+#[path = "builder_tests.rs"]
+mod tests;

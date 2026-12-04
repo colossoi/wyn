@@ -1,24 +1,22 @@
 //! The mid-end owns the egglog graph from TLC import through SSA extraction.
+use crate::PipelineTopologyPolicy;
 use crate::ssa::builder::BuilderError;
 use crate::types::TypeName;
-use crate::PipelineTopologyPolicy;
 use egglog_engine::EGraph;
 use std::marker::PhantomData;
 use wyn_base::timing;
 
-mod compute;
+mod collections;
 pub mod cost;
 mod destinations;
 mod extract;
 mod from_tlc;
-mod graphics;
 mod loop_benchmark;
 mod optimization;
 mod region;
 mod to_ssa;
-mod values;
 
-pub use from_tlc::{from_tlc, TlcTerm};
+pub use from_tlc::{TlcTerm, from_tlc};
 pub use to_ssa::to_ssa;
 
 const FUNDAMENTAL_TYPES: &[(TypeName, &str)] = &[
@@ -79,7 +77,15 @@ pub enum ScalarOptimization {
     Full,
 }
 
-pub fn fuse(program: Program<Imported>) -> Result<Program<Fused>, OptimizeError> {
+pub fn fuse(mut program: Program<Imported>) -> Result<Program<Fused>, OptimizeError> {
+    timing::time("egglog / row shapes", || {
+        program.graph.parse_and_run_program(Some("row shapes".into()), include_str!("row_shapes.egg"))
+    })?;
+    if program.graph.get_size("VaryingRows") != 0 {
+        return Err(OptimizeError::Output(
+            "map callback results must have the same array shape".into(),
+        ));
+    }
     Ok(program.advance())
 }
 
@@ -107,10 +113,13 @@ pub fn place(
 
 pub fn place_with_cost_model(
     mut program: Program<Optimized>,
-    _topology: PipelineTopologyPolicy,
+    topology: PipelineTopologyPolicy,
     costs: cost::CostModel,
 ) -> Result<Program<Placed>, OptimizeError> {
     costs.validate().map_err(|message| OptimizeError::Output(message.into()))?;
+    if topology == PipelineTopologyPolicy::AllowGenerated {
+        program.graph.parse_and_run_program(None, "(GeneratedStages)")?;
+    }
     timing::time("egglog / destinations", || {
         destinations::assign(&mut program.graph)
     })?;
@@ -128,7 +137,10 @@ pub fn schedule_with_cost_model(
 ) -> Result<Program<Scheduled>, OptimizeError> {
     costs.validate().map_err(|message| OptimizeError::Output(message.into()))?;
     timing::time("egglog / execution geometry", || {
-        program.graph.parse_and_run_program(None, "(run-schedule execution-geometry)")
+        program.graph.parse_and_run_program(
+            None,
+            "(run-schedule (saturate map-legality) (saturate parallel-maps) execution-geometry)",
+        )
     })?;
     Ok(program.advance())
 }
@@ -139,7 +151,27 @@ pub fn prepare_interfaces(
     Ok(program.advance())
 }
 
-pub fn prepare_host(program: Program<InterfacesPrepared>) -> Result<Program<HostPrepared>, OptimizeError> {
+pub fn prepare_host(
+    mut program: Program<InterfacesPrepared>,
+) -> Result<Program<HostPrepared>, OptimizeError> {
+    timing::time("egglog / physical planning", || {
+        program.graph.parse_and_run_program(
+            Some("conditional backing".into()),
+            include_str!("conditional_plan.egg"),
+        )?;
+        program.graph.parse_and_run_program(
+            None,
+            "(run-schedule (saturate physical-planning) carry-candidates (saturate choose-carry) (saturate carry-extents) \
+                backing-candidates choose-backing (saturate collection-candidates) choose-collection \
+                array-join-candidates (saturate plan-conditional-results))",
+        )
+    })?;
+    timing::time("egglog / host execution", || {
+        program.graph.parse_and_run_program(Some("host execution".into()), include_str!("host_plan.egg"))
+    })?;
+    timing::time("egglog / partial evaluation reuse", || {
+        program.graph.parse_and_run_program(Some("partial reuse".into()), include_str!("partial_reuse.egg"))
+    })?;
     Ok(program.advance())
 }
 
@@ -151,18 +183,5 @@ pub fn with_timings<T>(verbose: bool, f: impl FnOnce() -> T) -> T {
 }
 
 #[cfg(test)]
-#[test]
-fn standalone_constant_folding() {
-    use egglog_engine::CommandOutput;
-    let mut graph = EGraph::default();
-    let program = concat!(
-        include_str!("schema.egg"),
-        "\n",
-        include_str!("tests/constant_folding.egg")
-    );
-    let output = graph.parse_and_run_program(None, program).unwrap();
-    let Some(CommandOutput::ExtractBest(dag, _, term)) = output.last() else {
-        panic!("expected an extracted entry");
-    };
-    assert_eq!(dag.to_string(*term), "(I32 5)");
-}
+#[path = "schema_tests.rs"]
+mod tests;

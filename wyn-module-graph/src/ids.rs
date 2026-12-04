@@ -18,6 +18,12 @@ impl From<u32> for ModuleId {
     }
 }
 
+impl From<ModuleId> for u32 {
+    fn from(id: ModuleId) -> Self {
+        id.0
+    }
+}
+
 /// Identifies one import expression within a source module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ImportSiteId(u32);

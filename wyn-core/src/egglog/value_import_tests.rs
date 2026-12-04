@@ -1,12 +1,12 @@
 use super::{Import, OpenRegion, TlcTerm};
 use crate::ast::{BinaryOp, Span};
-use crate::egglog::extract::Decode;
 use crate::egglog::FUNDAMENTAL_TYPES;
+use crate::egglog::extract::Decode;
 use crate::op::BinaryOperator;
 use crate::tlc::data::{ExplicitCapturesPayload, ExplicitClosurePayload};
 use crate::tlc::{TermIdSource, TermKind, VarRef};
 use crate::types::Type;
-use crate::{types, LookupMap, SymbolId};
+use crate::{LookupMap, SymbolId, types};
 use egglog_engine::{EGraph, Write};
 use std::sync::atomic::{AtomicI32, Ordering};
 use wyn_base::Interner;
@@ -60,6 +60,7 @@ fn required_atomic_order_survives_erasure_of_the_value_dependency() {
     let b = atomic_add_amount(&mut ids, amount);
     let mut graph = EGraph::default();
     graph.parse_and_run_program(None, include_str!("schema.egg")).unwrap();
+    graph.parse_and_run_program(None, include_str!("physical_plan.egg")).unwrap();
     let mut types = Interner::new();
     let root = graph
         .update(|sink| {
@@ -68,6 +69,7 @@ fn required_atomic_order_survives_erasure_of_the_value_dependency() {
                 types: &mut types,
                 locals: LookupMap::default(),
                 next_event: 0,
+                definition_symbol: None,
                 region: OpenRegion::default(),
             };
             let root = import.region(&b).unwrap().value;
@@ -91,9 +93,12 @@ fn required_atomic_order_survives_erasure_of_the_value_dependency() {
     let arena = types.into_arena();
     let src = Decode {
         dag: &dag,
+        spans: &Default::default(),
         types: &arena,
         graph: &graph,
         definitions: &Default::default(),
+        reused_partials: &Default::default(),
+        physical: &Default::default(),
     };
     let plan = src.schedule(term).unwrap();
     let [first, second] = plan.events.as_slice() else {
@@ -139,6 +144,7 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
 
     let mut graph = EGraph::default();
     graph.parse_and_run_program(None, include_str!("schema.egg")).unwrap();
+    graph.parse_and_run_program(None, include_str!("physical_plan.egg")).unwrap();
     let mut types = Interner::new();
     let roots = graph
         .update(|sink| {
@@ -147,6 +153,7 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
                 types: &mut types,
                 locals: LookupMap::default(),
                 next_event: 0,
+                definition_symbol: None,
                 region: OpenRegion::default(),
             };
             Ok([
@@ -167,9 +174,12 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
         let (dag, root, _) = graph.extract_value(sort, root).unwrap();
         let src = Decode {
             dag: &dag,
+            spans: &Default::default(),
             types: &types,
             graph: &graph,
             definitions: &Default::default(),
+            reused_partials: &Default::default(),
+            physical: &Default::default(),
         };
         let counter = AtomicI32::new(0);
         let plan = src.schedule(root).unwrap();
@@ -214,6 +224,7 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
 fn fundamental_types_round_trip_without_arena_slots() {
     let mut graph = EGraph::default();
     graph.parse_and_run_program(None, include_str!("schema.egg")).unwrap();
+    graph.parse_and_run_program(None, include_str!("physical_plan.egg")).unwrap();
     let mut types = Interner::new();
     let values = graph
         .update(|sink| -> Result<_, egglog_engine::Error> {
@@ -222,6 +233,7 @@ fn fundamental_types_round_trip_without_arena_slots() {
                 types: &mut types,
                 locals: LookupMap::default(),
                 next_event: 0,
+                definition_symbol: None,
                 region: OpenRegion::default(),
             };
             Ok(FUNDAMENTAL_TYPES
@@ -240,11 +252,94 @@ fn fundamental_types_round_trip_without_arena_slots() {
         let (dag, root, _) = graph.extract_value(sort, value).unwrap();
         let src = Decode {
             dag: &dag,
+            spans: &Default::default(),
             types: &arena,
             graph: &graph,
             definitions: &Default::default(),
+            reused_partials: &Default::default(),
+            physical: &Default::default(),
         };
         assert_eq!(src.app(root).unwrap(), (*head, &[][..]));
         assert_eq!(src.ty(root).unwrap(), ty);
+    }
+}
+
+#[test]
+fn imported_scalar_literals_keep_integer_limits_and_float_bits() {
+    use crate::egglog::to_ssa::{Destination, lower_region};
+    use crate::ssa::builder::FuncBuilder;
+    use crate::ssa::types::{ConstantValue, ValueRef};
+    use crate::types::TypeName;
+
+    let mut graph = EGraph::default();
+    graph.parse_and_run_program(None, include_str!("schema.egg")).unwrap();
+    graph.parse_and_run_program(None, include_str!("physical_plan.egg")).unwrap();
+    let mut types = Interner::new();
+    let mut ids = TermIdSource::new();
+    let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+    let mut literals = vec![
+        (
+            types::i32(),
+            TermKind::IntLit(i32::MIN.to_string()),
+            ConstantValue::I32(i32::MIN),
+        ),
+        (
+            uint,
+            TermKind::IntLit(u32::MAX.to_string()),
+            ConstantValue::U32(u32::MAX),
+        ),
+    ];
+    literals.extend(
+        [0, 0x8000_0000, 0x7f80_0000, 0xff80_0000, 0x7fc0_1234].map(|bits| {
+            (
+                types::f32(),
+                TermKind::FloatLit(f32::from_bits(bits)),
+                ConstantValue::F32(bits),
+            )
+        }),
+    );
+    let roots = graph
+        .update(|sink| {
+            let mut import = Import {
+                sink,
+                types: &mut types,
+                locals: LookupMap::default(),
+                next_event: 0,
+                definition_symbol: None,
+                region: OpenRegion::default(),
+            };
+            literals
+                .into_iter()
+                .map(|(ty, kind, expected)| {
+                    let term = TlcTerm::fresh(&mut ids, ty.clone(), Span::generated(), kind);
+                    Ok((import.region(&term).unwrap().value, ty, expected))
+                })
+                .collect::<Result<Vec<_>, egglog_engine::Error>>()
+        })
+        .unwrap();
+    let types = types.into_arena();
+    let region_sort = graph.get_sort_by_name("Region").unwrap();
+    for (root, ty, expected) in roots {
+        let (dag, term, _) = graph.extract_value(region_sort, root).unwrap();
+        let src = Decode {
+            dag: &dag,
+            spans: &Default::default(),
+            types: &types,
+            graph: &graph,
+            definitions: &Default::default(),
+            reused_partials: &Default::default(),
+            physical: &Default::default(),
+        };
+        let mut builder = FuncBuilder::new(vec![], ty);
+        let value = lower_region(
+            &src,
+            term,
+            &mut builder,
+            Default::default(),
+            Destination::Virtual,
+            None,
+        )
+        .unwrap();
+        assert_eq!(value, Some(ValueRef::Const(expected)));
     }
 }

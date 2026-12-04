@@ -1,6 +1,6 @@
 //! Opt-in measurements over the whole imported graph. Detailed snapshots run outside pass timers.
 use super::extract::Decode;
-use super::values::{lower_region, Destination};
+use super::to_ssa::{Destination, lower_region};
 use super::{HostPrepared, OptimizeError, Program};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::Terminator;
@@ -88,9 +88,12 @@ pub(super) fn measure_extraction(program: &Program<HostPrepared>) -> Result<(), 
     );
     let src = Decode {
         dag: &dag,
+        spans: &Default::default(),
         types: &program.types,
         graph,
         definitions: &Default::default(),
+        reused_partials: &Default::default(),
+        physical: &Default::default(),
     };
     let start = Instant::now();
     for region in regions {

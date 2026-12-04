@@ -1,20 +1,24 @@
 //! Import TLC as values and region-owned evaluation events.
-use super::{Imported, OptimizeError, Program, FUNDAMENTAL_TYPES};
+use super::{FUNDAMENTAL_TYPES, Imported, OptimizeError, Program};
+use crate::ast::Span;
 use crate::binding_layout::{
     extract_io_decoration, extract_sampler_binding, extract_storage_binding, extract_texture_backing,
     extract_texture_binding, extract_texture_resource, extract_uniform_binding,
 };
-use crate::builtins::by_id;
-use crate::host::{DepthTest, DrawCall, DrawCount, GraphicsInvocation, ResultKind};
+use crate::builtins::{BuiltinKind, Purity, by_id, catalog};
+use crate::host::{
+    BlendMode, DepthTest, DrawCall, DrawCount, IndexFormat, PrimitiveTopology, RasterState, ResultKind,
+};
 use crate::interface::lowering::AUTO_STORAGE_SET;
 use crate::interface::{
     Attribute, DrawBufferOperand, EntryKind, EntryParamBindingKind, GraphicsStageGroup, IoDecoration,
 };
 use crate::op::BinaryOperator;
+use crate::ssa::layout::{std430_type_layout, storage_value_type};
 use crate::tlc::data::{ExplicitCapturesPayload, ExplicitClosurePayload, PinnedEntry};
 use crate::tlc::stage::OwnershipApplied;
 use crate::tlc::{
-    self, extract_lambda_params_ref, ArrayExpr, DefMeta, EntryPoint, LoopKind, SoacOp, TermKind, VarRef,
+    self, ArrayExpr, DefMeta, EntryPoint, LoopKind, SoacOp, TermKind, VarRef, extract_lambda_params_ref,
 };
 use crate::types::{self, Type, TypeExt, TypeName};
 use crate::{BindingRef, LookupMap, SymbolId};
@@ -45,6 +49,7 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
     let mut graph = timing::time("egglog / initialize", || -> Result<_, OptimizeError> {
         let mut graph = EGraph::default();
         graph.parse_and_run_program(Some("TLC schema".into()), include_str!("schema.egg"))?;
+        graph.parse_and_run_program(Some("physical plan".into()), include_str!("physical_plan.egg"))?;
         Ok(graph)
     })?;
     let mut types = wyn_base::Interner::new();
@@ -55,6 +60,7 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
                 types: &mut types,
                 locals: LookupMap::default(),
                 next_event: 0,
+                definition_symbol: None,
                 region: OpenRegion::default(),
             }
             .program(source))
@@ -107,6 +113,7 @@ struct Import<'a, 'db, 't> {
     types: &'t mut wyn_base::Interner<u32, Type>,
     locals: LookupMap<SymbolId, Binding>,
     next_event: i64,
+    definition_symbol: Option<Value>,
     region: OpenRegion,
 }
 
@@ -119,16 +126,152 @@ impl Import<'_, '_, '_> {
                 }
             }
         }
-        Ok(self.sink.add("TypeRef", i64::from(self.types.intern(ty)))?)
+        let value = self.sink.add("TypeRef", i64::from(self.types.intern(ty)))?;
+        if ty.array_variant().is_some_and(types::is_array_variant_view) {
+            self.sink.add("StorageArrayType", value)?;
+        }
+        let unwrapped = types::strip_existentials(ty);
+        if unwrapped.is_array() || types::as_soa_tuple(unwrapped).is_some() {
+            self.sink.add("CollectionType", value)?;
+            if let Some(extent) = super::collections::fixed_collection_size(unwrapped) {
+                let extent = i64::try_from(extent).map_err(|_| OptimizeError::Unsupported("array extent"))?;
+                let table = if unwrapped.is_array() { "FixedCollectionExtent" } else { "FixedProductCollection" };
+                self.sink.add(table, (value, extent))?;
+            } else {
+                self.sink.add("RuntimeCollectionType", value)?;
+            }
+        }
+        if unwrapped.elem_type().is_some_and(|element| {
+            !matches!(
+                element,
+                Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)
+            )
+        }) {
+            self.sink.add("DirectMapResult", value)?;
+        }
+        let member = types::as_soa_tuple(unwrapped).and_then(|fields| fields.first()).unwrap_or(unwrapped);
+        if member.is_array() {
+            let mut axis = 0_i64;
+            let mut array = member;
+            while let Some(tensor) = array.as_tensor().filter(|_| array.is_array()) {
+                for dim in tensor.dims {
+                    if let Type::Constructed(TypeName::Size(size), _) = dim {
+                        let size = i64::try_from(*size).map_err(|_| OptimizeError::Unsupported("array extent"))?;
+                        self.sink.add("FixedCollectionAxis", (value, axis, size))?;
+                    }
+                    axis += 1;
+                }
+                array = tensor.elem;
+            }
+            self.sink.add("CollectionRank", (value, axis))?;
+        }
+        if member.elem_type().is_some_and(|row| {
+            row.is_array()
+                && crate::ssa::layout::storage_elem_stride(&crate::ssa::layout::storage_value_type(row))
+                    .is_none()
+        }) || member.array_dims().is_some_and(|dims| {
+            dims.iter().skip(1).any(|dim| !matches!(dim, Type::Constructed(TypeName::Size(_), _)))
+        }) {
+            self.sink.add("RuntimeRowType", value)?;
+        }
+        if unwrapped.array_rank() == Some(1) {
+            self.sink.add("RankOneArray", value)?;
+        }
+        if member.array_rank() == Some(1)
+            && super::collections::collection_element(unwrapped).is_some_and(|element| {
+                crate::ssa::layout::storage_elem_stride(&crate::ssa::layout::storage_value_type(&element))
+                    .is_some()
+            })
+        {
+            self.sink.add("StridedArrayType", value)?;
+        }
+        if matches!(
+            unwrapped,
+            Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)
+        ) && crate::ssa::layout::storage_elem_stride(&crate::ssa::layout::storage_value_type(unwrapped))
+            .is_some()
+        {
+            self.sink.add("StridedProductType", value)?;
+        }
+        if ty.array_rank() == Some(1)
+            && matches!(
+                ty.elem_type(),
+                Some(Type::Constructed(
+                    TypeName::Bool | TypeName::Int(32) | TypeName::UInt(32) | TypeName::Float(32),
+                    _
+                ))
+            )
+        {
+            self.sink.add("ScalarArrayType", value)?;
+            if let Some(Type::Constructed(TypeName::Size(size), _)) = ty.array_size() {
+                let size = i64::try_from(*size).map_err(|_| OptimizeError::Unsupported("array length"))?;
+                self.sink.add("FixedScalarArrayLength", (value, size))?;
+                if size > 256 {
+                    self.sink.add("StagedScanArray", value)?;
+                }
+            } else {
+                self.sink.add("StagedScanArray", value)?;
+            }
+        }
+        Ok(value)
     }
 
     fn program(&mut self, source: &OwnershipApplied) -> Result<(), OptimizeError> {
         let mut bindings = source.global_context.auto_storage_binding_ids.clone();
         let mut entries = 0;
 
+        for builtin in catalog().defs() {
+            if builtin.raw.purity == crate::builtins::Purity::Pure {
+                for (overload, info) in builtin.overloads().iter().enumerate() {
+                    if info.lowering.is_reusable() && !info.lowering.is_speculatable() {
+                        self.sink
+                            .add("ReusableBuiltin", (builtin.id.as_index() as i64, overload as i64))?;
+                    }
+                }
+            }
+        }
+        self.sink.add("ViewSliceBuiltin", catalog().known().slice.as_index() as i64)?;
+        let known = catalog().known();
+        self.sink.add("LengthBuiltin", known.length.as_index() as i64)?;
+        for builtin in [
+            known.array_with,
+            known.array_with_in_place,
+            known.scratch_annotation,
+        ] {
+            self.sink.add("CopiesExtentBuiltin", builtin.as_index() as i64)?;
+        }
+        self.sink.add("ExplicitExtentBuiltin", known.scratch_alloc.as_index() as i64)?;
+        self.sink.add("HostScalarIntrinsic", known.select.as_index() as i64)?;
+        let host_types = [
+            TypeName::Bool,
+            TypeName::Int(32),
+            TypeName::UInt(32),
+            TypeName::Float(32),
+        ];
+        for from in &host_types {
+            for to in &host_types {
+                if let Some(id) = catalog().conversion(to, from) {
+                    self.sink.add("HostScalarIntrinsic", id.as_index() as i64)?;
+                }
+            }
+        }
+        for id in [known.transpose, known.flatten] {
+            self.sink.add("LayoutTransformBuiltin", id.as_index() as i64)?;
+        }
+        for builtin in catalog().defs() {
+            if builtin.raw.purity == Purity::Effectful || builtin.raw.kind == BuiltinKind::InternalIntrinsic
+            {
+                self.sink.add("SerialBuiltin", builtin.id.as_index() as i64)?;
+            }
+        }
+        if let Some(cast) = catalog().conversion(&TypeName::Int(32), &TypeName::Float(32)) {
+            self.sink.add("ShapeCastBuiltin", cast.as_index() as i64)?;
+        }
         for def in &source.defs {
-            let (expr, result_region, has_events) = self.definition(&def.body)?;
             let sym = self.symbol(def.name)?;
+            self.definition_symbol = Some(sym);
+            let (expr, result_region, has_events) = self.definition(&def.body)?;
+            self.definition_symbol = None;
             self.sink.set("DefinitionBody", sym, expr)?;
             let DefMeta::EntryPoint(entry) = &def.meta else {
                 continue;
@@ -142,6 +285,13 @@ impl Import<'_, '_, '_> {
                 && decl.graphics_group.is_none()
                 && !decl.buffer_demand;
             let name = decl.name.as_str();
+            if let Some(grid) = &decl.compute_dispatch {
+                let grid =
+                    self.sink.add("Grid", (i64::from(grid.x), i64::from(grid.y), i64::from(grid.z)))?;
+                self.sink.set("AuthoredGrid", name, grid)?;
+            } else {
+                self.sink.add("AutomaticGrid", name)?;
+            }
             let body = match (&decl.graphics_group, decl.outputs.as_slice()) {
                 (Some(group), _) => {
                     let owner = source
@@ -181,7 +331,13 @@ impl Import<'_, '_, '_> {
                 (None, [out])
                     if compute
                         && out.attribute.is_none()
+                        && params.len() == 1
                         && fixed_i32_len(&out.ty).is_some()
+                        && fixed_i32_len(&params[0].1) == fixed_i32_len(&out.ty)
+                        && matches!(
+                            entry.data.param_bindings.as_slice(),
+                            [Some(p)] if matches!(p.kind, EntryParamBindingKind::Single { .. })
+                        )
                         && returns_map(result) =>
                 {
                     let ([(sym, ty)], [input]) = (params.as_slice(), decl.params.as_slice()) else {
@@ -211,18 +367,35 @@ impl Import<'_, '_, '_> {
                     let sym = self.symbol(*sym)?;
                     self.sink.add("BufferBody", (sym, param, result_region))?
                 }
-                (None, _) if decl.entry_kind == EntryKind::Compute && decl.compute_dispatch.is_none() => {
+                (None, _) if decl.entry_kind == EntryKind::Compute => {
+                    if decl.buffer_demand {
+                        self.sink.add("GeneratedResultKernel", name)?;
+                    }
                     let inputs = self.shader_inputs(entry, &def.body)?;
                     let owner = decl.source_entry.as_ref().map_or(name, |source| source.name.as_str());
                     let mut outputs = Vec::new();
-                    for (i, output) in decl.outputs.iter().enumerate() {
-                        let binding = match &output.attribute {
+                    let demanded_output =
+                        (decl.buffer_demand && decl.outputs.is_empty()).then_some((&result.ty, None));
+                    let interface_outputs = decl
+                        .outputs
+                        .iter()
+                        .map(|output| (&output.ty, output.attribute.as_ref()))
+                        .chain(demanded_output);
+                    for (i, (ty, attribute)) in interface_outputs.enumerate() {
+                        if attribute.is_none() && !decl.buffer_demand {
+                            self.sink.add("ImplicitKernelOutput", (name, i as i64))?;
+                        }
+                        let binding = match attribute {
                             Some(Attribute::Storage { set, binding, .. }) => {
                                 BindingRef::new(*set, *binding)
                             }
                             None => BindingRef::new(AUTO_STORAGE_SET, bindings.next_id()),
                             _ => return Err(OptimizeError::Unsupported("compute output decoration")),
                         };
+                        let resource = self
+                            .sink
+                            .add("Resource", (i64::from(binding.set), i64::from(binding.binding)))?;
+                        self.sink.set("ComputeOutputBuffer", (name, i as i64), resource)?;
                         let mut aliases = Vec::new();
                         if let Some(source) = &decl.source_entry {
                             for field in source
@@ -242,11 +415,33 @@ impl Import<'_, '_, '_> {
                                     )?,
                                 );
                             }
-                        } else {
-                            aliases.push(self.sink.add("SourceField", (i as i64, name, "value"))?);
+                        } else if !decl.buffer_demand {
+                            let (label, kind) = if decl.outputs.len() == 1 {
+                                (name.to_owned(), "value")
+                            } else if let Type::Constructed(TypeName::Record(fields), _) =
+                                types::strip_existentials(&result.ty)
+                            {
+                                (
+                                    fields
+                                        .0
+                                        .get(i)
+                                        .ok_or_else(|| {
+                                            OptimizeError::Output(format!("missing result field {i}"))
+                                        })?
+                                        .clone(),
+                                    "record",
+                                )
+                            } else {
+                                (format!("result_{i}"), "tuple")
+                            };
+                            aliases.push(self.sink.add("SourceField", (i as i64, label.as_str(), kind))?);
                         }
                         let aliases = self.vector(aliases);
-                        let ty = self.ty(&output.ty)?;
+                        let physical = types::strip_existentials(ty);
+                        if physical.is_array() || types::as_soa_tuple(physical).is_some() {
+                            self.sink.add("CollectionOutput", (name, i as i64))?;
+                        }
+                        let ty = self.ty(ty)?;
                         outputs.push(self.sink.add(
                             "StorageOutput",
                             (ty, i64::from(binding.set), i64::from(binding.binding), aliases),
@@ -274,6 +469,7 @@ impl Import<'_, '_, '_> {
 
     fn buffer_output(&mut self, name: &str, binding: BindingRef, length: i64) -> Result<(), OptimizeError> {
         let resource = self.sink.add("Resource", (i64::from(binding.set), i64::from(binding.binding)))?;
+        self.sink.set("ComputeOutputBuffer", (name, 0_i64), resource)?;
         let n = self.sink.base_to_value(length);
         let one = self.sink.base_to_value(1_i64);
         let shape = self.vector(vec![n]);
@@ -292,20 +488,43 @@ impl Import<'_, '_, '_> {
         source: &OwnershipApplied,
     ) -> Result<Value, OptimizeError> {
         let invocation = &group.invocation;
-        let defaults = GraphicsInvocation::default();
-        if invocation.topology != defaults.topology
-            || invocation.raster_state != defaults.raster_state
-            || invocation.fragment_state.blend != defaults.fragment_state.blend
-            || invocation.fragment_state.color_write != defaults.fragment_state.color_write
-        {
-            return Err(OptimizeError::Unsupported("draw raster or blend state"));
+        if invocation.raster_state != RasterState::default() {
+            return Err(OptimizeError::Unsupported("draw raster state"));
         }
         let depth = match invocation.fragment_state.depth_test {
             DepthTest::Disabled => "DepthDisabled",
+            DepthTest::Never => "DepthNever",
+            DepthTest::Less => "DepthLess",
             DepthTest::LessEqual => "DepthLessEqual",
-            _ => return Err(OptimizeError::Unsupported("draw depth comparison")),
+            DepthTest::Equal => "DepthEqual",
+            DepthTest::GreaterEqual => "DepthGreaterEqual",
+            DepthTest::Greater => "DepthGreater",
+            DepthTest::Always => "DepthAlways",
         };
         let depth = self.sink.add(depth, RawValues(vec![]))?;
+        let blend = match invocation.fragment_state.blend {
+            BlendMode::Replace => "BlendReplace",
+            BlendMode::SourceOver => "BlendSourceOver",
+            BlendMode::Add => "BlendAdd",
+        };
+        let blend = self.sink.add(blend, RawValues(vec![]))?;
+        let topology = match invocation.topology {
+            PrimitiveTopology::TriangleList => "Triangles",
+            PrimitiveTopology::TriangleStrip => "TriangleStrip",
+            PrimitiveTopology::LineList => "Lines",
+            PrimitiveTopology::LineStrip => "LineStrip",
+            PrimitiveTopology::PointList => "Points",
+        };
+        let topology = self.sink.add(topology, RawValues(vec![]))?;
+        let fragment = self.sink.add(
+            "DrawFragment",
+            (
+                depth,
+                invocation.fragment_state.depth_write,
+                blend,
+                invocation.fragment_state.color_write,
+            ),
+        )?;
         let draw = match &invocation.draw {
             DrawCall::Direct {
                 vertex_count,
@@ -322,45 +541,53 @@ impl Import<'_, '_, '_> {
                 ),
             )?,
             DrawCall::Indirect {
-                commands: DrawBufferOperand::Result { entry, slot },
+                commands,
                 offset,
-                draw_count: DrawCount::Fixed(count),
+                draw_count,
             } => {
-                let producer = source
-                    .defs
-                    .iter()
-                    .find(|d| d.name == *entry)
-                    .and_then(|d| {
-                        if let DefMeta::EntryPoint(e) = &d.meta {
-                            Some(&e.declaration)
-                        } else {
-                            None
-                        }
-                    })
-                    .ok_or(OptimizeError::Unsupported("indirect command producer"))?;
-                let Some(Attribute::Storage { set, binding, .. }) =
-                    producer.outputs.get(*slot).and_then(|o| o.attribute.as_ref())
-                else {
-                    return Err(OptimizeError::Unsupported("indirect command binding"));
-                };
-                let name = if producer.outputs.len() == 1 {
-                    format!("{}_output", producer.name)
-                } else {
-                    format!("{}_output_{}", producer.name, slot)
-                };
+                let buffer = self.draw_buffer(commands, source)?;
+                let count = self.draw_count(*draw_count)?;
+                let offset =
+                    i64::try_from(*offset).map_err(|_| OptimizeError::Unsupported("indirect offset"))?;
+                self.sink.add("IndirectDraw", (buffer, offset, count))?
+            }
+            DrawCall::Indexed {
+                indices,
+                index_format,
+                index_count,
+                instance_count,
+                first_index,
+                vertex_offset,
+                first_instance,
+            } => {
+                let indices = self.draw_indices(indices, *index_format, source)?;
+                let count = self.draw_count(*index_count)?;
                 self.sink.add(
-                    "IndirectDraw",
+                    "IndexedDraw",
                     (
-                        name.as_str(),
-                        i64::from(*set),
-                        i64::from(*binding),
-                        i64::try_from(*offset)
-                            .map_err(|_| OptimizeError::Unsupported("indirect offset"))?,
-                        i64::from(*count),
+                        indices,
+                        count,
+                        i64::from(*instance_count),
+                        i64::from(*first_index),
+                        i64::from(*vertex_offset),
+                        i64::from(*first_instance),
                     ),
                 )?
             }
-            _ => return Err(OptimizeError::Unsupported("draw kind")),
+            DrawCall::IndexedIndirect {
+                indices,
+                index_format,
+                commands,
+                offset,
+                draw_count,
+            } => {
+                let indices = self.draw_indices(indices, *index_format, source)?;
+                let commands = self.draw_buffer(commands, source)?;
+                let count = self.draw_count(*draw_count)?;
+                let offset =
+                    i64::try_from(*offset).map_err(|_| OptimizeError::Unsupported("indirect offset"))?;
+                self.sink.add("IndexedIndirectDraw", (indices, commands, offset, count))?
+            }
         };
         let decl = &entry.declaration;
         let inputs = self.shader_inputs(entry, body)?;
@@ -375,12 +602,70 @@ impl Import<'_, '_, '_> {
             });
         }
         let outputs = self.vector(outputs);
-        let invocation =
-            self.sink.add("Invocation", (draw, depth, invocation.fragment_state.depth_write))?;
+        let invocation = self.sink.add("Invocation", (draw, topology, fragment))?;
         Ok(self.sink.add(
             "StageDef",
             (owner, i64::from(group.operation), invocation, inputs, outputs),
         )?)
+    }
+
+    fn draw_buffer(
+        &mut self,
+        operand: &DrawBufferOperand,
+        source: &OwnershipApplied,
+    ) -> Result<Value, OptimizeError> {
+        Ok(match operand {
+            DrawBufferOperand::Input(input) => {
+                if input.elements.is_some() {
+                    return Err(OptimizeError::Unsupported(
+                        "imported draw input with computed extent",
+                    ));
+                }
+                let set = i64::from(input.set);
+                let binding = i64::from(input.binding);
+                if let Some(resource) = &input.resource {
+                    self.sink.add(
+                        "NamedDrawBuffer",
+                        (input.name.as_str(), resource.as_str(), set, binding),
+                    )?
+                } else {
+                    self.sink.add("InputDrawBuffer", (input.name.as_str(), set, binding))?
+                }
+            }
+            DrawBufferOperand::Result { entry, slot } => {
+                let Some(producer) = source.defs.iter().find_map(|def| {
+                    if let DefMeta::EntryPoint(entrypoint) = &def.meta {
+                        (def.name == *entry).then_some(&entrypoint.declaration.name)
+                    } else {
+                        None
+                    }
+                }) else {
+                    return Err(OptimizeError::Unsupported("draw producer"));
+                };
+                self.sink.add("ResultDrawBuffer", (producer.as_str(), *slot as i64))?
+            }
+        })
+    }
+
+    fn draw_indices(
+        &mut self,
+        operand: &DrawBufferOperand,
+        format: IndexFormat,
+        source: &OwnershipApplied,
+    ) -> Result<Value, OptimizeError> {
+        let buffer = self.draw_buffer(operand, source)?;
+        let width: i64 = match format {
+            IndexFormat::Uint16 => 16,
+            IndexFormat::Uint32 => 32,
+        };
+        Ok(self.sink.add("DrawIndices", (buffer, width))?)
+    }
+
+    fn draw_count(&mut self, count: DrawCount) -> Result<Value, OptimizeError> {
+        Ok(match count {
+            DrawCount::Fixed(count) => self.sink.add("DrawLengthFixed", i64::from(count))?,
+            DrawCount::BufferLength => self.sink.add("DrawLengthBuffer", RawValues(vec![]))?,
+        })
     }
 
     fn shader_inputs(
@@ -396,7 +681,8 @@ impl Import<'_, '_, '_> {
             ));
         }
         let mut inputs = Vec::new();
-        for (idx, ((_, ty), param)) in params.iter().zip(&decl.params).enumerate() {
+        let mut constant_offset = 0u32;
+        for (idx, ((sym, ty), param)) in params.iter().zip(&decl.params).enumerate() {
             let pinned = match entry.data.param_bindings.get(idx).and_then(Option::as_ref).map(|p| &p.kind)
             {
                 Some(EntryParamBindingKind::Single { binding, .. }) => Some(*binding),
@@ -409,34 +695,57 @@ impl Import<'_, '_, '_> {
                     IoDecoration::Location(n) => self.sink.add("LocationInput", i64::from(n))?,
                 }
             } else {
-                let (kind, binding) = if let Some(b) = pinned.or_else(|| extract_storage_binding(param)) {
-                    ("StorageInput", b)
+                let binding = if let Some(b) = pinned.or_else(|| extract_storage_binding(param)) {
+                    Some(("StorageInput", b))
                 } else if let Some(b) = extract_uniform_binding(param) {
-                    ("UniformInput", b)
+                    Some(("UniformInput", b))
                 } else if let Some(b) = extract_sampler_binding(param) {
-                    ("SamplerInput", b)
-                } else if let Some(b) = extract_texture_binding(param) {
-                    ("TextureInput", b)
+                    Some(("SamplerInput", b))
+                } else {
+                    extract_texture_binding(param).map(|b| ("TextureInput", b))
+                };
+                if let Some((kind, binding)) = binding {
+                    if kind == "StorageInput" && ty.is_array() {
+                        let sym = self.symbol(*sym)?;
+                        self.sink.add("StorageShaderParameter", sym)?;
+                    }
+                    if kind == "UniformInput" {
+                        let sym = self.symbol(*sym)?;
+                        self.sink.add("UniformShapeParameter", sym)?;
+                        self.sink.add("HostParameter", sym)?;
+                    }
+                    let mut input =
+                        self.sink.add(kind, (i64::from(binding.set), i64::from(binding.binding)))?;
+                    if kind == "TextureInput" {
+                        if let Some(resource) = extract_texture_resource(param) {
+                            input = self.sink.add("NamedInput", (input, resource.as_str()))?;
+                        }
+                        if let Some(backing) = extract_texture_backing(param) {
+                            input = self.sink.add(
+                                "BackedInput",
+                                (input, i64::from(backing.set), i64::from(backing.binding)),
+                            )?;
+                        }
+                    }
+                    input
+                } else if decl.entry_kind == EntryKind::Compute {
+                    let Some((size, align)) = std430_type_layout(&storage_value_type(ty)) else {
+                        return Err(OptimizeError::Output(format!(
+                            "entry input {} has no fixed layout",
+                            param.name
+                        )));
+                    };
+                    let offset = constant_offset.div_ceil(align) * align;
+                    constant_offset = offset + size;
+                    let sym = self.symbol(*sym)?;
+                    self.sink.add("HostParameter", sym)?;
+                    self.sink.add("PushConstantInput", (i64::from(offset), i64::from(size)))?
                 } else {
                     return Err(OptimizeError::Output(format!(
                         "unsupported entry input {}",
                         param.name
                     )));
-                };
-                let mut input =
-                    self.sink.add(kind, (i64::from(binding.set), i64::from(binding.binding)))?;
-                if kind == "TextureInput" {
-                    if let Some(resource) = extract_texture_resource(param) {
-                        input = self.sink.add("NamedInput", (input, resource.as_str()))?;
-                    }
-                    if let Some(backing) = extract_texture_backing(param) {
-                        input = self.sink.add(
-                            "BackedInput",
-                            (input, i64::from(backing.set), i64::from(backing.binding)),
-                        )?;
-                    }
                 }
-                input
             };
             let ty = self.ty(ty)?;
             inputs.push(self.sink.add("ShaderParam", (param.name.as_str(), ty, input))?);
@@ -521,7 +830,7 @@ impl Import<'_, '_, '_> {
         // Each adjacent pair of local events is explicitly ordered during import.
         let exit = child.last.filter(|_| child.events.len() > 1);
         let events = self.sink.container_to_value(SetContainer {
-            data: child.events,
+            data: child.events.clone(),
             do_rebuild: true,
         });
         let orders = self.sink.container_to_value(SetContainer {
@@ -529,6 +838,9 @@ impl Import<'_, '_, '_> {
             do_rebuild: true,
         });
         let region = self.sink.add("RegionDef", (events, orders, result.value))?;
+        for event in child.events {
+            self.sink.add("RegionMember", (region, event))?;
+        }
         if let Some(last) = exit {
             let id = self.sink.add("Ev", last)?;
             self.sink.add("RunsLast", (region, id))?;
@@ -544,7 +856,28 @@ impl Import<'_, '_, '_> {
         self.finish_region(child, result)
     }
 
-    fn event(&mut self, op: Value, args: Value, result_ty: &Type) -> Result<Operand, OptimizeError> {
+    fn source_span(&mut self, span: Span) -> Result<Option<Value>, OptimizeError> {
+        let Some(module) = span.module() else {
+            return Ok(None);
+        };
+        let range = span.range();
+        Ok(Some(self.sink.add(
+            "SourceRange",
+            (
+                i64::from(u32::from(module)),
+                i64::from(range.start()),
+                i64::from(range.end()),
+            ),
+        )?))
+    }
+
+    fn event(
+        &mut self,
+        op: Value,
+        args: Value,
+        result_ty: &Type,
+        span: Span,
+    ) -> Result<Operand, OptimizeError> {
         let n = self.next_event;
         self.next_event += 1;
         let id = self.sink.add("Ev", n)?;
@@ -556,6 +889,9 @@ impl Import<'_, '_, '_> {
             self.vector(vec![ty])
         };
         let event = self.sink.add("Eval", (id, op, args, types))?;
+        if let Some(span) = self.source_span(span)? {
+            self.sink.set("EventSpan", id, span)?;
+        }
         self.region.events.insert(event);
         // A rewrite can erase a Result operand. Required source order survives on this edge.
         if let Some(prev) = self.region.last {
@@ -595,6 +931,17 @@ impl Import<'_, '_, '_> {
         if let ArrayExpr::Var(VarRef::Symbol(sym), ty) = array {
             let ty = self.ty(ty)?;
             return self.variable(*sym, ty);
+        }
+        if let ArrayExpr::Zip(inputs) = array {
+            let ty = types::tuple(inputs.iter().map(ArrayExpr::array_type).collect());
+            let ty = self.ty(&ty)?;
+            let items =
+                inputs.iter().map(|input| self.array_operand(input)).collect::<Result<Vec<_>, _>>()?;
+            let items = self.operands(&items);
+            return Ok(Operand {
+                value: self.sink.add("Tuple", (ty, items.value))?,
+                latest: items.latest,
+            });
         }
         let ty = self.ty(&array.array_type())?;
         let (head, args) = match array {
@@ -645,7 +992,7 @@ impl Import<'_, '_, '_> {
         let children = self.operands(&children);
         let op = self.sink.add("PendingOp", (name, children.value))?;
         let args = self.vector(vec![]);
-        self.event(op, args, &term.ty)
+        self.event(op, args, &term.ty, term.span)
     }
 
     fn variable(&mut self, sym: SymbolId, ty: Value) -> Result<Operand, OptimizeError> {
@@ -658,6 +1005,9 @@ impl Import<'_, '_, '_> {
             None => "Var",
         };
         let sym = self.symbol(sym)?;
+        if let Some(caller) = self.definition_symbol.filter(|_| head == "Var") {
+            self.sink.add("DefinitionReference", (caller, sym))?;
+        }
         Ok(Operand {
             value: self.sink.add(head, (sym, ty))?,
             latest: None,
@@ -665,6 +1015,22 @@ impl Import<'_, '_, '_> {
     }
 
     fn term(&mut self, term: &TlcTerm) -> Result<Operand, OptimizeError> {
+        if let Some(owner) = self.definition_symbol {
+            match &term.kind {
+                TermKind::Var(VarRef::Builtin { id, .. }) => {
+                    self.sink.add("DefinitionBuiltin", (owner, id.as_index() as i64))?;
+                }
+                TermKind::App { func, .. } => {
+                    if let TermKind::Var(VarRef::Builtin { id, .. }) = func.kind {
+                        self.sink.add("DefinitionBuiltin", (owner, id.as_index() as i64))?;
+                    }
+                }
+                TermKind::Soac(_) | TermKind::Extern(_) => {
+                    self.sink.add("DefinitionCollection", owner)?;
+                }
+                _ => {}
+            }
+        }
         let ty = self.ty(&term.ty)?;
         let mut latest = None;
         let value = match &term.kind {
@@ -707,7 +1073,7 @@ impl Import<'_, '_, '_> {
                         let op = self.sink.add("Binary", op.op.symbol())?;
                         let op = self.sink.add("ApplyBinary", op)?;
                         let args = self.vector(vec![a.value, b.value]);
-                        return self.event(op, args, &term.ty);
+                        return self.event(op, args, &term.ty, term.span);
                     }
                     latest = a.latest.max(b.latest);
                     let (a, b) = (a.value, b.value);
@@ -742,7 +1108,7 @@ impl Import<'_, '_, '_> {
                     let func = self.term(func)?;
                     let args = self.terms(args)?;
                     let op = self.sink.add("Call", func.value)?;
-                    return self.event(op, args.value, &term.ty);
+                    return self.event(op, args.value, &term.ty, term.span);
                 }
             },
             TermKind::Let { name, rhs, body, .. } => {
@@ -772,7 +1138,7 @@ impl Import<'_, '_, '_> {
                     let no = self.finish_region(no_region, no)?;
                     let op = self.sink.add("Choose", (yes.value, no.value))?;
                     let args = self.vector(vec![cond.value]);
-                    return self.event(op, args, &term.ty);
+                    return self.event(op, args, &term.ty, term.span);
                 }
             }
             TermKind::Tuple(fields) | TermKind::VecLit(fields) => {
@@ -809,14 +1175,14 @@ impl Import<'_, '_, '_> {
                 let target = self.ty(target_ty)?;
                 let op = self.sink.add("ConvertTo", target)?;
                 let args = self.vector(vec![inner.value]);
-                return self.event(op, args, &term.ty);
+                return self.event(op, args, &term.ty, term.span);
             }
             TermKind::Index { array, index } => {
                 let array = self.term(array)?;
                 let index = self.term(index)?;
                 let op = self.sink.add("IndexAt", RawValues(vec![]))?;
                 let args = self.vector(vec![array.value, index.value]);
-                return self.event(op, args, &term.ty);
+                return self.event(op, args, &term.ty, term.span);
             }
             TermKind::Extern(name) => self.sink.add("Extern", (ty, name.as_str()))?,
             TermKind::Loop {
@@ -869,23 +1235,104 @@ impl Import<'_, '_, '_> {
                 for (sym, _, _) in init_bindings {
                     self.locals.remove(sym);
                 }
-                return self.event(op, args.value, &term.ty);
+                return self.event(op, args.value, &term.ty, term.span);
             }
-            TermKind::Soac(SoacOp::Map { lam, inputs }) if inputs.len() == 1 => {
-                let input = self.array_operand(&inputs[0])?;
+            TermKind::Soac(SoacOp::Map { lam, inputs }) => {
+                let mut operands = Vec::new();
+                for input in inputs {
+                    operands.push(self.array_operand(input)?.value);
+                }
                 let callback = self.term(&lam.lam.body)?;
-                let mut operands = vec![input.value];
                 for (_, _, capture) in &lam.data.captures {
                     operands.push(self.term(capture)?.value);
                 }
                 let callbacks = self.vector(vec![callback.value]);
-                let op = if operands.len() == 1 {
+                let op = if inputs.len() != 1 {
+                    self.sink.add("MultiInputMap", (callback.value, inputs.len() as i64))?
+                } else if operands.len() == 1 {
                     self.sink.add("Map", callbacks)?
                 } else {
                     self.sink.add("CapturedMap", callback.value)?
                 };
                 let args = self.vector(operands);
-                return self.event(op, args, &term.ty);
+                return self.event(op, args, &term.ty, term.span);
+            }
+            TermKind::Soac(SoacOp::ReduceByIndex {
+                dest,
+                op,
+                ne,
+                indices,
+                values,
+            }) => {
+                let dest = self.term(dest)?;
+                let neutral = self.term(ne)?;
+                let indices = self.array_operand(indices)?;
+                let values = self.array_operand(values)?;
+                let callback = self.term(&op.lam.body)?;
+                let mut operands = vec![dest.value, neutral.value, indices.value, values.value];
+                for (_, _, capture) in &op.data.captures {
+                    operands.push(self.term(capture)?.value);
+                }
+                let operation = self.sink.add("ReduceByIndex", callback.value)?;
+                let args = self.vector(operands);
+                return self.event(operation, args, &term.ty, term.span);
+            }
+            TermKind::Soac(SoacOp::BucketScatter {
+                dest,
+                lam,
+                inputs,
+                input_dimensions,
+                domain_rank,
+            }) => {
+                let mut operands = vec![self.term(dest)?.value];
+                for input in inputs {
+                    operands.push(self.array_operand(input)?.value);
+                }
+                let callback = self.term(&lam.lam.body)?;
+                for (_, _, capture) in &lam.data.captures {
+                    operands.push(self.term(capture)?.value);
+                }
+                let mut axes = Vec::with_capacity(input_dimensions.len());
+                for mapping in input_dimensions {
+                    let mapping =
+                        mapping.iter().map(|&axis| self.sink.base_to_value(i64::from(axis))).collect();
+                    axes.push(self.vector(mapping));
+                }
+                let axes = self.vector(axes);
+                let op = self.sink.add("BucketScatter", (callback.value, axes, i64::from(*domain_rank)))?;
+                let args = self.vector(operands);
+                return self.event(op, args, &term.ty, term.span);
+            }
+            TermKind::Soac(SoacOp::Scatter { dest, lam, inputs }) => {
+                let dest = self.term(dest)?;
+                let callback = self.term(&lam.lam.body)?;
+                let mut operands = vec![dest.value];
+                for input in inputs {
+                    operands.push(self.array_operand(input)?.value);
+                }
+                for (_, _, capture) in &lam.data.captures {
+                    operands.push(self.term(capture)?.value);
+                }
+                let op = self.sink.add("Scatter", (callback.value, inputs.len() as i64))?;
+                let args = self.vector(operands);
+                return self.event(op, args, &term.ty, term.span);
+            }
+            TermKind::Soac(SoacOp::Reduce { op, ne, input } | SoacOp::Scan { op, ne, input }) => {
+                let head = if matches!(&term.kind, TermKind::Soac(SoacOp::Reduce { .. })) {
+                    "Reduce"
+                } else {
+                    "Scan"
+                };
+                let initial = self.term(ne)?;
+                let input = self.array_operand(input)?;
+                let callback = self.term(&op.lam.body)?;
+                let mut operands = vec![initial.value, input.value];
+                for (_, _, capture) in &op.data.captures {
+                    operands.push(self.term(capture)?.value);
+                }
+                let operation = self.sink.add(head, callback.value)?;
+                let args = self.vector(operands);
+                return self.event(operation, args, &term.ty, term.span);
             }
             TermKind::Soac(SoacOp::Filter { pred, input }) => {
                 let input = self.array_operand(input)?;
@@ -896,7 +1343,7 @@ impl Import<'_, '_, '_> {
                 }
                 let op = self.sink.add("Filter", callback.value)?;
                 let args = self.vector(operands);
-                return self.event(op, args, &term.ty);
+                return self.event(op, args, &term.ty, term.span);
             }
             TermKind::ArrayExpr(ArrayExpr::Range { start, len, step }) => {
                 let mut args = vec![self.term(start)?, self.term(len)?];
@@ -912,10 +1359,16 @@ impl Import<'_, '_, '_> {
                 latest = args.latest;
                 self.sink.add("ArrayLit", (ty, args.value))?
             }
-            TermKind::ArrayExpr(_) | TermKind::Soac(_) => {
+            TermKind::ArrayExpr(array @ ArrayExpr::Zip(_)) => return self.array_operand(array),
+            TermKind::ArrayExpr(_) => {
                 return self.pending(term);
             }
         };
+        if matches!(term.kind, TermKind::App { .. }) {
+            if let Some(span) = self.source_span(term.span)? {
+                self.sink.set("ExpressionSpan", value, span)?;
+            }
+        }
         Ok(Operand { value, latest })
     }
 }

@@ -108,6 +108,7 @@ fn unused_scheduled_conversion_survives_ssa_cleanup() {
                 operands: vec![input.into()],
             },
             crate::types::i32(),
+            None,
         )
         .unwrap();
     builder.terminate(Terminator::Return(None)).unwrap();

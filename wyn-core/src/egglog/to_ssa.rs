@@ -1,8 +1,7 @@
 //! Extract host-visible entries and lower their bodies into destination-passing SSA.
 use super::destinations::Representation;
-use super::extract::{extract_program, invalid, Decode};
-use super::values::{lower_region, Destination};
-use super::{graphics, HostPrepared, OptimizeError, Program};
+use super::extract::{Decode, extract_program, invalid};
+use super::{HostPrepared, OptimizeError, Program};
 use crate::ast::Span;
 use crate::flow::ExecutionModel;
 use crate::host::{
@@ -22,7 +21,13 @@ use crate::types::{self, TypeExt};
 use crate::{BindingRef, CodegenTarget, FunctionId, LookupMap, ResourceAccess};
 use egglog_engine::{CommandOutput, TermId};
 use std::num::NonZeroU32;
-use wyn_base::{timing, IdSource};
+use wyn_base::{IdSource, timing};
+
+mod compute;
+mod graphics;
+mod values;
+
+pub(super) use values::{Destination, lower_region};
 
 enum ComputeBody {
     Empty,
@@ -49,9 +54,12 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
     let _lower = timing::span("egglog / lower entries to SSA");
     let src = Decode {
         dag: &extracted.dag,
+        spans: &extracted.spans,
         types: &program.types,
         graph: &program.graph,
         definitions: &extracted.definitions,
+        reused_partials: &extracted.reused_partials,
+        physical: &extracted.physical,
     };
     if extracted.entries.is_empty() {
         return Err(OptimizeError::Output("program has no entries".into()));
@@ -82,16 +90,18 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                 region: *region,
             },
             ("KernelBody", [owner, inputs, outputs, expr]) => {
+                log::trace!("extracted compute entry {}", src.dag.to_string(entry));
                 graphics::publish(std::mem::take(&mut graphics), &mut pipeline, &mut entries)?;
-                entries.push(
-                    super::compute::lower(
+                entries.extend(
+                    compute::lower(
                         &src,
+                        entry,
                         name,
                         src.text(*owner)?,
                         *inputs,
                         *outputs,
                         *expr,
-                        ids.next_id(),
+                        &mut ids,
                         &mut pipeline,
                         &mut next_binding,
                     )
@@ -255,9 +265,14 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         builder.terminate(Terminator::Return(None))?;
         let body = builder.finish()?;
         let local_size = (launch.width, 1, 1);
+        let shader_name = if matches!(result, ComputeBody::Array { .. }) {
+            format!("{name}_compute")
+        } else {
+            name.to_owned()
+        };
         pipeline.pipelines.push(Pipeline::Compute(ComputePipeline {
             stages: vec![ComputeStage {
-                entry_point: name.to_owned(),
+                entry_point: shader_name.clone(),
                 owner: name.to_owned(),
                 workgroup_size: local_size,
                 dispatch_size: DispatchSize::Fixed {
@@ -274,7 +289,7 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         }));
         entries.push(EntryPoint {
             id: ids.next_id(),
-            name: name.to_owned(),
+            name: shader_name,
             body,
             execution_model: ExecutionModel::Compute { local_size },
             parameter_inputs: (0..inputs.len()).map(|i| vec![i]).collect(),

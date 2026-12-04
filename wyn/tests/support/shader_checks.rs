@@ -337,6 +337,7 @@ fn check_entries(
                 panic!("workgroup array required");
             };
             let wanted = match scalar.as_str() {
+                "i32" => naga::Scalar::I32,
                 "u32" => naga::Scalar::U32,
                 _ => panic!("unknown workgroup scalar {scalar}"),
             };

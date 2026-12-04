@@ -70,6 +70,9 @@ fn rust_operation(op: &str, ty: ScalarType, args: &[TokenStream]) -> Result<Toke
         ("add", [a, b]) => quote!((#a) + (#b)),
         ("sub", [a, b]) => quote!((#a) - (#b)),
         ("mul", [a, b]) => quote!((#a) * (#b)),
+        ("checked-mul", [a, b]) if integer => quote!({
+            (#a).checked_mul(#b).ok_or_else(|| HostError::Invalid("array extent exceeds device indexing limits".into()))?
+        }),
         ("div" | "rem", [a, b]) if integer => {
             let method = format_ident!("checked_{op}");
             quote!({let Some(value) = (#a).#method(#b) else {return Err(HostError::Invalid("invalid scalar division".into()));}; value})
