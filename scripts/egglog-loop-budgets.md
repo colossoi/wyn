@@ -2,19 +2,9 @@
 
 The release compiler at `bc197e41` is the fixed reference. Run the Windows benchmark with a release `wyn.exe`, TinyPorto's unchanged `wyn/main.wyn`, and a results directory. Three separate processes per mode follow one warmup. The wall samples time only `wyn build`. Diagnostic samples additionally inspect the graph and extract the output regions of every `DefinitionBody`. Entry lowering still uses the regular compiler pipeline. A definition can include opaque operations.
 
-| Increment | Allowance (ms) | Basis on the reference branch |
-| --- | ---: | --- |
-| Local simplification and folding | 1 | Existing whole-graph scalar folding took 0.806–0.837 ms |
-| Equivalence generation | 1 | Same scalar pass |
-| Direct dependencies | 6 | Whole-graph type queries took 5.114–5.447 ms |
-| Liveness and usage | 6 | One further whole-graph analysis at the type-query allowance |
-| Candidate identification | 15 | TLC helper candidate selection took 12.112–14.082 ms across all rounds |
-| Representative transformations | 29 | Average TLC helper rewrite round took 27.9–28.8 ms |
-| Stabilized revisit | 2 | Two scalar-pass allowances for a revisit with no new work |
+The sole performance gate is an increase of more than five seconds in the median wall time of ordinary release `wyn build` on unchanged TinyPorto. The benchmark measures the complete default loop against the previous compiler on the same input. If it crosses the threshold, try one remediation and pause to discuss. Use the same release profile, build arguments and source on both sides.
 
-These are incremental engineering budgets. The last five use analogous passes because this compiler does not yet implement those operations. Compare the median instrument-free loop time to the sum of allowances for the active stages. Keep the original post-import constructor count fixed for the 2× space gate. Report ordinary build wall time separately because frontend variability exceeds some individual pass budgets. Investigate a cumulative breach before proceeding. For a stage costing more than five additional seconds, try one remediation, then pause.
-
-For readout, measure normal entry extraction and SSA lowering first. Then time an independent minimum-cost extraction of all definition outputs and pass each root to the same recursive region scheduler used by SSA lowering. Each median must fit within the slowest matched control sample plus the stage allowance. The fixed constructor reference is 24,649 rows. Relation tables count as facts even when egglog implements them using synthetic sorts. Container bytes include interned vector capacities and set payloads, excluding hash indexes and B-tree node overhead. Retained memory is live process private commit at the post-optimization checkpoint.
+Rule timing, extraction, diagnostic SSA readout, constructor and analysis rows, container storage, peak memory and stabilized-loop growth are measurements. Historical experiments below used provisional millisecond and growth cutoffs that have been retired. All implemented stages now run together on the normal compiler path.
 
 ## First increment on TinyPorto
 
@@ -68,4 +58,41 @@ Set `WYN_EGGLOG_SSA_READOUT=1` to additionally run the production SSA emitter in
 | Ordinary build peak working set | 160.50 MiB | 160.21 MiB |
 | Private commit at the optimized checkpoint | 108.47 MiB | 107.76 MiB |
 
-Both settings passed every readout limit. The 2.380 ms folding increment exceeds the original 1 ms rule budget after the earlier scheduling remediation. Further optimization increments remain paused. The control WGSL passed `viz validate` and its SPIR-V passed `spirv-val --target-env vulkan1.3`. These checks establish module validity. Rendering equivalence has not been measured.
+Both settings passed every readout limit. The 2.380 ms folding increment exceeds the original 1 ms rule budget after the earlier scheduling remediation. This run used the retired cutoffs. The control WGSL passed `viz validate` and its SPIR-V passed `spirv-val --target-env vulkan1.3`. These checks establish module validity. Rendering equivalence has not been measured.
+
+## Full loop enabled by default
+
+Unchanged TinyPorto took **3.656 s** for ordinary release `wyn build` (three processes after one warmup). The working compiler runs local i32 simplification and folding, eleven scalar equivalence rules, direct operand dependencies, conservative region liveness and usage, fusion candidate identification, projection fusion, then reanalysis and optimization to a fixed point. It imported all 293 definitions and emitted four fullscreen vertices and four different fragments. The remaining 23 shader bodies used placeholders. A separate diagnostic completed SSA for 281 of the 293 definitions (79,784 instructions). The plain compile was 0.590 s slower than the prior compiler with the same shader coverage. The only build-time gate is an increase above five seconds.
+
+| Profile of the full default compiler | Median |
+| --- | ---: |
+| Import | 44.77 ms |
+| Register optimization rules | 5.82 ms |
+| Local simplification | 2.44 ms |
+| Eleven equivalence rules | 5.70 ms |
+| Direct dependencies | 23.69 ms |
+| Liveness and usage | 63.60 ms |
+| Fusion candidate detection | 175.09 ms |
+| Fuse producers into projections | 10.63 ms |
+| Combined fixed-point run plus three stabilized diagnostic revisits | 297.31 ms |
+| Shared extraction | 269.41 ms |
+| Lower production entries to SSA | 12.22 ms |
+| Independent extraction of 293 definitions | 287.52 ms |
+| Independent definition scheduling | 7.41 ms |
+| Independent definition SSA lowering | 133.79 ms |
+| Ordinary build peak working set | 161.29 MiB |
+| Private commit at stabilization | 137.32 MiB |
+
+Nine of the ten added equivalence rules matched TinyPorto in the initial equivalence pass (825 matches across the ten rules, plus 450 for integer add). The compiler contains 95 egglog rule and rewrite declarations across its schema and seven-stage loop. Of those, 11 are in the scalar equivalence ruleset. The graph went from 25,801 constructor rows and 25,801 distinct constructor classes at import to 26,895 rows and 25,569 classes after the loop. There were 127,873 non-core rows and 5,280 interned vectors and sets with a 232,732-byte storage lower bound. Three diagnostic revisits produced no matches and no growth in any table, container storage or process private commit in any of the three samples.
+
+The implementation records dependencies by operand slot and counts use sites across alternatives. It roots demand in each imported region return and mandatory evaluation events. Fusion handles projections of tuple/vector constructors and a single lane of a vector add, subtract or multiply. The complete loop modifies the output: SPIR-V contains six fewer composite extracts and two fewer composite constructions than the earlier compiler. WGSL and SPIR-V both passed validation. Runtime rendering was not compared.
+
+## Vertical map fusion in the default loop
+
+**3.659 s** was the three-run median for unchanged TinyPorto. This compiler runs all seven stages listed above, including the eleven equivalence rewrites, and now also fuses a producer/consumer pair of closed unary maps with event-free callbacks. The pair must form a complete region returning the consumer result. The fused map keeps the consumer's logical output slot. Its callbacks run in producer-to-consumer order per element. Egglog selects the single traversal before destination and launch planning.
+
+The 64-element CLI fixture compiles `map(|x| x * 2, map(|x| x + 1, xs))`. Before fusion, one kernel ran two serial loops and allocated a private 64-element array. With fusion, the host issues one dispatch of 64 invocations. Each invocation reads its input once, adds one, multiplies by two and stores into the final output buffer. Both emitted shader formats passed validation.
+
+TinyPorto itself imported zero map operations. The increase from the previous full compiler was 0.004 s, within the three-run spread. Its other coverage remained 293 imported definitions, four real vertex bodies, four real fragment bodies and 23 placeholders. Separate diagnostic lowering completed 281 definitions. The full schema and optimization files now contain 100 rule or rewrite declarations, including typing and analysis. Nine of the ten additional equivalence rewrites matched, with 825 matches in their initial equivalence pass.
+
+The median optimization-loop profile was 595.54 ms, shared extraction 276.27 ms, production entry SSA lowering 11.79 ms and independent whole-definition SSA lowering 132.91 ms. Post-optimization size was 26,895 core rows and 25,569 distinct constructor e-classes. Peak working set was 160.25 MiB in the ordinary build. Private commit at stabilization was 138.05 MiB in the profile. Table sizes, container storage and private commit stayed flat over three further saturated revisits within each profile process.

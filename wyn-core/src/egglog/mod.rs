@@ -12,6 +12,7 @@ mod extract;
 mod from_tlc;
 mod graphics;
 mod loop_benchmark;
+mod optimization;
 mod region;
 mod to_ssa;
 mod values;
@@ -92,14 +93,7 @@ pub fn optimize_with_policy(
     timing::time("egglog / scalar folding", || {
         program.graph.parse_and_run_program(None, "(run-schedule (saturate scalar-folding))")
     })?;
-    if let Ok(stages) = std::env::var("WYN_EGGLOG_STAGE") {
-        if std::env::var_os("WYN_EGGLOG_LOCAL_EARLY").is_none() {
-            loop_benchmark::run(&mut program.graph, &stages)?;
-        }
-        if std::env::var_os("WYN_EGGLOG_PROFILE").is_some() {
-            loop_benchmark::snapshot(&program.graph, "optimized")?;
-        }
-    }
+    timing::time("egglog / optimization loop", || optimization::run(&mut program))?;
     Ok(program.advance())
 }
 

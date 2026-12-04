@@ -155,11 +155,11 @@ impl Values<'_, '_> {
         let args = src.vector(event.args)?;
         let types = src.vector(event.types)?;
         match (src.app(event.op)?, args) {
-            (("Map", [callback]), [input]) => {
+            (("Map", [callbacks]), [input]) => {
                 let [ty] = types else {
                     return Err(invalid("map output type"));
                 };
-                Ok(Some(self.map(*callback, *input, *ty, to)?))
+                Ok(Some(self.map(src.vector(*callbacks)?, *input, *ty, to)?))
             }
             (("Choose", [yes, no]), [cond]) => {
                 let cond = self.value(*cond)?;
@@ -492,27 +492,37 @@ impl Values<'_, '_> {
 
     fn map(
         &mut self,
-        callback: TermId,
+        callbacks: &[TermId],
         input: TermId,
         array_type: TermId,
         to: Destination,
     ) -> Result<Output, OptimizeError> {
         let src = self.src;
-        let ("Lambda", [_, binders, body]) = src.app(callback)? else {
-            return Err(invalid("map function"));
+        let mut steps = Vec::with_capacity(callbacks.len());
+        for &callback in callbacks {
+            let ("Lambda", [_, binders, body]) = src.app(callback)? else {
+                return Err(invalid("map function"));
+            };
+            let [binder] = src.vector(*binders)? else {
+                return Err(invalid("unary map"));
+            };
+            let ("Bind", [sym, ty]) = src.app(*binder)? else {
+                return Err(invalid("map element binder"));
+            };
+            src.pure_result(*body)?;
+            steps.push((src.symbol(*sym)?, src.ty(*ty)?, *body));
+        }
+        let Some((last, prefix)) = steps.split_last() else {
+            return Err(invalid("empty map callbacks"));
         };
-        let [binder] = src.vector(*binders)? else {
-            return Err(invalid("unary map"));
-        };
-        let ("Bind", [sym, ty]) = src.app(*binder)? else {
-            return Err(invalid("map element binder"));
-        };
-        src.pure_result(*body)?;
-        let symbol = src.symbol(*sym)?;
-        let element = src.ty(*ty)?;
+        let (_, element, _) = prefix.first().unwrap_or(last);
+        let (last_sym, _, last_body) = last;
         let array = src.ty(array_type)?;
         let Some(Type::Constructed(TypeName::Size(n), _)) = array.array_size() else {
             return Err(invalid("fixed map extent"));
+        };
+        let Some(output_element) = array.elem_type() else {
+            return Err(invalid("map output element"));
         };
         let length = u32::try_from(*n).map_err(|_| invalid("map extent"))?;
         let private = match src.app(input)? {
@@ -529,17 +539,25 @@ impl Values<'_, '_> {
         let (output, result) = match (to, self.traversal) {
             (Destination::Buffer(view), _) => (ArrayPlace::Value(view), Output::Delivered(to)),
             (Destination::Virtual, Some(Traversal::SerialRange)) => {
-                let place = self.builder.new_place(types::sized_array(*n, element.clone()));
+                let place = self.builder.new_place(types::sized_array(*n, output_element.clone()));
                 self.builder.push_void_inst(InstKind::Alloca { result: place })?;
                 (ArrayPlace::Local(place), Output::PrivateArray(place))
             }
             _ => return Err(OptimizeError::Unsupported("map destination for this traversal")),
         };
         let emit = |builder: &mut FuncBuilder, index| {
-            let value = input.read(builder, index, &element)?;
-            let target = output.at(builder, index, &element)?;
-            let params = [(symbol, value)].into_iter().collect();
-            lower_region(src, *body, builder, params, Destination::Place(target), None)?;
+            let mut value = input.read(builder, index, element)?;
+            for (sym, _, body) in prefix {
+                let params = [(*sym, value)].into_iter().collect();
+                let Some(next) = lower_region(src, *body, builder, params, Destination::Virtual, None)?
+                else {
+                    return Err(invalid("map callback result"));
+                };
+                value = next;
+            }
+            let target = output.at(builder, index, output_element)?;
+            let params = [(*last_sym, value)].into_iter().collect();
+            lower_region(src, *last_body, builder, params, Destination::Place(target), None)?;
             Ok(())
         };
         match self.traversal {

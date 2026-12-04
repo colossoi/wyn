@@ -70,11 +70,6 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
             )));
         }
     }
-    if std::env::var_os("WYN_EGGLOG_LOCAL_EARLY").is_some() {
-        if let Ok(stages) = std::env::var("WYN_EGGLOG_STAGE") {
-            super::loop_benchmark::run(&mut graph, &stages)?;
-        }
-    }
     timing::time("egglog / type queries", || {
         graph.parse_and_run_program(None, "(run-schedule (saturate value-types))")
     })?;
@@ -777,7 +772,8 @@ impl Import<'_, '_, '_> {
                 let input_ty = self.ty(input_ty)?;
                 let arg = self.variable(*input, input_ty)?;
                 let callback = self.term(&lam.lam.body)?;
-                let op = self.sink.add("Map", callback.value)?;
+                let callbacks = self.vector(vec![callback.value]);
+                let op = self.sink.add("Map", callbacks)?;
                 let args = self.vector(vec![arg.value]);
                 return self.event(op, args, &term.ty);
             }

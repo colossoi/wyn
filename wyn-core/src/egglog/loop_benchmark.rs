@@ -9,12 +9,9 @@ use egglog_engine::sort::{SetContainer, VecContainer};
 use egglog_engine::{Core, EGraph, Read, Term, Value};
 use std::collections::BTreeMap;
 use std::collections::HashSet;
-use std::env;
 use std::io;
 use std::mem::size_of;
-use std::time::{Duration, Instant};
-
-const LOCAL: &str = include_str!("loop_local.egg");
+use std::time::Instant;
 
 pub(super) fn snapshot(graph: &EGraph, label: &str) -> Result<(), OptimizeError> {
     graph.read(|db| -> Result<(), OptimizeError> {
@@ -28,7 +25,10 @@ pub(super) fn snapshot(graph: &EGraph, label: &str) -> Result<(), OptimizeError>
                 .lines()
                 .filter_map(|line| line.strip_prefix("(relation "))
                 .any(|decl| decl.split_whitespace().next() == Some(name.as_str()));
-            let core = !relation && signature.output.is_eq_sort() && db.constructor_schema(name).is_ok();
+            let core = !name.starts_with("Loop")
+                && !relation
+                && signature.output.is_eq_sort()
+                && db.constructor_schema(name).is_ok();
             if core {
                 core_rows += rows;
                 db.constructor_enodes(name, |node| {
@@ -60,52 +60,6 @@ pub(super) fn snapshot(graph: &EGraph, label: &str) -> Result<(), OptimizeError>
     eprintln!("loop-checkpoint {label}");
     let mut ack = String::new();
     io::stdin().read_line(&mut ack).map_err(|err| OptimizeError::Output(err.to_string()))?;
-    Ok(())
-}
-
-pub(super) fn run(graph: &mut EGraph, stages: &str) -> Result<(), OptimizeError> {
-    let profile = env::var_os("WYN_EGGLOG_PROFILE").is_some();
-    let mut enabled = Vec::new();
-    for stage in stages.split(',') {
-        match stage {
-            "0" => continue,
-            "1" => enabled.push(("loop-local", LOCAL)),
-            _ => return Err(OptimizeError::Output(format!("unknown benchmark stage {stage}"))),
-        }
-    }
-    let start = Instant::now();
-    for (_, declarations) in &enabled {
-        graph.parse_and_run_program(None, declarations)?;
-    }
-    let setup = start.elapsed();
-    let start = Instant::now();
-    for (rules, _) in &enabled {
-        let mut matches = 0;
-        let mut search_apply = Duration::ZERO;
-        let mut merge = Duration::ZERO;
-        let mut rebuild = Duration::ZERO;
-        loop {
-            let report = graph.step_rules(rules)?;
-            matches += report.num_matches_per_rule.values().sum::<usize>();
-            search_apply += report.search_and_apply_time_per_ruleset.values().sum::<Duration>();
-            merge += report.merge_time_per_ruleset.values().sum::<Duration>();
-            rebuild += report.rebuild_time_per_ruleset.values().sum::<Duration>();
-            if report.can_stop {
-                break;
-            }
-        }
-        if profile {
-            eprintln!(
-                "loop-rule {rules} {matches} {} {} {}",
-                search_apply.as_nanos(),
-                merge.as_nanos(),
-                rebuild.as_nanos()
-            );
-        }
-    }
-    let elapsed = start.elapsed();
-    eprintln!("loop / rules: {:.6} ms", elapsed.as_secs_f64() * 1000.0);
-    eprintln!("loop / setup: {:.6} ms", setup.as_secs_f64() * 1000.0);
     Ok(())
 }
 

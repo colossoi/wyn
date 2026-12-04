@@ -49,7 +49,7 @@
         (ApplyBinary BinaryOp)
         (ConvertTo Type)
         (IndexAt)
-        (Map Expr) ; unary function applied once per input element
+        (Map Exprs) ; unary callbacks in element evaluation order
         (Choose Region Region)
         ; Strict operands are init and iterable/bound. The body is activated per iteration.
         (ForEach Binder Binder Region)
@@ -152,7 +152,7 @@
 (function TypeOf (Expr) Type :no-merge)
 (ruleset value-types)
 ; TLC lifts map callbacks into named definitions. Make the function value a direct operand.
-(rewrite (Map (Var f t)) (Map callback)
+(rewrite (Map (vec-of (Var f t))) (Map (vec-of callback))
     :when ((= r (DefinitionBody f)) (= r (RegionDef events orders callback))
            (= 0 (set-length events)) (= callback (Lambda t params body)))
     :ruleset value-types :subsume)

@@ -10,9 +10,9 @@ pub(super) fn assign(graph: &mut EGraph) -> Result<(), OptimizeError> {
     // Only roots get fresh destinations. Children inherit the parent's ID, so :no-merge
     // never has to reconcile a speculative default with a later forwarding decision.
     let roots = graph.read(|db| -> Result<_, OptimizeError> {
-        let mut forwarded = LookupSet::default();
+        let mut assigned = LookupSet::default();
         db.constructor_enodes("ForwardDest", |row| {
-            forwarded.insert((row.children[2], row.children[3]));
+            assigned.insert((row.children[2], row.children[3]));
         })?;
         let mut events = Vec::new();
         db.constructor_enodes("Eval", |row| events.push((row.children[0], row.children[3])))?;
@@ -22,7 +22,8 @@ pub(super) fn assign(graph: &mut EGraph) -> Result<(), OptimizeError> {
                 return Err(invalid("event result types"));
             };
             for slot in 0..types.data.len() as i64 {
-                if !forwarded.contains(&(id, db.base_to_value(slot))) {
+                // Equivalent region implementations can share a logical output slot.
+                if assigned.insert((id, db.base_to_value(slot))) {
                     roots.push((id, slot));
                 }
             }

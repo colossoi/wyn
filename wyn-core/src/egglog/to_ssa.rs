@@ -267,7 +267,7 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
     pipeline.frame_graph =
         FrameGraph::from_selected_pipelines(&pipeline.pipelines, &[]).map_err(OptimizeError::Output)?;
     drop(_lower);
-    if std::env::var_os("WYN_EGGLOG_PROFILE").is_some() && std::env::var_os("WYN_EGGLOG_STAGE").is_some() {
+    if std::env::var_os("WYN_EGGLOG_PROFILE").is_some() {
         super::loop_benchmark::measure_extraction(&program)?;
     }
     if std::env::var_os("WYN_EGGLOG_SSA_READOUT").is_some() {
