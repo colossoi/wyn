@@ -8,3 +8,10 @@
 3.122 s | Median of three release wyn builds: event-output destinations and conditional forwarding in egglog, with virtual scalar returns.
 3.187 s | b325eb73 median of three release wyn builds: lower fixed-size unary i32 maps directly into the result buffer.
 3.092 s | Median of three release wyn builds: egglog launch planning, multi-event destination forwarding, and private intermediates for unfused maps.
+3.125 s | bc197e41 optimization-loop reference, median of three release wyn builds on unchanged TinyPorto.
+3.113 s | Whole-import i32 subtraction and multiplication folding after type analysis, six e-class merges.
+3.003 s | Same local folding before type analysis, original single-vertex coverage.
+2.989 s | Explicit required event-order edges and four real fullscreen vertex bodies, optimization-loop control.
+3.032 s | Four-vertex compiler with early local folding, 2.259 ms of incremental rule setup and execution.
+3.065 s | Release wyn build, shared definition extraction and four real fullscreen fragments plus four vertices, local optimization-loop increment off.
+3.042 s | Same eight real shaders with early local folding, median of three release wyn builds.

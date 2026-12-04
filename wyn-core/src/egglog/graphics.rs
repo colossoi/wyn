@@ -1,9 +1,10 @@
-//! Emit the selected direct draw from its extracted stage interfaces and vertex expression.
+//! Emit direct draws from their extracted stage interfaces and vertex expressions.
 use super::destinations::Representation;
 use super::extract::{invalid, Decode};
 use super::values::{lower_region, Destination};
 use super::OptimizeError;
 use crate::ast::Span;
+use crate::builtins::catalog;
 use crate::flow::ExecutionModel;
 use crate::host::{
     Access, Binding, BufferLen, DrawCall, GraphicsInvocation, GraphicsPipeline, GraphicsStage as HostStage,
@@ -15,12 +16,12 @@ use crate::interface::publish::{
 use crate::interface::{
     BindingExposure, EntryInputKind, EntryOutputDestination, EntryOutputKind, IoDecoration, StorageAccess,
 };
-use crate::op::OpTag;
+use crate::op::{OpTag, PureViewSource};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::layout::{storage_value_type, type_byte_size};
 use crate::ssa::types::{ConstantValue, EntryPoint as ShaderEntry, InstKind, Terminator, ValueRef};
-use crate::types::{self, canonical_storage_buffer_ty, TypeExt};
-use crate::{BindingRef, EntryId, LookupSet, ResourceAccess};
+use crate::types::{self, canonical_storage_buffer_ty, Type, TypeExt, TypeName};
+use crate::{BindingRef, EntryId, LookupMap, LookupSet, ResourceAccess};
 use egglog_engine::{Term, TermId};
 use spirv::BuiltIn;
 
@@ -51,22 +52,7 @@ pub(super) fn lower(
         first_vertex: src.u32(*first_vertex)?,
         first_instance: src.u32(*first_instance)?,
     };
-    let mut body = expr;
-    let mut params = Vec::new();
-    loop {
-        let (_, _, result) = src.region_parts(body)?;
-        let ("Lambda", [_, binders, inner]) = src.app(result)? else {
-            break;
-        };
-        src.pure_result(body)?;
-        for binder in src.vector(*binders)? {
-            let ("Bind", [sym, _]) = src.app(*binder)? else {
-                return Err(invalid("parameter binder"));
-            };
-            params.push(src.symbol(*sym)?);
-        }
-        body = *inner;
-    }
+    let (params, body) = src.function_body(expr)?;
     let inputs = src.vector(*inputs)?.iter().map(|id| input(src, *id)).collect::<Result<Vec<_>, _>>()?;
     if params.len() != inputs.len() {
         return Err(invalid("stage parameter arity"));
@@ -80,7 +66,7 @@ pub(super) fn lower(
             EntryOutputDestination::BuiltIn(BuiltIn::Position),
             None,
         ),
-        ("FragmentStub", ("ColorTarget", [ty, target])) => (
+        ("FragmentBody", ("ColorTarget", [ty, target])) => (
             ExecutionModel::Fragment,
             "fragment",
             src.ty(*ty)?,
@@ -97,29 +83,12 @@ pub(super) fn lower(
         index: 0,
         result: slot,
     })?;
-    if matches!(model, ExecutionModel::Vertex) {
-        let locals =
-            params.iter().enumerate().map(|(i, sym)| (*sym, builder.get_param(i).into())).collect();
-        lower_region(src, body, &mut builder, locals, Destination::Place(slot), None)?;
-    } else {
-        // Temporary fragment placeholder. Publish its actual color attachment and descriptor layout.
-        if output_ty != types::vec(4, types::f32()) {
-            return Err(OptimizeError::Unsupported("fragment placeholder color type"));
-        }
-        let black = InstKind::Op {
-            tag: OpTag::Vector,
-            operands: vec![ValueRef::Const(ConstantValue::from_f32(0.0)); 4],
-        };
-        let value = builder.push_inst(black, output_ty.clone())?.into();
-        builder.push_void_inst(InstKind::Store { place: slot, value })?;
-    }
-    builder.terminate(Terminator::Return(None))?;
     let mut referenced = LookupSet::default();
     let mut seen = LookupSet::default();
     let mut work = vec![body];
     while let Some(id) = work.pop() {
         if seen.insert(id) {
-            if let Term::App(head, children) = src.0.get(id) {
+            if let Term::App(head, children) = src.dag.get(id) {
                 if let ("Param", [sym, _]) = (head.as_str(), children.as_slice()) {
                     referenced.insert(src.symbol(*sym)?);
                 } else {
@@ -128,10 +97,51 @@ pub(super) fn lower(
             }
         }
     }
+    let mut locals = LookupMap::default();
+    let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+    let literal = |n| ValueRef::Const(ConstantValue::U32(n));
+    for (i, ((sym, _), input)) in params.iter().zip(&inputs).enumerate() {
+        if !referenced.contains(sym) {
+            continue;
+        }
+        let value = if let Some(binding) = input.storage_binding() {
+            let length = match input.ty.array_size() {
+                Some(Type::Constructed(TypeName::Size(n), _)) => {
+                    literal(u32::try_from(*n).map_err(|_| invalid("buffer extent"))?)
+                }
+                _ => builder
+                    .push_inst(
+                        InstKind::Op {
+                            tag: OpTag::Intrinsic {
+                                id: catalog().known().storage_len,
+                                overload_idx: 0,
+                            },
+                            operands: vec![literal(binding.set), literal(binding.binding)],
+                        },
+                        uint.clone(),
+                    )?
+                    .into(),
+            };
+            builder
+                .push_inst(
+                    InstKind::Op {
+                        tag: OpTag::StorageView(PureViewSource::Storage(binding)),
+                        operands: vec![literal(0), length],
+                    },
+                    input.ty.clone(),
+                )?
+                .into()
+        } else {
+            builder.get_param(i).into()
+        };
+        locals.insert(*sym, value);
+    }
+    lower_region(src, body, &mut builder, locals, Destination::Place(slot), None)?;
+    builder.terminate(Terminator::Return(None))?;
     let accesses = inputs
         .iter()
         .zip(&params)
-        .filter_map(|(input, symbol)| {
+        .filter_map(|(input, (symbol, _))| {
             let slot = input.descriptor_binding()?;
             (input.storage_binding().is_none() || referenced.contains(symbol))
                 .then_some((slot, ResourceAccess::Read))
@@ -172,7 +182,21 @@ fn input(src: &Decode<'_>, id: TermId) -> Result<EntryInput, OptimizeError> {
     let logical = src.ty(*ty)?;
     let mut ty = storage_value_type(&canonical_storage_buffer_ty(&logical));
     let mut host = InputHost::default();
-    let kind = match src.app(*kind)? {
+    let mut decoration = *kind;
+    loop {
+        match src.app(decoration)? {
+            ("NamedInput", [inner, name]) => {
+                host.resource = Some(src.text(*name)?.to_owned());
+                decoration = *inner;
+            }
+            ("BackedInput", [inner, set, slot]) => {
+                host.backing = Some(BindingRef::new(src.u32(*set)?, src.u32(*slot)?));
+                decoration = *inner;
+            }
+            _ => break,
+        }
+    }
+    let kind = match src.app(decoration)? {
         ("BuiltinInput", [n]) => {
             let Some(builtin) = BuiltIn::from_u32(src.u32(*n)?) else {
                 return Err(invalid("SPIR-V builtin"));
@@ -220,13 +244,34 @@ pub(super) fn publish(
     module: &mut ModuleInterface,
     entries: &mut Vec<ShaderEntry>,
 ) -> Result<(), OptimizeError> {
-    if stages.is_empty() {
-        return Ok(());
+    stages.sort_by(|a, b| {
+        (
+            &a.owner,
+            a.operation,
+            matches!(a.entry.execution_model, ExecutionModel::Fragment),
+        )
+            .cmp(&(
+                &b.owner,
+                b.operation,
+                matches!(b.entry.execution_model, ExecutionModel::Fragment),
+            ))
+    });
+    let mut stages = stages.into_iter();
+    while let Some(vs) = stages.next() {
+        let Some(fs) = stages.next() else {
+            return Err(invalid("paired graphics stages"));
+        };
+        publish_draw(vs, fs, module, entries)?;
     }
-    stages.sort_by_key(|s| matches!(s.entry.execution_model, ExecutionModel::Fragment));
-    let [vs, fs] = stages.as_mut_slice() else {
-        return Err(invalid("paired graphics stages"));
-    };
+    Ok(())
+}
+
+fn publish_draw(
+    mut vs: GraphicsStage,
+    mut fs: GraphicsStage,
+    module: &mut ModuleInterface,
+    entries: &mut Vec<ShaderEntry>,
+) -> Result<(), OptimizeError> {
     if !matches!(vs.entry.execution_model, ExecutionModel::Vertex)
         || !matches!(fs.entry.execution_model, ExecutionModel::Fragment)
         || vs.operation != fs.operation
@@ -250,7 +295,7 @@ pub(super) fn publish(
         vertex_inputs: vec![],
         fragment_outputs: vec![],
     };
-    for (stage, kind) in [(&*vs, ShaderStage::Vertex), (&*fs, ShaderStage::Fragment)] {
+    for (stage, kind) in [(&vs, ShaderStage::Vertex), (&fs, ShaderStage::Fragment)] {
         graphics.stages.push(HostStage {
             entry_point: stage.entry.name.clone(),
             owner: stage.owner.clone(),
@@ -281,6 +326,6 @@ pub(super) fn publish(
             }
         }
     }
-    entries.extend(stages.into_iter().map(|stage| stage.entry.into_shader()));
+    entries.extend([vs.entry.into_shader(), fs.entry.into_shader()]);
     Ok(())
 }

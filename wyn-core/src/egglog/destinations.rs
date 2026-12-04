@@ -123,7 +123,7 @@ pub(super) struct Launch {
 
 impl Decode<'_> {
     pub(super) fn launch(&self, name: &str) -> Result<Launch, OptimizeError> {
-        self.2.read(|db| {
+        self.graph.read(|db| {
             let Some(plan) = db.lookup("EntryLaunch", name)? else {
                 return Err(invalid("entry launch plan"));
             };
@@ -154,7 +154,7 @@ impl Decode<'_> {
     }
 
     pub(super) fn entry_output(&self, name: &str) -> Result<Representation, OptimizeError> {
-        self.2.read(|db| {
+        self.graph.read(|db| {
             let Some(rep) = db.lookup("EntryOutput", (name, 0_i64))? else {
                 return Err(invalid("entry output destination"));
             };
@@ -167,7 +167,7 @@ impl Decode<'_> {
             return Err(invalid("event ID"));
         };
         let id = self.number(*n)?;
-        self.2.read(|db| {
+        self.graph.read(|db| {
             let Some(event) = db.eclass_of("Ev", id)? else {
                 return Err(invalid("event site"));
             };

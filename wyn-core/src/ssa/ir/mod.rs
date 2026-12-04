@@ -107,6 +107,8 @@ pub struct BasicBlock {
 
 #[derive(Clone, Debug)]
 pub struct InstNode<I> {
+    /// A scheduled evaluation remains live even when every use of its result folds away.
+    pub required: bool,
     pub data: I,
     pub result: Option<ValueId>,
     pub placement: InstPlacement,
@@ -256,6 +258,7 @@ impl<I, T> Function<I, T> {
                 ty,
             });
             InstNode {
+                required: false,
                 data,
                 result: Some(value),
                 placement,
@@ -274,6 +277,7 @@ impl<I, T> Function<I, T> {
 
     pub fn append_void_inst_with_span(&mut self, block: BlockId, data: I, span: Option<Span>) -> InstId {
         let inst = self.insts.insert(InstNode {
+            required: false,
             data,
             result: None,
             placement: InstPlacement::Block(block),

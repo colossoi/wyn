@@ -3,9 +3,9 @@ use super::destinations::{Representation, Traversal};
 use super::extract::{invalid, Decode};
 use super::region::Event;
 use super::OptimizeError;
-use crate::builtins::{catalog, Purity};
+use crate::builtins::{catalog, BuiltinLowering, Purity};
 use crate::flow::ControlHeader;
-use crate::op::{BinaryOperator, OpTag};
+use crate::op::{BinaryOperator, OpTag, UnaryOperator};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::{ConstantValue, InstKind, PlaceId, Terminator, ValueRef};
 use crate::types::{self, Type, TypeExt, TypeName};
@@ -65,6 +65,7 @@ pub(super) fn lower_region(
     traversal: Option<Traversal>,
 ) -> Result<Option<ValueRef>, OptimizeError> {
     let output = Values {
+        calls: &mut Vec::new(),
         traversal,
         actual,
         src,
@@ -84,8 +85,17 @@ pub(super) fn lower_region(
     }
 }
 
+enum LoopTest {
+    Range {
+        binder: TermId,
+        bound: ValueRef,
+    },
+    While(TermId),
+}
+
 /// Pure expressions have a dominance-scoped cache. Event results belong to one activation.
 struct Values<'a, 'dag> {
+    calls: &'a mut Vec<TermId>,
     src: &'a Decode<'dag>,
     traversal: Option<Traversal>,
     actual: Destination,
@@ -196,6 +206,118 @@ impl Values<'_, '_> {
                 self.builder.switch_to_block(merge)?;
                 Ok(result)
             }
+            (("IndexAt", []), [base, index]) => {
+                let [element] = types else {
+                    return Err(invalid("indexed result type"));
+                };
+                let base = self.value(*base)?;
+                let index = self.value(*index)?;
+                let source = self.builder.func().value_ref_type(base);
+                let element = src.ty(*element)?;
+                if !matches!(
+                    self.builder.func().value_ref_type(index),
+                    Type::Constructed(TypeName::Int(32) | TypeName::UInt(32), _)
+                ) || source.elem_type() != Some(&element)
+                {
+                    return Err(OptimizeError::Unsupported(
+                        "non-scalar array index or shaped result",
+                    ));
+                }
+                let value = if source.array_variant().is_some_and(types::is_array_variant_view) {
+                    let place = ArrayPlace::Value(base).at(self.builder, index, &element)?;
+                    self.builder.push_evaluation(InstKind::Load { place }, element)?
+                } else {
+                    let tag = if source.is_vec() {
+                        OpTag::DynamicExtract
+                    } else if source.array_variant().is_some_and(types::is_array_variant_composite) {
+                        OpTag::Index
+                    } else {
+                        return Err(OptimizeError::Unsupported(
+                            "unresolved indexed array representation",
+                        ));
+                    };
+                    self.builder.push_evaluation(
+                        InstKind::Op {
+                            tag,
+                            operands: vec![base, index],
+                        },
+                        element,
+                    )?
+                };
+                Ok(Some(Output::Value(value.into()).deliver(to, self.builder)?))
+            }
+            (("ForRange", [acc, index, body]), [init, bound]) => {
+                let init = self.value(*init)?;
+                let bound = self.value(*bound)?;
+                let output = self.accumulate(
+                    *acc,
+                    LoopTest::Range {
+                        binder: *index,
+                        bound,
+                    },
+                    *body,
+                    init,
+                )?;
+                Ok(Some(output.deliver(to, self.builder)?))
+            }
+            (("WhileLoop", [acc, condition, body]), [init]) => {
+                let init = self.value(*init)?;
+                let output = self.accumulate(*acc, LoopTest::While(*condition), *body, init)?;
+                Ok(Some(output.deliver(to, self.builder)?))
+            }
+            (("ApplyBinary", [binary]), [a, b]) => {
+                let ("Binary", [name]) = src.app(*binary)? else {
+                    return Err(invalid("binary operator"));
+                };
+                let [ty] = types else {
+                    return Err(invalid("binary result type"));
+                };
+                let op =
+                    BinaryOperator::try_from(src.text(*name)?).map_err(|_| invalid("binary operator"))?;
+                let operands = vec![self.value(*a)?, self.value(*b)?];
+                let value = self.builder.push_evaluation(
+                    InstKind::Op {
+                        tag: OpTag::BinOp(op),
+                        operands,
+                    },
+                    src.ty(*ty)?,
+                )?;
+                Ok(Some(Output::Value(value.into()).deliver(to, self.builder)?))
+            }
+            (("Call", [callee]), _) if matches!(src.app(*callee)?, ("Var", _)) => {
+                let ("Var", [sym, _]) = src.app(*callee)? else {
+                    return Err(invalid("named function"));
+                };
+                let Some(&definition) = src.definitions.get(sym) else {
+                    return Err(invalid("imported function definition"));
+                };
+                let (params, body) = src.function_body(definition)?;
+                if params.len() != args.len() {
+                    return Err(OptimizeError::Unsupported("partial or over-applied helper"));
+                }
+                if self.calls.contains(sym) {
+                    return Err(OptimizeError::Unsupported("recursive shader call"));
+                }
+                let params = params
+                    .into_iter()
+                    .zip(args)
+                    .map(|((sym, _), arg)| Ok((sym, self.value(*arg)?)))
+                    .collect::<Result<_, OptimizeError>>()?;
+                self.calls.push(*sym);
+                let result = Values {
+                    src,
+                    builder: self.builder,
+                    calls: self.calls,
+                    params,
+                    values: LookupMap::default(),
+                    results: LookupMap::default(),
+                    actual: to,
+                    traversal: self.traversal,
+                }
+                .region(body, to);
+                self.calls.pop();
+                result
+            }
             (("Call", [callee]), _) => {
                 let ("Builtin", [_, id, overload]) = src.app(*callee)? else {
                     return Err(OptimizeError::Unsupported("event call target"));
@@ -204,13 +326,25 @@ impl Values<'_, '_> {
                     return Err(invalid("builtin"));
                 };
                 let overload_idx = src.usize(*overload)?;
-                if def.overloads().get(overload_idx).is_none() {
+                let Some(overload) = def.overloads().get(overload_idx) else {
                     return Err(invalid("builtin overload"));
-                }
-                // Current SSA retains effectful intrinsics. Other partial operations require
-                // lowering with the source trap/termination behavior before they can be emitted.
-                if def.raw.purity != Purity::Effectful {
-                    return Err(OptimizeError::Unsupported("partial intrinsic event"));
+                };
+                let known = catalog().known();
+                if def.raw.purity != Purity::Effectful
+                    && !matches!(
+                        overload.lowering,
+                        BuiltinLowering::PrimOp(_)
+                            | BuiltinLowering::ExtInstSplat { .. }
+                            | BuiltinLowering::LinkedSpirv(_)
+                    )
+                    && def.id != known.texture_load
+                    && def.id != known.texture_sample
+                    && def.id != known.length
+                {
+                    return Err(OptimizeError::Output(format!(
+                        "unsupported scheduled intrinsic {}",
+                        def.raw.surface_name
+                    )));
                 }
                 let operands = args.iter().map(|id| self.value(*id)).collect::<Result<_, _>>()?;
                 let inst = InstKind::Op {
@@ -226,14 +360,134 @@ impl Values<'_, '_> {
                         Ok(None)
                     }
                     [ty] => {
-                        let value = self.builder.push_inst(inst, src.ty(*ty)?)?.into();
+                        let value = self.builder.push_evaluation(inst, src.ty(*ty)?)?.into();
                         Ok(Some(Output::Value(value).deliver(to, self.builder)?))
                     }
                     _ => Err(OptimizeError::Unsupported("multi-result intrinsic")),
                 }
             }
-            _ => Err(OptimizeError::Unsupported("SSA event operation")),
+            (("PendingOp", [name, _]), _) => Err(OptimizeError::Output(format!(
+                "unsupported imported {}",
+                src.text(*name)?
+            ))),
+            ((head, _), _) => Err(OptimizeError::Output(format!("unsupported SSA event {head}"))),
         }
+    }
+
+    fn accumulate(
+        &mut self,
+        binder: TermId,
+        test: LoopTest,
+        body: TermId,
+        init: ValueRef,
+    ) -> Result<Output, OptimizeError> {
+        let (acc_sym, acc_ty) = self.src.binder(binder)?;
+        if self.builder.func().value_ref_type(init) != acc_ty {
+            return Err(OptimizeError::Unsupported("loop-carried representation change"));
+        }
+        let header = self.builder.create_block();
+        let condition = self.builder.create_block();
+        let active = self.builder.create_block();
+        let continuing = self.builder.create_block();
+        let end = self.builder.create_block();
+        let acc = self.builder.add_block_param(header, acc_ty.clone()).into();
+        let output = self.builder.add_block_param(end, acc_ty.clone()).into();
+        let mut initial = vec![init];
+        let index = if let LoopTest::Range { binder, bound } = test {
+            let (sym, ty) = self.src.binder(binder)?;
+            if self.builder.func().value_ref_type(bound) != ty {
+                return Err(invalid("loop bound type"));
+            }
+            let (zero, one) = match ty {
+                Type::Constructed(TypeName::Int(32), _) => (ConstantValue::I32(0), ConstantValue::I32(1)),
+                Type::Constructed(TypeName::UInt(32), _) => (ConstantValue::U32(0), ConstantValue::U32(1)),
+                _ => return Err(OptimizeError::Unsupported("loop index type")),
+            };
+            initial.push(ValueRef::Const(zero));
+            let i = self.builder.add_block_param(header, ty.clone()).into();
+            self.params.insert(sym, i);
+            Some((i, sym, ty, one, bound))
+        } else {
+            None
+        };
+        self.builder.terminate(Terminator::Branch {
+            target: header,
+            args: initial,
+        })?;
+        self.builder.switch_to_block(header)?;
+        self.builder.set_control_header(
+            header,
+            ControlHeader::Loop {
+                merge: end,
+                continue_block: continuing,
+            },
+        );
+        self.builder.terminate(Terminator::Branch {
+            target: condition,
+            args: vec![],
+        })?;
+        self.builder.switch_to_block(condition)?;
+        self.params.insert(acc_sym, acc);
+        let dominating = std::mem::take(&mut self.values);
+        let cond = match (&test, &index) {
+            (LoopTest::Range { .. }, Some((i, _, _, _, bound))) => self
+                .builder
+                .push_inst(
+                    InstKind::Op {
+                        tag: OpTag::BinOp(BinaryOperator::Less),
+                        operands: vec![*i, *bound],
+                    },
+                    types::bool_type(),
+                )?
+                .into(),
+            (LoopTest::While(region), None) => {
+                let Some(value) = self.region(*region, Destination::Virtual)? else {
+                    return Err(invalid("while condition"));
+                };
+                value.value(self.builder)?
+            }
+            _ => return Err(invalid("loop induction variable")),
+        };
+        self.builder.terminate(Terminator::CondBranch {
+            cond,
+            then_target: active,
+            then_args: vec![],
+            else_target: end,
+            else_args: vec![acc],
+        })?;
+        self.builder.switch_to_block(active)?;
+        let Some(next) = self.region(body, Destination::Virtual)? else {
+            return Err(invalid("loop body value"));
+        };
+        let next_acc = next.value(self.builder)?;
+        if self.builder.func().value_ref_type(next_acc) != acc_ty {
+            return Err(invalid("loop body result type"));
+        }
+        self.params.remove(&acc_sym);
+        self.values = dominating;
+        self.builder.terminate(Terminator::Branch {
+            target: continuing,
+            args: vec![],
+        })?;
+        self.builder.switch_to_block(continuing)?;
+        let mut args = vec![next_acc];
+        if let Some((i, sym, ty, one, _)) = index {
+            self.params.remove(&sym);
+            args.push(
+                self.builder
+                    .push_inst(
+                        InstKind::Op {
+                            tag: OpTag::BinOp(BinaryOperator::Add),
+                            operands: vec![i, ValueRef::Const(one)],
+                        },
+                        ty,
+                    )?
+                    .into(),
+            );
+        }
+        self.builder.terminate(Terminator::Branch { target: header, args })?;
+        self.builder.switch_to_block(end)?;
+        Ok(Output::Value(output))
     }
 
     fn map(
@@ -334,8 +588,12 @@ impl Values<'_, '_> {
                     i32::try_from(src.number(*n)?).map_err(|_| invalid("i32 literal"))?,
                 )))
             }
+            ("IntLit", [ty, n]) if src.ty(*ty)? == Type::Constructed(TypeName::UInt(32), vec![]) => {
+                let n = src.text(*n)?.parse().map_err(|_| invalid("u32 literal"))?;
+                return Ok(ValueRef::Const(ConstantValue::U32(n)));
+            }
             ("BoolLit", [b]) => {
-                let Term::Lit(Literal::Bool(b)) = src.0.get(*b) else {
+                let Term::Lit(Literal::Bool(b)) = src.dag.get(*b) else {
                     return Err(invalid("bool literal"));
                 };
                 return Ok(ValueRef::Const(ConstantValue::Bool(*b)));
@@ -378,10 +636,93 @@ impl Values<'_, '_> {
                     src.ty(*ty)?,
                 )
             }
-            ("If", [cond, yes, no]) if src.app(*yes)?.0 == "F32" && src.app(*no)?.0 == "F32" => (
-                InstKind::select(self.value(*no)?, self.value(*yes)?, self.value(*cond)?),
-                types::f32(),
-            ),
+            ("If", [cond, yes, no]) => {
+                let no = self.value(*no)?;
+                let yes = self.value(*yes)?;
+                let cond = self.value(*cond)?;
+                let ty = self.builder.func().value_ref_type(yes);
+                if self.builder.func().value_ref_type(no) != ty {
+                    return Err(invalid("matching conditional result types"));
+                }
+                if !matches!(
+                    &ty,
+                    Type::Constructed(
+                        TypeName::Bool
+                            | TypeName::Int(_)
+                            | TypeName::UInt(_)
+                            | TypeName::Float(_)
+                            | TypeName::Vec,
+                        _
+                    )
+                ) {
+                    // Aggregate selects have no portable WGSL instruction. Merge the already available values.
+                    let Some(header) = self.builder.current_block() else {
+                        return Err(invalid("conditional header"));
+                    };
+                    let then_block = self.builder.create_block();
+                    let else_block = self.builder.create_block();
+                    let merge = self.builder.create_block();
+                    let result = self.builder.add_block_param(merge, ty).into();
+                    self.builder.set_control_header(header, ControlHeader::Selection { merge });
+                    self.builder.terminate(Terminator::CondBranch {
+                        cond,
+                        then_target: then_block,
+                        then_args: vec![],
+                        else_target: else_block,
+                        else_args: vec![],
+                    })?;
+                    for (block, selected) in [(then_block, yes), (else_block, no)] {
+                        self.builder.switch_to_block(block)?;
+                        self.builder.terminate(Terminator::Branch {
+                            target: merge,
+                            args: vec![selected],
+                        })?;
+                    }
+                    self.builder.switch_to_block(merge)?;
+                    self.values.insert(id, result);
+                    return Ok(result);
+                }
+                (InstKind::select(no, yes, cond), ty)
+            }
+            ("BinaryValue", [ty, op, a, b]) => {
+                let ("Binary", [name]) = src.app(*op)? else {
+                    return Err(invalid("binary operator"));
+                };
+                let op =
+                    BinaryOperator::try_from(src.text(*name)?).map_err(|_| invalid("binary operator"))?;
+                (
+                    InstKind::Op {
+                        tag: OpTag::BinOp(op),
+                        operands: vec![self.value(*a)?, self.value(*b)?],
+                    },
+                    src.ty(*ty)?,
+                )
+            }
+            ("UnaryValue", [ty, op, a]) => {
+                let ("Unary", [name]) = src.app(*op)? else {
+                    return Err(invalid("unary operator"));
+                };
+                let op =
+                    UnaryOperator::try_from(src.text(*name)?).map_err(|_| invalid("unary operator"))?;
+                (
+                    InstKind::Op {
+                        tag: OpTag::UnaryOp(op),
+                        operands: vec![self.value(*a)?],
+                    },
+                    src.ty(*ty)?,
+                )
+            }
+            ("Tuple", [ty, fields]) => {
+                let operands =
+                    src.vector(*fields)?.iter().map(|v| self.value(*v)).collect::<Result<_, _>>()?;
+                (
+                    InstKind::Op {
+                        tag: OpTag::Tuple,
+                        operands,
+                    },
+                    src.ty(*ty)?,
+                )
+            }
             ("VecLit", [ty, fields]) => {
                 let operands =
                     src.vector(*fields)?.iter().map(|v| self.value(*v)).collect::<Result<_, _>>()?;
@@ -393,22 +734,21 @@ impl Values<'_, '_> {
                     src.ty(*ty)?,
                 )
             }
-            ("TupleProj", [_, tuple, index]) => {
-                let ("Tuple", [_, fields]) = src.app(*tuple)? else {
-                    return Err(invalid("vertex tuple"));
-                };
-                let index = src.usize(*index)?;
-                let fields = src.vector(*fields)?;
-                let Some(selected) = fields.get(index) else {
-                    return Err(invalid("vertex tuple field"));
-                };
-                // The current vertex ABI packages position with unit. Only unit fields can be discarded.
-                for (i, &field) in fields.iter().enumerate() {
-                    if i != index && src.app(field)?.0 != "UnitLit" {
-                        return Err(OptimizeError::Unsupported("discarded vertex tuple field"));
-                    }
+            ("TupleProj", [ty, tuple, index]) => {
+                let index = src.u32(*index)?;
+                if let ("Tuple" | "VecLit", [_, fields]) = src.app(*tuple)? {
+                    let Some(&field) = src.vector(*fields)?.get(index as usize) else {
+                        return Err(invalid("projection field"));
+                    };
+                    return self.value(field);
                 }
-                return self.value(*selected);
+                (
+                    InstKind::Op {
+                        tag: OpTag::Project { index },
+                        operands: vec![self.value(*tuple)?],
+                    },
+                    src.ty(*ty)?,
+                )
             }
             (head, _) => {
                 return Err(OptimizeError::Output(format!(

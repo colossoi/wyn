@@ -67,6 +67,8 @@
     (sort Exprs (Vec Expr)))
 
 (datatype ShaderInput
+    (NamedInput ShaderInput String)
+    (BackedInput ShaderInput i64 i64)
     (BuiltinInput i64)
     (StorageInput i64 i64)
     (UniformInput i64 i64)
@@ -78,7 +80,7 @@
 (datatype Draw (DirectDraw i64 i64 i64 i64))
 (datatype StageInterface (StageDef String i64 Draw Parameters ShaderOutput))
 (datatype Body (EmptyBody) (UnitBody Region) (ReturnBody Region) (BufferBody SymbolId Parameter Region) (StubBody Region)
-    (VertexBody StageInterface Region) (FragmentStub StageInterface Region))
+    (VertexBody StageInterface Region) (FragmentBody StageInterface Region))
 (datatype Entry (EntryDef String Body))
 (relation ProgramEntry (Entry))
 (function DefinitionBody (SymbolId) Region :no-merge)

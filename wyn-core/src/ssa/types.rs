@@ -413,14 +413,7 @@ impl FuncBody {
     }
 
     pub(crate) fn value_ref_type(&self, value: ValueRef) -> Type<TypeName> {
-        let name = match value {
-            ValueRef::Ssa(value) => return self.get_value_type(value).clone(),
-            ValueRef::Const(ConstantValue::I32(_)) => TypeName::Int(32),
-            ValueRef::Const(ConstantValue::U32(_)) => TypeName::UInt(32),
-            ValueRef::Const(ConstantValue::F32(_)) => TypeName::Float(32),
-            ValueRef::Const(ConstantValue::Bool(_)) => TypeName::Bool,
-        };
-        Type::Constructed(name, vec![])
+        self.inner.value_ref_type(value)
     }
 
     /// Get a block by ID.
@@ -731,5 +724,18 @@ impl<I, O, S> EntryPoint<I, O, S> {
             accesses.insert(binding, access);
         }
         accesses
+    }
+}
+
+impl super::ir::Function<InstKind, Type<TypeName>> {
+    pub(crate) fn value_ref_type(&self, value: ValueRef) -> Type<TypeName> {
+        let name = match value {
+            ValueRef::Ssa(value) => return self.value_type(value).clone(),
+            ValueRef::Const(ConstantValue::I32(_)) => TypeName::Int(32),
+            ValueRef::Const(ConstantValue::U32(_)) => TypeName::UInt(32),
+            ValueRef::Const(ConstantValue::F32(_)) => TypeName::Float(32),
+            ValueRef::Const(ConstantValue::Bool(_)) => TypeName::Bool,
+        };
+        Type::Constructed(name, vec![])
     }
 }

@@ -1,12 +1,13 @@
 use super::{Import, OpenRegion, TlcTerm};
-use crate::ast::Span;
+use crate::ast::{BinaryOp, Span};
 use crate::egglog::extract::Decode;
 use crate::egglog::FUNDAMENTAL_TYPES;
+use crate::op::BinaryOperator;
 use crate::tlc::data::{ExplicitCapturesPayload, ExplicitClosurePayload};
 use crate::tlc::{TermIdSource, TermKind, VarRef};
 use crate::types::Type;
 use crate::{types, LookupMap, SymbolId};
-use egglog_engine::EGraph;
+use egglog_engine::{EGraph, Write};
 use std::sync::atomic::{AtomicI32, Ordering};
 use wyn_base::Interner;
 
@@ -20,17 +21,94 @@ fn node(
 // Atomic entries are outside the SSA milestone. Give the external call its actual fetch-add
 // semantics here to observe evaluation of the terms returned by the production extractor.
 fn atomic_add(ids: &mut TermIdSource) -> TlcTerm {
+    let one = node(ids, TermKind::IntLit("1".into()));
+    atomic_add_amount(ids, one)
+}
+
+fn atomic_add_amount(ids: &mut TermIdSource, amount: TlcTerm) -> TlcTerm {
     let ty = types::function(types::i32(), types::function(types::i32(), types::i32()));
     let func = TlcTerm::fresh(ids, ty, Span::generated(), TermKind::Extern("atomic_add".into()));
     let counter = node(ids, TermKind::Var(VarRef::Symbol(SymbolId(1))));
-    let one = node(ids, TermKind::IntLit("1".into()));
     node(
         ids,
         TermKind::App {
             func: func.into(),
-            args: vec![counter, one],
+            args: vec![counter, amount],
         },
     )
+}
+
+#[test]
+fn required_atomic_order_survives_erasure_of_the_value_dependency() {
+    let mut ids = TermIdSource::new();
+    let a = atomic_add(&mut ids);
+    let binary = |ids: &mut TermIdSource, op, left, right| {
+        let ty = types::function(types::i32(), types::function(types::i32(), types::i32()));
+        let func = TlcTerm::fresh(ids, ty, Span::generated(), TermKind::BinOp(BinaryOp { op }));
+        node(
+            ids,
+            TermKind::App {
+                func: func.into(),
+                args: vec![left, right],
+            },
+        )
+    };
+    let zero = node(&mut ids, TermKind::IntLit("0".into()));
+    let one = node(&mut ids, TermKind::IntLit("1".into()));
+    let product = binary(&mut ids, BinaryOperator::Multiply, a, zero);
+    let amount = binary(&mut ids, BinaryOperator::Add, product, one);
+    let b = atomic_add_amount(&mut ids, amount);
+    let mut graph = EGraph::default();
+    graph.parse_and_run_program(None, include_str!("schema.egg")).unwrap();
+    let mut types = Interner::new();
+    let root = graph
+        .update(|sink| {
+            let mut import = Import {
+                sink,
+                types: &mut types,
+                locals: LookupMap::default(),
+                benchmark_defaults: false,
+                next_event: 0,
+                region: OpenRegion::default(),
+            };
+            let root = import.region(&b).unwrap().value;
+            let symbol = import.symbol(SymbolId(3)).unwrap();
+            import.sink.set("DefinitionBody", symbol, root)?;
+            Ok(root)
+        })
+        .unwrap();
+    graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (rewrite (Mul (TyI32) x (I32 0)) (I32 0) :ruleset scalar-folding)
+        (run-schedule (saturate scalar-folding))
+        (check (= r (DefinitionBody (Sym 3))) (= r (RegionDef events orders (Result b 0)))
+               (RunsLast r b) (MustPrecede a b) (set-contains orders (MustPrecede a b)))
+    "#,
+        )
+        .unwrap();
+    let (dag, term, _) = graph.extract_value(graph.get_sort_by_name("Region").unwrap(), root).unwrap();
+    let arena = types.into_arena();
+    let src = Decode {
+        dag: &dag,
+        types: &arena,
+        graph: &graph,
+        definitions: &Default::default(),
+    };
+    let plan = src.schedule(term).unwrap();
+    let [first, second] = plan.events.as_slice() else {
+        panic!("expected both atomic evaluations")
+    };
+    let ("Result", [returned, _]) = src.app(plan.result).unwrap() else {
+        panic!("expected the second result")
+    };
+    assert_ne!(first.id, second.id);
+    assert_eq!(second.id, *returned);
+    assert_eq!(
+        first.args, second.args,
+        "the folded second increment is the same constant one"
+    );
 }
 
 #[test]
@@ -89,7 +167,12 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
     let sort = graph.get_sort_by_name("Region").unwrap();
     for (root, expected, count) in [(roots[0], [0, 0], 1), (roots[1], [0, 1], 2)] {
         let (dag, root, _) = graph.extract_value(sort, root).unwrap();
-        let src = Decode(&dag, &types, &graph);
+        let src = Decode {
+            dag: &dag,
+            types: &types,
+            graph: &graph,
+            definitions: &Default::default(),
+        };
         let counter = AtomicI32::new(0);
         let plan = src.schedule(root).unwrap();
         let mut values = LookupMap::default();
@@ -158,7 +241,12 @@ fn fundamental_types_round_trip_without_arena_slots() {
     let sort = graph.get_sort_by_name("Type").unwrap();
     for (value, head, ty) in values {
         let (dag, root, _) = graph.extract_value(sort, value).unwrap();
-        let src = Decode(&dag, &arena, &graph);
+        let src = Decode {
+            dag: &dag,
+            types: &arena,
+            graph: &graph,
+            definitions: &Default::default(),
+        };
         assert_eq!(src.app(root).unwrap(), (*head, &[][..]));
         assert_eq!(src.ty(root).unwrap(), ty);
     }

@@ -196,7 +196,9 @@ fn forward_aggregate_reads(body: &mut FuncBody) {
             }
             let data = &body.inner.insts[instruction].data;
             if let (InstKind::Load { place }, Some(result)) = (data, node.result) {
-                loaded.insert(result, *place);
+                if !node.required {
+                    loaded.insert(result, *place);
+                }
             } else if matches!(
                 data,
                 InstKind::Op {

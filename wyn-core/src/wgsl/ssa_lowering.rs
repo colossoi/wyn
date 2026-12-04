@@ -142,6 +142,16 @@ pub fn wgsl_mangle(name: &str) -> String {
     out
 }
 
+// The compact names f0..f9 also occur in fixed-layout view descriptors. Larger
+// tuples need a prefix that cannot collide with WGSL type names such as f16.
+fn tuple_field(index: usize) -> String {
+    if index < 10 {
+        format!("f{index}")
+    } else {
+        format!("field{index}")
+    }
+}
+
 /// Validate that a host-contract name is a legal WGSL identifier.
 pub fn validate_wgsl_identifier(name: &str) -> core::result::Result<(), String> {
     if name.is_empty() {
@@ -813,7 +823,7 @@ impl<'a> LowerCtx<'a> {
         let name = format!("VsOut{}", self.output_struct_counter);
         self.output_struct_counter += 1;
         let numbered: Vec<(String, String, String)> =
-            fields.into_iter().enumerate().map(|(i, (attr, ty))| (format!("f{}", i), attr, ty)).collect();
+            fields.into_iter().enumerate().map(|(i, (attr, ty))| (tuple_field(i), attr, ty)).collect();
         self.output_structs.insert(sig, (name.clone(), numbered));
         name
     }
@@ -897,8 +907,10 @@ impl<'a> LowerCtx<'a> {
         };
         let mut fields = Vec::with_capacity(components.len());
         for (field, component_ty) in components.iter().enumerate() {
-            let projected =
-                elements.iter().map(|element| format!("({element}).f{field}")).collect::<Vec<_>>();
+            let projected = elements
+                .iter()
+                .map(|element| format!("({element}).{}", tuple_field(field)))
+                .collect::<Vec<_>>();
             fields.push(self.addressable_composite_expr(component_ty, &projected)?);
         }
         let wgsl_ty = self.type_emitter.type_to_wgsl(ty)?;
@@ -979,7 +991,7 @@ impl<'a> LowerCtx<'a> {
         for (name, field_types) in structs {
             writeln!(output, "struct {} {{", name)?;
             for (i, ft) in field_types.iter().enumerate() {
-                writeln!(output, "    f{}: {},", i, ft)?;
+                writeln!(output, "    {}: {},", tuple_field(i), ft)?;
             }
             writeln!(output, "}}")?;
             writeln!(output)?;
@@ -1616,7 +1628,7 @@ impl<'a> LowerCtx<'a> {
                     // position, which mirrors the order we pushed above
                     // (i.e. the order of `non_storage_outputs`).
                     for (pos, (orig_index, _)) in non_storage_outputs.iter().enumerate() {
-                        index_to_field.insert(*orig_index, format!("_out_struct.f{}", pos));
+                        index_to_field.insert(*orig_index, format!("_out_struct.{}", tuple_field(pos)));
                     }
                     multi_output_struct = Some((struct_name.clone(), index_to_field));
                     (struct_name, false)
@@ -2087,8 +2099,10 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
 
         let mut fields = Vec::with_capacity(components.len());
         for (field, component_ty) in components.iter().enumerate() {
-            let projected =
-                elements.iter().map(|element| format!("({element}).f{field}")).collect::<Vec<_>>();
+            let projected = elements
+                .iter()
+                .map(|element| format!("({element}).{}", tuple_field(field)))
+                .collect::<Vec<_>>();
             fields.push(self.array_literal_expr(component_ty, &projected)?);
         }
         let wgsl_ty = self.ctx.type_emitter.type_to_wgsl(result_ty)?;
@@ -2370,7 +2384,7 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
                                         "aggregate place requires a constant field"
                                     ));
                                 };
-                                format!("{parent}.f{field}")
+                                format!("{parent}.{}", tuple_field(field as usize))
                             } else {
                                 let idx = self.get_value(*index)?;
                                 format!("{parent}[{idx}]")
@@ -2564,7 +2578,7 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
                                         if i == index as usize {
                                             replacement.clone()
                                         } else {
-                                            format!("{original}.f{i}")
+                                            format!("{original}.{}", tuple_field(i))
                                         }
                                     })
                                     .collect();
@@ -2579,10 +2593,10 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
                             let result = self.emit_mutable_binding(output, result_id, &ty, &original)?;
                             writeln!(
                                 output,
-                                "{}{}.f{} = {};",
+                                "{}{}.{} = {};",
                                 self.ctx.indent_str(),
                                 result,
-                                index,
+                                tuple_field(index as usize),
                                 replacement
                             )?;
                             continue;
@@ -3095,7 +3109,7 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
                         // as structs, so they keep the `.fN` field access below.)
                         Ok(format!("{}[{}]", base_val, index))
                     } else {
-                        Ok(format!("{}.f{}", base_val, index))
+                        Ok(format!("{}.{}", base_val, tuple_field(*index as usize)))
                     }
                 }
 

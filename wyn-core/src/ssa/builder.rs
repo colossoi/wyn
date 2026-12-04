@@ -5,6 +5,7 @@
 
 use crate::ast::{Span, TypeName};
 use crate::ssa;
+use crate::ssa::ir::ValueDef;
 use polytype::Type;
 
 pub use super::ir::BuilderError;
@@ -95,6 +96,20 @@ impl FuncBuilder {
     /// Push an instruction that produces a value.
     pub fn push_inst(&mut self, kind: InstKind, ty: Type<TypeName>) -> Result<ValueId, BuilderError> {
         self.inner.push_inst(kind, ty)
+    }
+
+    /// Emit a scheduled operation whose evaluation must survive use-based cleanup.
+    pub(crate) fn push_evaluation(
+        &mut self,
+        kind: InstKind,
+        ty: Type<TypeName>,
+    ) -> Result<ValueId, BuilderError> {
+        let value = self.push_inst(kind, ty)?;
+        let ValueDef::Inst { inst } = self.func().values[value].def else {
+            unreachable!("push_inst returned a parameter")
+        };
+        self.func_mut().insts[inst].required = true;
+        Ok(value)
     }
 
     /// Push an instruction with a source span attached for error blame.

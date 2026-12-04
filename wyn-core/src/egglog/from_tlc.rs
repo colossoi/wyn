@@ -60,6 +60,21 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
             .program(source))
         })
     })??;
+    if std::env::var_os("WYN_EGGLOG_PROFILE").is_some() {
+        super::loop_benchmark::snapshot(&graph, "import")?;
+        let count = graph.get_size("DefinitionBody");
+        if count != source.defs.len() {
+            return Err(OptimizeError::Output(format!(
+                "imported {count} of {} definitions",
+                source.defs.len()
+            )));
+        }
+    }
+    if std::env::var_os("WYN_EGGLOG_LOCAL_EARLY").is_some() {
+        if let Ok(stages) = std::env::var("WYN_EGGLOG_STAGE") {
+            super::loop_benchmark::run(&mut graph, &stages)?;
+        }
+    }
     timing::time("egglog / type queries", || {
         graph.parse_and_run_program(None, "(run-schedule (saturate value-types))")
     })?;
@@ -76,8 +91,7 @@ enum Binding {
     Parameter,
 }
 
-// The latest producer is sufficient to avoid redundant source-order edges while importing
-// conservatively ordered TLC. Actual data dependencies remain in the expression operands.
+// Temporary benchmark defaults use this provenance to keep values that depend on events.
 #[derive(Clone, Copy)]
 struct Operand {
     value: Value,
@@ -91,7 +105,6 @@ struct OpenRegion {
     capture: Option<i64>,
     events: BTreeSet<Value>,
     orders: BTreeSet<Value>,
-    sinks: BTreeSet<i64>,
 }
 
 struct Import<'a, 'db, 't> {
@@ -135,23 +148,30 @@ impl Import<'_, '_, '_> {
                 && decl.source_entry.is_none()
                 && decl.graphics_group.is_none()
                 && !decl.buffer_demand;
-            // Temporary milestone: compile the first reflection draw's vertex shader.
-            // Its paired fragment keeps the authored ABI with a placeholder body.
+            // Temporary coverage: TinyPorto's full-screen triangle passes share the blit vertex ABI.
             let selected = decl
                 .graphics_group
                 .as_ref()
                 .and_then(|group| Some((group, source.symbols.get(group.root)?.as_str())))
-                .filter(|(group, owner)| group.operation == 0 && *owner == "tinyporto_frame");
+                .filter(|(group, owner)| {
+                    *owner == "tinyporto_frame"
+                        && matches!(
+                            group.invocation.draw,
+                            DrawCall::Direct {
+                                vertex_count: 3,
+                                instance_count: 1,
+                                first_vertex: 0,
+                                first_instance: 0
+                            }
+                        )
+                });
             let name = decl.name.as_str();
             let body = match (selected, decl.outputs.as_slice()) {
                 (Some((group, owner)), [_]) => {
                     let interface = self.graphics_interface(entry, &def.body, group, owner)?;
                     let kind = match decl.entry_kind {
                         EntryKind::Vertex => "VertexBody",
-                        EntryKind::Fragment => {
-                            stub_interfaces += 1;
-                            "FragmentStub"
-                        }
+                        EntryKind::Fragment => "FragmentBody",
                         _ => return Err(OptimizeError::Unsupported("non-graphics stage in selected draw")),
                     };
                     let actual = self.sink.add("OutputParameter", 0_i64)?;
@@ -230,7 +250,7 @@ impl Import<'_, '_, '_> {
             return Err(OptimizeError::Output("program has no entries".into()));
         }
         if stub_interfaces > 0 {
-            log::warn!("egglog benchmark: {stub_interfaces} stub entry interfaces");
+            log::warn!("egglog benchmark: {stub_interfaces} stub entry bodies");
         }
         Ok(())
     }
@@ -304,10 +324,6 @@ impl Import<'_, '_, '_> {
                 } else if let Some(b) = extract_sampler_binding(param) {
                     ("SamplerInput", b)
                 } else if let Some(b) = extract_texture_binding(param) {
-                    if extract_texture_resource(param).is_some() || extract_texture_backing(param).is_some()
-                    {
-                        return Err(OptimizeError::Unsupported("internally backed texture input"));
-                    }
                     ("TextureInput", b)
                 } else {
                     return Err(OptimizeError::Output(format!(
@@ -315,7 +331,20 @@ impl Import<'_, '_, '_> {
                         param.name
                     )));
                 };
-                self.sink.add(kind, (i64::from(binding.set), i64::from(binding.binding)))?
+                let mut input =
+                    self.sink.add(kind, (i64::from(binding.set), i64::from(binding.binding)))?;
+                if kind == "TextureInput" {
+                    if let Some(resource) = extract_texture_resource(param) {
+                        input = self.sink.add("NamedInput", (input, resource.as_str()))?;
+                    }
+                    if let Some(backing) = extract_texture_backing(param) {
+                        input = self.sink.add(
+                            "BackedInput",
+                            (input, i64::from(backing.set), i64::from(backing.binding)),
+                        )?;
+                    }
+                }
+                input
             };
             let ty = self.ty(ty)?;
             inputs.push(self.sink.add("ShaderParam", (param.name.as_str(), ty, input))?);
@@ -417,11 +446,8 @@ impl Import<'_, '_, '_> {
     }
 
     fn finish_region(&mut self, child: OpenRegion, result: Operand) -> Result<Operand, OptimizeError> {
-        // A finite DAG with one sink puts every other member before that sink.
-        // Tracking only known dependency edges can leave extra candidates, which is conservative.
-        let exit = result
-            .latest
-            .filter(|id| child.events.len() > 1 && child.sinks.len() == 1 && child.sinks.contains(id));
+        // Each adjacent pair of local events is explicitly ordered during import.
+        let exit = child.last.filter(|_| child.events.len() > 1);
         let events = self.sink.container_to_value(SetContainer {
             data: child.events,
             do_rebuild: true,
@@ -446,7 +472,7 @@ impl Import<'_, '_, '_> {
         self.finish_region(child, result)
     }
 
-    fn event(&mut self, op: Value, args: Operand, result_ty: &Type) -> Result<Operand, OptimizeError> {
+    fn event(&mut self, op: Value, args: Value, result_ty: &Type) -> Result<Operand, OptimizeError> {
         let n = self.next_event;
         self.next_event += 1;
         let id = self.sink.add("Ev", n)?;
@@ -457,14 +483,10 @@ impl Import<'_, '_, '_> {
             let ty = self.ty(result_ty)?;
             self.vector(vec![ty])
         };
-        let event = self.sink.add("Eval", (id, op, args.value, types))?;
+        let event = self.sink.add("Eval", (id, op, args, types))?;
         self.region.events.insert(event);
-        self.region.sinks.insert(n);
-        if let Some(producer) = args.latest {
-            self.region.sinks.remove(&producer);
-        }
-        if let Some(prev) = self.region.last.filter(|p| Some(*p) != args.latest) {
-            self.region.sinks.remove(&prev);
+        // A rewrite can erase a Result operand. Required source order survives on this edge.
+        if let Some(prev) = self.region.last {
             let prev = self.sink.add("Ev", prev)?;
             self.region.orders.insert(self.sink.add("MustPrecede", (prev, id))?);
         }
@@ -507,10 +529,7 @@ impl Import<'_, '_, '_> {
         result?;
         let children = self.operands(&children);
         let op = self.sink.add("PendingOp", (name, children.value))?;
-        let args = Operand {
-            value: self.vector(vec![]),
-            latest: children.latest,
-        };
+        let args = self.vector(vec![]);
         self.event(op, args, &term.ty)
     }
 
@@ -574,7 +593,7 @@ impl Import<'_, '_, '_> {
                     if !op.op.is_speculatable() {
                         let op = self.sink.add("Binary", op.op.symbol())?;
                         let op = self.sink.add("ApplyBinary", op)?;
-                        let args = self.operands(&[a, b]);
+                        let args = self.vector(vec![a.value, b.value]);
                         return self.event(op, args, &term.ty);
                     }
                     latest = a.latest.max(b.latest);
@@ -611,10 +630,9 @@ impl Import<'_, '_, '_> {
                 }
                 _ => {
                     let func = self.term(func)?;
-                    let mut args = self.terms(args)?;
-                    args.latest = args.latest.max(func.latest);
+                    let args = self.terms(args)?;
                     let op = self.sink.add("Call", func.value)?;
-                    return self.event(op, args, &term.ty);
+                    return self.event(op, args.value, &term.ty);
                 }
             },
             TermKind::Let { name, rhs, body, .. } => {
@@ -643,8 +661,7 @@ impl Import<'_, '_, '_> {
                     let yes = self.finish_region(yes_region, yes)?;
                     let no = self.finish_region(no_region, no)?;
                     let op = self.sink.add("Choose", (yes.value, no.value))?;
-                    let mut args = self.operands(&[cond]);
-                    args.latest = args.latest.max(yes.latest).max(no.latest);
+                    let args = self.vector(vec![cond.value]);
                     return self.event(op, args, &term.ty);
                 }
             }
@@ -681,14 +698,14 @@ impl Import<'_, '_, '_> {
                 let inner = self.term(inner)?;
                 let target = self.ty(target_ty)?;
                 let op = self.sink.add("ConvertTo", target)?;
-                let args = self.operands(&[inner]);
+                let args = self.vector(vec![inner.value]);
                 return self.event(op, args, &term.ty);
             }
             TermKind::Index { array, index } => {
                 let array = self.term(array)?;
                 let index = self.term(index)?;
                 let op = self.sink.add("IndexAt", RawValues(vec![]))?;
-                let args = self.operands(&[array, index]);
+                let args = self.vector(vec![array.value, index.value]);
                 return self.event(op, args, &term.ty);
             }
             TermKind::Extern(name) => self.sink.add("Extern", (ty, name.as_str()))?,
@@ -724,12 +741,10 @@ impl Import<'_, '_, '_> {
                     self.locals.insert(*sym, Binding::Local(value));
                 }
                 let body = self.region(body)?;
-                let mut args = self.operands(&inputs);
-                args.latest = args.latest.max(body.latest);
+                let args = self.operands(&inputs);
                 let op = match (kind, iteration) {
                     (LoopKind::While { cond }, None) => {
                         let cond = self.region(cond)?;
-                        args.latest = args.latest.max(cond.latest);
                         self.sink.add("WhileLoop", (accumulator, cond.value, body.value))?
                     }
                     (_, Some((sym, binder))) => {
@@ -744,7 +759,7 @@ impl Import<'_, '_, '_> {
                 for (sym, _, _) in init_bindings {
                     self.locals.remove(sym);
                 }
-                return self.event(op, args, &term.ty);
+                return self.event(op, args.value, &term.ty);
             }
             TermKind::Soac(SoacOp::Map { lam, inputs }) => {
                 let ([ArrayExpr::Var(VarRef::Symbol(input), input_ty)], [(_, element_ty)]) =
@@ -763,8 +778,7 @@ impl Import<'_, '_, '_> {
                 let arg = self.variable(*input, input_ty)?;
                 let callback = self.term(&lam.lam.body)?;
                 let op = self.sink.add("Map", callback.value)?;
-                let mut args = self.operands(&[arg]);
-                args.latest = args.latest.max(callback.latest);
+                let args = self.vector(vec![arg.value]);
                 return self.event(op, args, &term.ty);
             }
             TermKind::ArrayExpr(_) | TermKind::Soac(_) => {

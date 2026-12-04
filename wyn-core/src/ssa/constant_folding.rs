@@ -32,6 +32,9 @@ pub(super) fn fold(body: &mut FuncBody) {
     for id in order {
         function.insts[id].data.substitute_values(&mut |value| replacements.resolve(value));
         let node = &function.insts[id];
+        if node.required {
+            continue;
+        }
         let (Some(result), InstKind::Op { tag, operands }) = (node.result, &node.data) else {
             continue;
         };

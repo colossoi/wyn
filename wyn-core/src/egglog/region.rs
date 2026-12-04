@@ -52,7 +52,7 @@ impl Decode<'_> {
             if !seen.insert(term) {
                 continue;
             }
-            if let Term::App(head, args) = self.0.get(term) {
+            if let Term::App(head, args) = self.dag.get(term) {
                 match (head.as_str(), args.as_slice()) {
                     ("Result", [id, i]) => {
                         uses.insert((*id, self.usize(*i)?));

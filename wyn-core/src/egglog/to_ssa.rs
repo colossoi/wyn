@@ -1,6 +1,6 @@
 //! Extract host-visible entries and lower their bodies into destination-passing SSA.
 use super::destinations::Representation;
-use super::extract::{invalid, Decode};
+use super::extract::{extract_program, invalid, Decode};
 use super::values::{lower_region, Destination};
 use super::{graphics, HostPrepared, OptimizeError, Program};
 use crate::ast::Span;
@@ -45,26 +45,26 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
             }
         }
     }
-    let (rows, _, dag) = timing::time("egglog / extract entries", || {
-        program.graph.function_to_dag("ProgramEntry", usize::MAX, false)
-    })?;
+    let extracted = timing::time("egglog / extract entries", || extract_program(&program.graph))?;
     let _lower = timing::span("egglog / lower entries to SSA");
-    let src = Decode(&dag, &program.types, &program.graph);
-    if rows.is_empty() {
+    let src = Decode {
+        dag: &extracted.dag,
+        types: &program.types,
+        graph: &program.graph,
+        definitions: &extracted.definitions,
+    };
+    if extracted.entries.is_empty() {
         return Err(OptimizeError::Output("program has no entries".into()));
     }
-    let mut bodies = Vec::with_capacity(rows.len());
+    let mut bodies = Vec::with_capacity(extracted.entries.len());
     let mut graphics = Vec::new();
-    for row in rows {
-        let ("ProgramEntry", [entry]) = src.app(row)? else {
-            return Err(invalid("entry"));
-        };
-        let ("EntryDef", [name, body]) = src.app(*entry)? else {
+    for &entry in &extracted.entries {
+        let ("EntryDef", [name, body]) = src.app(entry)? else {
             return Err(invalid("entry definition"));
         };
         let name = src.text(*name)?;
         if src.app(*body)?.0 == "BufferBody" {
-            log::trace!("extracted array entry {}", dag.to_string(row));
+            log::trace!("extracted array entry {}", src.dag.to_string(entry));
         }
         let result = match src.app(*body)? {
             ("EmptyBody", []) | ("StubBody", [_]) => ComputeBody::Empty,
@@ -75,9 +75,9 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                 input: *input,
                 region: *region,
             },
-            (stage @ ("VertexBody" | "FragmentStub"), [interface, expr]) => {
+            (stage @ ("VertexBody" | "FragmentBody"), [interface, expr]) => {
                 if stage == "VertexBody" {
-                    log::trace!("extracted vertex {}", dag.to_string(row));
+                    log::trace!("extracted vertex {}", src.dag.to_string(entry));
                 }
                 graphics.push(graphics::lower(
                     &src,
@@ -266,6 +266,13 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
     graphics::publish(graphics, &mut pipeline, &mut entries)?;
     pipeline.frame_graph =
         FrameGraph::from_selected_pipelines(&pipeline.pipelines, &[]).map_err(OptimizeError::Output)?;
+    drop(_lower);
+    if std::env::var_os("WYN_EGGLOG_PROFILE").is_some() && std::env::var_os("WYN_EGGLOG_STAGE").is_some() {
+        super::loop_benchmark::measure_extraction(&program)?;
+    }
+    if std::env::var_os("WYN_EGGLOG_SSA_READOUT").is_some() {
+        super::loop_benchmark::measure_ssa(&src);
+    }
     Ok(Elaborated::from_parts(
         functions,
         entries,

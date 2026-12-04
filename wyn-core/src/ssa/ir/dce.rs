@@ -26,7 +26,7 @@ fn sweep_values<I: VisitValues, T>(function: &mut Function<I, T>, is_discardable
     let mut incoming: LookupMap<ValueId, Vec<ValueRef>> = LookupMap::new();
     let mut pending = Vec::new();
     for node in function.insts.values() {
-        if node.result.is_none() || !is_discardable(&node.data) {
+        if node.required || node.result.is_none() || !is_discardable(&node.data) {
             pending.extend(node.result.map(ValueRef::Ssa));
             pending.extend(node.data.values());
         }
