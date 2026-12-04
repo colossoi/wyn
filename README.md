@@ -446,14 +446,28 @@ The integration gate gives every case a five-minute process-tree deadline and
 stops on failure. See [test placement and timing exceptions](TESTS.md).
 
 The standalone crates under `extra/` are excluded from the root workspace.
-Build and test each with `--manifest-path`, including `extra/viz`, `extra/tephra`,
-`extra/spirv-validator`, `extra/wyn-doc`, `extra/mdbook-wyn-highlight`,
-`extra/treereduce-wyn`, and both `extra/tree-sitter-wyn` Rust manifests:
+For a full gate, build and test each with `--manifest-path`, including `extra/viz`,
+`extra/tephra`, `extra/spirv-validator`, `extra/wyn-doc`, `extra/mdbook-wyn-highlight`,
+`extra/treereduce-wyn`, and both `extra/tree-sitter-wyn` Rust manifests.
+For targeted work, build only the tools the change needs. In one gate cache,
+`extra/viz` accounted for about 3.2 GiB of debug and release artifacts including
+dependencies, some shared with other tools.
+
+Use a dedicated Cargo target directory for standalone checks. Clean it after
+the last consumer finishes (including WGSL validation when it uses that build),
+even if the run fails or is interrupted. Keep the gate logs. Clean only the
+directory allocated for the build. Before clearing an old shared directory such
+as `extra/target`, check `git worktree list` for older checkouts under it.
+This Bash example cleans up after a standalone `viz` build and test.
 
 ```bash
-cargo build --manifest-path extra/viz/Cargo.toml --all-targets
-cargo test --manifest-path extra/viz/Cargo.toml
-cargo test --manifest-path wyn-wasm/Cargo.toml
+(
+    set -e
+    extra_target=$(mktemp -d)
+    trap 'cargo clean --target-dir "$extra_target"' EXIT
+    cargo build --target-dir "$extra_target" --manifest-path extra/viz/Cargo.toml --all-targets
+    cargo test --target-dir "$extra_target" --manifest-path extra/viz/Cargo.toml
+)
 ```
 
 Run `scripts/validate_testfiles.ps1` for SPIR-V testfile validation and add
@@ -464,7 +478,8 @@ binaries. The Bash and Nushell variants accept `--wgsl` and `--release`.
 The Bash script uses Cargo metadata to locate both binaries, respecting
 `CARGO_TARGET_DIR` and Cargo configuration; it requires Python 3 to read that metadata.
 
-`wyn-wasm` has its own lockfile and needs a separate browser-target check.
+`wyn-wasm` has its own lockfile. Run its native tests with
+`cargo test --manifest-path wyn-wasm/Cargo.toml`. It also needs a separate browser-target check.
 Install `wasm32-unknown-unknown`, then run `bash scripts/check_wasm.sh` or
 `./scripts/check_wasm.ps1`. These use `--locked` and accept additional Cargo
 arguments. The browser dependency enables Web Crypto for egglog's random-number

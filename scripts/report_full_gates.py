@@ -270,6 +270,10 @@ def render(base):
 <h1>Wyn full gates</h1>
 <section class="panel"><h2>Latest run</h2>{latest}</section>
 <section>{history}</section>
+<p>Outside full gates, build only the <code>extra/</code> tools you need.
+After the last check that uses them, clean the run's dedicated Cargo target directory,
+including after a failure or interruption. Before clearing an old shared directory
+such as <code>extra/target</code>, check <code>git worktree list</code> for older checkouts.</p>
 </main>
 </html>
 """
