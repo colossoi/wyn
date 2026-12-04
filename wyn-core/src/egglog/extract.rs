@@ -38,6 +38,7 @@ pub(super) struct PhysicalPlan {
     initial_capacities: LookupMap<(TermId, i64), TermId>,
     initial_lengths: LookupMap<(TermId, i64), TermId>,
     fixed_carries: LookupMap<TermId, Vec<CarryExtent>>,
+    loop_predicates: LookupMap<TermId, TermId>,
 }
 
 pub(super) struct LinkedFunction {
@@ -205,6 +206,16 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
         let size = usize::try_from(size).map_err(|_| invalid("fixed carry extent"))?;
         physical.fixed_carries.entry(event).or_default().push(CarryExtent { path, size });
     }
+    let mut loop_predicates = Vec::with_capacity(graph.get_size("GuardedLoopPredicate"));
+    graph.function_entries("GuardedLoopPredicate", |row| {
+        loop_predicates.push((row.inputs[0], row.output));
+    })?;
+    for (event, predicate) in loop_predicates {
+        physical.loop_predicates.insert(
+            extract(event, event_sort.clone())?,
+            extract(predicate, expr_sort.clone())?,
+        );
+    }
     let mut ranges = LookupMap::default();
     graph.constructor_enodes("SourceRange", |row| {
         let [module, start, end] = row.children else {
@@ -306,6 +317,10 @@ impl Decode<'_> {
 
     pub(super) fn planned_length(&self, value: TermId) -> Option<TermId> {
         self.physical.logical_lengths.get(&value).copied()
+    }
+
+    pub(super) fn loop_predicate(&self, event: TermId) -> Option<TermId> {
+        self.physical.loop_predicates.get(&event).copied()
     }
 
     pub(super) fn event_length(&self, event: TermId) -> Option<TermId> {

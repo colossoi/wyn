@@ -12,6 +12,7 @@ const RULES: &str = concat!(
     include_str!("loop_liveness.egg"),
     include_str!("loop_candidates.egg"),
     include_str!("loop_fusion.egg"),
+    include_str!("loop_guarded.egg"),
     "(unstable-combined-ruleset loop-revisit value-types scalar-folding loop-local loop-equivalence loop-dependencies loop-liveness loop-candidates loop-fusion)"
 );
 
@@ -44,6 +45,9 @@ pub(super) fn run(program: &mut Program<Fused>) -> Result<(), OptimizeError> {
         "loop-candidates",
         "loop-fusion",
         "loop-revisit",
+        "guarded-loop-demand",
+        "guarded-loop-check",
+        "guarded-loop-select",
     ] {
         saturate(graph, rules)?;
     }

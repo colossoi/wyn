@@ -678,17 +678,40 @@ impl Values<'_, '_> {
             (("ForRange", [acc, index, body]), [init, bound]) => {
                 let init = self.value(*init)?;
                 let bound = self.value(*bound)?;
-                let output = self.accumulate(
-                    event.id,
-                    *acc,
-                    LoopTest::Range {
-                        binder: *index,
-                        bound,
-                        input: None,
-                    },
-                    *body,
-                    init,
-                )?;
+                let test = LoopTest::Range {
+                    binder: *index,
+                    bound,
+                    input: None,
+                };
+                let output = if let Some(predicate) = src.loop_predicate(event.id) {
+                    let condition = self.value(predicate)?;
+                    let Some(header) = self.builder.current_block() else {
+                        return Err(invalid("guarded loop header"));
+                    };
+                    let active = self.builder.create_block();
+                    let merge = self.builder.create_block();
+                    let ty = self.builder.func().value_ref_type(init);
+                    let result = self.builder.add_block_param(merge, ty);
+                    self.builder.set_control_header(header, ControlHeader::Selection { merge });
+                    self.builder.terminate(Terminator::CondBranch {
+                        cond: condition,
+                        then_target: active,
+                        then_args: vec![],
+                        else_target: merge,
+                        else_args: vec![init],
+                    })?;
+                    self.builder.switch_to_block(active)?;
+                    let dominating_values = self.values.clone();
+                    let dominating_reuses = self.reusable.clone();
+                    let value = self.accumulate(event.id, *acc, test, *body, init)?.value(self.builder)?;
+                    self.builder.terminate(Terminator::Branch { target: merge, args: vec![value] })?;
+                    self.values = dominating_values;
+                    self.reusable = dominating_reuses;
+                    self.builder.switch_to_block(merge)?;
+                    Output::Value(result.into())
+                } else {
+                    self.accumulate(event.id, *acc, test, *body, init)?
+                };
                 Ok(Some(output.deliver(to, self.builder)?))
             }
             (("ForEach", [acc, element, body]), [init, array]) => {
