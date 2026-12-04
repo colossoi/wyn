@@ -4,6 +4,7 @@ use crate::ast::Span;
 use crate::types::{Type, TypeExt};
 use crate::{FunctionId, LookupMap, SymbolId};
 use egglog_engine::extract::{Extractor, TreeAdditiveCostModel};
+use egglog_engine::sort::S;
 use egglog_engine::{Core, EGraph, Read, Term, TermDag, TermId, ast::Literal};
 use wyn_module_graph::{ModuleId, TextRange};
 
@@ -39,10 +40,12 @@ pub(super) struct PhysicalPlan {
     initial_lengths: LookupMap<(TermId, i64), TermId>,
     fixed_carries: LookupMap<TermId, Vec<CarryExtent>>,
     loop_predicates: LookupMap<TermId, TermId>,
+    host_loop_uploads: LookupMap<TermId, Vec<(TermId, TermId)>>,
 }
 
-pub(super) struct LinkedFunction {
+pub(super) struct CallableFunction {
     pub id: FunctionId,
+    pub external_abi: bool,
     pub params: Vec<Type>,
     pub result: Type,
 }
@@ -52,6 +55,7 @@ pub(super) struct Extracted {
     pub entries: Vec<TermId>,
     pub definitions: LookupMap<TermId, TermId>,
     pub linked_definitions: Vec<TermId>,
+    pub outlined_definitions: LookupMap<TermId, String>,
     pub dag: TermDag,
     pub spans: LookupMap<TermId, Span>,
     pub reused_partials: LookupMap<i64, i64>,
@@ -68,7 +72,8 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
     };
     let producer_sort =
         graph.get_sort_by_name("OutputProducer").ok_or_else(|| invalid("output producer sort"))?;
-    let publication_sort = graph.get_sort_by_name("LengthPublication").ok_or_else(|| invalid("length publication sort"))?;
+    let publication_sort =
+        graph.get_sort_by_name("LengthPublication").ok_or_else(|| invalid("length publication sort"))?;
     let extent_sort = graph.get_sort_by_name("Extent").ok_or_else(|| invalid("allocation size sort"))?;
     let event_sort = graph.get_sort_by_name("EventId").ok_or_else(|| invalid("event identity sort"))?;
     let size_sort = graph.get_sort_by_name("Extent").ok_or_else(|| invalid("symbolic extent sort"))?;
@@ -76,8 +81,9 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
     let Some(packed_sort) = graph.get_sort_by_name("PackedLayout") else {
         return Err(invalid("packed layout sort"));
     };
-    let carry_path_sort =
-        graph.get_sort_by_name("CarryPath").ok_or_else(|| invalid("carry path sort"))?;
+    let carry_path_sort = graph.get_sort_by_name("CarryPath").ok_or_else(|| invalid("carry path sort"))?;
+    let host_loop_sort =
+        graph.get_sort_by_name("HostLoopValue").ok_or_else(|| invalid("host loop value sort"))?;
     let extractor = Extractor::compute_costs_from_rootsorts(
         Some(vec![
             entry_sort.clone(),
@@ -88,6 +94,7 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
             extent_sort.clone(),
             carry_path_sort.clone(),
             packed_sort.clone(),
+            host_loop_sort.clone(),
         ]),
         graph,
         TreeAdditiveCostModel::default(),
@@ -123,6 +130,17 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
         .into_iter()
         .map(|symbol| extract(symbol, symbol_sort.clone()))
         .collect::<Result<_, _>>()?;
+    let mut outlined_roots = Vec::with_capacity(graph.get_size("OutlinedDefinition"));
+    graph.function_entries("OutlinedDefinition", |row| {
+        outlined_roots.push((row.inputs[0], row.output))
+    })?;
+    let mut outlined_definitions = LookupMap::default();
+    for (sym, name) in outlined_roots {
+        outlined_definitions.insert(
+            extract(sym, symbol_sort.clone())?,
+            graph.value_to_base::<S>(name).to_string(),
+        );
+    }
     let mut physical = PhysicalPlan::default();
     for (table, sort, map) in [
         ("PlannedOutput", producer_sort, &mut physical.outputs),
@@ -132,11 +150,18 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
     ] {
         let mut rows = Vec::with_capacity(graph.get_size(table));
         graph.function_entries(table, |row| {
-            rows.push((row.inputs[0], graph.value_to_base::<i64>(row.inputs[1]), row.output));
+            rows.push((
+                row.inputs[0],
+                graph.value_to_base::<i64>(row.inputs[1]),
+                row.output,
+            ));
         })?;
         for (entry, slot, value) in rows {
             let slot = usize::try_from(slot).map_err(|_| invalid("output slot"))?;
-            map.insert((extract(entry, entry_sort.clone())?, slot), extract(value, sort.clone())?);
+            map.insert(
+                (extract(entry, entry_sort.clone())?, slot),
+                extract(value, sort.clone())?,
+            );
         }
     }
     let mut capacities = Vec::with_capacity(graph.get_size("BufferCapacity"));
@@ -190,15 +215,26 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
     ] {
         let mut rows = Vec::with_capacity(graph.get_size(table));
         graph.function_entries(table, |row| {
-            rows.push((row.inputs[0], graph.value_to_base::<i64>(row.inputs[1]), row.output));
+            rows.push((
+                row.inputs[0],
+                graph.value_to_base::<i64>(row.inputs[1]),
+                row.output,
+            ));
         })?;
         for (site, slot, extent) in rows {
-            map.insert((extract(site, event_sort.clone())?, slot), extract(extent, size_sort.clone())?);
+            map.insert(
+                (extract(site, event_sort.clone())?, slot),
+                extract(extent, size_sort.clone())?,
+            );
         }
     }
     let mut fixed_carries = Vec::new();
     graph.function_entries("FixedCarryExtent", |row| {
-        fixed_carries.push((row.inputs[0], row.inputs[1], graph.value_to_base::<i64>(row.output)));
+        fixed_carries.push((
+            row.inputs[0],
+            row.inputs[1],
+            graph.value_to_base::<i64>(row.output),
+        ));
     })?;
     for (event, path, size) in fixed_carries {
         let event = extract(event, event_sort.clone())?;
@@ -215,6 +251,19 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
             extract(event, event_sort.clone())?,
             extract(predicate, expr_sort.clone())?,
         );
+    }
+    let mut uploads = Vec::with_capacity(graph.get_size("HostLoopUpload"));
+    graph.function_entries("HostLoopUpload", |row| {
+        uploads.push((row.inputs[0], row.inputs[1], row.output));
+    })?;
+    for (region, event, upload) in uploads {
+        physical.host_loop_uploads.entry(extract(region, region_sort.clone())?).or_default().push((
+            extract(event, event_sort.clone())?,
+            extract(upload, host_loop_sort.clone())?,
+        ));
+    }
+    for uploads in physical.host_loop_uploads.values_mut() {
+        uploads.sort_unstable_by_key(|&(event, _)| event);
     }
     let mut ranges = LookupMap::default();
     graph.constructor_enodes("SourceRange", |row| {
@@ -258,6 +307,7 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
         entries,
         definitions,
         linked_definitions,
+        outlined_definitions,
         dag,
         spans,
         reused_partials,
@@ -271,7 +321,7 @@ pub(super) struct Decode<'a> {
     pub types: &'a wyn_base::IdArena<u32, Type>,
     pub graph: &'a EGraph,
     pub definitions: &'a LookupMap<TermId, TermId>,
-    pub linked: &'a LookupMap<TermId, LinkedFunction>,
+    pub callables: &'a LookupMap<TermId, CallableFunction>,
     pub reused_partials: &'a LookupMap<i64, i64>,
     pub physical: &'a PhysicalPlan,
 }
@@ -292,8 +342,17 @@ impl Decode<'_> {
             .transpose()
     }
 
-    pub(super) fn published_length(&self, entry: TermId, slot: usize) -> Result<LengthPublication, OptimizeError> {
-        let &value = self.physical.publications.get(&(entry, slot)).ok_or_else(|| invalid("output length plan"))?;
+    pub(super) fn draws_use_output_length(&self, name: &str, slot: usize) -> Result<bool, OptimizeError> {
+        self.graph.read(|db| Ok(db.contains("DrawOutputLength", (name, slot as i64))?))
+    }
+
+    pub(super) fn published_length(
+        &self,
+        entry: TermId,
+        slot: usize,
+    ) -> Result<LengthPublication, OptimizeError> {
+        let &value =
+            self.physical.publications.get(&(entry, slot)).ok_or_else(|| invalid("output length plan"))?;
         match self.app(value)? {
             ("HostLength", [extent]) => Ok(LengthPublication::Host(*extent)),
             ("LayoutLength", []) => Ok(LengthPublication::Layout),
@@ -303,7 +362,10 @@ impl Decode<'_> {
     }
 
     pub(super) fn published_capacity(&self, entry: TermId, slot: usize) -> Result<TermId, OptimizeError> {
-        self.physical.output_capacities.get(&(entry, slot)).copied()
+        self.physical
+            .output_capacities
+            .get(&(entry, slot))
+            .copied()
             .ok_or_else(|| invalid("output capacity plan"))
     }
 
@@ -317,6 +379,10 @@ impl Decode<'_> {
 
     pub(super) fn planned_length(&self, value: TermId) -> Option<TermId> {
         self.physical.logical_lengths.get(&value).copied()
+    }
+
+    pub(super) fn host_loop_uploads(&self, region: TermId) -> &[(TermId, TermId)] {
+        self.physical.host_loop_uploads.get(&region).map_or(&[], Vec::as_slice)
     }
 
     pub(super) fn loop_predicate(&self, event: TermId) -> Option<TermId> {
@@ -443,6 +509,16 @@ impl Decode<'_> {
     pub(super) fn u32(&self, id: TermId) -> Result<u32, OptimizeError> {
         self.number(id)?.try_into().map_err(|_| invalid("u32"))
     }
+    pub(super) fn storage_index_load(&self, event: TermId) -> Result<Option<bool>, OptimizeError> {
+        let id = self.event_number(event)?;
+        self.graph.read(|db| {
+            let Some(site) = db.eclass_of("Ev", id)? else {
+                return Err(invalid("storage index event"));
+            };
+            Ok(db.lookup("StorageIndexLoad", site)?.map(|load| db.value_to_base::<bool>(load)))
+        })
+    }
+
     pub(super) fn event_number(&self, id: TermId) -> Result<i64, OptimizeError> {
         let ("Ev", [number]) = self.app(id)? else {
             return Err(invalid("event identity"));
@@ -491,7 +567,9 @@ impl Decode<'_> {
             (0..rank)
                 .map(|axis| {
                     db.lookup("FixedOperandAxis", (event, axis))?
-                        .map(|n| u32::try_from(db.value_to_base::<i64>(n)).map_err(|_| invalid("operand extent")))
+                        .map(|n| {
+                            u32::try_from(db.value_to_base::<i64>(n)).map_err(|_| invalid("operand extent"))
+                        })
                         .transpose()
                 })
                 .collect()

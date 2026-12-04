@@ -1,16 +1,79 @@
 //! Assign logical destinations after value optimization, before SSA extraction.
 use super::OptimizeError;
 use super::extract::{Decode, invalid};
+use crate::ssa::types::AtomicOp;
 use crate::{BindingRef, SymbolId};
 use egglog_engine::sort::VecContainer;
 use egglog_engine::{Core, EGraph, RawValues, Read, ReadState, TermId, Value};
+use wyn_base::timing;
 
 pub(super) fn assign(graph: &mut EGraph) -> Result<(), OptimizeError> {
+    graph.parse_and_run_program(None, "(run-schedule (saturate destination-boundaries))")?;
+    graph.parse_and_run_program(Some("local planning".into()), include_str!("local_planning.egg"))?;
+    timing::time("egglog / planning candidates", || {
+        graph.parse_and_run_program(None, "(run-schedule (saturate planning-candidates))")
+    })?;
+    timing::time("egglog / planning uses", || {
+        graph.parse_and_run_program(None, "(run-schedule (saturate planning-uses))")
+    })?;
+    timing::time("egglog / planning legality", || {
+        graph.parse_and_run_program(None, "(run-schedule (saturate planning-legality))")
+    })?;
+    if timing::enabled() {
+        eprintln!(
+            "egglog use rows: {} active event operands, {} expression operands, {} callback operands,              {} live uses, {} demands, {} planning uses, {} sole uses",
+            graph.get_size("ActiveEventInput"),
+            graph.get_size("LoopInput"),
+            graph.get_size("LoopCallee"),
+            graph.get_size("LoopUsedAt"),
+            graph.get_size("SoleUseDemand"),
+            graph.get_size("PlanningUse"),
+            graph.get_size("SoleUse"),
+        );
+    }
     graph.parse_and_run_program(
         None,
-        "(run-schedule (saturate destination-boundaries) destination-roots (saturate destination-forwarding))",
+        "(run-schedule destination-roots (saturate destination-forwarding))",
     )?;
     Ok(())
+}
+
+fn atomic_indexed(
+    db: &ReadState<'_, '_>,
+    mode: Value,
+    width: u32,
+) -> Result<Option<AtomicIndexed>, OptimizeError> {
+    let mut detail = None;
+    db.enodes_for_eclass("AtomicIndexed", mode, |node| {
+        let children = node.children;
+        detail = Some((
+            db.value_to_base::<i64>(children[0]),
+            db.value_to_base::<i64>(children[1]),
+            db.value_to_base::<i64>(children[2]),
+            children[3],
+        ));
+    })?;
+    let Some((map, count, buckets, reducer)) = detail else {
+        return Ok(None);
+    };
+    for (constructor, op) in [
+        ("IndexedAdd", AtomicOp::Add),
+        ("IndexedAnd", AtomicOp::And),
+        ("IndexedOr", AtomicOp::Or),
+        ("IndexedXor", AtomicOp::Xor),
+        ("IndexedMax", AtomicOp::CompareExchange),
+    ] {
+        if db.eclass_of(constructor, RawValues(vec![]))? == Some(reducer) {
+            return Ok(Some(AtomicIndexed {
+                map,
+                count: u32::try_from(count).map_err(|_| invalid("indexed input extent"))?,
+                buckets: u32::try_from(buckets).map_err(|_| invalid("indexed bucket extent"))?,
+                width,
+                op,
+            }));
+        }
+    }
+    Err(invalid("indexed reducer"))
 }
 
 // A decoded table value lives only while emitting its consumer.
@@ -80,6 +143,7 @@ fn decode(db: &ReadState<'_, '_>, value: Value) -> Result<Representation, Optimi
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Traversal {
+    AtomicIndexed(AtomicIndexed),
     InvocationX,
     SerialRange,
     GridStride(u32),
@@ -90,6 +154,24 @@ pub(super) enum Traversal {
     StagedScan(u32),
     WorkgroupFilter(u32),
     RectangularMap(u32),
+    SubgroupRows(RowFold),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RowFold {
+    pub rows: u32,
+    pub columns: u32,
+    pub width: u32,
+    pub scan: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AtomicIndexed {
+    pub map: i64,
+    pub count: u32,
+    pub buckets: u32,
+    pub width: u32,
+    pub op: AtomicOp,
 }
 
 pub(super) struct Launch {
@@ -182,7 +264,8 @@ impl Decode<'_> {
 
     pub(super) fn buffered_expression_scope(&self, scope: StoragePlacement) -> Result<bool, OptimizeError> {
         self.graph.read(|db| {
-            let scope = db.eclass_of(scope.constructor(), RawValues(vec![]))?
+            let scope = db
+                .eclass_of(scope.constructor(), RawValues(vec![]))?
                 .ok_or_else(|| invalid("storage scope"))?;
             Ok(db.contains("BufferedExpressionScope", scope)?)
         })
@@ -190,18 +273,33 @@ impl Decode<'_> {
 
     pub(super) fn branch_writes_buffer(&self, event: TermId, on_true: bool) -> Result<bool, OptimizeError> {
         self.graph.read(|db| {
-            let id = db.eclass_of("Ev", self.event_number(event)?)?
+            let id = db
+                .eclass_of("Ev", self.event_number(event)?)?
                 .ok_or_else(|| invalid("conditional event"))?;
             Ok(db.contains("BranchWritesBuffer", (id, on_true))?)
         })
     }
 
+    pub(super) fn rectangular_depth(&self, event: TermId) -> Result<usize, OptimizeError> {
+        let id = self.event_number(event)?;
+        self.graph.read(|db| {
+            let Some(event) = db.eclass_of("Ev", id)? else {
+                return Err(invalid("rectangular map event"));
+            };
+            let Some(depth) = db.lookup("RectangularDepth", event)? else {
+                return Err(invalid("rectangular map depth plan"));
+            };
+            usize::try_from(db.value_to_base::<i64>(depth)).map_err(|_| invalid("rectangular map depth"))
+        })
+    }
+
     pub(super) fn workgroup_map_size(&self, event: TermId) -> Result<u32, OptimizeError> {
         self.graph.read(|db| {
-            let id = db.eclass_of("Ev", self.event_number(event)?)?
+            let id = db
+                .eclass_of("Ev", self.event_number(event)?)?
                 .ok_or_else(|| invalid("workgroup map event"))?;
-            let size = db.lookup("WorkgroupMapSize", id)?
-                .ok_or_else(|| invalid("workgroup map size plan"))?;
+            let size =
+                db.lookup("WorkgroupMapSize", id)?.ok_or_else(|| invalid("workgroup map size plan"))?;
             u32::try_from(db.value_to_base::<i64>(size)).map_err(|_| invalid("workgroup map size"))
         })
     }
@@ -212,11 +310,12 @@ impl Decode<'_> {
         scope: StoragePlacement,
     ) -> Result<CollectionStorage, OptimizeError> {
         self.graph.read(|db| {
-            let plan = self.scoped_plan(&db, "CollectionStorageFor", event, scope)?
-                .ok_or_else(|| OptimizeError::Output(format!(
+            let plan = self.scoped_plan(&db, "CollectionStorageFor", event, scope)?.ok_or_else(|| {
+                OptimizeError::Output(format!(
                     "missing collection storage plan for {}",
                     self.dag.to_string(event)
-                )))?;
+                ))
+            })?;
             for (name, storage) in [
                 ("PrivateArray", CollectionStorage::Array as fn(u32) -> _),
                 ("PrivateComponents", CollectionStorage::Components),
@@ -226,7 +325,9 @@ impl Decode<'_> {
                     extent = Some(db.value_to_base::<i64>(row.children[0]));
                 })?;
                 if let Some(n) = extent {
-                    return Ok(storage(u32::try_from(n).map_err(|_| invalid("private collection extent"))?));
+                    return Ok(storage(
+                        u32::try_from(n).map_err(|_| invalid("private collection extent"))?,
+                    ));
                 }
             }
             if db.eclass_of("CollectionBuffer", RawValues(vec![]))? == Some(plan) {
@@ -243,9 +344,9 @@ impl Decode<'_> {
         event: TermId,
         scope: StoragePlacement,
     ) -> Result<Option<Value>, OptimizeError> {
-        let id = db.eclass_of("Ev", self.event_number(event)?)?
-            .ok_or_else(|| invalid("storage event"))?;
-        let scope = db.eclass_of(scope.constructor(), RawValues(vec![]))?
+        let id = db.eclass_of("Ev", self.event_number(event)?)?.ok_or_else(|| invalid("storage event"))?;
+        let scope = db
+            .eclass_of(scope.constructor(), RawValues(vec![]))?
             .ok_or_else(|| invalid("storage scope"))?;
         Ok(db.lookup(name, (id, scope))?)
     }
@@ -281,12 +382,29 @@ impl Decode<'_> {
                 Traversal::WorkgroupScan(width)
             } else if db.eclass_of("StagedScan", RawValues(vec![]))? == Some(mode) {
                 Traversal::StagedScan(width)
+            } else if let Some(plan) = atomic_indexed(&db, mode, width)? {
+                Traversal::AtomicIndexed(plan)
             } else if db.eclass_of("RectangularMap", RawValues(vec![]))? == Some(mode) {
                 Traversal::RectangularMap(width)
             } else if db.eclass_of("WorkgroupFilter", RawValues(vec![]))? == Some(mode) {
                 Traversal::WorkgroupFilter(width)
             } else {
-                return Err(invalid("map traversal policy"));
+                let mut subgroup = None;
+                db.enodes_for_eclass("SubgroupRows", mode, |node| {
+                    subgroup = Some((
+                        db.value_to_base::<i64>(node.children[0]),
+                        db.value_to_base::<bool>(node.children[1]),
+                    ));
+                })?;
+                let Some((columns, scan)) = subgroup else {
+                    return Err(invalid("map traversal policy"));
+                };
+                Traversal::SubgroupRows(RowFold {
+                    rows: u32::try_from(groups).map_err(|_| invalid("subgroup rows"))?,
+                    columns: u32::try_from(columns).map_err(|_| invalid("subgroup columns"))?,
+                    width,
+                    scan,
+                })
             };
             let grid = if let Some(value) = db.lookup("AuthoredGrid", name)? {
                 let mut dims = None;
@@ -339,7 +457,8 @@ impl Decode<'_> {
         scope: StoragePlacement,
     ) -> Result<CarryStorage, OptimizeError> {
         self.graph.read(|db| {
-            let storage = self.scoped_plan(&db, "ScopedCarry", event, scope)?
+            let storage = self
+                .scoped_plan(&db, "ScopedCarry", event, scope)?
                 .ok_or_else(|| invalid("loop storage plan"))?;
             if db.eclass_of("ValueCarry", RawValues(vec![]))? == Some(storage) {
                 return Ok(CarryStorage::Value);
@@ -454,8 +573,21 @@ impl Decode<'_> {
         })
     }
 
-    pub(super) fn borrows_entry_output(&self, name: &str, slot: usize) -> Result<bool, OptimizeError> {
-        Ok(self.graph.read(|db| db.lookup("BorrowedEntryOutput", (name, slot as i64)))?.is_some())
+    pub(super) fn borrowed_entry_output(
+        &self,
+        name: &str,
+        slot: usize,
+    ) -> Result<Option<SymbolId>, OptimizeError> {
+        self.graph.read(|db| {
+            let Some(symbol) = db.lookup("BorrowedEntryOutput", (name, slot as i64))? else {
+                return Ok(None);
+            };
+            let mut id = None;
+            db.enodes_for_eclass("Sym", symbol, |node| {
+                id = u32::try_from(db.value_to_base::<i64>(node.children[0])).ok().map(SymbolId);
+            })?;
+            id.map(Some).ok_or_else(|| invalid("borrowed array input"))
+        })
     }
 
     pub(super) fn conditional_map_inputs(

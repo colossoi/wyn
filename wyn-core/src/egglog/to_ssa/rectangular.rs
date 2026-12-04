@@ -1,15 +1,15 @@
 //! Emit the flat traversal selected for nested maps with uniform runtime dimensions.
-use super::{
-    ArrayPlace, Destination, Output, Values, array_length, callback_body, clamp_range_length,
-    collection_element, index_range, integer_cast, invocation_value,
-    lower_pure_value, lower_region, scan_binary, serial_range, store, view, workgroup_geometry,
-};
-use crate::builtins::catalog;
-use crate::egglog::OptimizeError;
 use super::super::compute::{
     memory::{ExtentBindings, FlatLayout},
     scalar::planned_extent_value,
 };
+use super::{
+    ArrayPlace, Destination, Output, Values, array_length, callback_body, clamp_range_length,
+    collection_element, index_range, integer_cast, invocation_value, lower_pure_value, lower_region,
+    scan_binary, serial_range, store, view, workgroup_geometry,
+};
+use crate::builtins::catalog;
+use crate::egglog::OptimizeError;
 use crate::egglog::extract::{Decode, invalid};
 use crate::host::{ScalarExpr, ScalarType};
 use crate::op::{BinaryOperator, OpTag, PureViewSource};
@@ -41,7 +41,14 @@ impl Values<'_, '_> {
             return Err(invalid("rectangular map operands"));
         };
         let src = self.src;
-        let axes = axes(src, *input, *callback, captures, array_type)?;
+        let axes = axes(
+            src,
+            *input,
+            *callback,
+            captures,
+            array_type,
+            src.rectangular_depth(event)?,
+        )?;
         let last = axes.last().ok_or_else(|| invalid("rectangular map leaf"))?;
         let result_ty = src.ty(last.result_type)?;
         let element = collection_element(types::strip_existentials(&result_ty))
@@ -113,6 +120,7 @@ impl Values<'_, '_> {
         arrays.flat_layouts.insert(
             output,
             FlatLayout {
+                logical_element: element.clone(),
                 extents: lengths.clone(),
                 host_extents: dimensions,
                 count: host_count,
@@ -224,16 +232,19 @@ impl Values<'_, '_> {
             (
                 flat.extents.clone(),
                 flat.host_extents.clone(),
-                input_ty.elem_type().ok_or_else(|| invalid("flat layout element"))?.clone(),
+                flat.logical_element.clone(),
             )
         } else {
             let shape = self.src.operand_extents(event)?;
             let [outer, inner @ ..] = shape.as_slice() else {
                 return Err(invalid("layout shape plan"));
             };
-            let outer = self.src.planned_length(operand)
+            let outer = self
+                .src
+                .planned_length(operand)
                 .map(|extent| arrays.extent_in_scope(self.src, extent, &self.extents))
-                .transpose()?.flatten()
+                .transpose()?
+                .flatten()
                 .or_else(|| outer.map(ScalarExpr::U32))
                 .ok_or_else(|| invalid("layout outer extent plan"))?;
             let mut extents = vec![array_length(builder, input)?];
@@ -318,6 +329,7 @@ impl Values<'_, '_> {
         arrays.flat_layouts.insert(
             dst,
             FlatLayout {
+                logical_element: element.clone(),
                 extents: output_axes,
                 host_extents: host_axes,
                 count: host_count,
@@ -356,10 +368,11 @@ fn axes(
     mut callback: TermId,
     captures: &[TermId],
     mut result_type: TermId,
+    depth: usize,
 ) -> Result<Vec<Axis>, OptimizeError> {
     let mut captures = captures.to_vec();
-    let mut axes = Vec::new();
-    loop {
+    let mut axes = Vec::with_capacity(depth);
+    for index in 0..depth {
         let (params, body) = callback_body(src, callback)?;
         if params.len() != captures.len() + 1 {
             return Err(invalid("rectangular map capture arity"));
@@ -371,11 +384,11 @@ fn axes(
             body,
             result_type,
         });
+        if index + 1 == depth {
+            break;
+        }
         let (events, _, _) = src.region_parts(body)?;
         let [event] = events else {
-            if events.is_empty() && axes.len() > 1 {
-                return Ok(axes);
-            }
             return Err(invalid("rectangular row producer"));
         };
         let ("Eval", [_, op, arguments, result]) = src.app(*event)? else {
@@ -401,6 +414,7 @@ fn axes(
         result_type = *ty;
         captures = rest.to_vec();
     }
+    Ok(axes)
 }
 
 fn shape_capture_available(

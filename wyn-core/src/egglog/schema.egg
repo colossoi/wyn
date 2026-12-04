@@ -79,6 +79,8 @@
     (sort Exprs (Vec Expr)))
 
 (relation RegionMember (Region Event))
+(relation ActiveRegionMember (Region Event))
+(relation ActiveEventInput (Event i64 Expr))
 
 (datatype ShaderInput
     (NamedInput ShaderInput String)
@@ -124,6 +126,8 @@
 (function EntryOrder (Entry) i64 :no-merge)
 (function DefinitionBody (SymbolId) Region :no-merge)
 (relation LinkedDefinition (SymbolId))
+(function DefinitionName (SymbolId) String :no-merge)
+(function OutlinedDefinition (SymbolId) String :no-merge)
 (datatype SourceSpan (SourceRange i64 i64 i64))
 (function ExpressionSpan (Expr) SourceSpan :merge old)
 (function EventSpan (EventId) SourceSpan :no-merge)
@@ -152,7 +156,11 @@
 (relation MapInputParameter (EventId SymbolId))
 (relation StorageArrayType (Type))
 (relation StorageShaderParameter (SymbolId))
+(relation ConsumingShaderParameter (SymbolId))
 (relation FixedScalarArrayLength (Type i64))
+(relation ScalarArrayElement (Type Type))
+(relation FixedI32ArrayLength (Type i64))
+(relation IntegerMaxBuiltin (i64 i64))
 (ruleset destination-boundaries)
 (rule ((= r (RegionDef events orders (Result id j))) (= ev (Eval id op args ts))
        (= events (set-of ev)))
@@ -250,6 +258,7 @@
 (rule ((= event (Eval id (WhileLoop (Bind sym t) condition body) args types)) (ProductMapCarry body sym field))
       ((set (LoopCarriedArrayField id) field)) :ruleset destination-boundaries)
 
+(relation AutomaticGrid (String))
 (relation ImplicitKernelOutput (String i64))
 (relation KernelReturnRegion (String Region i64))
 (relation KernelReturnField (String i64 Expr))
@@ -339,13 +348,13 @@
 (rule ((ForwardDest outer i inner j) (= d (OutputDest outer i)))
       ((set (OutputDest inner j) d)) :ruleset destination-forwarding)
 
-(datatype Traversal (InvocationX) (SerialRange) (GridStride) (WorkgroupFold) (StagedFold) (WorkgroupScan) (StagedScan) (WorkgroupFilter) (RectangularMap))
+(datatype IndexedReducer (IndexedAdd) (IndexedAnd) (IndexedOr) (IndexedXor) (IndexedMax))
+(datatype Traversal (AtomicIndexed i64 i64 i64 IndexedReducer) (InvocationX) (SerialRange) (GridStride) (WorkgroupFold) (StagedFold) (WorkgroupScan) (StagedScan) (WorkgroupFilter) (RectangularMap) (SubgroupRows i64 bool))
 (datatype Launch (Launch1D i64 i64 Traversal)) ; workgroup count, workgroup width, indexing policy
 ; The parallel pass runs before the serial default is installed.
 (function EntryLaunch (String) Launch :merge old)
 (datatype DispatchGrid (Grid i64 i64 i64))
 (function AuthoredGrid (String) DispatchGrid :no-merge)
-(relation AutomaticGrid (String))
 (relation DefinitionReference (SymbolId SymbolId))
 (relation DefinitionBuiltin (SymbolId i64))
 (relation SerialBuiltin (i64))
@@ -507,6 +516,7 @@
 (relation RectangularMapEvent (EventId Expr Expr Type))
 (relation RectangularProducer (EventId Expr i64))
 (relation RectangularCallback (Expr i64))
+(function RectangularDepth (EventId) i64 :no-merge)
 (relation NeededRectangularSize (Expr))
 (rule ((= e (RangeValue t args))) ((NeededRectangularSize (vec-get args 1))) :ruleset parallel-maps)
 (rule ((NeededRectangularSize e) (HostRangeScalar e)) ((RectangularSize e)) :ruleset parallel-maps)
@@ -536,7 +546,8 @@
 (rule ((RectangularMapEvent site f input t) (RectangularCallback f 0) (StridedArrayType t))
       ((RectangularProducer site input 1)) :ruleset parallel-maps)
 (rule ((RectangularMapEvent site f input t) (RectangularCallback f rank) (> rank 0) (RuntimeRowType t))
-      ((RectangularProducer site input (+ rank 1))) :ruleset parallel-maps)
+      ((RectangularProducer site input (+ rank 1)) (set (RectangularDepth site) (+ rank 1)))
+      :ruleset parallel-maps)
 (rule ((RectangularCallbackRegion f body)
        (= body (RegionDef (set-of ev) orders (Result site 0)))
        (= ev (Eval site op args types)) (RectangularProducer site input rank)
@@ -610,6 +621,7 @@
 (rule ((= e (If cond yes no)) (= t (TypeOf yes))) ((set (TypeOf e) t)) :ruleset value-types)
 
 (ruleset scalar-folding)
+(rewrite (Sub (TyI32) x x) (I32 0) :ruleset scalar-folding)
 (rewrite (Add (TyI32) (I32 a) (I32 b)) (I32 (+ a b))
          :when ((>= (+ a b) -2147483648) (<= (+ a b) 2147483647))
          :ruleset scalar-folding)
@@ -623,6 +635,13 @@
 
 (rule ((RectangularCallbackRegion f body) (= body (RegionDef events orders value))
        (= 0 (set-length events)) (= t (TypeOf value)) (StridedProductType t))
+      ((RectangularCallback f 0)) :ruleset parallel-maps)
+
+; A positive divisor makes the signed remainder independent across lanes.
+(rule ((RectangularCallbackRegion f body)
+       (= body (RegionDef (set-of (Eval id (ApplyBinary (Binary "%")) args (vec-of (TyI32)))) orders value))
+       (= 2 (vec-length args)) (= (I32 divisor) (vec-get args 1)) (> divisor 0)
+       (= t (TypeOf value)) (StridedProductType t))
       ((RectangularCallback f 0)) :ruleset parallel-maps)
 
 (relation CompatiblePartial (EventId Event SymbolId))
@@ -736,6 +755,7 @@
       ((FlattenStorageForLayout producer)) :ruleset parallel-maps)
 
 (relation LengthBuiltin (i64))
+(relation RuntimeCollectionType (Type))
 (function KernelLengthInput (String) SymbolId :no-merge)
 (rule ((KernelReturnRegion name region 2) (AutomaticGrid name) (GeneratedStages)
        (= region (RegionDef events orders output)) (= 2 (set-length events))
@@ -784,7 +804,8 @@
 (rule ((GeneratedResultKernel name) (KernelRegion name region) (GeneratedStages)
        (= region (RegionDef (set-of (Eval id op args ts)) order (Result id 0)))
        (ParallelMap op) (DirectMapResult (vec-get ts 0))
-       (= (Param sym ty) (vec-get args 0)) (StorageShaderParameter sym) (StorageArrayType ty))
+       (= (Param sym ty) (vec-get args 0)) (StorageShaderParameter sym)
+       (StorageArrayType ty) (RuntimeCollectionType ty))
       ((set (KernelLengthInput name) sym)) :ruleset parallel-maps)
 
 (relation RectangularLane (Expr Region SymbolId))

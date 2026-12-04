@@ -1,4 +1,4 @@
-use super::{loop_benchmark, Fused, OptimizeError, Program};
+use super::{Fused, OptimizeError, Program, loop_benchmark};
 use crate::types::{Type, TypeName};
 use egglog_engine::{EGraph, Write};
 use std::env;
@@ -49,7 +49,7 @@ pub(super) fn run(program: &mut Program<Fused>) -> Result<(), OptimizeError> {
         "guarded-loop-check",
         "guarded-loop-select",
     ] {
-        saturate(graph, rules)?;
+        timing::time(rules, || saturate(graph, rules))?;
     }
     if env::var_os("WYN_EGGLOG_PROFILE").is_some() {
         loop_benchmark::snapshot(graph, "stable")?;

@@ -1,19 +1,25 @@
 //! Resolve the capacities of shader arrays to host expressions and allocate their storage.
-use crate::{BindingRef, LookupMap, SymbolId};
 use crate::builtins::catalog;
 use crate::egglog::OptimizeError;
 use crate::egglog::collections::fixed_collection_size;
 use crate::egglog::extract::{Decode, invalid};
 use crate::host::{BufferLen, Expr, ScalarExpr, ScalarSource, ScalarType};
-use crate::interface::{StorageLayout, StorageRole};
 use crate::interface::lowering::AUTO_STORAGE_SET;
 use crate::interface::publish::{EntryInput, StorageBindingDecl, StorageHost};
+use crate::interface::{StorageLayout, StorageRole};
 use crate::op::{BinaryOperator, OpTag, PureViewSource};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::layout::{block_layout, storage_elem_stride, storage_value_type, type_byte_size};
 use crate::ssa::types::{ConstantValue, InstKind, ValueRef};
 use crate::types::{self, Type, TypeExt, TypeName};
+use crate::{BindingRef, LookupMap, SymbolId};
 use egglog_engine::TermId;
+
+#[derive(Clone, Copy)]
+pub(in crate::egglog) enum LoopUpload {
+    Count(ValueRef),
+    Result(ValueRef),
+}
 
 pub(in crate::egglog) struct Arrays {
     pub inputs: Vec<EntryInput>,
@@ -27,6 +33,7 @@ pub(in crate::egglog) struct Arrays {
     pub reduction_map: Option<super::reduction::ReductionMap>,
     pub skipped_reduction_map: Option<TermId>,
     pub input_extent: Option<(ValueRef, ScalarExpr)>,
+    pub loop_uploads: LookupMap<TermId, LoopUpload>,
     pub scan_phase: Option<super::scan::Phase>,
     pub scan_map: Option<super::scan::Map>,
     pub flat_layouts: LookupMap<ValueRef, FlatLayout>,
@@ -43,6 +50,7 @@ pub(in crate::egglog) struct ExtentBindings {
 
 #[derive(Clone)]
 pub(in crate::egglog) struct FlatLayout {
+    pub logical_element: Type,
     pub extents: Vec<ValueRef>,
     pub host_extents: Vec<ScalarExpr>,
     pub count: ScalarExpr,
@@ -359,8 +367,6 @@ impl Arrays {
             }],
         })
     }
-
-
 }
 
 pub(super) fn scalar_type(ty: &Type) -> Result<ScalarType, OptimizeError> {

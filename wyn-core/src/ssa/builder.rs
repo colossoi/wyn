@@ -5,15 +5,15 @@
 
 use crate::ast::{Span, TypeName};
 use crate::op::OpTag;
-use crate::{BindingRef, LookupMap, ResourceAccess};
 use crate::ssa;
 use crate::ssa::ir::ValueDef;
+use crate::{BindingRef, LookupMap, ResourceAccess};
 use polytype::Type;
 
 pub use super::ir::BuilderError;
 use super::types::{
-    BlockId, ControlHeader, FuncBody, InstId, InstKind, PlaceId, PlaceInfo, PlaceOrigin, Terminator,
-    ValueId, ValueRef,
+    AtomicOp, BlockId, ControlHeader, FuncBody, InstId, InstKind, PlaceId, PlaceInfo, PlaceOrigin,
+    Terminator, ValueId, ValueRef,
 };
 use slotmap::SlotMap;
 
@@ -137,8 +137,14 @@ impl FuncBuilder {
         ty: Type<TypeName>,
         span: Option<Span>,
     ) -> Result<ValueId, BuilderError> {
-        let load = match &kind {
-            InstKind::Load { place } => Some(*place),
+        let access = match &kind {
+            InstKind::Load { place }
+            | InstKind::Atomic {
+                place,
+                op: AtomicOp::Load,
+                ..
+            } => Some((*place, ResourceAccess::Read)),
+            InstKind::Atomic { place, .. } => Some((*place, ResourceAccess::ReadWrite)),
             _ => None,
         };
         let length = match &kind {
@@ -149,8 +155,8 @@ impl FuncBuilder {
             _ => None,
         };
         let value = self.inner.push_inst_with_span(kind, ty, span)?;
-        if let Some(place) = load {
-            self.record_buffer_use(BufferUse::Access(place, ResourceAccess::Read));
+        if let Some((place, access)) = access {
+            self.record_buffer_use(BufferUse::Access(place, access));
         }
         if let Some(length) = length {
             self.lengths.insert(value, length);
@@ -202,7 +208,11 @@ impl FuncBuilder {
             }
             BufferUse::Access(place, access) => {
                 if let Some(&binding) = accesses.places.get(&place) {
-                    accesses.bindings.entry(binding).and_modify(|old| *old = old.merge(access)).or_insert(access);
+                    accesses
+                        .bindings
+                        .entry(binding)
+                        .and_modify(|old| *old = old.merge(access))
+                        .or_insert(access);
                 }
             }
         }

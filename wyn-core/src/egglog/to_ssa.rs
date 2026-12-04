@@ -1,6 +1,6 @@
 //! Extract host-visible entries and lower their bodies into destination-passing SSA.
 use super::destinations::Representation;
-use super::extract::{Decode, LinkedFunction, extract_program, invalid};
+use super::extract::{CallableFunction, Decode, extract_program, invalid};
 use super::{HostPrepared, OptimizeError, Program};
 use crate::ast::Span;
 use crate::flow::ExecutionModel;
@@ -58,7 +58,7 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         types: &program.types,
         graph: &program.graph,
         definitions: &extracted.definitions,
-        linked: &Default::default(),
+        callables: &Default::default(),
         reused_partials: &extracted.reused_partials,
         physical: &extracted.physical,
     };
@@ -66,10 +66,19 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         return Err(OptimizeError::Output("program has no entries".into()));
     }
     let mut function_ids = IdSource::new();
-    let (mut functions, linked) = declare_linked_functions(&src, &extracted.linked_definitions, &mut function_ids)?;
-    let src = Decode { linked: &linked, ..src };
+    let (mut functions, callables) = lower_callable_functions(
+        &src,
+        &extracted.linked_definitions,
+        &extracted.outlined_definitions,
+        &mut function_ids,
+    )?;
+    let src = Decode {
+        callables: &callables,
+        ..src
+    };
     let mut bodies = Vec::with_capacity(extracted.entries.len());
     let mut graphics = Vec::new();
+    let mut draw_lengths = LookupMap::default();
     let mut pipeline = ModuleInterface::default();
     let mut entries = Vec::new();
     let mut next_binding = 0;
@@ -108,6 +117,7 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                         &mut ids,
                         &mut pipeline,
                         &mut next_binding,
+                        &mut draw_lengths,
                     )
                     .map_err(|e| OptimizeError::Output(format!("{name}: {e}")))?,
                 );
@@ -162,9 +172,10 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
             )?;
         }
         if matches!(result, ComputeBody::Scalar(_) | ComputeBody::Array { .. }) {
-            let Representation::Buffer { binding, length } = src.entry_output(name)? else {
+            let Representation::Buffer { mut binding, length } = src.entry_output(name)? else {
                 return Err(invalid("compute output buffer"));
             };
+            let borrowed = src.borrowed_entry_output(name, 0)?;
             let (output_ty, shape) = match result {
                 ComputeBody::Array {
                     symbol,
@@ -179,6 +190,17 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                     };
                     let input_binding = BindingRef::new(src.u32(*set)?, src.u32(*slot)?);
                     let input_name = src.text(*input_name)?;
+                    let sym = src.symbol(symbol)?;
+                    let (access, storage_access, resource_access) = if borrowed == Some(sym) {
+                        binding = input_binding;
+                        (
+                            Access::ReadWrite,
+                            StorageAccess::ReadWrite,
+                            ResourceAccess::ReadWrite,
+                        )
+                    } else {
+                        (Access::ReadOnly, StorageAccess::ReadOnly, ResourceAccess::Read)
+                    };
                     let ty = src.ty(*ty)?;
                     let Some(size) = ty.array_size() else {
                         return Err(invalid("map input size"));
@@ -195,11 +217,11 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                         host: (),
                         kind: EntryInputKind::Storage {
                             exposure: BindingExposure::Host(input_binding),
-                            access: StorageAccess::ReadOnly,
+                            access: storage_access,
                         },
                     });
                     let source = buffer_view(&mut builder, input_binding, length)?;
-                    let params = [(src.symbol(symbol)?, source)].into_iter().collect();
+                    let params = [(sym, source)].into_iter().collect();
                     let out = buffer_view(&mut builder, binding, length)?;
                     lower_region(
                         &src,
@@ -213,11 +235,11 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                         input_name.into(),
                         input_binding,
                         length,
-                        Access::ReadOnly,
+                        access.clone(),
                         BufferUsage::Input,
                     ));
-                    uses.record(0, Access::ReadOnly);
-                    accesses.insert(input_binding, ResourceAccess::Read);
+                    uses.record(0, access);
+                    accesses.insert(input_binding, resource_access);
                     (
                         types::sized_array(length as usize, types::i32()),
                         ResultShape::Rectangular(vec![Expr::Integer(i64::from(length))]),
@@ -236,22 +258,30 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                 }
                 _ => return Err(invalid("compute result layout")),
             };
-            outputs.push(EntryOutput {
-                ty: output_ty.clone(),
-                host: (),
-                kind: EntryOutputKind::Storage {
-                    exposure: BindingExposure::Host(binding),
-                },
-            });
-            uses.record(bindings.len(), Access::WriteOnly);
-            bindings.push(buffer(
-                format!("{name}_output"),
-                binding,
-                length,
-                Access::WriteOnly,
-                BufferUsage::Output,
-            ));
-            accesses.insert(binding, ResourceAccess::Write);
+            if src.draws_use_output_length(name, 0)? {
+                draw_lengths.insert(
+                    binding,
+                    (pipeline.pipelines.len(), Expr::Integer(i64::from(length))),
+                );
+            }
+            if borrowed.is_none() {
+                outputs.push(EntryOutput {
+                    ty: output_ty.clone(),
+                    host: (),
+                    kind: EntryOutputKind::Storage {
+                        exposure: BindingExposure::Host(binding),
+                    },
+                });
+                uses.record(bindings.len(), Access::WriteOnly);
+                bindings.push(buffer(
+                    format!("{name}_output"),
+                    binding,
+                    length,
+                    Access::WriteOnly,
+                    BufferUsage::Output,
+                ));
+                accesses.insert(binding, ResourceAccess::Write);
+            }
             pipeline.source_results.push(SourceResultBinding {
                 entry: name.to_owned(),
                 name: name.to_owned(),
@@ -304,6 +334,7 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         });
     }
     graphics::publish(graphics, &mut pipeline, &mut entries)?;
+    graphics::publish_draw_lengths(&mut pipeline, &draw_lengths);
     connect_stage_buffers(&mut pipeline)?;
 
     drop(_lower);
@@ -320,40 +351,83 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
     ))
 }
 
-fn declare_linked_functions(
+fn lower_callable_functions(
     src: &Decode<'_>,
-    symbols: &[TermId],
+    externs: &[TermId],
+    outlined: &LookupMap<TermId, String>,
     ids: &mut IdSource<FunctionId>,
-) -> Result<(Vec<Function>, LookupMap<TermId, LinkedFunction>), OptimizeError> {
-    let mut functions = Vec::with_capacity(symbols.len());
-    let mut linked = LookupMap::default();
-    let mut symbols = symbols
+) -> Result<(Vec<Function>, LookupMap<TermId, CallableFunction>), OptimizeError> {
+    let mut declarations = Vec::with_capacity(externs.len() + outlined.len());
+    let mut callables = LookupMap::default();
+    let mut symbols = externs
         .iter()
+        .chain(outlined.keys())
         .map(|&sym| Ok((src.symbol(sym)?.0, sym)))
         .collect::<Result<Vec<_>, OptimizeError>>()?;
     symbols.sort_unstable();
     for (_, sym) in symbols {
         let Some(&definition) = src.definitions.get(&sym) else {
-            return Err(invalid("linked function definition"));
+            return Err(invalid("callable function definition"));
         };
-        let ("Extern", [ty, name]) = src.app(src.pure_result(definition)?)? else {
-            return Err(invalid("linked function declaration"));
+        let head = src.app(src.pure_result(definition)?)?;
+        let (ty, name, linkage_name) = match (outlined.get(&sym), head) {
+            (Some(name), ("Lambda", [ty, _, _])) => (*ty, name.clone(), None),
+            (None, ("Extern", [ty, name])) => {
+                let name = src.text(*name)?.to_owned();
+                (*ty, name.clone(), Some(name))
+            }
+            _ => return Err(invalid("callable function declaration")),
         };
-        let name = src.text(*name)?;
-        let (params, result) = types::extract_function_signature(&src.ty(*ty)?);
-        let mut builder = FuncBuilder::new(params.clone(), result.clone());
-        builder.terminate(Terminator::Unreachable)?;
-        let id = ids.next_id();
+        let (params, result) = types::extract_function_signature(&src.ty(ty)?);
+        callables.insert(
+            sym,
+            CallableFunction {
+                id: ids.next_id(),
+                external_abi: linkage_name.is_some(),
+                params,
+                result,
+            },
+        );
+        declarations.push((sym, definition, name, linkage_name));
+    }
+
+    let src = Decode {
+        callables: &callables,
+        ..*src
+    };
+    let mut functions = Vec::with_capacity(declarations.len());
+    for (sym, definition, name, linkage_name) in declarations {
+        let Some(callable) = callables.get(&sym) else {
+            return Err(invalid("callable function signature"));
+        };
+        let mut builder = FuncBuilder::new(callable.params.clone(), callable.result.clone());
+        if callable.external_abi {
+            builder.terminate(Terminator::Unreachable)?;
+        } else {
+            let (binders, region) = src.function_body(definition)?;
+            if callable.params.len() != binders.len() {
+                return Err(invalid("outlined function parameter arity"));
+            }
+            let locals = binders
+                .into_iter()
+                .enumerate()
+                .map(|(index, (param, _))| (param, builder.get_param(index).into()))
+                .collect();
+            let Some(value) = lower_region(&src, region, &mut builder, locals, Destination::Virtual, None)?
+            else {
+                return Err(invalid("outlined function result"));
+            };
+            builder.terminate(Terminator::Return(Some(value)))?;
+        }
         functions.push(Function {
-            id,
-            name: name.to_owned(),
+            id: callable.id,
+            name,
             body: builder.finish()?,
             span: Span::generated(),
-            linkage_name: Some(name.to_owned()),
+            linkage_name,
         });
-        linked.insert(sym, LinkedFunction { id, params, result });
     }
-    Ok((functions, linked))
+    Ok((functions, callables))
 }
 
 // A pinned input that reads an earlier result of the same source entry refers to the

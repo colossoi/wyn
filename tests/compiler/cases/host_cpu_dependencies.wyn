@@ -28,6 +28,11 @@
 --! [[host]]
 --! entry = "cpu_dependency_4_main"
 --! host_inputs = false
+--! [[host]]
+--! entry = "two_host_captures"
+--! host_inputs = true
+--! minimum_calls = { "host-read-scalar" = 2 }
+--! calls = { "gpu-read-scalar" = 0 }
 --! [[artifacts]]
 --! path = "output.rs"
 --! contains = ["pub fn encode_cpu_dependency_"]
@@ -45,3 +50,8 @@ entry cpu_dependency_2_main(cpu_dependency_2_xs:[8]i32,cpu_dependency_2_n:i32) [
 entry cpu_dependency_3_main(cpu_dependency_3_xs:[]i32,cpu_dependency_3_n:i32) []i32=let a=loop acc=0 for i<cpu_dependency_3_n do acc+i in map(|x:i32|x+a,cpu_dependency_3_xs)
 
 entry cpu_dependency_4_main(cpu_dependency_4_xs:[137]i32) []i32=let total=reduce((+),0,cpu_dependency_4_xs) in map(|x:i32|x+total,cpu_dependency_4_xs)
+
+entry two_host_captures(xs:[]i32,n:i32,m:i32) []i32 =
+    let a = loop acc = 0i32 for i < n do acc + i in
+    let b = loop acc = 0i32 for j < m do acc + j + 1 in
+    map(|x:i32|x+a+b,xs)

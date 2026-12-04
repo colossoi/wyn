@@ -95,12 +95,34 @@ pub fn optimize(program: Program<Fused>) -> Result<Program<Optimized>, OptimizeE
 
 pub fn optimize_with_policy(
     mut program: Program<Fused>,
-    _policy: ScalarOptimization,
+    policy: ScalarOptimization,
 ) -> Result<Program<Optimized>, OptimizeError> {
     timing::time("egglog / scalar folding", || {
         program.graph.parse_and_run_program(None, "(run-schedule (saturate scalar-folding))")
     })?;
     timing::time("egglog / optimization loop", || optimization::run(&mut program))?;
+    if policy == ScalarOptimization::Basic {
+        program.graph.parse_and_run_program(
+            Some("scalar helper outlining".into()),
+            include_str!("scalar_outline.egg"),
+        )?;
+    }
+    // Finish expression rewrites before placement commits use-sensitive plans.
+    timing::time("egglog / texture read demand", || {
+        program.graph.parse_and_run_program(
+            Some("texture read demand".into()),
+            include_str!("texture_reads.egg"),
+        )
+    })?;
+    timing::time("egglog / refresh dependency facts", || {
+        program.graph.parse_and_run_program(None, "(run-schedule (saturate loop-dependencies))")
+    })?;
+    timing::time("egglog / active event operands", || {
+        program.graph.parse_and_run_program(
+            Some("active dependencies".into()),
+            include_str!("active_dependencies.egg"),
+        )
+    })?;
     Ok(program.advance())
 }
 
@@ -132,15 +154,27 @@ pub fn schedule(program: Program<Placed>) -> Result<Program<Scheduled>, Optimize
 
 pub fn schedule_with_cost_model(
     mut program: Program<Placed>,
-    _subgroups: bool,
+    subgroups: bool,
     costs: cost::CostModel,
 ) -> Result<Program<Scheduled>, OptimizeError> {
     costs.validate().map_err(|message| OptimizeError::Output(message.into()))?;
     timing::time("egglog / execution geometry", || {
-        program.graph.parse_and_run_program(
-            None,
-            "(run-schedule (saturate map-legality) (saturate parallel-maps) execution-geometry)",
-        )
+        if subgroups {
+            program.graph.parse_and_run_program(
+                None,
+                "(run-schedule (saturate map-legality) (saturate parallel-maps) indexed-group-scheduling)",
+            )?;
+            program.graph.parse_and_run_program(
+                Some("native subgroup planning".into()),
+                include_str!("subgroups.egg"),
+            )?;
+            program.graph.parse_and_run_program(None, "(run-schedule execution-geometry)")
+        } else {
+            program.graph.parse_and_run_program(
+                None,
+                "(run-schedule (saturate map-legality) (saturate parallel-maps) indexed-group-scheduling execution-geometry)",
+            )
+        }
     })?;
     Ok(program.advance())
 }
@@ -159,24 +193,42 @@ pub fn prepare_host(
             Some("conditional backing".into()),
             include_str!("conditional_plan.egg"),
         )?;
-        program.graph.parse_and_run_program(
-            None,
-            "(run-schedule (saturate physical-planning) carry-candidates (saturate choose-carry) (saturate carry-extents) \
-                backing-candidates choose-backing (saturate collection-candidates) choose-collection \
-                array-join-candidates (saturate plan-conditional-results))",
-        )
+        for (label, schedule) in [
+            (
+                "egglog / physical facts",
+                "(run-schedule (saturate physical-planning))",
+            ),
+            (
+                "egglog / carry and collection layouts",
+                "(run-schedule (saturate carry-extents) carry-candidates (saturate choose-carry) \
+                 backing-candidates choose-backing (saturate collection-candidates) choose-collection \
+                 array-join-candidates (saturate plan-conditional-results))",
+            ),
+            (
+                "egglog / nested index plans",
+                "(run-schedule (saturate storage-index-planning))",
+            ),
+            ("egglog / update deferral", "(run-schedule update-deferral)"),
+            (
+                "egglog / scratch map demand",
+                "(run-schedule (saturate scratch-map-demand) scratch-map-elision)",
+            ),
+        ] {
+            timing::time(label, || program.graph.parse_and_run_program(None, schedule))?;
+        }
+        Ok::<(), OptimizeError>(())
     })?;
     timing::time("egglog / packed bucket results", || {
-        program.graph.parse_and_run_program(Some("packed bucket results".into()), include_str!("bucket_plan.egg"))
+        program.graph.parse_and_run_program(
+            Some("packed bucket results".into()),
+            include_str!("bucket_plan.egg"),
+        )
     })?;
     timing::time("egglog / host execution", || {
         program.graph.parse_and_run_program(Some("host execution".into()), include_str!("host_plan.egg"))
     })?;
     timing::time("egglog / partial evaluation reuse", || {
         program.graph.parse_and_run_program(Some("partial reuse".into()), include_str!("partial_reuse.egg"))
-    })?;
-    timing::time("egglog / texture read demand", || {
-        program.graph.parse_and_run_program(Some("texture read demand".into()), include_str!("texture_reads.egg"))
     })?;
     Ok(program.advance())
 }

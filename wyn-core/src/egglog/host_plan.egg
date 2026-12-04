@@ -1,4 +1,4 @@
-; Plan only scalar regions reachable from an implicit scalar result.
+; Plan host execution and scalar inputs to device execution.
 (ruleset host-planning)
 (relation HostRoot (String Region))
 (relation HostRegionDemand (Region))
@@ -15,6 +15,10 @@
 (relation HostBinary (BinaryOp))
 (relation ExecuteOnHost (String))
 (function HostEvaluations (Region) Events :merge (set-union old new))
+(datatype HostLoopValue
+    (UploadCount EventId SymbolId)
+    (UploadLoopResult Event Expr))
+(function HostLoopUpload (Region EventId) HostLoopValue :no-merge)
 
 (HostBinary (Binary "+"))
 (HostBinary (Binary "-"))
@@ -51,7 +55,7 @@
       ((HostValueDemand child)) :ruleset host-planning)
 (rule ((HostValueDemand value) (LoopProjectionBase value child))
       ((HostValueDemand child)) :ruleset host-planning)
-(rule ((HostEventDemand e) (= e (Eval id op args ts)) (LoopEventInput id i arg))
+(rule ((HostEventDemand e) (ActiveEventInput e i arg))
       ((HostValueDemand arg)) :ruleset host-planning)
 (rule ((HostEventDemand e) (= e (Eval id op args ts)))
       ((HostArguments args 0)) :ruleset host-planning)
@@ -153,6 +157,31 @@
        (= planned (HostEvaluations r)) (= (set-length events) (set-length planned)))
       ((HostRegion r)) :ruleset host-planning)
 
+; The loop stays on the device. Its bound is a host input.
+(rule ((KernelRegion name r) (AutomaticGrid name) (GeneratedStages) (ImplicitKernelOutput name 0)
+       (= r (RegionDef events orders (Result id 0)))
+       (RegionMember r e) (= e (Eval id (ForRange acc (Bind index (TyI32)) body) args (vec-of ty)))
+       (CollectionType ty) (= (Param count (TyI32)) (vec-get args 1)) (HostParameter count))
+      ((set (HostLoopUpload r id) (UploadCount id count))) :ruleset host-planning)
+
+; Expose the data edge first. A scalar loop is movable only if its inputs and
+; body are supported on the host and its finite iterations have no events.
+(relation DeviceCapture (Region Expr))
+(rule ((KernelRegion name r) (AutomaticGrid name) (GeneratedStages) (ImplicitKernelOutput name 0)
+       (ActiveRegionMember r consumer) (= consumer (Eval id (CapturedMap f) args ts))
+       (ActiveEventInput consumer slot value) (> slot 0))
+      ((DeviceCapture r value)) :ruleset host-planning)
+
+(relation MovableHostLoop (Region Event EventId Expr))
+(rule ((DeviceCapture r value) (= value (Result id 0)) (RegionMember r e)
+       (= e (Eval id (ForRange (Bind acc ty) (Bind index (TyI32)) body) args (vec-of ty)))
+       (SharedScalar ty) (= body (RegionDef inner edges result)) (= 0 (set-length inner))
+       (ReductionScalarLiteral (vec-get args 0))
+       (= (Param count (TyI32)) (vec-get args 1)) (HostParameter count))
+      ((MovableHostLoop r e id value) (HostEventDemand e)) :ruleset host-planning)
+(rule ((MovableHostLoop r e id value) (HostEvent e))
+      ((set (HostLoopUpload r id) (UploadLoopResult e value))) :ruleset host-planning)
+
 (relation ExtentDemand (Extent))
 (relation HostExtent (Extent))
 (rule ((ReturnedValue name slot value) (= extent (LogicalExtent value)))
@@ -236,6 +265,16 @@
       ((OutputCapacityCandidate entry slot 4 (LayoutExtent))) :ruleset publication-candidates)
 (rule ((OutputCapacityCandidate entry slot priority extent))
       ((set (OutputCapacityPriority entry slot) priority)) :ruleset publication-candidates)
+
+; A draw with an inferred count consumes the producer's published logical length.
+(relation DrawOutputLength (String i64))
+(rule ((= d (IndexedDraw (DrawIndices (ResultDrawBuffer name slot) width)
+                         (DrawLengthBuffer) instances first base instance)))
+      ((DrawOutputLength name slot)) :ruleset publication-candidates)
+(rule ((= d (IndirectDraw (ResultDrawBuffer name slot) offset (DrawLengthBuffer))))
+      ((DrawOutputLength name slot)) :ruleset publication-candidates)
+(rule ((= d (IndexedIndirectDraw indices (ResultDrawBuffer name slot) offset (DrawLengthBuffer))))
+      ((DrawOutputLength name slot)) :ruleset publication-candidates)
 
 (ruleset publish-lengths)
 (rule ((= priority (OutputCapacityPriority entry slot)) (OutputCapacityCandidate entry slot priority extent))

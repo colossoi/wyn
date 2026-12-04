@@ -66,3 +66,31 @@
 5.364 s | Profiled release wyn build on unchanged TinyPorto, one run. Bound fixed parameter lengths in egglog and removed the emitter's redundant live-length cache.
 5.501 s | Profiled release wyn build on unchanged TinyPorto, one run. Recorded descriptor access and runtime length operands during SSA emission and used planned fixed lengths.
 5.301 s | Profiled release wyn build on unchanged TinyPorto, one run. Used egglog's tuple and vector projection folds and removed both Rust emission shortcuts.
+5.571 s | Profiled release wyn build on unchanged TinyPorto, one run. Planned zipped extents and fixed loop carries in egglog, with deferred immutable array updates.
+10.597 s | Release wyn build on unchanged TinyPorto reached the 10 s timeout in guarded-loop-demand after the linked-call, bucket-output, and guarded-loop patches.
+5.070 s | Release wyn build on unchanged TinyPorto, one verbose run. Kept record projections, linked slice ABI, bucket capacity planning, and texture-load demand. Deferred guarded-loop placement.
+5.526 s | Release wyn build on unchanged TinyPorto, one verbose run. Added egglog-planned segmented bucket publication and fixed private-array destination delivery.
+5.568 s | Release wyn build on unchanged TinyPorto with guarded placement disabled in the experiment binary.
+10.029 s | Release wyn build on unchanged TinyPorto hit the 10 s timeout in the deferred guard's global read-only-body rules.
+5.246 s | Release wyn build on unchanged TinyPorto with the indexed global guard analysis. Read-only classification took 29.621 ms.
+5.112 s | Release wyn build on unchanged TinyPorto with guard analysis scoped to candidate fragment loops. Read-only classification took 0.179 ms.
+5.240 s | Release wyn build on unchanged TinyPorto with candidate discovery and guarded demand in one ruleset.
+5.121 s | Release wyn build on unchanged TinyPorto with scoped demand and disjunctive guards for shared loops.
+5.565 s | Release wyn build on unchanged TinyPorto, final scoped guard placement with combined demand, run 1 of 3.
+4.953 s | Release wyn build on unchanged TinyPorto, final scoped guard placement with combined demand, run 2 of 3.
+4.917 s | Release wyn build on unchanged TinyPorto, final scoped guard placement with combined demand, run 3 of 3.
+6.101 s | Release wyn build on unchanged TinyPorto, draw counts, host loop uploads, bounded lengths, subgroup folds, and scalar policy, run 1 of 3.
+5.037 s | Release wyn build on unchanged TinyPorto, draw counts, host loop uploads, bounded lengths, subgroup folds, and scalar policy, run 2 of 3.
+5.692 s | Release wyn build on unchanged TinyPorto, draw counts, host loop uploads, bounded lengths, subgroup folds, and scalar policy, run 3 of 3.
+7.893 s | Release wyn build on unchanged TinyPorto, local planning, bounds-proven update deferral, and sole-use instrumentation, run 1 of 3.
+7.329 s | Release wyn build on unchanged TinyPorto, local planning, bounds-proven update deferral, and sole-use instrumentation, run 2 of 3.
+7.320 s | Release wyn build on unchanged TinyPorto, local planning, bounds-proven update deferral, and sole-use instrumentation, run 3 of 3.
+5.895 s | Release wyn build on unchanged TinyPorto, local legality and use analysis with demand-driven nested indexing, run 1 of 3.
+5.263 s | Release wyn build on unchanged TinyPorto, local legality and use analysis with demand-driven nested indexing, run 2 of 3.
+5.281 s | Release wyn build on unchanged TinyPorto, local legality and use analysis with demand-driven nested indexing, run 3 of 3.
+5.983 s | Release wyn build on unchanged TinyPorto, egglog-selected paired update reuse with an ordered saved-element read, run 1 of 3.
+5.352 s | Release wyn build on unchanged TinyPorto, egglog-selected paired update reuse with an ordered saved-element read, run 2 of 3.
+5.306 s | Release wyn build on unchanged TinyPorto, egglog-selected paired update reuse with an ordered saved-element read, run 3 of 3.
+5.913 s | Release wyn build on unchanged TinyPorto, live-region use analysis and removal of saved-element update lowering, run 1 of 3.
+5.302 s | Release wyn build on unchanged TinyPorto, live-region use analysis and removal of saved-element update lowering, run 2 of 3.
+5.279 s | Release wyn build on unchanged TinyPorto, live-region use analysis and removal of saved-element update lowering, run 3 of 3.

@@ -11,8 +11,11 @@
 
 #![deny(clippy::expect_used, clippy::let_underscore_must_use, clippy::unwrap_used)]
 
+use crate::EntryId;
+use crate::FunctionId;
+use crate::ResourceAccess;
 use crate::builtins;
-use crate::builtins::{by_id, catalog, BuiltinId};
+use crate::builtins::{BuiltinId, by_id, catalog};
 use crate::err_wgsl;
 use crate::err_wgsl_at;
 use crate::host;
@@ -21,14 +24,12 @@ use crate::op;
 use crate::ssa;
 use crate::structured;
 use crate::types;
-use crate::EntryId;
-use crate::FunctionId;
-use crate::ResourceAccess;
 use crate::{LookupMap, LookupSet};
 use std::fmt::Write as _;
 
 use polytype::Type as PolyType;
 
+use crate::BindingRef;
 use crate::ast::{Span, TypeName};
 use crate::builtins::lowering::{BuiltinLowering, PrimOp};
 use crate::error::Result;
@@ -37,12 +38,11 @@ use crate::ssa::storage_function_variants::StorageFunctionVariants;
 use crate::ssa::types::{
     ConstantValue, EntryPoint, ExecutionModel, FuncBody, Function, InstKind, ValueId, ValueRef, WynInstNode,
 };
-use crate::types::as_soa_tuple;
 use crate::types::TypeExt;
+use crate::types::as_soa_tuple;
 use crate::wgsl::bindings::is_scalar_literal;
 use crate::wgsl::int64_emulation::{self, U64Emulation};
 use crate::wgsl::{WgslInt64Mode, WgslOptions};
-use crate::BindingRef;
 
 /// Lower an SSA program to a WGSL module. The module contains all entry
 /// points (distinguished by `@vertex` / `@fragment` / `@compute`
@@ -145,11 +145,7 @@ pub fn wgsl_mangle(name: &str) -> String {
 // The compact names f0..f9 also occur in fixed-layout view descriptors. Larger
 // tuples need a prefix that cannot collide with WGSL type names such as f16.
 fn tuple_field(index: usize) -> String {
-    if index < 10 {
-        format!("f{index}")
-    } else {
-        format!("field{index}")
-    }
+    if index < 10 { format!("f{index}") } else { format!("field{index}") }
 }
 
 /// Validate that a host-contract name is a legal WGSL identifier.
@@ -632,11 +628,7 @@ impl TypeEmitter {
 // WGSL parses the minus separately: the positive magnitude of i32::MIN
 // cannot itself be an i32 literal. Both operands below are representable.
 fn i32_literal(value: &str) -> String {
-    if value == "-2147483648" {
-        "(-2147483647i - 1i)".into()
-    } else {
-        format!("{value}i")
-    }
+    if value == "-2147483648" { "(-2147483647i - 1i)".into() } else { format!("{value}i") }
 }
 
 fn wgsl_var(id: ValueId) -> String {
@@ -2524,6 +2516,11 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
                             continue;
                         }
 
+                        InstKind::StorageBarrier => {
+                            writeln!(output, "{}storageBarrier();", self.ctx.indent_str())?;
+                            continue;
+                        }
+
                         InstKind::ControlBarrier => {
                             writeln!(output, "{}workgroupBarrier();", self.ctx.indent_str())?;
                             continue;
@@ -3580,6 +3577,7 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
             | InstKind::Store { .. }
             | InstKind::Atomic { .. }
             | InstKind::ControlBarrier
+            | InstKind::StorageBarrier
             | InstKind::Copy { .. } => Err(err_wgsl_at!(
                 self.blame_span(),
                 "internal: {:?} should be handled in emit_nodes",
@@ -3642,7 +3640,7 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
                     return Err(err_wgsl_at!(
                         self.blame_span(),
                         "float bound requires one f16 or f32 precision witness"
-                    ))
+                    ));
                 }
             };
             return Ok(format!("{}{magnitude}", if *negative { "-" } else { "" }));

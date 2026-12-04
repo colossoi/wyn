@@ -1,40 +1,41 @@
 //! Emit compute entries and publish their storage and source result bindings.
 use super::graphics::{bind_inputs, input};
 use super::values::{
-    ArrayPlace, Destination, array_length, guard_if, lower_region_with_arrays,
-    project_field, serial_range, store,
+    ArrayPlace, Destination, array_length, guard_if, lower_region_with_arrays, project_field, serial_range,
+    store,
 };
-use crate::{BindingRef, EntryId, LookupMap, ResourceAccess};
 use crate::ast::Span;
 use crate::egglog::OptimizeError;
 use crate::egglog::collections::collection_element;
 use crate::egglog::destinations::Traversal;
 use crate::egglog::extract::{Decode, LengthPublication, invalid};
+use crate::egglog::region::Event;
 use crate::flow::ExecutionModel;
 use crate::host::{
     Access, ComputePipeline, ComputeStage, DispatchSize, Expr, ModuleInterface, Pipeline, ResultKind,
     ResultShape, SourceResultBinding,
 };
-use crate::host::ScalarExpr;
-use crate::interface::{BindingExposure, EntryOutputKind};
+use crate::host::{ScalarExpr, ScalarSource, ScalarTask, ScalarType};
 use crate::interface::publish::{
     EntryOutput, EntryPoint, ModuleInterfacePublish, OutputHost, reconcile_storage_binding_access,
 };
 use crate::interface::results::result_layout_with_storage;
+use crate::interface::{BindingExposure, EntryOutputKind};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::layout::storage_value_type;
 use crate::ssa::types::{ConstantValue, EntryPoint as ShaderEntry, InstKind, Terminator, ValueRef};
 use crate::types::{self, Type, TypeExt, TypeName};
+use crate::{BindingRef, EntryId, LookupMap, ResourceAccess};
 use egglog_engine::TermId;
-use memory::{Arrays, bytes, view};
-use wyn_base::IdSource;
+use memory::{Arrays, LoopUpload, bytes, view};
 use std::num::NonZeroU32;
+use wyn_base::IdSource;
 
 pub(super) mod memory;
+mod packed;
 pub(super) mod reduction;
 pub(super) mod scalar;
 pub(super) mod scan;
-mod packed;
 
 fn extent_expr(count: ScalarExpr) -> Expr {
     match count {
@@ -42,6 +43,56 @@ fn extent_expr(count: ScalarExpr) -> Expr {
         ScalarExpr::U32(count) => Expr::Integer(i64::from(count)),
         _ => Expr::Scalar(count),
     }
+}
+
+fn upload_loop_value(
+    src: &Decode<'_>,
+    plan: TermId,
+    stage: &str,
+    arrays: &mut Arrays,
+    builder: &mut FuncBuilder,
+    module: &mut ModuleInterface,
+) -> Result<LoopUpload, OptimizeError> {
+    let (count, value, ty, element) = match src.app(plan)? {
+        ("UploadCount", [_, symbol]) => {
+            let (value, ty) =
+                arrays.scalar_parameter(src.symbol(*symbol)?).ok_or_else(|| invalid("host loop count"))?;
+            (true, value, ty, types::i32())
+        }
+        ("UploadLoopResult", [event, result]) => {
+            let ("Eval", [id, op, args, types]) = src.app(*event)? else {
+                return Err(invalid("host loop evaluation"));
+            };
+            let [element] = src.vector(*types)? else {
+                return Err(invalid("host loop scalar result"));
+            };
+            let event = Event {
+                id: *id,
+                op: *op,
+                args: *args,
+                types: *types,
+            };
+            let (value, ty) = scalar::lower_loop_result(src, arrays, event, *result)?;
+            (false, value, ty, src.ty(*element)?)
+        }
+        _ => return Err(invalid("host loop upload plan")),
+    };
+    let binding = arrays.scratch_binding(&element, ScalarExpr::U32(1))?;
+    let output = view(builder, binding, &element, ValueRef::Const(ConstantValue::U32(1)))?;
+    let local =
+        ArrayPlace::Value(output).read(builder, ValueRef::Const(ConstantValue::U32(0)), &element)?;
+    module.scalar_tasks.push(ScalarTask {
+        stage: stage.into(),
+        destination: ScalarSource::Binding {
+            set: binding.set,
+            binding: binding.binding,
+        },
+        offset: 0,
+        ty,
+        value,
+        replaces_dispatch: false,
+    });
+    Ok(if count { LoopUpload::Count(local) } else { LoopUpload::Result(local) })
 }
 
 pub(super) fn lower(
@@ -55,6 +106,7 @@ pub(super) fn lower(
     ids: &mut IdSource<EntryId>,
     module: &mut ModuleInterface,
     next: &mut u32,
+    draw_lengths: &mut LookupMap<BindingRef, (usize, Expr)>,
 ) -> Result<Vec<ShaderEntry>, OptimizeError> {
     let launch = src.launch(name)?;
     let mut traversal = launch.traversal;
@@ -102,6 +154,7 @@ pub(super) fn lower(
         reduction_map: None,
         skipped_reduction_map: None,
         input_extent: None,
+        loop_uploads: LookupMap::default(),
         scan_phase: None,
         scan_map: None,
         flat_layouts: LookupMap::default(),
@@ -112,22 +165,34 @@ pub(super) fn lower(
         let ("StorageOutput", [ty, set, binding, aliases]) = src.app(slot)? else {
             return Err(invalid("storage result"));
         };
-        let binding = BindingRef::new(src.u32(*set)?, src.u32(*binding)?);
+        let borrowed = src.borrowed_entry_output(name, i)?;
+        let binding = if let Some(symbol) = borrowed {
+            let Some(input) = arrays.parameters.get(&symbol).and_then(|&index| arrays.inputs.get(index))
+            else {
+                return Err(invalid("borrowed array input"));
+            };
+            let Some(binding) = input.storage_binding() else {
+                return Err(invalid("borrowed array binding"));
+            };
+            binding
+        } else {
+            BindingRef::new(src.u32(*set)?, src.u32(*binding)?)
+        };
         let ty = src.ty(*ty)?;
         if let Some(producer) = src.output_producer(entry, i)? {
             arrays.outputs.entry(producer).or_insert(binding);
         }
-        slots.push((ty, binding, *aliases));
+        slots.push((ty, binding, *aliases, borrowed.is_some()));
     }
     let mut actual = None;
-    if let ([(_, binding, _)], ("Result", [event, _])) = (slots.as_slice(), src.app(ret)?) {
+    if let ([(_, binding, _, _)], ("Result", [event, _])) = (slots.as_slice(), src.app(ret)?) {
         if let Some([cond, yes, no]) = src.conditional_map_inputs(*event)? {
             let get = |id| locals.get(&id).copied().ok_or_else(|| invalid("conditional map input"));
             let yes = array_length(&mut builder, get(yes)?)?;
             let no = array_length(&mut builder, get(no)?)?;
             let uint = Type::Constructed(TypeName::UInt(32), vec![]);
             let size = builder.push_inst(InstKind::select(no, yes, get(cond)?), uint)?.into();
-            let (ty, _, _) = &slots[0];
+            let (ty, _, _, _) = &slots[0];
             let element = collection_element(types::strip_existentials(ty))
                 .ok_or_else(|| invalid("conditional map element"))?;
             let dest = view(&mut builder, *binding, &element, size)?;
@@ -191,20 +256,24 @@ pub(super) fn lower(
         let element = ty.elem_type().ok_or_else(|| invalid("kernel length element"))?;
         let bounded = view(&mut builder, input_binding, element, length)?;
         locals.insert(symbol, bounded);
-        module.scalar_tasks.push(crate::host::ScalarTask {
+        module.scalar_tasks.push(ScalarTask {
             stage: shader_name.clone(),
-            destination: crate::host::ScalarSource::Binding {
+            destination: ScalarSource::Binding {
                 set: binding.set,
                 binding: binding.binding,
             },
             offset: 0,
-            ty: crate::host::ScalarType::U32,
+            ty: ScalarType::U32,
             value,
             replaces_dispatch: false,
         });
     }
+    for &(event, upload) in src.host_loop_uploads(body) {
+        let value = upload_loop_value(src, upload, &shader_name, &mut arrays, &mut builder, module)?;
+        arrays.loop_uploads.insert(event, value);
+    }
     let host_result =
-        if src.executes_on_host(name)? { Some(scalar::lower(src, body, &params, &arrays)?) } else { None };
+        if src.executes_on_host(name)? { Some(scalar::lower(src, body, &arrays)?) } else { None };
     let result = lower_region_with_arrays(
         src,
         body,
@@ -218,7 +287,7 @@ pub(super) fn lower(
     let index = module.pipelines.len();
     let mut outputs = Vec::new();
     let n = slots.len();
-    for (i, (ty, binding, aliases)) in slots.into_iter().enumerate() {
+    for (i, (ty, binding, aliases, borrowed)) in slots.into_iter().enumerate() {
         let aggregate = result.ok_or_else(|| invalid("compute return value"))?;
         let value = if n == 1 {
             aggregate
@@ -232,13 +301,6 @@ pub(super) fn lower(
             project_field(&mut builder, aggregate, i as u32, &ty)?
         };
         let physical = builder.func().value_ref_type(value);
-        let borrowed = src.borrows_entry_output(name, i)?;
-        let binding = if borrowed {
-            types::array_view_buffer(&physical).ok_or_else(|| invalid("borrowed array view"))?
-        } else {
-            binding
-        };
-
         let element = physical.elem_type().filter(|_| physical.array_variant().is_some()).or_else(|| {
             types::as_soa_tuple(&physical)?;
             types::strip_existentials(&ty).elem_type()
@@ -246,11 +308,12 @@ pub(super) fn lower(
         let flat_layout = arrays.flat_layouts.get(&value).cloned();
         let mut packed_type = None;
         let (count, length, shape) = if let Some(plan) = src.packed_bucket(entry, i) {
-            let (ty, live, length, shape) = packed::publish(src, &mut arrays, &mut builder, plan, value, binding)?;
+            let (ty, live, length, shape) =
+                packed::publish(src, &mut arrays, &mut builder, plan, value, binding)?;
             packed_type = Some(ty);
             (live, length, shape)
         } else if let Some(element) = element {
-            let source = types::array_view_buffer(&physical);
+            let source = if borrowed { Some(binding) } else { types::array_view_buffer(&physical) };
             let extent = src.published_capacity(entry, i)?;
             let count = if matches!(src.app(extent)?, ("LayoutExtent", [])) {
                 flat_layout.as_ref().ok_or_else(|| invalid("planned layout capacity"))?.count.clone()
@@ -274,7 +337,7 @@ pub(super) fn lower(
                         .map_err(|error| OptimizeError::Output(error.to_string()))?
                 };
             }
-            if source != Some(binding) {
+            if !borrowed && source != Some(binding) {
                 let dest = view(&mut builder, binding, element, len)?;
                 let copy = |builder: &mut FuncBuilder| {
                     serial_range(builder, len, |b, idx| {
@@ -309,11 +372,15 @@ pub(super) fn lower(
             };
             let length = bytes(capacity, element)?;
             let live = match src.published_length(entry, i)? {
-                LengthPublication::Host(extent) => arrays.planned_extent(src, extent)?
-                    .ok_or_else(|| invalid("host output extent plan"))?,
-                LengthPublication::Layout => flat_layout.as_ref()
-                    .ok_or_else(|| invalid("planned layout length"))?.count.clone(),
-                LengthPublication::Device if parallel => return Err(invalid("host extent for a distributed result")),
+                LengthPublication::Host(extent) => {
+                    arrays.planned_extent(src, extent)?.ok_or_else(|| invalid("host output extent plan"))?
+                }
+                LengthPublication::Layout => {
+                    flat_layout.as_ref().ok_or_else(|| invalid("planned layout length"))?.count.clone()
+                }
+                LengthPublication::Device if parallel => {
+                    return Err(invalid("host extent for a distributed result"));
+                }
                 LengthPublication::Device => arrays.publish_length(&mut builder, len, launch.width > 1)?,
             };
             let shape = ResultShape::Rectangular(match &flat_layout {
@@ -359,16 +426,20 @@ pub(super) fn lower(
         };
         let (layout_ty, storage_ty) = if let Some(ty) = packed_type {
             (ty.clone(), ty)
-        } else if flat_layout.is_some() {
-            (physical.clone(), physical.clone())
+        } else if let Some(layout) = flat_layout {
+            let size = Type::Constructed(TypeName::SizePlaceholder, vec![]);
+            let region = types::buffer_tag(binding);
+            (
+                types::view_array_with_size(&layout.logical_element, size.clone(), region.clone()),
+                types::view_array_with_size(&storage_value_type(&layout.logical_element), size, region),
+            )
         } else if let Some(element) = element.filter(|element| element.is_array()) {
             let ty = types::strip_existentials(&ty);
             let size = ty
                 .array_size()
                 .cloned()
                 .unwrap_or_else(|| Type::Constructed(TypeName::SizePlaceholder, vec![]));
-            let logical_row =
-                collection_element(ty).ok_or_else(|| invalid("logical storage row"))?;
+            let logical_row = collection_element(ty).ok_or_else(|| invalid("logical storage row"))?;
             (
                 types::make_array1(
                     logical_row,
@@ -381,6 +452,9 @@ pub(super) fn lower(
         } else {
             (ty.clone(), storage_value_type(types::strip_existentials(&ty)))
         };
+        if src.draws_use_output_length(name, i)? {
+            draw_lengths.insert(binding, (index, extent_expr(count.clone())));
+        }
         if !borrowed {
             outputs.push(EntryOutput {
                 ty: storage_ty.clone(),

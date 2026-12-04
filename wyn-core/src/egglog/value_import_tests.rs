@@ -97,7 +97,7 @@ fn required_atomic_order_survives_erasure_of_the_value_dependency() {
         types: &arena,
         graph: &graph,
         definitions: &Default::default(),
-        linked: &Default::default(),
+        callables: &Default::default(),
         reused_partials: &Default::default(),
         physical: &Default::default(),
     };
@@ -179,7 +179,7 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
             types: &types,
             graph: &graph,
             definitions: &Default::default(),
-            linked: &Default::default(),
+            callables: &Default::default(),
             reused_partials: &Default::default(),
             physical: &Default::default(),
         };
@@ -258,7 +258,7 @@ fn fundamental_types_round_trip_without_arena_slots() {
             types: &arena,
             graph: &graph,
             definitions: &Default::default(),
-            linked: &Default::default(),
+            callables: &Default::default(),
             reused_partials: &Default::default(),
             physical: &Default::default(),
         };
@@ -330,7 +330,7 @@ fn imported_scalar_literals_keep_integer_limits_and_float_bits() {
             types: &types,
             graph: &graph,
             definitions: &Default::default(),
-            linked: &Default::default(),
+            callables: &Default::default(),
             reused_partials: &Default::default(),
             physical: &Default::default(),
         };

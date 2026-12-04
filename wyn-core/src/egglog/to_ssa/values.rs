@@ -1,8 +1,8 @@
 //! Emit the scheduled members of a region and read its return value.
-use super::compute::memory::{Arrays, ExtentBindings, view};
+use super::compute::memory::{Arrays, ExtentBindings, LoopUpload, view};
 use super::compute::reduction::ReductionMap;
 use super::compute::scan::Phase as ScanPhase;
-use crate::{LookupMap, SymbolId};
+use crate::ast::Span;
 use crate::builtins::{BuiltinId, BuiltinLowering, Purity, catalog};
 use crate::egglog::OptimizeError;
 use crate::egglog::collections::collection_element;
@@ -17,12 +17,17 @@ use crate::ssa::builder::FuncBuilder;
 use crate::ssa::layout::storage_value_type;
 use crate::ssa::types::{ConstantValue, InstKind, PlaceId, Terminator, ValueRef};
 use crate::types::{self, Type, TypeExt, TypeName};
+use crate::{LookupMap, SymbolId};
 use egglog_engine::{Term, TermId, ast::Literal};
 
 #[path = "bucket.rs"]
 mod bucket;
+#[path = "indexed.rs"]
+mod indexed;
 #[path = "rectangular.rs"]
 mod rectangular;
+#[path = "subgroups.rs"]
+mod subgroups;
 
 /// Actual output of one invocation in this SSA function.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,6 +43,7 @@ enum Output {
     Value(ValueRef),
     PrivateArray(PlaceId, ValueRef),
     Scratch(ArrayPlace),
+    IndexedAddress(PlaceId, TermId),
     Delivered(Destination),
 }
 
@@ -46,19 +52,25 @@ impl Output {
         match self {
             Self::Value(value) | Self::Scratch(ArrayPlace::Value(value)) => Ok(value),
             Self::PrivateArray(place, length) | Self::Scratch(ArrayPlace::Local(place, length)) => {
-                let value = builder.push_inst(InstKind::Load { place }, builder.place_elem_ty(place).clone())?.into();
+                let value = builder
+                    .push_inst(InstKind::Load { place }, builder.place_elem_ty(place).clone())?
+                    .into();
                 builder.record_length(value, length);
                 Ok(value)
             }
-            Self::Delivered(_) => Err(invalid("virtual result")),
+            Self::IndexedAddress(..) | Self::Delivered(_) => Err(invalid("virtual result")),
         }
     }
 
     fn deliver(self, to: Destination, builder: &mut FuncBuilder) -> Result<Self, OptimizeError> {
         match (self, to) {
             (_, Destination::Discard) => Ok(Self::Delivered(to)),
-            (Self::Value(_) | Self::PrivateArray(..) | Self::Scratch(_), Destination::Virtual) => Ok(self),
-            (Self::Value(value), Destination::Place(place)) => {
+            (
+                Self::Value(_) | Self::PrivateArray(..) | Self::Scratch(_) | Self::IndexedAddress(..),
+                Destination::Virtual,
+            ) => Ok(self),
+            (Self::Value(_) | Self::PrivateArray(..) | Self::Scratch(_), Destination::Place(place)) => {
+                let value = self.value(builder)?;
                 store(builder, place, value)?;
                 Ok(Self::Delivered(to))
             }
@@ -148,6 +160,7 @@ fn emit_region(
         Some(output @ (Output::Value(_) | Output::PrivateArray(..) | Output::Scratch(_))) => {
             Ok(Some(output.value(builder)?))
         }
+        Some(Output::IndexedAddress(..)) => Err(invalid("indexed address escaped its region")),
         Some(Output::Delivered(_)) => Ok(None),
         None if matches!(actual, Destination::Place(_) | Destination::Buffer(_)) => {
             Err(invalid("value for output place"))
@@ -238,6 +251,18 @@ impl Values<'_, '_> {
             return Err(invalid("event result in enclosing activation"));
         }
         for event in &schedule.events {
+            if let Some(Traversal::AtomicIndexed(plan)) = self.traversal {
+                if self.src.event_number(event.id)? == plan.map {
+                    self.bind_index_mapper(event)?;
+                    continue;
+                }
+            }
+            if let Some(&LoopUpload::Result(value)) =
+                self.arrays.as_ref().and_then(|arrays| arrays.loop_uploads.get(&event.id))
+            {
+                self.results.insert((event.id, 0), Output::Value(value));
+                continue;
+            }
             if let Some(mapped) = self.arrays.as_ref().and_then(|arrays| arrays.scan_map.as_ref()) {
                 if mapped.event == event.id {
                     if let Some(output) = mapped.output {
@@ -304,6 +329,51 @@ impl Values<'_, '_> {
         Ok(result)
     }
 
+    fn storage_index(
+        &mut self,
+        base: TermId,
+        index: TermId,
+        result_type: TermId,
+        load: bool,
+        span: Option<Span>,
+    ) -> Result<Output, OptimizeError> {
+        let index = self.value(index)?;
+        let (ty, parent) = match self.src.app(base)? {
+            ("Param", [_, ty]) => (*ty, None),
+            ("Result", [site, slot]) => {
+                let Some(&Output::IndexedAddress(place, ty)) =
+                    self.results.get(&(*site, self.src.usize(*slot)?))
+                else {
+                    return Err(invalid("planned storage index address"));
+                };
+                (ty, Some(place))
+            }
+            _ => return Err(invalid("planned storage index base")),
+        };
+        let ty = self.src.ty(ty)?;
+        let Some(element) = collection_element(types::strip_existentials(&ty)) else {
+            return Err(invalid("planned storage index element"));
+        };
+        let element = storage_value_type(&element);
+        let result = self.builder.new_place(element.clone());
+        let address = if let Some(place) = parent {
+            InstKind::PlaceIndex { place, index, result }
+        } else {
+            InstKind::ViewIndex {
+                view: self.value(base)?,
+                index,
+                result,
+            }
+        };
+        self.builder.push_void_inst_with_span(address, span)?;
+        if load {
+            let value = self.builder.push_evaluation(InstKind::Load { place: result }, element, span)?;
+            Ok(Output::Value(value.into()))
+        } else {
+            Ok(Output::IndexedAddress(result, result_type))
+        }
+    }
+
     fn array_place(&mut self, term: TermId) -> Result<ArrayPlace, OptimizeError> {
         if let ("Result", [site, slot]) = self.src.app(term)? {
             if let Some(&result) = self.results.get(&(*site, self.src.usize(*slot)?)) {
@@ -324,6 +394,9 @@ impl Values<'_, '_> {
         let types = src.vector(event.types)?;
         match (src.app(event.op)?, args) {
             (("Map", [callbacks]), [input]) => {
+                if src.event_has_plan(event.id, "ElideScratchMap")? {
+                    return Ok(None);
+                }
                 let [ty] = types else {
                     return Err(invalid("map output type"));
                 };
@@ -401,6 +474,9 @@ impl Values<'_, '_> {
                 let [ty] = types else {
                     return Err(invalid("indexed reduction result type"));
                 };
+                if let Some(Traversal::AtomicIndexed(plan)) = self.traversal {
+                    return self.atomic_indexed(event.id, *callback, *dst, *items, plan).map(Some);
+                }
                 Ok(Some(self.reduce_by_index(
                     event.id,
                     *callback,
@@ -468,7 +544,9 @@ impl Values<'_, '_> {
                             collection_element(array).ok_or_else(|| invalid("conditional element"))?;
                         let length = match plan {
                             SharedBacking::Fixed(size) => ValueRef::Const(ConstantValue::U32(size)),
-                            SharedBacking::Selected([yes, no]) => ValueRef::Const(ConstantValue::U32(yes.max(no))),
+                            SharedBacking::Selected([yes, no]) => {
+                                ValueRef::Const(ConstantValue::U32(yes.max(no)))
+                            }
                             SharedBacking::Runtime(sym, minimum) => {
                                 let input = *self
                                     .params
@@ -500,14 +578,11 @@ impl Values<'_, '_> {
                                 let yes = ValueRef::Const(ConstantValue::U32(a));
                                 let no = ValueRef::Const(ConstantValue::U32(b));
                                 let uint = Type::Constructed(TypeName::UInt(32), vec![]);
-                                let length = self
-                                    .builder
-                                    .push_inst(InstKind::select(no, yes, cond), uint)?
-                                    .into();
-                                let binding = types::array_view_buffer(
-                                    &self.builder.func().value_ref_type(backing),
-                                )
-                                .ok_or_else(|| invalid("conditional array binding"))?;
+                                let length =
+                                    self.builder.push_inst(InstKind::select(no, yes, cond), uint)?.into();
+                                let binding =
+                                    types::array_view_buffer(&self.builder.func().value_ref_type(backing))
+                                        .ok_or_else(|| invalid("conditional array binding"))?;
                                 target = Destination::Buffer(backing);
                                 shared =
                                     Some(Output::Value(view(self.builder, binding, &element, length)?));
@@ -556,7 +631,8 @@ impl Values<'_, '_> {
                         copy_array(self.builder, actual, *backing, element, len)?;
                         vec![len]
                     } else if copy_to_buffer {
-                        value.ok_or_else(|| invalid("conditional array arm"))?
+                        value
+                            .ok_or_else(|| invalid("conditional array arm"))?
                             .deliver(target, self.builder)?;
                         vec![]
                     } else if virtual_result {
@@ -601,6 +677,10 @@ impl Values<'_, '_> {
                 let [element] = types else {
                     return Err(invalid("indexed result type"));
                 };
+                if let Some(load) = src.storage_index_load(event.id)? {
+                    let output = self.storage_index(*base, *index, *element, load, span)?;
+                    return Ok(Some(output.deliver(to, self.builder)?));
+                }
                 let base = self.array_place(*base)?;
                 let index = self.value(*index)?;
                 if let ArrayPlace::Value(value) = base {
@@ -677,7 +757,11 @@ impl Values<'_, '_> {
             }
             (("ForRange", [acc, index, body]), [init, bound]) => {
                 let init = self.value(*init)?;
-                let bound = self.value(*bound)?;
+                let bound = match self.arrays.as_ref().and_then(|arrays| arrays.loop_uploads.get(&event.id))
+                {
+                    Some(&LoopUpload::Count(value)) => value,
+                    _ => self.value(*bound)?,
+                };
                 let test = LoopTest::Range {
                     binder: *index,
                     bound,
@@ -704,7 +788,10 @@ impl Values<'_, '_> {
                     let dominating_values = self.values.clone();
                     let dominating_reuses = self.reusable.clone();
                     let value = self.accumulate(event.id, *acc, test, *body, init)?.value(self.builder)?;
-                    self.builder.terminate(Terminator::Branch { target: merge, args: vec![value] })?;
+                    self.builder.terminate(Terminator::Branch {
+                        target: merge,
+                        args: vec![value],
+                    })?;
                     self.values = dominating_values;
                     self.reusable = dominating_reuses;
                     self.builder.switch_to_block(merge)?;
@@ -760,21 +847,26 @@ impl Values<'_, '_> {
                 let ("Var", [sym, _]) = src.app(*callee)? else {
                     return Err(invalid("named function"));
                 };
-                if let Some(linked) = src.linked.get(sym) {
-                    if linked.params.len() != args.len() {
-                        return Err(invalid("linked function call arity"));
+                if let Some(callable) = src.callables.get(sym) {
+                    if callable.params.len() != args.len() {
+                        return Err(invalid("emitted function call arity"));
                     }
                     let mut operands = Vec::with_capacity(args.len());
-                    for (&arg, parameter) in args.iter().zip(&linked.params) {
+                    for (&arg, parameter) in args.iter().zip(&callable.params) {
                         let value = self.value(arg)?;
-                        operands.push(storage_cast(self.builder, value, parameter)?);
+                        let value = if callable.external_abi {
+                            storage_cast(self.builder, value, parameter)?
+                        } else {
+                            value
+                        };
+                        operands.push(value);
                     }
                     let value = self.builder.push_evaluation(
                         InstKind::Op {
-                            tag: OpTag::Call(linked.id),
+                            tag: OpTag::Call(callable.id),
                             operands,
                         },
-                        linked.result.clone(),
+                        callable.result.clone(),
                         span,
                     )?;
                     return Ok(Some(Output::Value(value.into()).deliver(to, self.builder)?));
@@ -800,7 +892,9 @@ impl Values<'_, '_> {
                                 (src.planned_length(arg), &mut extents.lengths),
                             ] {
                                 if let Some(extent) = extent {
-                                    if let Some(value) = arrays.extent_in_scope(src, extent, &self.extents)? {
+                                    if let Some(value) =
+                                        arrays.extent_in_scope(src, extent, &self.extents)?
+                                    {
                                         bindings.insert(symbol, value);
                                     }
                                 }
@@ -870,6 +964,34 @@ impl Values<'_, '_> {
                         def.raw.surface_name
                     )));
                 }
+                if def.id == known.scratch_annotation || def.id == known.scratch_alloc {
+                    let ([operand], [array]) = (args, types) else {
+                        return Err(invalid("scratch operands"));
+                    };
+                    let array = src.ty(*array)?;
+                    let array = types::strip_existentials(&array);
+                    let element = array.elem_type().ok_or_else(|| invalid("scratch element"))?;
+                    let length = if def.id == known.scratch_annotation {
+                        let extent = src.event_length(event.id).map(|id| src.app(id)).transpose()?;
+                        if let Some(("FixedExtent", [size])) = extent {
+                            ValueRef::Const(ConstantValue::U32(src.u32(*size)?))
+                        } else {
+                            let array = self.value(*operand)?;
+                            array_length(self.builder, array)?
+                        }
+                    } else {
+                        let value = self.value(*operand)?;
+                        let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+                        integer_cast(self.builder, value, &uint)?
+                    };
+                    let (place, result) =
+                        self.collection_destination(event.id, array, element, length, to)?;
+                    return Ok(Some(if matches!(result, Output::Delivered(_)) {
+                        result
+                    } else {
+                        Output::Scratch(place)
+                    }));
+                }
                 let operands: Vec<_> = args.iter().map(|id| self.value(*id)).collect::<Result<_, _>>()?;
                 if def.id == known.transpose || def.id == known.flatten {
                     let [array] = operands.as_slice() else {
@@ -879,28 +1001,9 @@ impl Values<'_, '_> {
                     if transpose && !src.event_has_plan(event.id, "TerminalLayout")? {
                         return Err(OptimizeError::Unsupported("nonterminal transpose consumers"));
                     }
-                    return Ok(Some(self.transform_layout(event.id, args[0], *array, transpose, to)?));
-                }
-                if def.id == known.scratch_annotation || def.id == known.scratch_alloc {
-                    let ([value], [array]) = (operands.as_slice(), types) else {
-                        return Err(invalid("scratch operands"));
-                    };
-                    let array = src.ty(*array)?;
-                    let array = types::strip_existentials(&array);
-                    let element = array.elem_type().ok_or_else(|| invalid("scratch element"))?;
-                    let length = if def.id == known.scratch_annotation {
-                        array_length(self.builder, *value)?
-                    } else {
-                        let uint = Type::Constructed(TypeName::UInt(32), vec![]);
-                        integer_cast(self.builder, *value, &uint)?
-                    };
-                    let (place, result) =
-                        self.collection_destination(event.id, array, element, length, to)?;
-                    return Ok(Some(if matches!(result, Output::Delivered(_)) {
-                        result
-                    } else {
-                        Output::Scratch(place)
-                    }));
+                    return Ok(Some(
+                        self.transform_layout(event.id, args[0], *array, transpose, to)?,
+                    ));
                 }
                 if def.id == known.length {
                     let [value] = operands.as_slice() else {
@@ -942,7 +1045,15 @@ impl Values<'_, '_> {
                         },
                         operands,
                     };
-                    let value = self.builder.push_evaluation(inst, ty, span)?.into();
+                    let value = if src.event_has_plan(event.id, "DeferredArrayUpdate")? {
+                        let Some(block) = self.builder.current_block() else {
+                            return Err(invalid("array update block"));
+                        };
+                        self.builder.func_mut().append_floating_inst(block, inst, ty)
+                    } else {
+                        self.builder.push_evaluation(inst, ty, span)?
+                    };
+                    let value = value.into();
                     return Ok(Some(Output::Value(value).deliver(to, self.builder)?));
                 }
                 if def.id == known.slice {
@@ -1039,8 +1150,10 @@ impl Values<'_, '_> {
             let arrays = self.arrays.as_deref_mut().ok_or_else(|| invalid("loop carry allocator"))?;
             let elem = collection_element(&physical).ok_or_else(|| invalid("loop carry array layout"))?;
             let len = array_length(self.builder, init)?;
-            let extent = self.src.initial_capacity(event, -1).ok_or_else(|| invalid("loop carry capacity plan"))?;
-            let capacity = arrays.extent_in_scope(self.src, extent, &self.extents)?
+            let extent =
+                self.src.initial_capacity(event, -1).ok_or_else(|| invalid("loop carry capacity plan"))?;
+            let capacity = arrays
+                .extent_in_scope(self.src, extent, &self.extents)?
                 .ok_or_else(|| invalid("loop carry capacity"))?;
             let owned = arrays.scratch_view(self.builder, &elem, len, capacity.clone())?;
             self.extents.capacities.insert(acc_sym, capacity);
@@ -1070,9 +1183,12 @@ impl Values<'_, '_> {
                 .filter(|_| ty.is_array())
                 .ok_or_else(|| invalid("loop carry field element"))?;
             let len = array_length(self.builder, source)?;
-            let extent = self.src.initial_capacity(event, i64::from(index))
+            let extent = self
+                .src
+                .initial_capacity(event, i64::from(index))
                 .ok_or_else(|| invalid("loop field capacity plan"))?;
-            let capacity = arrays.extent_in_scope(self.src, extent, &self.extents)?
+            let capacity = arrays
+                .extent_in_scope(self.src, extent, &self.extents)?
                 .ok_or_else(|| invalid("loop field capacity"))?;
             let owned = arrays.scratch_view(self.builder, &element, len, capacity.clone())?;
             self.extents.field_capacities.insert((acc_sym, index), capacity);
@@ -1415,21 +1531,28 @@ impl Values<'_, '_> {
         use CollectiveTarget::Array;
         match to {
             Destination::Buffer(view) => return Ok(Array(ArrayPlace::Value(view), Output::Delivered(to))),
-            Destination::Place(place) => return Ok(Array(ArrayPlace::Local(place, length), Output::Delivered(to))),
+            Destination::Place(place) => {
+                return Ok(Array(ArrayPlace::Local(place, length), Output::Delivered(to)));
+            }
             Destination::Virtual | Destination::Discard => {}
         }
         match self.src.collection_storage(event, self.placement)? {
-            CollectionStorage::Components(size) => CollectiveTarget::fixed(self.builder, array, size as usize),
+            CollectionStorage::Components(size) => {
+                CollectiveTarget::fixed(self.builder, array, size as usize)
+            }
             CollectionStorage::Array(size) => CollectiveTarget::local(self.builder, size as usize, element),
             CollectionStorage::Buffer => {
-                let arrays = self.arrays.as_deref_mut().ok_or_else(|| invalid("planned collection buffer"))?;
-                let capacity = self.src.allocation_extent(event)
-                    .ok_or_else(|| invalid("collection capacity plan"))?;
-                let capacity = arrays.extent_in_scope(self.src, capacity, &self.extents)?
-                    .ok_or_else(|| OptimizeError::Output(format!(
-                        "unbound collection capacity for {}",
-                        self.src.dag.to_string(event)
-                    )))?;
+                let arrays =
+                    self.arrays.as_deref_mut().ok_or_else(|| invalid("planned collection buffer"))?;
+                let capacity =
+                    self.src.allocation_extent(event).ok_or_else(|| invalid("collection capacity plan"))?;
+                let Some(capacity) = arrays.extent_in_scope(self.src, capacity, &self.extents)? else {
+                    return Err(OptimizeError::Output(format!(
+                        "unbound collection capacity for {}: {}",
+                        self.src.dag.to_string(event),
+                        self.src.dag.to_string(capacity)
+                    )));
+                };
                 let view = arrays.producer_view(self.builder, event, element, length, capacity)?;
                 Ok(Array(ArrayPlace::Value(view), Output::Value(view)))
             }
@@ -1646,6 +1769,12 @@ impl Values<'_, '_> {
         to: Destination,
         filter: bool,
     ) -> Result<Output, OptimizeError> {
+        if let Some(Traversal::SubgroupRows(plan)) = self.traversal {
+            let [input] = inputs else {
+                return Err(invalid("subgroup row input"));
+            };
+            return self.subgroup_rows(event, *input, array_type, to, plan);
+        }
         if let Some(Traversal::RectangularMap(width)) = self.traversal {
             return self.rectangular_map(event, callbacks, inputs, captures, array_type, to, Some(width));
         }
@@ -1869,7 +1998,9 @@ impl Values<'_, '_> {
                 | Traversal::WorkgroupScan(_)
                 | Traversal::StagedScan(_)
                 | Traversal::RectangularMap(_)
-                | Traversal::WorkgroupFilter(_),
+                | Traversal::AtomicIndexed(_)
+                | Traversal::WorkgroupFilter(_)
+                | Traversal::SubgroupRows(_),
             ) => {
                 return Err(invalid("workgroup collective selected for map"));
             }
@@ -1887,7 +2018,9 @@ impl Values<'_, '_> {
                 }
                 Output::PrivateArray(..) => {
                     let elements = result.value(self.builder)?;
-                    let CollectionStorage::Array(capacity) = src.collection_storage(event, self.placement)? else {
+                    let CollectionStorage::Array(capacity) =
+                        src.collection_storage(event, self.placement)?
+                    else {
                         return Err(invalid("private filter capacity plan"));
                     };
                     let capacity = Type::Constructed(TypeName::Size(capacity as usize), vec![]);
@@ -1915,7 +2048,9 @@ impl Values<'_, '_> {
     }
 
     fn emit_length(&mut self, value: ValueRef, ty: &Type) -> Result<ValueRef, OptimizeError> {
-        let layout_length = self.arrays.as_ref()
+        let layout_length = self
+            .arrays
+            .as_ref()
             .and_then(|arrays| arrays.flat_layouts.get(&value))
             .and_then(|layout| layout.extents.first().copied());
         let length = match layout_length {
@@ -2099,7 +2234,8 @@ impl Values<'_, '_> {
                     )
                 {
                     // Aggregate selects have no portable WGSL instruction.
-                    let header = self.builder.current_block().ok_or_else(|| invalid("conditional header"))?;
+                    let header =
+                        self.builder.current_block().ok_or_else(|| invalid("conditional header"))?;
                     let then_block = self.builder.create_block();
                     let else_block = self.builder.create_block();
                     let merge = self.builder.create_block();
@@ -2209,9 +2345,16 @@ impl Values<'_, '_> {
                 for &field in fields {
                     operands.push(self.value(field)?);
                 }
-                if let Some(binding) = self.arrays.as_ref().and_then(|arrays| arrays.outputs.get(&id).copied()) {
+                if let Some(binding) =
+                    self.arrays.as_ref().and_then(|arrays| arrays.outputs.get(&id).copied())
+                {
                     let len = u32::try_from(operands.len()).map_err(|_| invalid("array literal extent"))?;
-                    let array = view(self.builder, binding, &element, ValueRef::Const(ConstantValue::U32(len)))?;
+                    let array = view(
+                        self.builder,
+                        binding,
+                        &element,
+                        ValueRef::Const(ConstantValue::U32(len)),
+                    )?;
                     for (index, value) in operands.into_iter().enumerate() {
                         let index = ValueRef::Const(ConstantValue::U32(index as u32));
                         let at = ArrayPlace::Value(array).at(self.builder, index, &element)?;
@@ -2283,7 +2426,10 @@ impl CollectiveTarget {
         let length = ValueRef::Const(ConstantValue::U32(
             u32::try_from(size).map_err(|_| invalid("local array extent"))?,
         ));
-        Ok(Self::Array(ArrayPlace::Local(place, length), Output::PrivateArray(place, length)))
+        Ok(Self::Array(
+            ArrayPlace::Local(place, length),
+            Output::PrivateArray(place, length),
+        ))
     }
 
     fn store(
@@ -2589,10 +2735,7 @@ fn same_local_representation(physical: &Type, declared: &Type) -> bool {
     {
         return kind == declared_kind
             && fields.len() == declared_fields.len()
-            && fields
-                .iter()
-                .zip(declared_fields)
-                .all(|(field, ty)| same_local_representation(field, ty));
+            && fields.iter().zip(declared_fields).all(|(field, ty)| same_local_representation(field, ty));
     }
     let (Some(source), Some(target)) = (physical.as_tensor(), declared.as_tensor()) else {
         return false;
@@ -2683,7 +2826,10 @@ pub(super) fn array_length(builder: &mut FuncBuilder, value: ValueRef) -> Result
     if ty.array_variant().is_some_and(types::is_array_variant_composite) {
         let len = builder.push_inst(
             InstKind::Op {
-                tag: OpTag::Intrinsic { id: catalog().known().length, overload_idx: 0 },
+                tag: OpTag::Intrinsic {
+                    id: catalog().known().length,
+                    overload_idx: 0,
+                },
                 operands: vec![value],
             },
             types::i32(),

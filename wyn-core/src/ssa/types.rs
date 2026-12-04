@@ -27,14 +27,14 @@
 //! This makes the data flow explicit at branch sites rather than requiring
 //! inspection of phi nodes to understand where values come from.
 
+use crate::BindingRef;
+use crate::EntryId;
+use crate::FunctionId;
 use crate::ast::{Span, TypeName};
 use crate::builtins::catalog;
 use crate::interface::{self, StorageAccess};
 use crate::op::{AddressableConstantId, OpTag};
 use crate::ssa;
-use crate::BindingRef;
-use crate::EntryId;
-use crate::FunctionId;
 use crate::{LookupMap, ResourceAccess};
 use polytype::Type;
 use slotmap::SlotMap;
@@ -185,6 +185,9 @@ pub enum InstKind<R = BindingRef> {
     /// it synchronizes. Emitted by the workgroup-parallel reduce phase 2.
     ControlBarrier,
 
+    /// Workgroup execution barrier that orders storage-buffer accesses.
+    StorageBarrier,
+
     /// Synchronized read of the same workgroup location by every lane.
     WorkgroupUniformLoad {
         place: PlaceId,
@@ -212,7 +215,8 @@ impl<R: Clone> InstKind<R> {
             | InstKind::OutputSlot { .. }
             | InstKind::Load { .. }
             | InstKind::WorkgroupUniformLoad { .. }
-            | InstKind::ControlBarrier => vec![],
+            | InstKind::ControlBarrier
+            | InstKind::StorageBarrier => vec![],
             InstKind::Store { value, .. } => vec![*value],
             InstKind::Copy {
                 destination,
@@ -290,7 +294,8 @@ impl<R: Clone> InstKind<R> {
             | InstKind::OutputSlot { .. }
             | InstKind::Load { .. }
             | InstKind::WorkgroupUniformLoad { .. }
-            | InstKind::ControlBarrier => {}
+            | InstKind::ControlBarrier
+            | InstKind::StorageBarrier => {}
         }
     }
 
@@ -307,7 +312,10 @@ impl<R: Clone> InstKind<R> {
                 sub(place);
                 sub(result);
             }
-            InstKind::Op { .. } | InstKind::Copy { .. } | InstKind::ControlBarrier => {}
+            InstKind::Op { .. }
+            | InstKind::Copy { .. }
+            | InstKind::ControlBarrier
+            | InstKind::StorageBarrier => {}
         }
     }
 
@@ -362,6 +370,7 @@ impl<R> InstKind<R> {
             InstKind::PlaceIndex { place, index, result } => InstKind::PlaceIndex { place, index, result },
             InstKind::OutputSlot { index, result } => InstKind::OutputSlot { index, result },
             InstKind::ControlBarrier => InstKind::ControlBarrier,
+            InstKind::StorageBarrier => InstKind::StorageBarrier,
         })
     }
 }
@@ -492,8 +501,8 @@ impl FuncBody {
 // =============================================================================
 
 pub mod context {
-    use crate::host::ModuleInterface;
     use crate::CodegenTarget;
+    use crate::host::ModuleInterface;
 
     /// Pipeline and planning data carried alongside a backend-bound SSA tree.
     #[derive(Clone, Debug)]
@@ -504,7 +513,7 @@ pub mod context {
 }
 
 pub mod stage {
-    use super::{context::BackendGlobal, Program};
+    use super::{Program, context::BackendGlobal};
 
     /// Standalone SSA tree without compiler-pipeline context.
     #[derive(Clone, Copy, Debug)]

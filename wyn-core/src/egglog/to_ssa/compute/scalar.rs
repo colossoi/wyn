@@ -1,13 +1,13 @@
 //! Extract an egglog-selected scalar control region for the host interpreter.
 use super::memory::{Arrays, ExtentBindings, scalar_type};
 use crate::builtins::catalog;
+use crate::egglog::region::Event;
 use crate::egglog::{
     OptimizeError,
     extract::{Decode, invalid},
 };
 use crate::host::{ScalarExpr, ScalarType};
 use crate::op::BinaryOperator;
-use crate::types::Type;
 use crate::{LookupMap, SymbolId};
 use egglog_engine::{Term, TermId, ast::Literal};
 
@@ -162,15 +162,13 @@ pub(in crate::egglog) fn planned_extent_value(
                     };
                     (convert(value, ty)?, ty)
                 }
-                (("Call", [callable]), args) => {
-                    match src.app(*callable)? {
-                        ("Builtin", [_, id, _]) => return intrinsic(src.usize(*id)?, args, ty),
-                        ("Var", [sym, _]) => {
-                            return helper(src, arrays, *sym, args, read, |arg| input_path(src, arg)).map(Some);
-                        }
-                        _ => return Ok(None),
+                (("Call", [callable]), args) => match src.app(*callable)? {
+                    ("Builtin", [_, id, _]) => return intrinsic(src.usize(*id)?, args, ty),
+                    ("Var", [sym, _]) => {
+                        return helper(src, arrays, *sym, args, read, |arg| input_path(src, arg)).map(Some);
                     }
-                }
+                    _ => return Ok(None),
+                },
                 _ => return Ok(None),
             }
         }
@@ -211,25 +209,17 @@ fn helper(
     region.lower(body)
 }
 
-pub(super) fn lower(
+pub(super) fn lower(src: &Decode<'_>, body: TermId, arrays: &Arrays) -> Result<ScalarExpr, OptimizeError> {
+    Ok(Region::entry(src, arrays).lower(body)?.0)
+}
+
+pub(super) fn lower_loop_result(
     src: &Decode<'_>,
-    body: TermId,
-    params: &[(SymbolId, Type)],
     arrays: &Arrays,
-) -> Result<ScalarExpr, OptimizeError> {
-    let arguments = params
-        .iter()
-        .filter_map(|(symbol, _)| arrays.scalar_parameter(*symbol).map(|value| (*symbol, value)))
-        .collect();
-    Ok(Region {
-        src,
-        arrays,
-        arguments,
-        paths: LookupMap::default(),
-        results: LookupMap::default(),
-    }
-    .lower(body)?
-    .0)
+    event: Event,
+    result: TermId,
+) -> Result<Scalar, OptimizeError> {
+    Region::entry(src, arrays).lower_events(&[event], result)
 }
 
 #[derive(Clone)]
@@ -241,11 +231,30 @@ struct Region<'a, 'src> {
     results: LookupMap<TermId, Scalar>,
 }
 
-impl Region<'_, '_> {
-    fn lower(mut self, id: TermId) -> Result<Scalar, OptimizeError> {
+impl<'a, 'src> Region<'a, 'src> {
+    fn entry(src: &'a Decode<'src>, arrays: &'a Arrays) -> Self {
+        let arguments = arrays
+            .parameters
+            .keys()
+            .filter_map(|&symbol| arrays.scalar_parameter(symbol).map(|value| (symbol, value)))
+            .collect();
+        Self {
+            src,
+            arrays,
+            arguments,
+            paths: LookupMap::default(),
+            results: LookupMap::default(),
+        }
+    }
+
+    fn lower(self, id: TermId) -> Result<Scalar, OptimizeError> {
         let schedule = self.src.schedule(id)?;
-        let mut bindings = Vec::with_capacity(schedule.events.len());
-        for event in schedule.events {
+        self.lower_events(&schedule.events, schedule.result)
+    }
+
+    fn lower_events(mut self, events: &[Event], result: TermId) -> Result<Scalar, OptimizeError> {
+        let mut bindings = Vec::with_capacity(events.len());
+        for event in events {
             let args = self.src.vector(event.args)?;
             let [ty] = self.src.vector(event.types)? else {
                 return Err(invalid("host control result count"));
@@ -261,10 +270,14 @@ impl Region<'_, '_> {
                     ("Builtin", [_, id, _]) => self.intrinsic(self.src.usize(*id)?, args, ty)?,
                     ("Var", [sym, _]) => {
                         helper(
-                            self.src, self.arrays, *sym, args,
+                            self.src,
+                            self.arrays,
+                            *sym,
+                            args,
                             |arg| self.value(arg).map(Some),
                             |arg| self.path(arg),
-                        )?.0
+                        )?
+                        .0
                     }
                     _ => return Err(invalid("host callee")),
                 },
@@ -322,7 +335,7 @@ impl Region<'_, '_> {
             self.results.insert(event.id, (ScalarExpr::Local(site.clone()), ty));
             bindings.push((site, value));
         }
-        let (result, ty) = self.value(schedule.result)?;
+        let (result, ty) = self.value(result)?;
         Ok((
             if bindings.is_empty() {
                 result
@@ -363,7 +376,8 @@ impl Region<'_, '_> {
                 .cloned()
                 .ok_or_else(|| invalid("host scalar parameter")),
             ("TupleProj", [_, _, _]) => {
-                let (symbol, fields) = self.path(id)?.ok_or_else(|| invalid("host parameter projection"))?;
+                let (symbol, fields) =
+                    self.path(id)?.ok_or_else(|| invalid("host parameter projection"))?;
                 self.arrays.scalar_input_field(symbol, &fields).ok_or_else(|| invalid("host input field"))
             }
             ("Result", [event, _]) => {

@@ -123,6 +123,7 @@ def cases(artifacts, root, selected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--filter", default="", help="Run labels containing this text")
+    parser.add_argument("--keep-going", action="store_true", help="Report all failures, stopping immediately on a timeout")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     os.chdir(root)
@@ -141,7 +142,7 @@ def main():
     pending = iter(cases(artifacts.values(), root, args.filter))
     runner = Runner()
     started = time.monotonic()
-    count = 0
+    count = failures = 0
     # All fixture workers share one stable compiler snapshot, not a copy per case.
     with tempfile.TemporaryDirectory(prefix="wyn_integration_compiler_") as directory:
         binaries = [m["executable"] for m in messages if m["reason"] == "compiler-artifact"
@@ -167,17 +168,22 @@ def main():
                         label = active.pop(future)
                         ok, elapsed, output = future.result()
                         print(f"{elapsed:.3f}s {'ok' if ok else 'FAILED'}: {label}", flush=True)
-                        if not ok:
-                            runner.cancel()
+                        if ok:
+                            count += 1
+                        else:
+                            failures += 1
                             print(output, flush=True)
-                            return 1
-                        count += 1
+                            if not args.keep_going or output.startswith("TIMEOUT after "):
+                                runner.cancel()
+                                return 1
                     for _ in done:
                         submit()
             finally:
                 runner.cancel()
     print(f"{count} integration cases completed in {time.monotonic() - started:.3f}s (build excluded)")
-    return int(count == 0)
+    if failures:
+        print(f"{failures} integration cases failed")
+    return int(count == 0 or failures != 0)
 
 
 if __name__ == "__main__":

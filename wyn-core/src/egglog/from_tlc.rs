@@ -5,7 +5,8 @@ use crate::binding_layout::{
     extract_io_decoration, extract_sampler_binding, extract_storage_binding, extract_texture_backing,
     extract_texture_binding, extract_texture_resource, extract_uniform_binding,
 };
-use crate::builtins::{BuiltinKind, Purity, by_id, catalog};
+use crate::builtins::lowering::PrimOp;
+use crate::builtins::{BuiltinKind, BuiltinLowering, Purity, by_id, catalog};
 use crate::host::{
     BlendMode, DepthTest, DrawCall, DrawCount, IndexFormat, PrimitiveTopology, RasterState, ResultKind,
 };
@@ -52,7 +53,8 @@ fn linked_value_type(ty: &Type) -> Type {
     };
     let mut args = args.iter().map(linked_value_type).collect::<Vec<_>>();
     if let (TypeName::Array, [_, variant, dims @ .., buffer]) = (name, args.as_mut_slice()) {
-        if !dims.is_empty() && dims.iter().all(|dim| matches!(dim, Type::Constructed(TypeName::Size(_), _))) {
+        if !dims.is_empty() && dims.iter().all(|dim| matches!(dim, Type::Constructed(TypeName::Size(_), _)))
+        {
             *variant = types::array_variant_composite();
             *buffer = types::no_buffer();
         }
@@ -123,6 +125,12 @@ struct OpenRegion {
     orders: BTreeSet<Value>,
 }
 
+struct StorageParameterField {
+    symbol: SymbolId,
+    ty: Type,
+    binding: BindingRef,
+}
+
 struct Import<'a, 'db, 't> {
     sink: FullState<'a, 'db>,
     types: &'t mut wyn_base::Interner<u32, Type>,
@@ -149,8 +157,10 @@ impl Import<'_, '_, '_> {
         if unwrapped.is_array() || types::as_soa_tuple(unwrapped).is_some() {
             self.sink.add("CollectionType", value)?;
             if let Some(extent) = super::collections::fixed_collection_size(unwrapped) {
-                let extent = i64::try_from(extent).map_err(|_| OptimizeError::Unsupported("array extent"))?;
-                let table = if unwrapped.is_array() { "FixedCollectionExtent" } else { "FixedProductCollection" };
+                let extent =
+                    i64::try_from(extent).map_err(|_| OptimizeError::Unsupported("array extent"))?;
+                let table =
+                    if unwrapped.is_array() { "FixedCollectionExtent" } else { "FixedProductCollection" };
                 self.sink.add(table, (value, extent))?;
             } else {
                 self.sink.add("RuntimeCollectionType", value)?;
@@ -171,7 +181,8 @@ impl Import<'_, '_, '_> {
             while let Some(tensor) = array.as_tensor().filter(|_| array.is_array()) {
                 for dim in tensor.dims {
                     if let Type::Constructed(TypeName::Size(size), _) = dim {
-                        let size = i64::try_from(*size).map_err(|_| OptimizeError::Unsupported("array extent"))?;
+                        let size =
+                            i64::try_from(*size).map_err(|_| OptimizeError::Unsupported("array extent"))?;
                         self.sink.add("FixedCollectionAxis", (value, axis, size))?;
                     }
                     axis += 1;
@@ -181,7 +192,8 @@ impl Import<'_, '_, '_> {
             self.sink.add("CollectionRank", (value, axis))?;
         }
         if member.elem_type().is_some_and(|row| {
-            row.is_array()
+            let row = types::strip_existentials(row);
+            (row.is_array() || types::as_soa_tuple(row).is_some())
                 && crate::ssa::layout::storage_elem_stride(&crate::ssa::layout::storage_value_type(row))
                     .is_none()
         }) || member.array_dims().is_some_and(|dims| {
@@ -218,9 +230,16 @@ impl Import<'_, '_, '_> {
             )
         {
             self.sink.add("ScalarArrayType", value)?;
+            if let Some(element) = ty.elem_type() {
+                let element = self.ty(element)?;
+                self.sink.add("ScalarArrayElement", (value, element))?;
+            }
             if let Some(Type::Constructed(TypeName::Size(size), _)) = ty.array_size() {
                 let size = i64::try_from(*size).map_err(|_| OptimizeError::Unsupported("array length"))?;
                 self.sink.add("FixedScalarArrayLength", (value, size))?;
+                if ty.elem_type() == Some(&types::i32()) {
+                    self.sink.add("FixedI32ArrayLength", (value, size))?;
+                }
                 if size > 256 {
                     self.sink.add("StagedScanArray", value)?;
                 }
@@ -234,6 +253,7 @@ impl Import<'_, '_, '_> {
     fn program(&mut self, source: &OwnershipApplied) -> Result<(), OptimizeError> {
         let mut bindings = source.global_context.auto_storage_binding_ids.clone();
         let mut entries = 0;
+        let mut last_symbol = None;
 
         for builtin in catalog().defs() {
             if builtin.raw.purity == crate::builtins::Purity::Pure {
@@ -250,6 +270,7 @@ impl Import<'_, '_, '_> {
         self.sink.add("LengthBuiltin", known.length.as_index() as i64)?;
         self.sink.add("RecordUpdateBuiltin", known.record_with.as_index() as i64)?;
         self.sink.add("TextureLoadBuiltin", known.texture_load.as_index() as i64)?;
+        self.sink.add("ImmutableArrayUpdateBuiltin", known.array_with.as_index() as i64)?;
         for builtin in [
             known.array_with,
             known.array_with_in_place,
@@ -257,6 +278,10 @@ impl Import<'_, '_, '_> {
         ] {
             self.sink.add("CopiesExtentBuiltin", builtin.as_index() as i64)?;
         }
+        self.sink.add(
+            "ScratchAnnotationBuiltin",
+            known.scratch_annotation.as_index() as i64,
+        )?;
         self.sink.add("ExplicitExtentBuiltin", known.scratch_alloc.as_index() as i64)?;
         self.sink.add("HostScalarIntrinsic", known.select.as_index() as i64)?;
         let host_types = [
@@ -276,6 +301,17 @@ impl Import<'_, '_, '_> {
             self.sink.add("LayoutTransformBuiltin", id.as_index() as i64)?;
         }
         for builtin in catalog().defs() {
+            for (overload, signature) in builtin.overloads().iter().enumerate() {
+                if (builtin.id == known.max
+                    || matches!(signature.lowering, BuiltinLowering::PrimOp(PrimOp::GlslExt(42))))
+                    && builtin.is_speculatable(overload)
+                {
+                    self.sink.add(
+                        "IntegerMaxBuiltin",
+                        (builtin.id.as_index() as i64, overload as i64),
+                    )?;
+                }
+            }
             if builtin.raw.purity == Purity::Effectful || builtin.raw.kind == BuiltinKind::InternalIntrinsic
             {
                 self.sink.add("SerialBuiltin", builtin.id.as_index() as i64)?;
@@ -287,15 +323,66 @@ impl Import<'_, '_, '_> {
         for def in &source.defs {
             let sym = self.symbol(def.name)?;
             self.definition_symbol = Some(sym);
-            let (expr, result_region, has_events) = self.definition(&def.body)?;
+            let mut split = LookupMap::default();
+            if let DefMeta::EntryPoint(entry) = &def.meta {
+                if entry
+                    .data
+                    .param_bindings
+                    .iter()
+                    .flatten()
+                    .any(|param| matches!(&param.kind, EntryParamBindingKind::TupleOfViews(_)))
+                {
+                    let (_, params) = extract_lambda_params_ref(&def.body);
+                    let last = last_symbol
+                        .get_or_insert_with(|| source.symbols.ids().map(|id| id.0).max().unwrap_or(0));
+                    for ((symbol, ty), binding) in params.iter().zip(&entry.data.param_bindings) {
+                        let Some(EntryParamBindingKind::TupleOfViews(bindings)) =
+                            binding.as_ref().map(|binding| &binding.kind)
+                        else {
+                            continue;
+                        };
+                        let Type::Constructed(TypeName::Tuple(_), fields) = types::strip_existentials(ty)
+                        else {
+                            return Err(OptimizeError::Unsupported("split storage parameter type"));
+                        };
+                        if fields.len() != bindings.len() {
+                            return Err(OptimizeError::Unsupported("split storage parameter arity"));
+                        }
+                        let mut storage_fields = Vec::with_capacity(fields.len());
+                        for (ty, binding) in fields.iter().zip(bindings) {
+                            *last = last
+                                .checked_add(1)
+                                .ok_or(OptimizeError::Unsupported("split storage parameter symbols"))?;
+                            storage_fields.push(StorageParameterField {
+                                symbol: SymbolId(*last),
+                                ty: ty.clone(),
+                                binding: binding.binding,
+                            });
+                        }
+                        split.insert(*symbol, storage_fields);
+                    }
+                }
+            }
+            let (expr, result_region, has_events) = self.definition(&def.body, &split)?;
             self.definition_symbol = None;
             self.sink.set("DefinitionBody", sym, expr)?;
+            if let DefMeta::Function = &def.meta {
+                if let Some(name) = source.symbols.get(def.name) {
+                    self.sink.set("DefinitionName", sym, name.as_str())?;
+                }
+            }
             let DefMeta::EntryPoint(entry) = &def.meta else {
                 continue;
             };
             entries += 1;
             let decl = &entry.declaration;
             let (result, params) = extract_lambda_params_ref(&def.body);
+            for ((symbol, _), diet) in params.iter().zip(&def.param_diets) {
+                if diet.is_consuming_at_root() {
+                    let sym = self.symbol(*symbol)?;
+                    self.sink.add("ConsumingShaderParameter", sym)?;
+                }
+            }
             let compute = decl.entry_kind == EntryKind::Compute
                 && decl.compute_dispatch.is_none()
                 && decl.source_entry.is_none()
@@ -316,7 +403,7 @@ impl Import<'_, '_, '_> {
                         .get(group.root)
                         .ok_or(OptimizeError::Unsupported("graphics owner"))?;
                     let interface =
-                        self.graphics_interface(entry, &def.body, group, owner.as_str(), source)?;
+                        self.graphics_interface(entry, &def.body, group, owner.as_str(), source, &split)?;
                     let kind = match decl.entry_kind {
                         EntryKind::Vertex => "VertexBody",
                         EntryKind::Fragment => "FragmentBody",
@@ -382,13 +469,14 @@ impl Import<'_, '_, '_> {
                     let param = self.sink.add("ShaderParam", (input.name.as_str(), ty, storage))?;
                     self.buffer_output(name, BindingRef::new(AUTO_STORAGE_SET, bindings.next_id()), len)?;
                     let sym = self.symbol(*sym)?;
+                    self.sink.add("StorageShaderParameter", sym)?;
                     self.sink.add("BufferBody", (sym, param, result_region))?
                 }
                 (None, _) if decl.entry_kind == EntryKind::Compute => {
                     if decl.buffer_demand {
                         self.sink.add("GeneratedResultKernel", name)?;
                     }
-                    let inputs = self.shader_inputs(entry, &def.body)?;
+                    let inputs = self.shader_inputs(entry, &def.body, &split)?;
                     let owner = decl.source_entry.as_ref().map_or(name, |source| source.name.as_str());
                     let mut outputs = Vec::new();
                     let demanded_output =
@@ -503,6 +591,7 @@ impl Import<'_, '_, '_> {
         group: &GraphicsStageGroup,
         owner: &str,
         source: &OwnershipApplied,
+        split: &LookupMap<SymbolId, Vec<StorageParameterField>>,
     ) -> Result<Value, OptimizeError> {
         let invocation = &group.invocation;
         if invocation.raster_state != RasterState::default() {
@@ -607,7 +696,7 @@ impl Import<'_, '_, '_> {
             }
         };
         let decl = &entry.declaration;
-        let inputs = self.shader_inputs(entry, body)?;
+        let inputs = self.shader_inputs(entry, body, split)?;
         let mut outputs = Vec::new();
         for out in &decl.outputs {
             let ty = self.ty(&out.ty)?;
@@ -689,6 +778,7 @@ impl Import<'_, '_, '_> {
         &mut self,
         entry: &EntryPoint<PinnedEntry>,
         body: &TlcTerm,
+        split: &LookupMap<SymbolId, Vec<StorageParameterField>>,
     ) -> Result<Value, OptimizeError> {
         let decl = &entry.declaration;
         let (_, params) = extract_lambda_params_ref(body);
@@ -700,10 +790,26 @@ impl Import<'_, '_, '_> {
         let mut inputs = Vec::new();
         let mut constant_offset = 0u32;
         for (idx, ((sym, ty), param)) in params.iter().zip(&decl.params).enumerate() {
+            if let Some(fields) = split.get(sym) {
+                for (index, field) in fields.iter().enumerate() {
+                    let name = format!("{}_{index}", param.name);
+                    let ty = self.ty(&field.ty)?;
+                    let sym = self.symbol(field.symbol)?;
+                    self.sink.add("StorageShaderParameter", sym)?;
+                    let storage = self.sink.add(
+                        "StorageInput",
+                        (i64::from(field.binding.set), i64::from(field.binding.binding)),
+                    )?;
+                    inputs.push(self.sink.add("ShaderParam", (name.as_str(), ty, storage))?);
+                }
+                continue;
+            }
             let pinned = match entry.data.param_bindings.get(idx).and_then(Option::as_ref).map(|p| &p.kind)
             {
                 Some(EntryParamBindingKind::Single { binding, .. }) => Some(*binding),
-                Some(_) => return Err(OptimizeError::Unsupported("split entry parameter")),
+                Some(EntryParamBindingKind::TupleOfViews(_)) => {
+                    return Err(OptimizeError::Unsupported("missing split storage parameters"));
+                }
                 None => None,
             };
             let input = if let Some(d) = extract_io_decoration(param) {
@@ -779,11 +885,33 @@ impl Import<'_, '_, '_> {
 
     // Keep the innermost invocation region as the entry root as well as the lambda body.
     // This prevents minting a second identity for the same static event site.
-    fn definition(&mut self, mut term: &TlcTerm) -> Result<(Value, Value, bool), OptimizeError> {
+    fn definition(
+        &mut self,
+        mut term: &TlcTerm,
+        split: &LookupMap<SymbolId, Vec<StorageParameterField>>,
+    ) -> Result<(Value, Value, bool), OptimizeError> {
         let mut layers = Vec::new();
         while let TermKind::Lambda(lambda) = &term.kind {
             let ty = self.ty(&term.ty)?;
-            let binders = self.binders(&lambda.params)?;
+            let mut binders = Vec::new();
+            for (sym, ty) in &lambda.params {
+                if let Some(fields) = split.get(sym) {
+                    let mut values = Vec::with_capacity(fields.len());
+                    for field in fields {
+                        let sym = self.symbol(field.symbol)?;
+                        let ty = self.ty(&field.ty)?;
+                        binders.push(self.sink.add("Bind", (sym, ty))?);
+                        values.push(self.sink.add("Param", (sym, ty))?);
+                    }
+                    let ty = self.ty(ty)?;
+                    let values = self.vector(values);
+                    let value = self.sink.add("Tuple", (ty, values))?;
+                    self.locals.insert(*sym, Binding::Local(Operand { value, latest: None }));
+                } else {
+                    binders.push(self.parameter(*sym, ty)?);
+                }
+            }
+            let binders = self.vector(binders);
             layers.push((ty, binders, &lambda.params));
             term = &lambda.body;
         }

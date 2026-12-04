@@ -1,32 +1,32 @@
 //! Emit direct draws from their extracted stage interfaces and vertex expressions.
-use super::values::{lower_region, storage_cast, Destination};
-use crate::{BindingRef, EntryId, LookupMap, LookupSet, ResourceAccess, SymbolId};
+use super::values::{Destination, lower_region, storage_cast};
 use crate::ast::Span;
 use crate::builtins::catalog;
 use crate::egglog::OptimizeError;
 use crate::egglog::collections::collection_element;
 use crate::egglog::destinations::Representation;
-use crate::egglog::extract::{invalid, Decode};
+use crate::egglog::extract::{Decode, invalid};
 use crate::flow::ExecutionModel;
 use crate::host::{
-    Access, Binding, BlendMode, BufferLen, DepthTest, DrawBufferRef, DrawCall, DrawCount, FragmentState,
-    GraphicsInvocation, GraphicsPipeline, GraphicsStage as HostStage, IndexFormat, ModuleInterface,
-    Pipeline, PrimitiveTopology, ShaderStage,
+    Access, Binding, BlendMode, BufferLen, DepthTest, DrawBufferRef, DrawCall, DrawCount, Expr,
+    FragmentState, GraphicsInvocation, GraphicsPipeline, GraphicsStage as HostStage, IndexFormat,
+    ModuleInterface, Pipeline, PrimitiveTopology, ShaderStage,
+};
+use crate::interface::publish::{
+    EntryInput, EntryOutput, EntryPoint, InputHost, ModuleInterfacePublish, OutputHost,
+    reconcile_storage_binding_access,
 };
 use crate::interface::{
     BindingExposure, EntryInputKind, EntryOutputDestination, EntryOutputKind, IoDecoration,
     PushConstantSlot, StorageAccess,
 };
-use crate::interface::publish::{
-    reconcile_storage_binding_access, EntryInput, EntryOutput, EntryPoint, InputHost,
-    ModuleInterfacePublish, OutputHost,
-};
 use crate::op::{OpTag, PureViewSource};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::layout::{storage_value_type, type_byte_size};
 use crate::ssa::types::{ConstantValue, EntryPoint as ShaderEntry, InstKind, Terminator, ValueRef};
-use crate::types::{self, canonical_storage_buffer_ty, Type, TypeExt, TypeName};
-use egglog_engine::{ast::Literal, Core, Read, Term, TermId};
+use crate::types::{self, Type, TypeExt, TypeName, canonical_storage_buffer_ty};
+use crate::{BindingRef, EntryId, LookupMap, LookupSet, ResourceAccess, SymbolId};
+use egglog_engine::{Core, Read, Term, TermId, ast::Literal};
 use spirv::BuiltIn;
 
 pub(super) struct GraphicsStage {
@@ -62,7 +62,17 @@ pub(super) fn lower(
             offset: u64::try_from(src.number(*offset)?).map_err(|_| invalid("indirect byte offset"))?,
             draw_count: draw_count(src, *count)?,
         },
-        ("IndexedDraw", [indices, count, instances, first_index, vertex_offset, first_instance]) => {
+        (
+            "IndexedDraw",
+            [
+                indices,
+                count,
+                instances,
+                first_index,
+                vertex_offset,
+                first_instance,
+            ],
+        ) => {
             let (indices, index_format) = draw_indices(src, *indices)?;
             DrawCall::Indexed {
                 indices,
@@ -376,11 +386,7 @@ pub(super) fn bind_inputs(
             }
         } else {
             let value = builder.get_param(i).into();
-            if input.ty.is_array() {
-                value
-            } else {
-                storage_cast(builder, value, logical)?
-            }
+            if input.ty.is_array() { value } else { storage_cast(builder, value, logical)? }
         };
         locals.insert(*sym, value);
     }
@@ -498,6 +504,41 @@ pub(super) fn publish(
         publish_draw(vs, fs, module, entries)?;
     }
     Ok(())
+}
+
+pub(super) fn publish_draw_lengths(
+    module: &mut ModuleInterface,
+    lengths: &LookupMap<BindingRef, (usize, Expr)>,
+) {
+    if lengths.is_empty() {
+        return;
+    }
+    for pipeline in &mut module.pipelines {
+        let Pipeline::Graphics(graphics) = pipeline else {
+            continue;
+        };
+        let buffer = match &mut graphics.invocation.draw {
+            DrawCall::Indexed {
+                indices,
+                index_count: DrawCount::BufferLength,
+                ..
+            } => indices,
+            DrawCall::Indirect {
+                commands,
+                draw_count: DrawCount::BufferLength,
+                ..
+            }
+            | DrawCall::IndexedIndirect {
+                commands,
+                draw_count: DrawCount::BufferLength,
+                ..
+            } => commands,
+            _ => continue,
+        };
+        if let Some(length) = lengths.get(&BindingRef::new(buffer.set, buffer.binding)) {
+            buffer.elements = Some(length.clone());
+        }
+    }
 }
 
 fn publish_draw(
