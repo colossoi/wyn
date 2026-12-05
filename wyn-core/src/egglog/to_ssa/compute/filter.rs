@@ -142,7 +142,7 @@ pub(super) fn compact(
     }
 
     let result = transfer.input(consumer)?;
-    arrays.prefix_results.insert(producer.id, result);
+    arrays.prefix_results.insert(producer.id, Some(result));
     let entry = EntryPoint {
         id,
         name: format!("{name}_compact"),

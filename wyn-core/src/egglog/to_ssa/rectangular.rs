@@ -120,6 +120,7 @@ impl Values<'_, '_> {
         arrays.flat_layouts.insert(
             output,
             FlatLayout {
+                binding,
                 logical_element: element.clone(),
                 extents: lengths.clone(),
                 host_extents: dimensions,
@@ -192,9 +193,8 @@ impl Values<'_, '_> {
             layout.host_extents.remove(0);
             row_stride
         };
-        let ty = builder.func().value_ref_type(input);
-        let binding = types::array_view_buffer(&ty).ok_or_else(|| invalid("rectangular view binding"))?;
-        let element = ty.elem_type().ok_or_else(|| invalid("rectangular view element"))?;
+        let binding = layout.binding;
+        let element = &layout.logical_element;
         let result = builder
             .push_evaluation(
                 InstKind::Op {
@@ -277,11 +277,9 @@ impl Values<'_, '_> {
         }
         let (total, output_strides) = strides(builder, &output_axes)?;
         let host_count = extent_product(&host_source);
-        let dst = if !transpose && flat.is_some() {
+        let (dst, binding) = if let (false, Some(flat)) = (transpose, &flat) {
             // Flattening an already packed rectangle only changes its shape.
-            let binding =
-                types::array_view_buffer(&input_ty).ok_or_else(|| invalid("flat layout backing"))?;
-            view(builder, binding, element, total)?
+            (view(builder, flat.binding, element, total)?, flat.binding)
         } else {
             let binding = if let Some(&binding) = arrays.outputs.get(&event) {
                 binding
@@ -320,7 +318,7 @@ impl Values<'_, '_> {
                 let slot = ArrayPlace::Value(output).at(builder, i, element)?;
                 store(builder, slot, item)
             })?;
-            output
+            (output, binding)
         };
         if !transpose {
             output_axes.splice(..2, [strides(builder, &source[..2])?.0]);
@@ -329,6 +327,7 @@ impl Values<'_, '_> {
         arrays.flat_layouts.insert(
             dst,
             FlatLayout {
+                binding,
                 logical_element: element.clone(),
                 extents: output_axes,
                 host_extents: host_axes,

@@ -227,8 +227,9 @@ pub fn prepare_host(
             ),
             (
                 "egglog / execution group legality",
-                "(run-schedule execution-group-demand (saturate planning-bodies) \
-                 (saturate execution-group-legality) execution-group-selection stream-fold-group-selection)",
+                "(run-schedule (saturate producer-dispatch-candidates) execution-group-demand \
+                 (saturate planning-bodies) (saturate execution-group-legality) execution-group-selection \
+                 stream-fold-group-selection (saturate scalar-dispatch-transfers) producer-dispatch-selection)",
             ),
             ("egglog / update deferral", "(run-schedule update-deferral)"),
             (

@@ -25,6 +25,7 @@ struct CarryExtent {
 
 #[derive(Default)]
 pub(super) struct PhysicalPlan {
+    dispatches: LookupMap<String, TermId>,
     outputs: LookupMap<(TermId, usize), TermId>,
     publications: LookupMap<(TermId, usize), TermId>,
     output_capacities: LookupMap<(TermId, usize), TermId>,
@@ -87,6 +88,8 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
         graph.get_sort_by_name("HostLoopValue").ok_or_else(|| invalid("host loop value sort"))?;
     let host_scalar_sort =
         graph.get_sort_by_name("HostScalarTransfer").ok_or_else(|| invalid("host scalar transfer sort"))?;
+    let dispatch_sort =
+        graph.get_sort_by_name("DispatchPlan").ok_or_else(|| invalid("dispatch plan sort"))?;
     let extractor = Extractor::compute_costs_from_rootsorts(
         Some(vec![
             entry_sort.clone(),
@@ -99,6 +102,7 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
             packed_sort.clone(),
             host_loop_sort.clone(),
             host_scalar_sort.clone(),
+            dispatch_sort.clone(),
         ]),
         graph,
         TreeAdditiveCostModel::default(),
@@ -146,6 +150,13 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
         );
     }
     let mut physical = PhysicalPlan::default();
+    let mut dispatches = Vec::new();
+    graph.function_entries("EntryDispatches", |row| {
+        dispatches.push((graph.value_to_base::<S>(row.inputs[0]), row.output))
+    })?;
+    for (name, dispatch) in dispatches {
+        physical.dispatches.insert(name.to_string(), extract(dispatch, dispatch_sort.clone())?);
+    }
     for (table, sort, map) in [
         ("PlannedOutput", producer_sort, &mut physical.outputs),
         ("PublishedLength", publication_sort, &mut physical.publications),
@@ -345,6 +356,10 @@ pub(super) struct Decode<'a> {
 }
 
 impl Decode<'_> {
+    pub(super) fn dispatch_plan(&self, name: &str) -> Option<TermId> {
+        self.physical.dispatches.get(name).copied()
+    }
+
     pub(super) fn output_producer(
         &self,
         entry: TermId,
@@ -358,6 +373,38 @@ impl Decode<'_> {
                 _ => Err(invalid("planned output producer")),
             })
             .transpose()
+    }
+
+    pub(super) fn slice_output_type(&self, producer: TermId) -> Result<Option<Type>, OptimizeError> {
+        let ("Ev", [id]) = self.app(producer)? else {
+            return Ok(None);
+        };
+        let id = self.number(*id)?;
+        self.graph.read(|db| {
+            let Some(event) = db.eclass_of("Ev", id)? else {
+                return Err(invalid("slice output event"));
+            };
+            let Some(layout) = db.lookup("SliceOutputStorage", event)? else {
+                return Ok(None);
+            };
+            let mut shape = None;
+            db.enodes_for_eclass("SliceOutputLayout", layout, |row| {
+                shape = Some((row.children[0], row.children[1]));
+            })?;
+            let Some((declared, lowered)) = shape else {
+                return Err(invalid("slice output layout"));
+            };
+            let get_type = |value| {
+                let mut slot = None;
+                db.enodes_for_eclass("TypeRef", value, |row| {
+                    slot = u32::try_from(db.value_to_base::<i64>(row.children[0])).ok();
+                })?;
+                slot.and_then(|slot| self.types.get(slot)).ok_or_else(|| invalid("slice output type"))
+            };
+            let ty = crate::interface::results::output_type(get_type(declared)?, get_type(lowered)?)
+                .ok_or_else(|| invalid("slice output shape"))?;
+            Ok(Some(ty))
+        })
     }
 
     pub(super) fn draws_use_output_length(&self, name: &str, slot: usize) -> Result<bool, OptimizeError> {
@@ -557,6 +604,16 @@ impl Decode<'_> {
             return Err(invalid("storage column array type"));
         };
         Ok(Some(ty))
+    }
+
+    pub(super) fn staged_row_reader(&self, event: TermId) -> Result<Option<i64>, OptimizeError> {
+        let id = self.event_number(event)?;
+        self.graph.read(|db| {
+            let Some(site) = db.eclass_of("Ev", id)? else {
+                return Err(invalid("staged row selection event"));
+            };
+            Ok(db.lookup("StagedRowReader", site)?.map(|value| db.value_to_base::<i64>(value)))
+        })
     }
 
     pub(super) fn event_number(&self, id: TermId) -> Result<i64, OptimizeError> {

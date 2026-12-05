@@ -1,14 +1,14 @@
 //! Emit compute entries and publish their storage and source result bindings.
 use super::graphics::{bind_inputs, input};
 use super::values::{
-    ArrayPlace, Destination, array_length, guard_if, lower_region_with_arrays, project_field, serial_range,
-    store,
+    array_length, guard_if, invocation_value, lower_region_with_arrays, project_field, scan_binary,
+    serial_range, store, ArrayPlace, Destination,
 };
 use crate::ast::Span;
-use crate::egglog::OptimizeError;
 use crate::egglog::collections::collection_element;
 use crate::egglog::destinations::Traversal;
-use crate::egglog::extract::{Decode, LengthPublication, invalid};
+use crate::egglog::extract::{invalid, Decode, LengthPublication};
+use crate::egglog::OptimizeError;
 use crate::flow::ExecutionModel;
 use crate::host::{
     Access, ComputePipeline, ComputeStage, DispatchSize, Expr, ModuleInterface, Pipeline, ResultKind,
@@ -16,7 +16,7 @@ use crate::host::{
 };
 use crate::host::{ScalarExpr, ScalarSource, ScalarTask, ScalarType};
 use crate::interface::publish::{
-    EntryOutput, EntryPoint, ModuleInterfacePublish, OutputHost, reconcile_storage_binding_access,
+    reconcile_storage_binding_access, EntryOutput, EntryPoint, ModuleInterfacePublish, OutputHost,
 };
 use crate::interface::results::result_layout_with_storage;
 use crate::interface::{BindingExposure, EntryOutputKind};
@@ -26,7 +26,7 @@ use crate::ssa::types::{ConstantValue, EntryPoint as ShaderEntry, InstKind, Term
 use crate::types::{self, Type, TypeExt, TypeName};
 use crate::{BindingRef, EntryId, LookupMap, ResourceAccess};
 use egglog_engine::TermId;
-use memory::{Arrays, LoopUpload, bytes, view};
+use memory::{bytes, view, Arrays, LoopUpload};
 use std::num::NonZeroU32;
 use wyn_base::IdSource;
 
@@ -34,6 +34,7 @@ mod dispatch;
 mod filter;
 pub(super) mod memory;
 mod packed;
+mod producer;
 pub(super) mod reduction;
 pub(super) mod scalar;
 pub(super) mod scan;
@@ -111,7 +112,7 @@ pub(super) fn lower(
             "authored grid for this compute traversal",
         ));
     }
-    let local_size = (launch.width, 1, 1);
+    let mut local_size = (launch.width, 1, 1);
     let mut dispatch = DispatchSize::Fixed {
         x: launch.groups,
         y: 1,
@@ -142,6 +143,23 @@ pub(super) fn lower(
         scan_map: None,
         flat_layouts: LookupMap::default(),
     };
+    if let Traversal::RangeScatter { map, .. } = traversal {
+        let schedule = src.schedule(body)?;
+        let mut extent = None;
+        for event in &schedule.events {
+            if src.event_number(event.id)? == map {
+                let [range] = src.vector(event.args)? else {
+                    return Err(invalid("planned scatter range"));
+                };
+                extent = src.planned_length(*range);
+                break;
+            }
+        }
+        let extent = extent.ok_or_else(|| invalid("planned scatter extent"))?;
+        let count = arrays.planned_extent(src, extent)?.ok_or_else(|| invalid("host scatter extent"))?;
+        dispatch = DispatchSize::linear(extent_expr(count), launch.width)
+            .map_err(|error| OptimizeError::Output(error.to_string()))?;
+    }
     let mut slots = Vec::new();
     let fields = src.vector(outputs)?;
     for (i, &slot) in fields.iter().enumerate() {
@@ -190,6 +208,7 @@ pub(super) fn lower(
     }
     let mut prefix = Vec::new();
     let generated = dispatch::plan(src, name)?;
+    let mut single_publisher = None;
     if let Traversal::StagedFold(width) = traversal {
         let phase = reduction::chunks(
             src,
@@ -236,22 +255,84 @@ pub(super) fn lower(
         dispatch = plan.dispatch;
     } else if let Some(generated) = generated {
         for step in generated.steps {
-            let dispatch::Step::Compact { event, extent, width } = step else {
-                return Err(invalid("compute dispatch step"));
+            let phase = match step {
+                dispatch::Step::Compact { event, extent, width } => filter::compact(
+                    src,
+                    name,
+                    body,
+                    &params,
+                    &mut builder,
+                    &mut arrays,
+                    ids.next_id(),
+                    event,
+                    extent,
+                    width,
+                    generated.length,
+                )?,
+                dispatch::Step::Produce {
+                    events,
+                    exports,
+                    launch,
+                    extent,
+                } => producer::prepare(
+                    src,
+                    name,
+                    body,
+                    &params,
+                    &mut builder,
+                    &mut arrays,
+                    ids.next_id(),
+                    events,
+                    exports,
+                    launch,
+                    extent,
+                )?,
+                dispatch::Step::Continue { width, maps, extents } => {
+                    let mut domains = src.set(extents)?.iter().map(|&extent| {
+                        arrays.planned_extent(src, extent)?.ok_or_else(|| invalid("continuation extent"))
+                    });
+                    let count = domains.try_fold(ScalarExpr::U32(1), |count, domain| {
+                        Ok::<_, OptimizeError>(ScalarExpr::Apply {
+                            op: "max".into(),
+                            ty: ScalarType::U32,
+                            args: vec![count, domain?],
+                        })
+                    })?;
+                    dispatch = reduction::grid_dispatch(
+                        None,
+                        count.clone(),
+                        reduction::grid_count(None, &count, width),
+                    );
+                    traversal = Traversal::GridStride(width);
+                    local_size = (width, 1, 1);
+                    let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+                    let id = invocation_value(
+                        &mut builder,
+                        crate::builtins::catalog().known().thread_id,
+                        &uint,
+                    )?;
+                    single_publisher = Some(scan_binary(
+                        &mut builder,
+                        crate::op::BinaryOperator::Equal,
+                        id,
+                        ValueRef::Const(ConstantValue::U32(0)),
+                        &types::bool_type(),
+                    )?);
+                    let mut direct_outputs = LookupMap::default();
+                    for &map in src.set(maps)? {
+                        let ("Eval", [id, ..]) = src.app(map)? else {
+                            return Err(invalid("dispatch continuation map"));
+                        };
+                        let target = arrays.outputs.get(id).copied()
+                            .ok_or_else(|| invalid("dispatch continuation output"))?;
+                        direct_outputs.insert(*id, target);
+                    }
+                    arrays.outputs = direct_outputs;
+                    continue;
+                }
+                _ => return Err(invalid("compute dispatch step")),
             };
-            prefix.push(filter::compact(
-                src,
-                name,
-                body,
-                &params,
-                &mut builder,
-                &mut arrays,
-                ids.next_id(),
-                event,
-                extent,
-                width,
-                generated.length,
-            )?);
+            prefix.push(phase);
         }
     }
     if let Some(symbol) = src.kernel_length_input(name)? {
@@ -371,7 +452,9 @@ pub(super) fn lower(
                         store(b, place, item)
                     })
                 };
-                if matches!(
+                if let Some(leader) = single_publisher {
+                    guard_if(&mut builder, leader, copy)?;
+                } else if matches!(
                     traversal,
                     Traversal::WorkgroupFold(_) | Traversal::WorkgroupFilter(_)
                 ) {
@@ -435,7 +518,9 @@ pub(super) fn lower(
                 ValueRef::Const(ConstantValue::U32(0)),
                 &physical,
             )?;
-            if matches!(
+            if let Some(leader) = single_publisher {
+                guard_if(&mut builder, leader, |builder| store(builder, place, value))?;
+            } else if matches!(
                 traversal,
                 Traversal::WorkgroupFold(_) | Traversal::WorkgroupFilter(_)
             ) {
@@ -449,8 +534,19 @@ pub(super) fn lower(
                 ResultShape::default(),
             )
         };
+        let slice_type = if let Some(producer) = src.output_producer(entry, i)? {
+            src.slice_output_type(producer)?
+        } else {
+            None
+        };
         let (layout_ty, storage_ty) = if let Some(ty) = packed_type {
             (ty.clone(), ty)
+        } else if let Some(ty) = slice_type {
+            let element = collection_element(&ty).ok_or_else(|| invalid("slice output row"))?;
+            let size = ty.array_size().cloned().ok_or_else(|| invalid("slice output capacity type"))?;
+            let storage =
+                types::view_array_with_size(&storage_value_type(&element), size, types::buffer_tag(binding));
+            (ty, storage)
         } else if let Some(layout) = flat_layout {
             let size = Type::Constructed(TypeName::SizePlaceholder, vec![]);
             let region = types::buffer_tag(binding);

@@ -28,7 +28,7 @@ pub(in crate::egglog) struct Arrays {
     pub grid: Option<(u32, u32, u32)>,
     pub scratch: Vec<StorageBindingDecl>,
     pub next: u32,
-    pub prefix_results: LookupMap<TermId, ValueRef>,
+    pub prefix_results: LookupMap<TermId, Option<ValueRef>>,
     pub fold_input: Option<ValueRef>,
     pub partial_reduction_inputs: LookupMap<TermId, ValueRef>,
     pub reduction_map: Option<super::reduction::ReductionMap>,
@@ -51,6 +51,7 @@ pub(in crate::egglog) struct ExtentBindings {
 
 #[derive(Clone)]
 pub(in crate::egglog) struct FlatLayout {
+    pub binding: BindingRef,
     pub logical_element: Type,
     pub extents: Vec<ValueRef>,
     pub host_extents: Vec<ScalarExpr>,

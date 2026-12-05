@@ -1,17 +1,18 @@
-//! Emit the graph's single-workgroup indexed reduction plan.
+//! Emit the graph's indexed reduction and range scatter plans.
 use super::{
-    ArrayPlace, Destination, Output, ReductionMap, Values, callback_body, combine_reduction, in_bounds,
-    index_range, invalid, invocation_value, lower_region, project_field, view,
+    callback_body, clamp_range_length, combine_reduction, grid_stride, in_bounds, index_range,
+    integer_cast, invalid, invocation_value, lower_region, project_field, store, view, ArrayPlace,
+    Destination, Output, ReductionMap, Values,
 };
 use crate::builtins::catalog;
-use crate::egglog::OptimizeError;
 use crate::egglog::destinations::AtomicIndexed;
 use crate::egglog::region::Event;
+use crate::egglog::OptimizeError;
 use crate::flow::ControlHeader;
 use crate::op::OpTag;
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::{AtomicOp, ConstantValue, InstKind, PlaceId, Terminator, ValueRef};
-use crate::types::{self, Type, TypeName};
+use crate::types::{self, Type, TypeExt, TypeName};
 use egglog_engine::TermId;
 
 impl Values<'_, '_> {
@@ -32,6 +33,47 @@ impl Values<'_, '_> {
             captures: Vec::new(),
         });
         Ok(())
+    }
+
+    pub(super) fn range_scatter(
+        &mut self,
+        destination: TermId,
+        range: TermId,
+        capacity: u32,
+        width: u32,
+        ty: Type,
+    ) -> Result<Output, OptimizeError> {
+        let src = self.src;
+        let ("RangeValue", [_, args]) = src.app(range)? else {
+            return Err(invalid("planned scatter range"));
+        };
+        let [_, count] = src.vector(*args)? else {
+            return Err(invalid("planned scatter count"));
+        };
+        let count = self.value(*count)?;
+        let dest = self.value(destination)?;
+        let Some(mapper) = self.arrays.as_ref().and_then(|arrays| arrays.reduction_map.as_ref()) else {
+            return Err(invalid("scatter value mapper"));
+        };
+        let [(parameter, _)] = mapper.params.as_slice() else {
+            return Err(invalid("scatter map parameter"));
+        };
+        let element =
+            types::strip_existentials(&ty).elem_type().ok_or_else(|| invalid("scatter element"))?;
+        let length = clamp_range_length(self.builder, count)?;
+        let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+        let length = integer_cast(self.builder, length, &uint)?;
+        grid_stride(self.builder, length, None, width, |builder, lane| {
+            in_bounds(builder, lane, literal(capacity), |builder| {
+                let index = integer_cast(builder, lane, &types::i32())?;
+                let locals = [(*parameter, index)].into_iter().collect();
+                let value = lower_region(src, mapper.body, builder, locals, Destination::Virtual, None)?
+                    .ok_or_else(|| invalid("scatter mapped value"))?;
+                let place = ArrayPlace::Value(dest).at(builder, lane, element)?;
+                store(builder, place, value)
+            })
+        })?;
+        Ok(Output::Value(dest))
     }
 
     pub(super) fn atomic_indexed(

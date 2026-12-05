@@ -177,7 +177,9 @@ pub(super) fn prepare(
         let (chunks, stage_name, width) = match *step {
             Step::ScanChunks(width) => (true, chunk_name.clone(), width),
             Step::ScanCarries(width) => (false, format!("{name}_carries"), width),
-            Step::Compact { .. } => return Err(invalid("scan dispatch step")),
+            Step::Compact { .. } | Step::Produce { .. } | Step::Continue { .. } => {
+                return Err(invalid("scan dispatch step"))
+            }
         };
         let mut builder = FuncBuilder::new(
             arrays.inputs.iter().map(|i| i.ty.clone()).collect(),

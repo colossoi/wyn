@@ -1,16 +1,15 @@
 //! Decode generated dispatches and bind arrays that cross a dispatch boundary.
 use super::super::values::ArrayPlace;
-use super::memory::{Arrays, view};
+use super::memory::{view, Arrays};
 use super::reduction::physical_length;
+use crate::egglog::extract::{invalid, Decode};
 use crate::egglog::OptimizeError;
-use crate::egglog::extract::{Decode, invalid};
 use crate::host::ScalarExpr;
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::{ConstantValue, ValueRef};
 use crate::types::{Type, TypeName};
 use crate::{BindingRef, SymbolId};
-use egglog_engine::sort::VecContainer;
-use egglog_engine::{Core, RawValues, Read, ReadState, Value};
+use egglog_engine::TermId;
 
 #[derive(Clone, Copy)]
 pub(super) enum Step {
@@ -21,6 +20,17 @@ pub(super) enum Step {
     },
     ScanChunks(u32),
     ScanCarries(u32),
+    Continue {
+        width: u32,
+        maps: TermId,
+        extents: TermId,
+    },
+    Produce {
+        events: TermId,
+        exports: TermId,
+        launch: TermId,
+        extent: TermId,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -41,86 +51,50 @@ pub(super) struct Plan {
 }
 
 pub(super) fn plan(src: &Decode<'_>, name: &str) -> Result<Option<Plan>, OptimizeError> {
-    src.graph.read(|db| {
-        let Some(plan) = db.lookup("EntryDispatches", name)? else {
-            return Ok(None);
-        };
-        let mut chain = None;
-        db.enodes_for_eclass("DispatchChain", plan, |node| {
-            chain = Some((node.children[0], node.children[1]));
-        })?;
-        let Some((steps, length)) = chain else {
-            return Err(invalid("generated dispatch chain"));
-        };
-        let length = if db.eclass_of("TransferDeviceCount", RawValues(vec![]))? == Some(length) {
-            Length::DeviceCount
-        } else if db.eclass_of("TransferCapacity", RawValues(vec![]))? == Some(length) {
-            Length::BufferCapacity
-        } else {
-            return Err(invalid("dispatch transfer length"));
-        };
-        let Some(steps) = db.value_to_container::<VecContainer>(steps) else {
-            return Err(invalid("generated dispatch steps"));
-        };
-        let steps = steps.data.iter().map(|&step| decode_step(&db, step)).collect::<Result<_, _>>()?;
-        Ok(Some(Plan { steps, length }))
-    })
+    let Some(plan) = src.dispatch_plan(name) else {
+        return Ok(None);
+    };
+    let ("DispatchChain", [steps, length]) = src.app(plan)? else {
+        return Err(invalid("generated dispatch chain"));
+    };
+    let length = match src.app(*length)? {
+        ("TransferDeviceCount", []) => Length::DeviceCount,
+        ("TransferCapacity", []) => Length::BufferCapacity,
+        _ => return Err(invalid("dispatch transfer length")),
+    };
+    let steps = src.vector(*steps)?.iter().map(|&step| decode_step(src, step)).collect::<Result<_, _>>()?;
+    Ok(Some(Plan { steps, length }))
 }
 
-fn decode_step(db: &ReadState<'_, '_>, step: Value) -> Result<Step, OptimizeError> {
-    let mut compact = None;
-    db.enodes_for_eclass("CompactDispatch", step, |node| {
-        compact = Some((
-            db.value_to_base::<i64>(node.children[0]),
-            node.children[1],
-            positive_u32(db, node.children[2], "compaction width"),
-        ));
-    })?;
-    if let Some((event, extent, width)) = compact {
-        return Ok(Step::Compact {
-            event,
-            extent: compaction_extent(db, extent)?,
-            width: width?,
-        });
+fn decode_step(src: &Decode<'_>, step: TermId) -> Result<Step, OptimizeError> {
+    match src.app(step)? {
+        ("CompactDispatch", [event, extent, width]) => {
+            let extent = match src.app(*extent)? {
+                ("FixedExtent", [size]) => CompactionExtent::Fixed(src.u32(*size)?),
+                ("InputExtent", [symbol]) => CompactionExtent::Input(src.symbol(*symbol)?),
+                _ => return Err(invalid("compaction extent")),
+            };
+            Ok(Step::Compact {
+                event: src.number(*event)?,
+                extent,
+                width: src.u32(*width)?,
+            })
+        }
+        ("ScanChunksDispatch", [width]) => Ok(Step::ScanChunks(src.u32(*width)?)),
+        ("ScanCarriesDispatch", [width]) => Ok(Step::ScanCarries(src.u32(*width)?)),
+        ("ContinueDispatch", [width, maps, extents]) => Ok(Step::Continue {
+            width: src.u32(*width)?,
+            maps: *maps,
+            extents: *extents,
+        }),
+        ("ProduceDispatch", [events, exports, launch, extent]) => Ok(Step::Produce {
+            events: *events,
+            exports: *exports,
+            launch: *launch,
+            extent: *extent,
+        }),
+        _ => Err(invalid("generated dispatch step")),
     }
-    let mut scan = None;
-    db.enodes_for_eclass("ScanChunksDispatch", step, |node| {
-        scan = Some(positive_u32(db, node.children[0], "scan width").map(Step::ScanChunks));
-    })?;
-    db.enodes_for_eclass("ScanCarriesDispatch", step, |node| {
-        scan = Some(positive_u32(db, node.children[0], "scan width").map(Step::ScanCarries));
-    })?;
-    let Some(scan) = scan else {
-        return Err(invalid("generated dispatch step"));
-    };
-    scan
-}
-
-fn compaction_extent(db: &ReadState<'_, '_>, extent: Value) -> Result<CompactionExtent, OptimizeError> {
-    let mut size = None;
-    db.enodes_for_eclass("FixedExtent", extent, |node| {
-        size = Some(positive_u32(db, node.children[0], "compaction capacity"));
-    })?;
-    if let Some(size) = size {
-        return Ok(CompactionExtent::Fixed(size?));
-    }
-    let mut symbol = None;
-    db.enodes_for_eclass("InputExtent", extent, |node| symbol = Some(node.children[0]))?;
-    let Some(symbol) = symbol else {
-        return Err(invalid("compaction extent"));
-    };
-    let mut number = None;
-    db.enodes_for_eclass("Sym", symbol, |node| {
-        number = Some(positive_u32(db, node.children[0], "compaction input symbol"));
-    })?;
-    let Some(number) = number else {
-        return Err(invalid("compaction input symbol"));
-    };
-    Ok(CompactionExtent::Input(SymbolId(number?)))
-}
-
-fn positive_u32(db: &ReadState<'_, '_>, value: Value, label: &'static str) -> Result<u32, OptimizeError> {
-    u32::try_from(db.value_to_base::<i64>(value)).map_err(|_| invalid(label))
 }
 
 pub(super) struct ArrayTransfer {

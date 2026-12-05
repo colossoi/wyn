@@ -1,16 +1,16 @@
 //! Emit the scheduled members of a region and read its return value.
-use super::compute::memory::{Arrays, ExtentBindings, LoopUpload, view};
+use super::compute::memory::{view, Arrays, ExtentBindings, LoopUpload};
 use super::compute::reduction::ReductionMap;
 use super::compute::scan::Phase as ScanPhase;
 use crate::ast::Span;
-use crate::builtins::{BuiltinId, BuiltinLowering, Purity, catalog};
-use crate::egglog::OptimizeError;
+use crate::builtins::{catalog, BuiltinId, BuiltinLowering, Purity};
 use crate::egglog::collections::collection_element;
 use crate::egglog::destinations::{
     Activation, CarryStorage, CollectionStorage, Representation, SharedBacking, StoragePlacement, Traversal,
 };
-use crate::egglog::extract::{Decode, invalid};
+use crate::egglog::extract::{invalid, Decode};
 use crate::egglog::region::Event;
+use crate::egglog::OptimizeError;
 use crate::flow::ControlHeader;
 use crate::op::{BinaryOperator, OpTag, PureViewSource, UnaryOperator};
 use crate::ssa::builder::FuncBuilder;
@@ -18,7 +18,7 @@ use crate::ssa::layout::storage_value_type;
 use crate::ssa::types::{ConstantValue, InstKind, PlaceId, Terminator, ValueRef};
 use crate::types::{self, Type, TypeExt, TypeName};
 use crate::{LookupMap, SymbolId};
-use egglog_engine::{Term, TermId, ast::Literal};
+use egglog_engine::{ast::Literal, Term, TermId};
 
 #[path = "bucket.rs"]
 mod bucket;
@@ -234,6 +234,45 @@ pub(super) fn lower_reduction_chunk(
     output.value(builder)
 }
 
+pub(super) fn lower_dispatch_members(
+    src: &Decode<'_>,
+    builder: &mut FuncBuilder,
+    params: LookupMap<SymbolId, ValueRef>,
+    arrays: &mut Arrays,
+    members: &[Event],
+    exports: &[TermId],
+    traversal: Traversal,
+) -> Result<Vec<ValueRef>, OptimizeError> {
+    let mut values = Values {
+        calls: &mut Vec::new(),
+        arrays: Some(arrays),
+        placement: src.storage_for(Activation::Dispatch)?,
+        extents: ExtentBindings::default(),
+        traversal: Some(traversal),
+        actual: Destination::Virtual,
+        src,
+        builder,
+        params,
+        values: LookupMap::default(),
+        results: EventResults::default(),
+        reusable: LookupMap::default(),
+    };
+    for &event in members {
+        if let Some(output) = values.event(event, Destination::Virtual, members)? {
+            values.results.insert((event.id, 0), output);
+        }
+    }
+    exports
+        .iter()
+        .map(|&event| {
+            let Some(output) = values.results.get(&(event, 0)) else {
+                return Err(invalid("dispatch export"));
+            };
+            output.value(values.builder)
+        })
+        .collect()
+}
+
 enum LoopTest {
     Range {
         binder: TermId,
@@ -270,8 +309,13 @@ impl Values<'_, '_> {
             if self.results.contains_key(&(event.id, 0)) {
                 continue;
             }
-            if let Some(Traversal::AtomicIndexed(plan)) = self.traversal {
-                if self.src.event_number(event.id)? == plan.map {
+            let fused_map = match self.traversal {
+                Some(Traversal::AtomicIndexed(plan)) => Some(plan.map),
+                Some(Traversal::RangeScatter { map, .. }) => Some(map),
+                _ => None,
+            };
+            if let Some(map) = fused_map {
+                if self.src.event_number(event.id)? == map {
                     self.bind_index_mapper(event)?;
                     continue;
                 }
@@ -348,6 +392,59 @@ impl Values<'_, '_> {
             },
             _ => Err(OptimizeError::Unsupported("multi-result event")),
         }
+    }
+
+    fn staged_row_read(
+        &mut self,
+        base: TermId,
+        row: TermId,
+        reader: i64,
+        members: &[Event],
+        span: Option<Span>,
+    ) -> Result<(), OptimizeError> {
+        let src = self.src;
+        let mut selected = None;
+        for &member in members {
+            if src.event_number(member.id)? == reader {
+                selected = Some(member);
+                break;
+            }
+        }
+        let read = selected.ok_or_else(|| invalid("staged row reader"))?;
+        let ([_, column], [element]) = (src.vector(read.args)?, src.vector(read.types)?) else {
+            return Err(invalid("staged row reader operands"));
+        };
+        let ("ArrayLit", [_, fields]) = src.app(base)? else {
+            return Err(invalid("staged row backings"));
+        };
+        let element = src.ty(*element)?;
+        let row = self.value(row)?;
+        let column = self.value(*column)?;
+        let mut cells = Vec::new();
+        for &field in src.vector(*fields)? {
+            cells.push(self.array_place(field)?.read(self.builder, column, &element)?);
+        }
+        let array = self.builder.push_inst(
+            InstKind::Op {
+                tag: OpTag::ArrayLit,
+                operands: cells,
+            },
+            types::sized_array(src.vector(*fields)?.len(), element.clone()),
+        )?;
+        let value = self.builder.push_evaluation(
+            InstKind::Op {
+                tag: OpTag::Index,
+                operands: vec![array.into(), row],
+            },
+            element,
+            span,
+        )?;
+        let target = self.event_destination(read)?;
+        self.results.insert(
+            (read.id, 0),
+            Output::Value(value.into()).deliver(target, self.builder)?,
+        );
+        Ok(())
     }
 
     fn storage_index_address(
@@ -479,7 +576,7 @@ impl Values<'_, '_> {
         members: &[Event],
     ) -> Result<Option<Output>, OptimizeError> {
         if let Some(&value) = self.arrays.as_ref().and_then(|arrays| arrays.prefix_results.get(&event.id)) {
-            return Ok(Some(Output::Value(value).deliver(to, self.builder)?));
+            return value.map(|value| Output::Value(value).deliver(to, self.builder)).transpose();
         }
         let src = self.src;
         let span = src.spans.get(&event.id).copied();
@@ -602,6 +699,13 @@ impl Values<'_, '_> {
                 let [ty] = types else {
                     return Err(invalid("scatter result type"));
                 };
+                if let Some(Traversal::RangeScatter { capacity, width, .. }) = self.traversal {
+                    let [range, _] = inputs else {
+                        return Err(invalid("planned scatter inputs"));
+                    };
+                    let output = self.range_scatter(*dst, *range, capacity, width, src.ty(*ty)?)?;
+                    return output.deliver(to, self.builder).map(Some);
+                }
                 let count = src.usize(*input_count)?;
                 let Some((inputs, captures)) = inputs.split_at_checked(count) else {
                     return Err(invalid("scatter operands"));
@@ -783,6 +887,10 @@ impl Values<'_, '_> {
                 let [element] = types else {
                     return Err(invalid("indexed result type"));
                 };
+                if let Some(reader) = src.staged_row_reader(event.id)? {
+                    self.staged_row_read(*base, *index, reader, members, span)?;
+                    return Ok(None);
+                }
                 if let Some(load) = src.storage_index_load(event.id)? {
                     let output = self.storage_index(*base, *index, *element, load, span)?;
                     return Ok(Some(output.deliver(to, self.builder)?));
@@ -1179,6 +1287,31 @@ impl Values<'_, '_> {
                             self.flat_subview(event.id, *array, *start, Some(*end), span)?
                         {
                             return Ok(Some(Output::Value(slice).deliver(to, self.builder)?));
+                        }
+                        if src.event_has_plan(event.id, "MaterializedSlice")? {
+                            let ty = if let Some(ty) = src.slice_output_type(event.id)? {
+                                ty
+                            } else {
+                                src.ty(*result_ty)?
+                            };
+                            let ty = types::strip_existentials(&ty);
+                            let element = collection_element(ty).ok_or_else(|| invalid("slice element"))?;
+                            let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+                            let start = integer_cast(self.builder, *start, &uint)?;
+                            let end = integer_cast(self.builder, *end, &uint)?;
+                            let len =
+                                scan_binary(self.builder, BinaryOperator::Subtract, end, start, &uint)?;
+                            let (target, result) =
+                                self.collection_destination(event.id, ty, &element, len, to)?;
+                            let source = ArrayPlace::Value(*array);
+                            serial_range(self.builder, len, |builder, index| {
+                                let offset =
+                                    scan_binary(builder, BinaryOperator::Add, start, index, &uint)?;
+                                let item = source.read(builder, offset, &element)?;
+                                let place = target.at(builder, index, &element)?;
+                                store(builder, place, item)
+                            })?;
+                            return Ok(Some(result.deliver(to, self.builder)?));
                         }
                         let ty = self.builder.func().value_ref_type(*array);
                         if ty.array_variant().is_some_and(types::is_array_variant_view) {
@@ -2101,30 +2234,10 @@ impl Values<'_, '_> {
             Ok(())
         };
         match traversal {
-            Some(Traversal::InvocationX | Traversal::GridStride(_)) => {
-                let known = catalog().known();
-                if let Some(Traversal::GridStride(width)) = traversal {
-                    let (group, groups) = workgroup_geometry(self.builder, grid)?;
-                    let width_val = ValueRef::Const(ConstantValue::U32(width));
-                    let base =
-                        scan_binary(self.builder, BinaryOperator::Multiply, group, width_val, &uint)?;
-                    let lane = invocation_value(self.builder, known.local_id, &uint)?;
-                    let index = scan_binary(self.builder, BinaryOperator::Add, base, lane, &uint)?;
-                    let stride = self
-                        .builder
-                        .push_inst(
-                            InstKind::Op {
-                                tag: OpTag::BinOp(BinaryOperator::Multiply),
-                                operands: vec![groups, ValueRef::Const(ConstantValue::U32(width))],
-                            },
-                            uint.clone(),
-                        )?
-                        .into();
-                    index_range(self.builder, length, index, stride, emit)?;
-                } else {
-                    let index = invocation_value(self.builder, known.thread_id, &uint)?;
-                    emit(self.builder, index)?;
-                }
+            Some(Traversal::GridStride(width)) => grid_stride(self.builder, length, grid, width, emit)?,
+            Some(Traversal::InvocationX) => {
+                let index = invocation_value(self.builder, catalog().known().thread_id, &uint)?;
+                emit(self.builder, index)?;
             }
             Some(Traversal::WorkgroupFold(_)) => {
                 let lane = invocation_value(self.builder, catalog().known().local_id, &uint)?;
@@ -2138,6 +2251,7 @@ impl Values<'_, '_> {
                 | Traversal::StagedScan(_)
                 | Traversal::RectangularMap(_)
                 | Traversal::AtomicIndexed(_)
+                | Traversal::RangeScatter { .. }
                 | Traversal::WorkgroupFilter(_)
                 | Traversal::SubgroupRows(_),
             ) => {
@@ -3068,7 +3182,8 @@ pub(super) fn storage_cast(
     if target.array_variant().is_some_and(types::is_array_variant_composite) {
         if let Some(Type::Constructed(TypeName::Size(size), _)) = target.array_size() {
             if ty.is_array() || types::as_soa_tuple(&ty).is_some() {
-                let Some(element) = target.elem_type() else {
+                let element = collection_element(&ty).ok_or_else(|| invalid("source collection element"))?;
+                let Some(target_element) = target.elem_type() else {
                     return Err(invalid("composite element"));
                 };
                 if *size == 0 {
@@ -3088,8 +3203,8 @@ pub(super) fn storage_cast(
                     u32::try_from(*size).map_err(|_| invalid("composite length"))?,
                 ));
                 serial_range(builder, len, |builder, index| {
-                    let item = ArrayPlace::Value(value).read(builder, index, element)?;
-                    let at = ArrayPlace::Local(place, len).at(builder, index, element)?;
+                    let item = ArrayPlace::Value(value).read(builder, index, &element)?;
+                    let at = ArrayPlace::Local(place, len).at(builder, index, target_element)?;
                     store(builder, at, item)
                 })?;
                 return Ok(builder.push_inst(InstKind::Load { place }, target.clone())?.into());
@@ -3255,7 +3370,7 @@ fn scan_tiles(
     Ok(builder.push_inst(InstKind::Load { place: carry }, element.clone())?.into())
 }
 
-fn scan_binary(
+pub(super) fn scan_binary(
     builder: &mut FuncBuilder,
     op: BinaryOperator,
     left: ValueRef,
@@ -3711,7 +3826,28 @@ pub(super) fn invocation_value(
             intrinsic_type,
         )?
         .into();
-    if is_workgroup { project_field(builder, value, 0, ty) } else { Ok(value) }
+    if is_workgroup {
+        project_field(builder, value, 0, ty)
+    } else {
+        Ok(value)
+    }
+}
+
+fn grid_stride(
+    builder: &mut FuncBuilder,
+    length: ValueRef,
+    grid: Option<(u32, u32, u32)>,
+    width: u32,
+    emit: impl FnOnce(&mut FuncBuilder, ValueRef) -> Result<(), OptimizeError>,
+) -> Result<(), OptimizeError> {
+    let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+    let (group, groups) = workgroup_geometry(builder, grid)?;
+    let width = ValueRef::Const(ConstantValue::U32(width));
+    let base = scan_binary(builder, BinaryOperator::Multiply, group, width, &uint)?;
+    let lane = invocation_value(builder, catalog().known().local_id, &uint)?;
+    let index = scan_binary(builder, BinaryOperator::Add, base, lane, &uint)?;
+    let stride = scan_binary(builder, BinaryOperator::Multiply, groups, width, &uint)?;
+    index_range(builder, length, index, stride, emit)
 }
 
 pub(super) fn workgroup_geometry(

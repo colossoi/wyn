@@ -1,7 +1,7 @@
 //! Assign logical destinations after value optimization, before SSA extraction.
-use super::OptimizeError;
-use super::extract::{Decode, invalid};
+use super::extract::{invalid, Decode};
 use super::optimization;
+use super::OptimizeError;
 use crate::ssa::types::AtomicOp;
 use crate::{BindingRef, LookupSet, SymbolId};
 use egglog_engine::sort::{SetContainer, VecContainer};
@@ -14,12 +14,13 @@ pub(super) fn assign(graph: &mut EGraph) -> Result<(), OptimizeError> {
         Some("planning bodies".into()),
         include_str!("planning_bodies.egg"),
     )?;
-    graph.parse_and_run_program(Some("local planning".into()), include_str!("local_planning.egg"))?;
     graph.parse_and_run_program(Some("integer bounds".into()), include_str!("integer_bounds.egg"))?;
     graph.parse_and_run_program(
         Some("execution groups".into()),
         include_str!("execution_groups.egg"),
     )?;
+    graph.parse_and_run_program(Some("local planning".into()), include_str!("local_planning.egg"))?;
+    graph.parse_and_run_program(Some("range scatter".into()), include_str!("range_scatter.egg"))?;
     graph.parse_and_run_program(Some("virtual arrays".into()), include_str!("virtual_arrays.egg"))?;
     for (label, rules) in [
         ("egglog / planning candidates", "planning-candidates"),
@@ -162,6 +163,11 @@ fn decode(db: &ReadState<'_, '_>, value: Value) -> Result<Representation, Optimi
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Traversal {
     AtomicIndexed(AtomicIndexed),
+    RangeScatter {
+        map: i64,
+        capacity: u32,
+        width: u32,
+    },
     InvocationX,
     SerialRange,
     GridStride(u32),
@@ -386,7 +392,17 @@ impl Decode<'_> {
                 return Err(invalid("1D launch"));
             };
             let width = u32::try_from(width).map_err(|_| invalid("launch width"))?;
-            let traversal = if db.eclass_of("InvocationX", RawValues(vec![]))? == Some(mode) {
+            let mut range_scatter = None;
+            db.enodes_for_eclass("RangeScatter", mode, |node| {
+                range_scatter = Some((
+                    db.value_to_base::<i64>(node.children[0]),
+                    db.value_to_base::<i64>(node.children[1]),
+                ));
+            })?;
+            let traversal = if let Some((map, capacity)) = range_scatter {
+                let capacity = u32::try_from(capacity).map_err(|_| invalid("scatter capacity"))?;
+                Traversal::RangeScatter { map, capacity, width }
+            } else if db.eclass_of("InvocationX", RawValues(vec![]))? == Some(mode) {
                 Traversal::InvocationX
             } else if db.eclass_of("SerialRange", RawValues(vec![]))? == Some(mode) {
                 Traversal::SerialRange

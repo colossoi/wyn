@@ -317,6 +317,9 @@
        (FlattenedResult id))
       ((set (LengthPriority entry slot) 3)) :ruleset publication-candidates)
 
+(rewrite (SliceExtent (I32 start) (I32 end)) (FixedExtent (- end start))
+    :when ((>= start 0) (>= end start)) :ruleset publication-candidates)
+
 (relation OutputCapacityCandidate (Entry i64 i64 Extent))
 (function OutputCapacityPriority (Entry i64) i64 :merge (max old new))
 (rule ((FixedOutputLength entry slot n))
@@ -327,15 +330,18 @@
 (rule ((ProgramEntry entry) (= entry (EntryDef name body)) (ReturnedValue name slot (Result id 0))
        (= extent (BufferCapacity id)))
       ((OutputCapacityCandidate entry slot 2 extent)) :ruleset publication-candidates)
+(rule ((ProgramEntry entry) (= entry (EntryDef name body)) (ReturnedValue name slot value)
+       (= extent (LogicalExtent value)) (= extent (SliceExtent start end)) (HostExtent extent))
+      ((OutputCapacityCandidate entry slot 3 extent)) :ruleset publication-candidates)
 (rule ((ProgramEntry entry) (= entry (EntryDef name body)) (ReturnedValue name slot (Result id 0))
        (= ev (Eval id (Choose yes no) args ts))
        (= (ConditionalMapArgs cond x y) (SharedConditionalMap id)))
-      ((OutputCapacityCandidate entry slot 3
+      ((OutputCapacityCandidate entry slot 4
           (SelectedExtent (vec-get args 0) (InputCapacity x) (InputCapacity y))))
       :ruleset publication-candidates)
 (rule ((ProgramEntry entry) (= entry (EntryDef name body)) (ReturnedValue name slot (Result id 0))
        (FlattenedResult id))
-      ((OutputCapacityCandidate entry slot 4 (LayoutExtent))) :ruleset publication-candidates)
+      ((OutputCapacityCandidate entry slot 5 (LayoutExtent))) :ruleset publication-candidates)
 (rule ((OutputCapacityCandidate entry slot priority extent))
       ((set (OutputCapacityPriority entry slot) priority)) :ruleset publication-candidates)
 

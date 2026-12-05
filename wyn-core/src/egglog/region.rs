@@ -20,7 +20,7 @@ pub(super) struct Schedule {
 }
 
 impl Decode<'_> {
-    fn set(&self, id: TermId) -> Result<&[TermId], OptimizeError> {
+    pub(super) fn set(&self, id: TermId) -> Result<&[TermId], OptimizeError> {
         match self.app(id)? {
             ("set-of", members) | ("set-empty", members @ []) => Ok(members),
             _ => Err(invalid("set")),
