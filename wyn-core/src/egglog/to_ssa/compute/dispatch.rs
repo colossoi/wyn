@@ -8,18 +8,19 @@ use crate::host::ScalarExpr;
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::{ConstantValue, ValueRef};
 use crate::types::{Type, TypeName};
-use crate::{BindingRef, SymbolId};
+use crate::BindingRef;
 use egglog_engine::TermId;
 
 #[derive(Clone, Copy)]
 pub(super) enum Step {
     Compact {
         event: i64,
-        extent: CompactionExtent,
+        extent: TermId,
         width: u32,
     },
     ScanChunks(u32),
     ScanCarries(u32),
+    Fold(u32),
     Continue {
         width: u32,
         maps: TermId,
@@ -31,12 +32,6 @@ pub(super) enum Step {
         launch: TermId,
         extent: TermId,
     },
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum CompactionExtent {
-    Fixed(u32),
-    Input(SymbolId),
 }
 
 #[derive(Clone, Copy)]
@@ -68,19 +63,13 @@ pub(super) fn plan(src: &Decode<'_>, name: &str) -> Result<Option<Plan>, Optimiz
 
 fn decode_step(src: &Decode<'_>, step: TermId) -> Result<Step, OptimizeError> {
     match src.app(step)? {
-        ("CompactDispatch", [event, extent, width]) => {
-            let extent = match src.app(*extent)? {
-                ("FixedExtent", [size]) => CompactionExtent::Fixed(src.u32(*size)?),
-                ("InputExtent", [symbol]) => CompactionExtent::Input(src.symbol(*symbol)?),
-                _ => return Err(invalid("compaction extent")),
-            };
-            Ok(Step::Compact {
-                event: src.number(*event)?,
-                extent,
-                width: src.u32(*width)?,
-            })
-        }
+        ("CompactDispatch", [event, extent, width]) => Ok(Step::Compact {
+            event: src.number(*event)?,
+            extent: *extent,
+            width: src.u32(*width)?,
+        }),
         ("ScanChunksDispatch", [width]) => Ok(Step::ScanChunks(src.u32(*width)?)),
+        ("FoldDispatch", [width]) => Ok(Step::Fold(src.u32(*width)?)),
         ("ScanCarriesDispatch", [width]) => Ok(Step::ScanCarries(src.u32(*width)?)),
         ("ContinueDispatch", [width, maps, extents]) => Ok(Step::Continue {
             width: src.u32(*width)?,

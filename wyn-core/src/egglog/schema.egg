@@ -511,6 +511,7 @@
 (relation ScalarArrayType (Type))
 (relation RuntimeRowType (Type))
 (relation StridedArrayType (Type))
+(relation StridedArrayElementBytes (Type i64))
 (relation StridedProductType (Type))
 (relation RectangularSize (Expr))
 (relation RectangularCallbackRegion (Expr Region))
@@ -560,6 +561,17 @@
       ((set (EntryLaunch name) (Launch1D 0 128 (RectangularMap)))) :ruleset parallel-maps)
 
 (ruleset execution-geometry)
+(relation ResidentWorkgroups (i64))
+(relation StagedCollectiveMode (Traversal))
+(function StagedWorkgroupLimit (String) i64 :no-merge)
+(StagedCollectiveMode (StagedFold))
+(StagedCollectiveMode (StagedScan))
+
+; Stage one partitions the entire domain among the groups in the chosen grid.
+(rule ((= (Launch1D groups width mode) (EntryLaunch name)) (StagedCollectiveMode mode)
+       (ResidentWorkgroups resident))
+      ((set (StagedWorkgroupLimit name) (min resident 65535))) :ruleset execution-geometry)
+
 (rule ((ProgramEntry (EntryDef name (BufferBody sym p (RegionDef events orders ret))))
        (= (BufferView res offset shape strides) (EntryOutput name 0))
        (= n (vec-get shape 0)) (= 1 (set-length events)) (<= n 65535))
@@ -692,6 +704,7 @@
 ; Keep the scan as an output when its pointwise consumer also returns a result.
 (relation ScanEpilogueMap (EventId Event EventId))
 (function FusedScanMap (String) i64 :no-merge)
+(function FusedScanProducer (String) i64 :no-merge)
 (rule ((RectangularMapEvent id f input t) (RectangularCallback f 0) (ScalarArrayType t)
        (= input (Result scan 0)) (= event (Eval id op args types))
        (= 1 (vec-length args)))
@@ -718,15 +731,26 @@
       ((set (FusedScanMap name) number) (set (EntryLaunch name) (Launch1D 1 256 (StagedScan))))
       :ruleset parallel-maps)
 
+(relation StagedScanSourceMap (EventId Event))
+(rule ((StoredMapInput map producer sym)
+       (= producer (Eval map op args types)) (= (Param sym t) (vec-get args 0))
+       (StagedScanArray t))
+      ((StagedScanSourceMap map producer)) :ruleset parallel-maps)
+; Form the mapped element on demand in each scan lane when the range fits a host-known grid.
+(rule ((RectangularMapEvent map callback input t) (RectangularCallback callback 0)
+       (StridedArrayElementBytes t stride) (<= (* stride 256) 8192)
+       (= input (RangeValue range-type bounds))
+       (= (I32 count) (vec-get bounds 1)) (> count 256)
+       (= producer (Eval map op args types)))
+      ((StagedScanSourceMap map producer)) :ruleset parallel-maps)
+
 (rule ((KernelRegion name region)
        (= region (RegionDef events orders (Result scan 0))) (= 2 (set-length events))
        (RegionMember region scan-event) (= scan-event (Eval scan (Scan callback) args types))
        (ParallelMapCallback callback) (= 2 (vec-length args))
        (= (Result map 0) (vec-get args 1)) (= map (Ev number))
-       (StoredMapInput map producer sym) (RegionMember region producer)
-       (= producer (Eval map op map-args map-types)) (= (Param sym t) (vec-get map-args 0))
-       (StagedScanArray t) (GeneratedStages))
-      ((set (FusedScanMap name) number) (set (EntryLaunch name) (Launch1D 1 256 (StagedScan))))
+       (StagedScanSourceMap map producer) (RegionMember region producer) (GeneratedStages))
+      ((set (FusedScanProducer name) number) (set (EntryLaunch name) (Launch1D 1 256 (StagedScan))))
       :ruleset parallel-maps)
 
 (relation LayoutTransformBuiltin (i64))

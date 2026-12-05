@@ -375,6 +375,15 @@ impl Decode<'_> {
         Ok(db.lookup(name, (id, scope))?)
     }
 
+    pub(super) fn staged_workgroup_limit(&self, name: &str) -> Result<u32, OptimizeError> {
+        self.graph.read(|db| {
+            let limit = db
+                .lookup("StagedWorkgroupLimit", name)?
+                .ok_or_else(|| invalid("staged workgroup limit"))?;
+            u32::try_from(db.value_to_base::<i64>(limit)).map_err(|_| invalid("staged workgroup limit"))
+        })
+    }
+
     pub(super) fn launch(&self, name: &str) -> Result<Launch, OptimizeError> {
         self.graph.read(|db| {
             let Some(plan) = db.lookup("EntryLaunch", name)? else {
@@ -521,6 +530,11 @@ impl Decode<'_> {
     pub(super) fn fused_scan_map(&self, name: &str) -> Result<Option<i64>, OptimizeError> {
         self.graph
             .read(|db| Ok(db.lookup("FusedScanMap", name)?.map(|value| db.value_to_base::<i64>(value))))
+    }
+
+    pub(super) fn fused_scan_producer(&self, name: &str) -> Result<Option<i64>, OptimizeError> {
+        self.graph
+            .read(|db| Ok(db.lookup("FusedScanProducer", name)?.map(|value| db.value_to_base::<i64>(value))))
     }
 
     pub(super) fn kernel_length_input(&self, name: &str) -> Result<Option<SymbolId>, OptimizeError> {

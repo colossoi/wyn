@@ -55,11 +55,19 @@ fn upload_scalar(
     builder: &mut FuncBuilder,
     module: &mut ModuleInterface,
 ) -> Result<ValueRef, OptimizeError> {
-    let ("UploadScalar", [events, result, element]) = src.app(plan)? else {
+    let ("UploadScalar", [region, element]) = src.app(plan)? else {
         return Err(invalid("host scalar transfer"));
     };
-    let (value, ty) = scalar::lower_transfer(src, arrays, *events, *result)?;
+    let value = scalar::lower(src, *region, arrays)?;
+    let (members, _, _) = src.region_parts(*region)?;
+    for &member in members {
+        let ("Eval", [id, ..]) = src.app(member)? else {
+            return Err(invalid("host transfer evaluation"));
+        };
+        arrays.prefix_results.insert(*id, None);
+    }
     let element = src.ty(*element)?;
+    let ty = memory::scalar_type(&element)?;
     let binding = arrays.scratch_binding(&element, ScalarExpr::U32(1))?;
     let output = view(builder, binding, &element, ValueRef::Const(ConstantValue::U32(1)))?;
     let local =
@@ -209,26 +217,6 @@ pub(super) fn lower(
     let mut prefix = Vec::new();
     let generated = dispatch::plan(src, name)?;
     let mut single_publisher = None;
-    if let Traversal::StagedFold(width) = traversal {
-        let phase = reduction::chunks(
-            src,
-            name,
-            body,
-            &params,
-            &mut builder,
-            &locals,
-            &mut arrays,
-            module,
-            ids.next_id(),
-            width,
-        )?;
-        accesses.remove(&phase.source_binding);
-        for binding in phase.partials {
-            accesses.insert(binding, ResourceAccess::Read);
-        }
-        traversal = Traversal::WorkgroupFold(width);
-        prefix.push((phase.entry, phase.dispatch));
-    }
     if let Traversal::StagedScan(width) = traversal {
         let Some(generated) = generated else {
             return Err(invalid("generated scan dispatches"));
@@ -239,7 +227,6 @@ pub(super) fn lower(
             body,
             &params,
             &mut builder,
-            &locals,
             &mut arrays,
             module,
             ids,
@@ -247,7 +234,9 @@ pub(super) fn lower(
             &generated.steps,
             generated.length,
         )?;
-        accesses.remove(&plan.input);
+        if let Some(input) = plan.input {
+            accesses.remove(&input);
+        }
         for (binding, access) in plan.accesses {
             accesses.insert(binding, access);
         }
@@ -287,6 +276,10 @@ pub(super) fn lower(
                     launch,
                     extent,
                 )?,
+                dispatch::Step::Fold(width) => {
+                    traversal = Traversal::StagedFold(width);
+                    continue;
+                }
                 dispatch::Step::Continue { width, maps, extents } => {
                     let mut domains = src.set(extents)?.iter().map(|&extent| {
                         arrays.planned_extent(src, extent)?.ok_or_else(|| invalid("continuation extent"))
@@ -334,6 +327,27 @@ pub(super) fn lower(
             };
             prefix.push(phase);
         }
+    }
+    if let Traversal::StagedFold(width) = traversal {
+        let phase = reduction::chunks(
+            src,
+            name,
+            body,
+            &params,
+            &mut builder,
+            &locals,
+            &mut arrays,
+            module,
+            ids.next_id(),
+            width,
+        )?;
+        accesses.remove(&phase.source_binding);
+        for binding in phase.partials {
+            accesses.insert(binding, ResourceAccess::Read);
+        }
+        traversal = Traversal::WorkgroupFold(width);
+        local_size = (width, 1, 1);
+        prefix.push((phase.entry, phase.dispatch));
     }
     if let Some(symbol) = src.kernel_length_input(name)? {
         let Some(input) = arrays.parameters.get(&symbol).and_then(|&index| arrays.inputs.get(index)) else {
@@ -395,7 +409,12 @@ pub(super) fn lower(
     let n = slots.len();
     for (i, (ty, binding, aliases, borrowed)) in slots.into_iter().enumerate() {
         let aggregate = result.ok_or_else(|| invalid("compute return value"))?;
-        let value = if n == 1 {
+        let producer = src.output_producer(entry, i)?;
+        // Preserve the planned handoff's view and shape when the result is a product.
+        let transferred = producer.and_then(|site| arrays.prefix_results.get(&site).copied().flatten());
+        let value = if let Some(value) = transferred {
+            value
+        } else if n == 1 {
             aggregate
         } else {
             let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), types) =
@@ -534,7 +553,7 @@ pub(super) fn lower(
                 ResultShape::default(),
             )
         };
-        let slice_type = if let Some(producer) = src.output_producer(entry, i)? {
+        let slice_type = if let Some(producer) = producer {
             src.slice_output_type(producer)?
         } else {
             None

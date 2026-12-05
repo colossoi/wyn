@@ -15,9 +15,9 @@
 (relation HostBinary (BinaryOp))
 (relation ExecuteOnHost (String))
 (function HostEvaluations (Region) Events :merge (set-union old new))
-(sort HostScalarEvents (Vec Event))
+(ruleset host-transfer-selection)
 (datatype HostScalarTransfer
-    (UploadScalar HostScalarEvents Expr Type))
+    (UploadScalar Region Type))
 (datatype HostLoopValue
     (UploadCount HostScalarTransfer)
     (UploadLoopResult HostScalarTransfer))
@@ -166,7 +166,7 @@
        (= r (RegionDef events orders (Result id 0)))
        (RegionMember r e) (= e (Eval id (ForRange acc (Bind index (TyI32)) body) args (vec-of ty)))
        (CollectionType ty) (= (Param count (TyI32)) (vec-get args 1)) (HostParameter count))
-      ((set (HostLoopUpload r id) (UploadCount (UploadScalar (vec-empty) (Param count (TyI32)) (TyI32))))) :ruleset host-planning)
+      ((set (HostLoopUpload r id) (UploadCount (UploadScalar (RegionDef (set-empty) (set-empty) (Param count (TyI32))) (TyI32))))) :ruleset host-planning)
 
 ; Expose the data edge first. A scalar loop is movable only if its inputs and
 ; body are supported on the host and its finite iterations have no events.
@@ -182,11 +182,41 @@
        (SharedScalar ty) (= body (RegionDef inner edges result)) (= 0 (set-length inner))
        (ReductionScalarLiteral (vec-get args 0))
        (= (Param count (TyI32)) (vec-get args 1)) (HostParameter count))
-      ((MovableHostLoop r e id value) (HostEventDemand e)) :ruleset host-planning)
+      ((MovableHostLoop r e id value) (HostEventDemand e)
+       (set (HostScalarPrefixActive r) false)) :ruleset host-planning)
 (rule ((MovableHostLoop r e id value) (HostEvent e) (= e (Eval id op args types))
-       (= 1 (vec-length types)) (= ty (vec-get types 0)))
-      ((set (HostLoopUpload r id) (UploadLoopResult (UploadScalar (vec-of e) value ty))))
-      :ruleset host-planning)
+       (= 1 (vec-length types)) (= ty (vec-get types 0)) (= false (HostScalarPrefixActive r)))
+      ((set (HostLoopUpload r id)
+        (UploadLoopResult (UploadScalar (RegionDef (set-of e) (set-empty) value) ty))))
+      :ruleset host-transfer-selection)
+
+; Use the proven scalar prefix on the host when a single transfer can carry its result.
+(relation HostScalarPrefixDemand (Region Events))
+(function HostScalarPrefixEvents (Region) Events :merge (set-union old new))
+(function HostScalarPrefixOrders (Region) Orders :merge (set-union old new))
+(rule ((ScalarDispatchPartition name r prefix maps extents) (= false (PlanningBodyConflict r))
+       (= false (OutputDispatchDependency r)) (= exports (ScalarDispatchExports r))
+       (= 1 (set-length exports)))
+      ((HostScalarPrefixDemand r prefix) (set (HostScalarPrefixEvents r) (set-empty))
+       (set (HostScalarPrefixOrders r) (set-empty))) :ruleset host-planning)
+(rule ((HostScalarPrefixDemand r prefix) (ActiveRegionMember r e) (set-contains prefix e))
+      ((HostEventDemand e)) :ruleset host-planning)
+(rule ((HostScalarPrefixDemand r prefix) (ActiveRegionMember r e) (set-contains prefix e) (HostEvent e))
+      ((set (HostScalarPrefixEvents r) (set-of e))) :ruleset host-planning)
+(rule ((HostScalarPrefixDemand r prefix) (ExecutionOrderEdge r before after)
+       (ActiveRegionMember r a) (= a (Eval before a-op a-args a-types)) (set-contains prefix a)
+       (ActiveRegionMember r b) (= b (Eval after b-op b-args b-types)) (set-contains prefix b))
+      ((set (HostScalarPrefixOrders r) (set-of (MustPrecede before after)))) :ruleset host-planning)
+(rule ((HostScalarPrefixDemand r prefix) (= prefix (HostScalarPrefixEvents r)))
+      ((set (HostScalarPrefixActive r) true)) :ruleset host-planning)
+(rule ((ScalarDispatchPartition name r prefix maps extents) (= true (HostScalarPrefixActive r))
+       (= exports (ScalarDispatchExports r)) (= (ScalarDispatchValue id ty) (set-get exports 0))
+       (= orders (HostScalarPrefixOrders r)))
+      ((set (HostLoopUpload r id)
+        (UploadLoopResult (UploadScalar (RegionDef prefix orders (Result id 0)) ty)))
+       (set (EntryDispatches name)
+        (DispatchChain (vec-of (ContinueDispatch 128 maps extents)) (TransferCapacity))))
+      :ruleset host-transfer-selection)
 
 ; A scalar subtree may be evaluated before a map even on an empty domain.
 ; Limit the proof to total, wrapping integer arithmetic and entry scalar inputs.
@@ -253,7 +283,7 @@
       ((set (HostMapScalar map e) (Mul t ha hb)) (HostMapComputation map e t)) :ruleset host-planning)
 (rule ((HostMapBoundary r map e) (HostMapComputation map e t)
        (= map (Eval id op args types)) (= host (HostMapScalar map e)))
-      ((set (HostMapUpload r id e) (UploadScalar (vec-empty) host t))) :ruleset host-planning)
+      ((set (HostMapUpload r id e) (UploadScalar (RegionDef (set-empty) (set-empty) host) t))) :ruleset host-planning)
 
 (relation ExtentDemand (Extent))
 (relation HostExtent (Extent))
@@ -368,4 +398,6 @@
 (rule ((= 0 (LengthPriority entry slot)))
       ((set (PublishedLength entry slot) (DeviceLength))) :ruleset publish-lengths)
 
-(run-schedule (saturate host-planning) (saturate publication-candidates) publish-lengths)
+(run-schedule
+    (saturate host-planning) host-transfer-selection scalar-dispatch-selection
+    (saturate publication-candidates) publish-lengths)

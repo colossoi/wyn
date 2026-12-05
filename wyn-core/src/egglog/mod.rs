@@ -159,6 +159,10 @@ pub fn schedule_with_cost_model(
 ) -> Result<Program<Scheduled>, OptimizeError> {
     costs.validate().map_err(|message| OptimizeError::Output(message.into()))?;
     timing::time("egglog / execution geometry", || {
+        program.graph.parse_and_run_program(
+            None,
+            &format!("(ResidentWorkgroups {})", costs.resident_workgroups),
+        )?;
         if subgroups {
             program.graph.parse_and_run_program(
                 None,

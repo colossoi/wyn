@@ -124,3 +124,9 @@
 5.340 s | Release wyn build on unchanged TinyPorto, demand-driven row selection via virtual element reads in place of a producer dispatch, run 1 of 3.
 5.204 s | Release wyn build on unchanged TinyPorto, demand-driven row selection via virtual element reads in place of a producer dispatch, run 2 of 3.
 5.231 s | Release wyn build on unchanged TinyPorto, demand-driven row selection via virtual element reads in place of a producer dispatch, run 3 of 3.
+6.036 s | Release wyn build on unchanged TinyPorto, result extent metadata, staged range scans, record filter handoffs, calibrated collective grids, captured product reads, and host scalar dependencies, run 1 of 3.
+5.356 s | Release wyn build on unchanged TinyPorto, result extent metadata, staged range scans, record filter handoffs, calibrated collective grids, captured product reads, and host scalar dependencies, run 2 of 3.
+5.410 s | Release wyn build on unchanged TinyPorto, result extent metadata, staged range scans, record filter handoffs, calibrated collective grids, captured product reads, and host scalar dependencies, run 3 of 3.
+5.912 s | Release wyn build on unchanged TinyPorto, the six integration repairs plus parallel row scatter and rectangular value handoffs through staged reduction, run 1 of 3.
+5.400 s | Release wyn build on unchanged TinyPorto, the six integration repairs plus parallel row scatter and rectangular value handoffs through staged reduction, run 2 of 3.
+5.429 s | Release wyn build on unchanged TinyPorto, the six integration repairs plus parallel row scatter and rectangular value handoffs through staged reduction, run 3 of 3.

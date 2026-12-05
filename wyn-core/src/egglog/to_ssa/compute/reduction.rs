@@ -51,6 +51,9 @@ pub(super) fn chunks(
     let mut map = None;
     let mut reductions = Vec::with_capacity(schedule.events.len());
     for event in schedule.events {
+        if arrays.prefix_results.contains_key(&event.id) {
+            continue;
+        }
         let args = src.vector(event.args)?;
         if map_id == Some(src.event_number(event.id)?) {
             let [domain, captures @ ..] = args else {
@@ -100,7 +103,7 @@ pub(super) fn chunks(
     let uint = Type::Constructed(TypeName::UInt(32), vec![]);
     let one = ValueRef::Const(ConstantValue::U32(1));
     let zero = ValueRef::Const(ConstantValue::U32(0));
-    let group_count = grid_count(arrays.grid, &count, width);
+    let group_count = collective_grid_count(src, name, arrays.grid, &count, width)?;
     let partials = reductions
         .iter()
         .map(|(_, _, element)| arrays.scratch_binding(element, group_count.clone()))
@@ -287,9 +290,22 @@ pub(super) fn leader(builder: &mut FuncBuilder) -> Result<ValueRef, OptimizeErro
 
 pub(super) fn grid_count(grid: Option<(u32, u32, u32)>, count: &ScalarExpr, width: u32) -> ScalarExpr {
     grid.map_or_else(
-        || chunk_count(count, width),
+        || chunk_count(count, width, 65_535),
         |(x, y, z)| ScalarExpr::U32(x * y * z),
     )
+}
+
+pub(super) fn collective_grid_count(
+    src: &Decode<'_>,
+    name: &str,
+    grid: Option<(u32, u32, u32)>,
+    count: &ScalarExpr,
+    width: u32,
+) -> Result<ScalarExpr, OptimizeError> {
+    if grid.is_some() {
+        return Ok(grid_count(grid, count, width));
+    }
+    Ok(chunk_count(count, width, src.staged_workgroup_limit(name)?))
 }
 
 pub(super) fn grid_dispatch(
@@ -312,9 +328,9 @@ pub(super) fn grid_dispatch(
     }
 }
 
-fn chunk_count(count: &ScalarExpr, width: u32) -> ScalarExpr {
+fn chunk_count(count: &ScalarExpr, width: u32, limit: u32) -> ScalarExpr {
     if let ScalarExpr::U32(count) = count {
-        return ScalarExpr::U32(count.div_ceil(width).clamp(1, 65_535));
+        return ScalarExpr::U32(count.div_ceil(width).clamp(1, limit));
     }
     let apply = |op: &str, args| ScalarExpr::Apply {
         op: op.into(),
@@ -331,7 +347,7 @@ fn chunk_count(count: &ScalarExpr, width: u32) -> ScalarExpr {
     };
     let rounded = apply("add", vec![div, extra]);
     let nonempty = apply("max", vec![rounded, ScalarExpr::U32(1)]);
-    apply("min", vec![nonempty, ScalarExpr::U32(65_535)])
+    apply("min", vec![nonempty, ScalarExpr::U32(limit)])
 }
 
 pub(super) fn physical_length(

@@ -5,7 +5,7 @@ use super::super::values::{
 };
 use super::dispatch::{ArrayTransfer, Length, Step};
 use super::memory::{Arrays, view};
-use super::reduction::{ReductionMap, grid_count, grid_dispatch};
+use super::reduction::{ReductionMap, collective_grid_count, grid_dispatch};
 use crate::ast::Span;
 use crate::egglog::OptimizeError;
 use crate::egglog::collections::collection_element;
@@ -47,7 +47,7 @@ pub(in crate::egglog) struct Map {
 }
 
 pub(super) struct Plan {
-    pub input: BindingRef,
+    pub input: Option<BindingRef>,
     pub accesses: LookupMap<BindingRef, ResourceAccess>,
     pub stages: Vec<(EntryPoint, DispatchSize)>,
     pub dispatch: DispatchSize,
@@ -59,7 +59,6 @@ pub(super) fn prepare(
     region: TermId,
     params: &[(SymbolId, Type)],
     apply: &mut FuncBuilder,
-    locals: &LookupMap<SymbolId, ValueRef>,
     arrays: &mut Arrays,
     module: &mut ModuleInterface,
     ids: &mut IdSource<EntryId>,
@@ -68,11 +67,13 @@ pub(super) fn prepare(
     length_source: Length,
 ) -> Result<Plan, OptimizeError> {
     let map_number = src.fused_scan_map(name)?;
+    let producer_number = src.fused_scan_producer(name)?;
     let mut scan = None;
     let mut epilogue = None;
     let mut producer = None;
     for event in src.schedule(region)?.events {
-        if Some(src.event_number(event.id)?) == map_number {
+        let number = Some(src.event_number(event.id)?);
+        if number == map_number || number == producer_number {
             let callback = match src.app(event.op)? {
                 ("CapturedMap", [callback]) => *callback,
                 ("Map", [callbacks]) => {
@@ -86,7 +87,7 @@ pub(super) fn prepare(
             let [domain, captures @ ..] = src.vector(event.args)? else {
                 return Err(invalid("scan map arguments"));
             };
-            if matches!(src.app(*domain)?, ("Param", _)) {
+            if number == producer_number {
                 producer = Some((event.id, *domain, callback, captures));
                 continue;
             }
@@ -120,22 +121,27 @@ pub(super) fn prepare(
     } else {
         *source
     };
-    let ("Param", [symbol, _]) = src.app(domain)? else {
-        return Err(invalid("storage-backed scan"));
+    let input = match src.app(domain)? {
+        ("Param", [symbol, _]) => {
+            let symbol = src.symbol(*symbol)?;
+            let entry = arrays.parameters.get(&symbol).and_then(|&index| arrays.inputs.get(index))
+                .ok_or_else(|| invalid("scan input parameter"))?;
+            let binding = entry.storage_binding().ok_or_else(|| invalid("scan input binding"))?;
+            let element = entry.ty.elem_type().ok_or_else(|| invalid("scan element"))?;
+            Some((binding, element.clone()))
+        }
+        ("RangeValue", _) => None,
+        _ => return Err(invalid("staged scan input")),
     };
-    let symbol = src.symbol(*symbol)?;
-    let parameter = locals[&symbol];
-    let physical = apply.func().value_ref_type(parameter);
-    let input = types::array_view_buffer(&physical).ok_or_else(|| invalid("scan input binding"))?;
-    let element = physical.elem_type().ok_or_else(|| invalid("scan element"))?;
     let [scan_type] = src.vector(event.types)? else {
         return Err(invalid("scan type"));
     };
     let scan_element = collection_element(types::strip_existentials(&src.ty(*scan_type)?))
         .ok_or_else(|| invalid("scan output element"))?;
     let scan_element = &scan_element;
-    let count = arrays.input_length(symbol)?.ok_or_else(|| invalid("staged scan extent"))?;
-    let groups = grid_count(arrays.grid, &count, width);
+    let extent = src.planned_length(domain).ok_or_else(|| invalid("staged scan extent"))?;
+    let count = arrays.planned_extent(src, extent)?.ok_or_else(|| invalid("host scan extent"))?;
+    let groups = collective_grid_count(src, name, arrays.grid, &count, width)?;
     let transfer = ArrayTransfer::allocate(arrays, scan_element, groups.clone(), length_source)?;
     let carries = transfer.binding();
     let dispatch = grid_dispatch(arrays.grid, count.clone(), groups);
@@ -177,7 +183,7 @@ pub(super) fn prepare(
         let (chunks, stage_name, width) = match *step {
             Step::ScanChunks(width) => (true, chunk_name.clone(), width),
             Step::ScanCarries(width) => (false, format!("{name}_carries"), width),
-            Step::Compact { .. } | Step::Produce { .. } | Step::Continue { .. } => {
+            Step::Compact { .. } | Step::Produce { .. } | Step::Continue { .. } | Step::Fold(_) => {
                 return Err(invalid("scan dispatch step"))
             }
         };
@@ -194,7 +200,10 @@ pub(super) fn prepare(
         };
         let phase_dispatch = if chunks {
             let count = length(&mut builder)?;
-            arrays.fold_input = Some(view(&mut builder, input, element, count)?);
+            arrays.fold_input = Some(match &input {
+                Some((binding, element)) => view(&mut builder, *binding, element, count)?,
+                None => lower_pure_value(src, &mut builder, locals.clone(), domain)?,
+            });
             if let Some((_, _, callback, captures)) = producer {
                 let (params, body) = callback_body(src, callback)?;
                 if params.len() != 1 + captures.len() {
@@ -228,7 +237,9 @@ pub(super) fn prepare(
                 width,
                 values: scratch,
             });
-            accesses.remove(&input);
+            if let Some((binding, _)) = &input {
+                accesses.remove(binding);
+            }
             accesses.insert(carries, ResourceAccess::ReadWrite);
             DispatchSize::Fixed {
                 x: 1,
@@ -292,7 +303,7 @@ pub(super) fn prepare(
         accesses.insert(binding, ResourceAccess::Read);
     }
     Ok(Plan {
-        input,
+        input: input.map(|(binding, _)| binding),
         accesses,
         stages,
         dispatch,

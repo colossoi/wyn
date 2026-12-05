@@ -3,9 +3,9 @@ use std::fmt::Write;
 use crate::{
     Access, Allocation, Binding, BlendMode, BufferLen, BufferSource, CullMode, DepthTest, DrawCall,
     DrawCount, Entry, Expr, FillMode, FrameResourceKind, FrontFace, HostError, IndexFormat, Operation,
-    Pipeline, PrimitiveTopology, Program, ResourceId, ResultLayout, ResultScalar, SamplerBindingType,
-    ScalarSource, Scissor, ShaderFormat, ShaderStage, StorageImageFormat, TextureSampleType,
-    TextureViewDimension, UniformMember, VertexFormat, Viewport,
+    Pipeline, PrimitiveTopology, Program, ResourceId, ResultLayout, ResultScalar, ResultShape,
+    SamplerBindingType, ScalarSource, Scissor, ShaderFormat, ShaderStage, StorageImageFormat,
+    TextureSampleType, TextureViewDimension, UniformMember, VertexFormat, Viewport,
 };
 
 pub(crate) fn symbol(name: &str) -> String {
@@ -607,13 +607,23 @@ impl Program {
             )?;
             if let Some(result) = source_result {
                 if !result.shape.is_static() {
-                    if let ResultLayout::Array {
-                        length: Some(length),
-                        stride,
-                        ..
-                    } = result.layout
-                    {
-                        write!(out, " :min-bytes {}", u64::from(length) * u64::from(stride))?;
+                    if let ResultLayout::Array { length, stride, .. } = result.layout {
+                        let stride = u64::from(stride);
+                        let minimum_bytes = length.map(|length| u64::from(length) * stride).or_else(|| {
+                            // A caller-sized result can still have a known live view size.
+                            let ResultShape::Rectangular(dimensions) = &result.shape else {
+                                return None;
+                            };
+                            dimensions.iter().try_fold(stride, |bytes, dimension| {
+                                let Expr::Integer(size) = dimension else {
+                                    return None;
+                                };
+                                bytes.checked_mul(u64::try_from(*size).ok()?)
+                            })
+                        });
+                        if let Some(bytes) = minimum_bytes {
+                            write!(out, " :min-bytes {bytes}")?;
+                        }
                     }
                 }
                 write!(out, " :value-layout {}", result.layout.to_whl())?;

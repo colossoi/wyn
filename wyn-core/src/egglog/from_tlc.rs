@@ -207,13 +207,14 @@ impl Import<'_, '_, '_> {
         if unwrapped.array_rank() == Some(1) {
             self.sink.add("RankOneArray", value)?;
         }
-        if member.array_rank() == Some(1)
-            && super::collections::collection_element(unwrapped).is_some_and(|element| {
+        if member.array_rank() == Some(1) {
+            let stride = super::collections::collection_element(unwrapped).and_then(|element| {
                 crate::ssa::layout::storage_elem_stride(&crate::ssa::layout::storage_value_type(&element))
-                    .is_some()
-            })
-        {
-            self.sink.add("StridedArrayType", value)?;
+            });
+            if let Some(stride) = stride {
+                self.sink.add("StridedArrayType", value)?;
+                self.sink.add("StridedArrayElementBytes", (value, i64::from(stride)))?;
+            }
         }
         if matches!(
             unwrapped,

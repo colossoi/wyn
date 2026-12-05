@@ -213,25 +213,6 @@ pub(super) fn lower(src: &Decode<'_>, body: TermId, arrays: &Arrays) -> Result<S
     Ok(Region::entry(src, arrays).lower(body)?.0)
 }
 
-pub(super) fn lower_transfer(
-    src: &Decode<'_>,
-    arrays: &Arrays,
-    events: TermId,
-    result: TermId,
-) -> Result<Scalar, OptimizeError> {
-    let events = src
-        .vector(events)?
-        .iter()
-        .map(|&event| {
-            let ("Eval", [id, op, args, types]) = src.app(event)? else {
-                return Err(invalid("host transfer evaluation"));
-            };
-            Ok(Event { id: *id, op: *op, args: *args, types: *types })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Region::entry(src, arrays).lower_events(&events, result)
-}
-
 #[derive(Clone)]
 struct Region<'a, 'src> {
     src: &'a Decode<'src>,

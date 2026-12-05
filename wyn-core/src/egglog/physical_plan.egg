@@ -117,8 +117,9 @@
       ((StorageColumnBase site base)) :ruleset storage-index-planning)
 (rule ((StorageColumnBase site column) (= column (TupleProj column-type base field)))
       ((StorageColumnBase site base)) :ruleset storage-index-planning)
-(rule ((StorageColumnBase site (Result producer 0)) (StorageIndexSite r site column index ty)
-       (KernelReturnRegion name r count) (ActiveRegionMember r map)
+; The backing follows the producer's activation even when a branch captures its result.
+(rule ((StorageColumnBase site (Result producer 0))
+       (KernelReturnRegion name owner count) (ActiveRegionMember owner map)
        (= map (Eval producer op args types)) (RectangularMapEvent producer callback domain product)
        (CollectionRank product 1) (StridedArrayType product) (= product (TypeRef array-type))
        (= scope (StorageFor (DispatchStorage))) (= (CollectionBuffer) (CollectionStorageFor producer scope)))
