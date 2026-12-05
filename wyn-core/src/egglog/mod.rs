@@ -200,7 +200,8 @@ pub fn prepare_host(
         for (label, schedule) in [
             (
                 "egglog / physical facts",
-                "(run-schedule (saturate physical-planning))",
+                "(run-schedule (saturate physical-planning) carry-field-bodies \
+                 (saturate planning-bodies) (saturate physical-planning))",
             ),
             (
                 "egglog / carry and collection layouts",
@@ -276,8 +277,17 @@ pub fn prepare_host(
     timing::time("egglog / host execution", || {
         program.graph.parse_and_run_program(Some("host execution".into()), include_str!("host_plan.egg"))
     })?;
+    timing::time("egglog / allocation readbacks", || {
+        program.graph.parse_and_run_program(
+            Some("allocation readbacks".into()),
+            include_str!("allocation_readback.egg"),
+        )
+    })?;
     timing::time("egglog / partial evaluation reuse", || {
         program.graph.parse_and_run_program(Some("partial reuse".into()), include_str!("partial_reuse.egg"))
+    })?;
+    timing::time("egglog / input lengths", || {
+        program.graph.parse_and_run_program(Some("input lengths".into()), include_str!("input_lengths.egg"))
     })?;
     Ok(program.advance())
 }

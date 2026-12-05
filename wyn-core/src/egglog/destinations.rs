@@ -537,6 +537,14 @@ impl Decode<'_> {
             .read(|db| Ok(db.lookup("FusedScanProducer", name)?.map(|value| db.value_to_base::<i64>(value))))
     }
 
+    pub(super) fn fused_filter_map_source(&self, event: TermId) -> Result<Option<i64>, OptimizeError> {
+        let number = self.event_number(event)?;
+        self.graph.read(|db| {
+            let id = db.eclass_of("Ev", number)?.ok_or_else(|| invalid("filter map event"))?;
+            Ok(db.lookup("FusedFilterMapSource", id)?.map(|source| db.value_to_base::<i64>(source)))
+        })
+    }
+
     pub(super) fn kernel_length_input(&self, name: &str) -> Result<Option<SymbolId>, OptimizeError> {
         self.graph.read(|db| {
             let Some(symbol) = db.lookup("KernelLengthInput", name)? else {
@@ -547,6 +555,23 @@ impl Decode<'_> {
                 id = u32::try_from(db.value_to_base::<i64>(node.children[0])).ok().map(SymbolId);
             })?;
             Ok(Some(id.ok_or_else(|| invalid("kernel input symbol"))?))
+        })
+    }
+
+    pub(super) fn kernel_input_lengths(&self, name: &str) -> Result<Vec<SymbolId>, OptimizeError> {
+        self.graph.read(|db| {
+            let Some(lengths) = db.lookup("KernelInputLengths", name)? else {
+                return Ok(Vec::new());
+            };
+            let lengths = db.value_to_container::<SetContainer>(lengths)
+                .ok_or_else(|| invalid("kernel input lengths"))?;
+            let mut symbols = lengths.data.iter().map(|&symbol| {
+                u32::try_from(db.value_to_base::<i64>(symbol))
+                    .map(SymbolId)
+                    .map_err(|_| invalid("kernel length symbol"))
+            }).collect::<Result<Vec<_>, _>>()?;
+            symbols.sort_unstable_by_key(|symbol| symbol.0);
+            Ok(symbols)
         })
     }
 

@@ -3,15 +3,15 @@ use super::super::graphics::bind_inputs;
 use super::super::values::{
     guard_if, invocation_value, lower_dispatch_members, scan_binary, store, ArrayPlace,
 };
-use super::memory::{view, Arrays, FlatLayout};
-use super::reduction::{grid_count, grid_dispatch};
+use super::memory::{view, Arrays, FlatLayout, scalar_type};
+use super::reduction::{grid_count, grid_dispatch, write_from_leader};
 use crate::ast::Span;
 use crate::builtins::catalog;
 use crate::egglog::destinations::Traversal;
 use crate::egglog::extract::{invalid, Decode};
 use crate::egglog::OptimizeError;
 use crate::flow::ExecutionModel;
-use crate::host::{DispatchSize, ScalarExpr};
+use crate::host::{DispatchSize, ScalarExpr, ScalarSource};
 use crate::interface::publish::EntryPoint;
 use crate::op::BinaryOperator;
 use crate::ssa::builder::FuncBuilder;
@@ -40,6 +40,7 @@ pub(super) fn prepare(
     let traversal = match src.app(*mode)? {
         ("RectangularMap", []) => Traversal::RectangularMap(width),
         ("SerialRange", []) => Traversal::SerialRange,
+        ("WorkgroupFold", []) => Traversal::WorkgroupFold(width),
         _ => return Err(invalid("producer traversal")),
     };
     let selected = src
@@ -62,9 +63,15 @@ pub(super) fn prepare(
     for &export in src.set(exports)? {
         let id = match src.app(export)? {
             ("FlatDispatchValue", [id]) => *id,
-            ("ScalarDispatchValue", [id, ty]) => {
+            (kind @ ("ScalarDispatchValue" | "ReadbackDispatchValue"), [id, ty]) => {
                 let ty = src.ty(*ty)?;
                 let binding = arrays.scratch_binding(&ty, ScalarExpr::U32(1))?;
+                if kind == "ReadbackDispatchValue" {
+                    let ty = scalar_type(&ty)?;
+                    let source = ScalarSource::Binding { set: binding.set, binding: binding.binding };
+                    let value = ScalarExpr::Read { source, offset: 0, ty };
+                    arrays.prefix_scalar_reads.insert(*id, (value, ty));
+                }
                 scalars.insert(*id, (binding, ty));
                 *id
             }
@@ -90,7 +97,11 @@ pub(super) fn prepare(
         if let Some((binding, ty)) = scalars.remove(&id) {
             let writer = ArrayPlace::Value(view(&mut builder, binding, &ty, literal(1))?);
             let slot = writer.at(&mut builder, literal(0), &ty)?;
-            store(&mut builder, slot, value)?;
+            if matches!(traversal, Traversal::WorkgroupFold(_)) {
+                write_from_leader(&mut builder, slot, value)?;
+            } else {
+                store(&mut builder, slot, value)?;
+            }
             let reader = ArrayPlace::Value(view(consumer, binding, &ty, literal(1))?);
             let value = reader.read(consumer, literal(0), &ty)?;
             arrays.prefix_results.insert(id, Some(value));

@@ -512,6 +512,7 @@
 (relation RuntimeRowType (Type))
 (relation StridedArrayType (Type))
 (relation StridedArrayElementBytes (Type i64))
+(relation StridedArrayElementType (Type Type))
 (relation StridedProductType (Type))
 (relation RectangularSize (Expr))
 (relation RectangularCallbackRegion (Expr Region))

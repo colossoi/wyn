@@ -141,6 +141,7 @@ pub(super) fn lower(
         scratch: vec![],
         next: *next,
         prefix_results: LookupMap::default(),
+        prefix_scalar_reads: LookupMap::default(),
         fold_input: None,
         partial_reduction_inputs: LookupMap::default(),
         reduction_map: None,
@@ -349,32 +350,40 @@ pub(super) fn lower(
         local_size = (width, 1, 1);
         prefix.push((phase.entry, phase.dispatch));
     }
-    if let Some(symbol) = src.kernel_length_input(name)? {
-        let Some(input) = arrays.parameters.get(&symbol).and_then(|&index| arrays.inputs.get(index)) else {
-            return Err(invalid("kernel length parameter"));
-        };
-        let value = memory::input_length_expr(input)?;
-        let input_binding = input.storage_binding().ok_or_else(|| invalid("kernel length binding"))?;
-        let element = input.ty.elem_type().cloned().ok_or_else(|| invalid("kernel length element"))?;
+    let lengths = src.kernel_input_lengths(name)?;
+    if !lengths.is_empty() {
         let uint = Type::Constructed(TypeName::UInt(32), vec![]);
-        let one = ValueRef::Const(ConstantValue::U32(1));
-        let zero = ValueRef::Const(ConstantValue::U32(0));
-        let binding = arrays.scratch_binding(&uint, ScalarExpr::U32(1))?;
-        let extent = view(&mut builder, binding, &uint, one)?;
-        let length = ArrayPlace::Value(extent).read(&mut builder, zero, &uint)?;
-        let bounded = view(&mut builder, input_binding, &element, length)?;
-        locals.insert(symbol, bounded);
-        module.scalar_tasks.push(ScalarTask {
-            stage: shader_name.clone(),
-            destination: ScalarSource::Binding {
-                set: binding.set,
-                binding: binding.binding,
-            },
-            offset: 0,
-            ty: ScalarType::U32,
-            value,
-            replaces_dispatch: false,
-        });
+        let count = u32::try_from(lengths.len()).map_err(|_| invalid("kernel length count"))?;
+        let binding = arrays.scratch_binding(&uint, ScalarExpr::U32(count))?;
+        let metadata = view(&mut builder, binding, &uint, ValueRef::Const(ConstantValue::U32(count)))?;
+        let launch_input = src.kernel_length_input(name)?;
+        for (word, symbol) in (0u32..).zip(lengths) {
+            let Some(input) = arrays.parameters.get(&symbol).and_then(|&index| arrays.inputs.get(index)) else {
+                return Err(invalid("kernel length parameter"));
+            };
+            let value = memory::input_length_expr(input)?;
+            if launch_input == Some(symbol) && matches!(traversal, Traversal::WorkgroupFilter(_)) {
+                // Filter tiles share one workgroup and publish the survivor count independently.
+                dispatch = reduction::grid_dispatch(arrays.grid, value.clone(), ScalarExpr::U32(launch.groups));
+            }
+            let input_binding = input.storage_binding().ok_or_else(|| invalid("kernel length binding"))?;
+            let element = input.ty.elem_type().cloned().ok_or_else(|| invalid("kernel length element"))?;
+            let index = ValueRef::Const(ConstantValue::U32(word));
+            let length = ArrayPlace::Value(metadata).read(&mut builder, index, &uint)?;
+            let bounded = view(&mut builder, input_binding, &element, length)?;
+            locals.insert(symbol, bounded);
+            module.scalar_tasks.push(ScalarTask {
+                stage: shader_name.clone(),
+                destination: ScalarSource::Binding {
+                    set: binding.set,
+                    binding: binding.binding,
+                },
+                offset: word.checked_mul(4).ok_or_else(|| invalid("kernel length offset"))?,
+                ty: ScalarType::U32,
+                value,
+                replaces_dispatch: false,
+            });
+        }
     }
     for &(event, upload) in src.host_loop_uploads(body) {
         let (kind, [transfer]) = src.app(upload)? else {

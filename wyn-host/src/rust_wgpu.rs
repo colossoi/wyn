@@ -10,7 +10,7 @@ use syn::{
 use wyn_base::timing;
 
 use crate::{
-    Allocation, Binding, BlendMode, BufferSource, BufferUsage, CullMode, DepthTest, DrawCall, DrawCount,
+    Allocation, Binding, BlendMode, BufferSource, BufferUsage, CullMode, DepthTest, DrawCall,
     Entry, Expr, FillMode, FrameResourceKind, FrontFace, HostError, IndexFormat, Operation, Pipeline,
     PrimitiveTopology, Program, ResourceId, ResultKind, ScalarSource, Scissor, ShaderFormat, ShaderStage,
     StorageImageFormat, TextureViewDimension, VertexFormat, Viewport,
@@ -612,7 +612,7 @@ impl Program {
         context: &mut RustContext,
     ) -> Result<TokenStream, HostError> {
         let mut code = vec![];
-        for (ordinal, operation) in operations.iter().enumerate() {
+        for operation in operations {
             code.push(match operation {
                 Operation::Bind { name, value } => {
                     let name = format_ident!("{}", name.replace('-', "_"));
@@ -673,8 +673,8 @@ impl Program {
                     context.compute.insert((*pipeline, *stage), create);
                     run
                 }
-                Operation::Draw { pipeline } => {
-                    let (count, create, run) = self.rust_draw(*pipeline, ordinal, entry, format)?;
+                Operation::Draw { pipeline, count } => {
+                    let (count, create, run) = self.rust_draw(*pipeline, count.as_ref(), entry, format)?;
                     context.graphics.insert(*pipeline, (count, create));
                     run
                 }
@@ -860,7 +860,7 @@ impl Program {
     fn rust_draw(
         &self,
         p: usize,
-        _ordinal: usize,
+        count: Option<&Expr>,
         entry: &Entry,
         format: ShaderFormat,
     ) -> Result<(usize, TokenStream, TokenStream), HostError> {
@@ -1048,7 +1048,7 @@ impl Program {
                 }
             }
         };
-        let draw = self.rust_draw_call(p, &g.invocation.draw, entry)?;
+        let draw = self.rust_draw_call(p, &g.invocation.draw, count, entry)?;
         let cached = render_name(p);
         let require_depth = (fragment_state.depth_test != DepthTest::Disabled).then(|| {
             quote! {
@@ -1083,10 +1083,16 @@ impl Program {
         Ok((color_count, create, run))
     }
 
-    fn rust_draw_call(&self, p: usize, draw: &DrawCall, entry: &Entry) -> Result<TokenStream, HostError> {
-        let count = |c: &DrawCount, buffer: &crate::DrawBufferRef| -> Result<TokenStream, HostError> {
-            let expr = self.draw_count(p, c, buffer)?;
-            let expr = self.rust_expr(&expr, entry)?;
+    fn rust_draw_call(
+        &self,
+        p: usize,
+        draw: &DrawCall,
+        count: Option<&Expr>,
+        entry: &Entry,
+    ) -> Result<TokenStream, HostError> {
+        let count = || -> Result<TokenStream, HostError> {
+            let expr = count.ok_or_else(|| HostError::Invalid("missing draw count".into()))?;
+            let expr = self.rust_expr(expr, entry)?;
             Ok(quote!(dimension(#expr)?))
         };
         let index = |f: &IndexFormat| match f {
@@ -1105,25 +1111,21 @@ impl Program {
             DrawCall::Indexed {
                 indices,
                 index_format,
-                index_count,
                 instance_count,
                 first_index,
                 vertex_offset,
                 first_instance,
+                ..
             } => {
                 let r = self.draw_resource(p, indices)?;
-                let n = count(index_count, indices)?;
+                let n = count()?;
                 let id = resource(r);
                 let format = index(index_format);
                 quote! {pass.set_index_buffer(#id.slice(..),#format);pass.draw_indexed(#first_index..support::draw_end(#first_index,#n)?,#vertex_offset,#first_instance..support::draw_end(#first_instance,#instance_count)?);}
             }
-            DrawCall::Indirect {
-                commands,
-                offset,
-                draw_count,
-            } => {
+            DrawCall::Indirect { commands, offset, .. } => {
                 let r = self.draw_resource(p, commands)?;
-                let n = count(draw_count, commands)?;
+                let n = count()?;
                 let id = resource(r);
                 quote!(pass.multi_draw_indirect(&#id,#offset,#n);)
             }
@@ -1132,10 +1134,10 @@ impl Program {
                 index_format,
                 commands,
                 offset,
-                draw_count,
+                ..
             } => {
                 let r = self.draw_resource(p, commands)?;
-                let n = count(draw_count, commands)?;
+                let n = count()?;
                 let id = resource(r);
                 let indices = resource(self.draw_resource(p, indices)?);
                 let format = index(index_format);

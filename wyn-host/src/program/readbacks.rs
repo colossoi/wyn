@@ -148,6 +148,9 @@ impl Readbacks {
                             self.expression(group, operations);
                         }
                     }
+                    if let Operation::Draw { count: Some(count), .. } = &mut operation {
+                        self.expression(count, operations);
+                    }
                     if let Operation::Scalar { value, .. } = &mut operation {
                         self.scalar(value, operations);
                     }

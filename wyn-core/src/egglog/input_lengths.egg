@@ -1,0 +1,45 @@
+; Preserve each storage view's logical length in a shared device metadata array.
+(sort KernelLengthSymbols (Set i64))
+(function KernelInputLengths (String) KernelLengthSymbols :merge (set-union old new))
+(ruleset kernel-length-stages)
+(ruleset kernel-lengths)
+(function SplitLengthDispatch (String) bool :merge (or old new))
+(rule ((KernelReturnRegion name region outputs) (CollectionOutput name slot)
+       (AutomaticGrid name) (= (Launch1D groups width (SerialRange)) (EntryLaunch name))
+       (> groups 0))
+      ((set (SplitLengthDispatch name) false)) :ruleset kernel-length-stages)
+(rule ((= plan (EntryDispatches name)))
+      ((set (SplitLengthDispatch name) true)) :ruleset kernel-length-stages)
+
+; Existing staged plans explicitly select the input that sizes their launch.
+(rule ((= (Sym symbol) (KernelLengthInput name)))
+      ((set (KernelInputLengths name) (set-of symbol))) :ruleset kernel-lengths)
+
+; Propagate length reads only through their consumers.
+(relation ReadsInputLength (Expr SymbolId))
+(rule ((= (InputExtent symbol) (ScalarExtent value)) (StorageShaderParameter symbol))
+      ((ReadsInputLength value symbol)) :ruleset kernel-lengths)
+(rule ((ReadsInputLength value symbol) (LoopInput parent slot value))
+      ((ReadsInputLength parent symbol)) :ruleset kernel-lengths)
+(rule ((= false (SplitLengthDispatch name)) (KernelReturnRegion name region count)
+       (ActiveRegionMember region event) (ActiveEventInput event slot input)
+       (ReadsInputLength input (Sym symbol)))
+      ((set (KernelInputLengths name) (set-of symbol))) :ruleset kernel-lengths)
+(rule ((= false (SplitLengthDispatch name)) (KernelReturnField name slot value)
+       (ReadsInputLength value (Sym symbol)))
+      ((set (KernelInputLengths name) (set-of symbol))) :ruleset kernel-lengths)
+
+; A zip is a product of views. Preserve the length of each source view,
+; even though well-typed zipped inputs share an iteration domain.
+(relation ZippedKernelInput (String Expr))
+(rule ((= false (SplitLengthDispatch name)) (KernelReturnRegion name region outputs)
+       (ActiveRegionMember region event) (= event (Eval id (MultiInputMap callback count) args types))
+       (ActiveEventInput event slot input) (< slot count))
+      ((ZippedKernelInput name input)) :ruleset kernel-lengths)
+(rule ((ZippedKernelInput name input) (= input (Tuple ty fields)) (LoopInput input slot child))
+      ((ZippedKernelInput name child)) :ruleset kernel-lengths)
+(rule ((ZippedKernelInput name (Param (Sym symbol) ty))
+       (StorageShaderParameter (Sym symbol)) (StorageArrayType ty) (RuntimeCollectionType ty))
+      ((set (KernelInputLengths name) (set-of symbol))) :ruleset kernel-lengths)
+
+(run-schedule kernel-length-stages (saturate kernel-lengths))

@@ -214,6 +214,10 @@ impl Import<'_, '_, '_> {
             if let Some(stride) = stride {
                 self.sink.add("StridedArrayType", value)?;
                 self.sink.add("StridedArrayElementBytes", (value, i64::from(stride)))?;
+                if unwrapped.array_rank() == Some(1) {
+                    let element = self.ty(unwrapped.elem_type().expect("rank-one array element"))?;
+                    self.sink.add("StridedArrayElementType", (value, element))?;
+                }
             }
         }
         if matches!(

@@ -1240,7 +1240,7 @@ mod source_host_output {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, op)| match op {
-                    Operation::Draw { pipeline } => Some((index, *pipeline)),
+                    Operation::Draw { pipeline, .. } => Some((index, *pipeline)),
                     _ => None,
                 })
                 .collect::<Vec<_>>();

@@ -598,11 +598,25 @@ fn generated_draw_buffers_supply_their_logical_counts() {
     struct DrawTrace {
         trace: Trace,
         counts: Vec<u32>,
+        reduction_result: Option<u32>,
     }
     impl Backend for DrawTrace {
         fn call(&mut self, program: &Program, name: &str, args: &[Value]) -> Result<Value> {
             match name {
                 "gpu-texture-view" => Ok(args[0].clone()),
+                "gpu-dispatch" if self.trace.dispatches.is_empty() && self.reduction_result.is_some() => {
+                    let options = Options::parse(&args[1..], &[":groups", ":args"])?;
+                    let bindings = options.get(":args")?.list()?;
+                    let output = bindings.last().expect("reduction output binding").handle()?;
+                    self.trace.buffers.get_mut(&output).unwrap()
+                        .copy_from_slice(&self.reduction_result.unwrap().to_le_bytes());
+                    self.trace.call(program, name, args)
+                }
+                "gpu-alloc" if self.trace.dispatches.len() == 1 && self.reduction_result.is_some() => {
+                    assert_eq!(self.trace.device_reads.len(), 1, "read count before allocating indices");
+                    assert_eq!(args[0].u64()?, 4 * u64::from(self.reduction_result.unwrap()));
+                    self.trace.call(program, name, args)
+                }
                 "gpu-draw" => {
                     let options = Options::parse(
                         &args[1..],
@@ -647,7 +661,10 @@ fn generated_draw_buffers_supply_their_logical_counts() {
             let entry = program.entry("main").unwrap();
             assert_eq!(entry.parameters.len(), expected_parameters, "{indices}");
             for n in [0i32, 3, 17] {
-                let mut backend = DrawTrace::default();
+                let mut backend = DrawTrace {
+                    reduction_result: gpu_count.then_some(n as u32),
+                    ..DrawTrace::default()
+                };
                 let arguments = entry
                     .parameters
                     .iter()
@@ -655,7 +672,7 @@ fn generated_draw_buffers_supply_their_logical_counts() {
                         let bytes = if parameter.kind == ":texture" {
                             vec![]
                         } else if parameter.source_name() == "xs" {
-                            vec![0; 12]
+                            [n.to_le_bytes(), [0; 4], [0; 4]].concat()
                         } else {
                             n.to_le_bytes().to_vec()
                         };
@@ -665,15 +682,16 @@ fn generated_draw_buffers_supply_their_logical_counts() {
                 program.run("main", &arguments, &mut backend).unwrap();
                 assert_eq!(
                     backend.counts,
-                    [if gpu_count {
-                        0
-                    } else if parameters.is_empty() {
+                    [if parameters.is_empty() {
                         3
                     } else {
                         n as u32
                     }]
                 );
-                assert_eq!(backend.trace.device_reads.is_empty(), !gpu_count);
+                assert_eq!(backend.trace.device_reads.len(), usize::from(gpu_count));
+                if gpu_count {
+                    assert_eq!(backend.trace.dispatches.len(), 2);
+                }
             }
         }
     }

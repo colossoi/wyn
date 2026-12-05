@@ -104,6 +104,7 @@ pub(super) fn compact(
             )?
             .ok_or_else(|| invalid("filter prefix predicate result"))
         },
+        |_, value| Ok(value),
     )?;
     let count_output = transfer.count_place(&mut builder)?;
     let zero = ValueRef::Const(ConstantValue::U32(0));

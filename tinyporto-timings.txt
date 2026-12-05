@@ -130,3 +130,9 @@
 5.912 s | Release wyn build on unchanged TinyPorto, the six integration repairs plus parallel row scatter and rectangular value handoffs through staged reduction, run 1 of 3.
 5.400 s | Release wyn build on unchanged TinyPorto, the six integration repairs plus parallel row scatter and rectangular value handoffs through staged reduction, run 2 of 3.
 5.429 s | Release wyn build on unchanged TinyPorto, the six integration repairs plus parallel row scatter and rectangular value handoffs through staged reduction, run 3 of 3.
+6.468 s | Release wyn build on unchanged TinyPorto, shared input-length metadata, entry-loop extent invariants, packed filter projections, filter-map fusion, consuming map and scatter reuse, and narrower scan carry workgroups, run 1 of 3.
+5.554 s | Release wyn build on unchanged TinyPorto, shared input-length metadata, entry-loop extent invariants, packed filter projections, filter-map fusion, consuming map and scatter reuse, and narrower scan carry workgroups, run 2 of 3.
+5.483 s | Release wyn build on unchanged TinyPorto, shared input-length metadata, entry-loop extent invariants, packed filter projections, filter-map fusion, consuming map and scatter reuse, and narrower scan carry workgroups, run 3 of 3.
+5.962 s | Release wyn build on unchanged TinyPorto, allocation-driven scalar readback through ProduceDispatch and shared draw count, run 1 of 3.
+5.537 s | Release wyn build on unchanged TinyPorto, allocation-driven scalar readback through ProduceDispatch and shared draw count, run 2 of 3.
+5.464 s | Release wyn build on unchanged TinyPorto, allocation-driven scalar readback through ProduceDispatch and shared draw count, run 3 of 3.

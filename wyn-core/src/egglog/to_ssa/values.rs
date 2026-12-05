@@ -544,15 +544,33 @@ impl Values<'_, '_> {
                 let [ty] = types else {
                     return Err(invalid("map output type"));
                 };
-                Ok(Some(self.map(
-                    event.id,
-                    src.vector(*callbacks)?,
-                    &[*input],
-                    &[],
-                    *ty,
-                    to,
-                    false,
-                )?))
+                let callbacks = src.vector(*callbacks)?;
+                if matches!(self.traversal, Some(Traversal::WorkgroupFilter(_))) {
+                    if let Some(producer) = src.fused_filter_map_source(event.id)? {
+                        let mut candidates = members.iter();
+                        let filter = loop {
+                            let member = candidates.next().ok_or_else(|| invalid("fused filter event"))?;
+                            if src.event_number(member.id)? == producer {
+                                break member;
+                            }
+                        };
+                        let (("Filter", [predicate]), [source], [mapper]) =
+                            (src.app(filter.op)?, src.vector(filter.args)?, callbacks)
+                        else {
+                            return Err(invalid("fused filter map operands"));
+                        };
+                        return Ok(Some(self.map(
+                            event.id,
+                            &[*predicate, *mapper],
+                            &[*source],
+                            &[],
+                            *ty,
+                            to,
+                            true,
+                        )?));
+                    }
+                }
+                Ok(Some(self.map(event.id, callbacks, &[*input], &[], *ty, to, false)?))
             }
             (("CapturedMap", [callback]), [input, captures @ ..]) => {
                 let [ty] = types else {
@@ -569,6 +587,11 @@ impl Values<'_, '_> {
                 )?))
             }
             (("Filter", [pred]), [input, captures @ ..]) => {
+                if matches!(self.traversal, Some(Traversal::WorkgroupFilter(_)))
+                    && src.event_has_plan(event.id, "FusedFilterInput")?
+                {
+                    return Ok(None);
+                }
                 let [ty] = types else {
                     return Err(invalid("filter result"));
                 };
@@ -2034,6 +2057,8 @@ impl Values<'_, '_> {
             let Output::Value(backing) = result else {
                 return Err(invalid("workgroup filter output backing"));
             };
+            let ((predicate_params, predicate), postmaps) =
+                steps.split_first().ok_or_else(|| invalid("workgroup filter predicate"))?;
             let len = cooperative_filter(
                 self.builder,
                 width,
@@ -2042,14 +2067,25 @@ impl Values<'_, '_> {
                 length,
                 output_element,
                 |builder, value| {
-                    let locals = last
-                        .0
+                    let locals = predicate_params
                         .iter()
                         .map(|(sym, _)| *sym)
-                        .zip([value].into_iter().chain(captured.iter().copied()))
+                        .zip(std::iter::once(value).chain(captured.iter().copied()))
                         .collect();
-                    lower_region(src, last.1, builder, locals, Destination::Virtual, None)?
+                    lower_region(src, *predicate, builder, locals, Destination::Virtual, None)?
                         .ok_or_else(|| invalid("workgroup filter predicate"))
+                },
+                |builder, mut value| {
+                    for (params, body) in postmaps {
+                        let locals = params
+                            .iter()
+                            .map(|(sym, _)| *sym)
+                            .zip(std::iter::once(value).chain(captured.iter().copied()))
+                            .collect();
+                        value = lower_region(src, *body, builder, locals, Destination::Virtual, None)?
+                            .ok_or_else(|| invalid("workgroup filter mapper"))?;
+                    }
+                    Ok(value)
                 },
             )?;
             let binding = types::array_view_buffer(&self.builder.func().value_ref_type(backing))
@@ -2057,7 +2093,12 @@ impl Values<'_, '_> {
             return Output::Value(view(self.builder, binding, output_element, len)?)
                 .deliver(to, self.builder);
         }
-        let output = if let Some(Traversal::WorkgroupFold(_)) = self.traversal {
+        let output = if src.event_has_plan(event, "MapWritesView")? {
+            let ArrayPlace::Value(view) = first else {
+                return Err(invalid("in-place map view"));
+            };
+            CollectiveTarget::Array(first, Output::Value(view))
+        } else if let Some(Traversal::WorkgroupFold(_)) = self.traversal {
             let size = src.workgroup_map_size(event)?;
             let place = workgroup_bank(self.builder, output_element, size, 1)?;
             let ArrayPlace::Value(value) = place else {
@@ -3430,6 +3471,7 @@ pub(super) fn cooperative_filter(
     length: ValueRef,
     element: &Type,
     predicate: impl Fn(&mut FuncBuilder, ValueRef) -> Result<ValueRef, OptimizeError>,
+    map_survivor: impl Fn(&mut FuncBuilder, ValueRef) -> Result<ValueRef, OptimizeError>,
 ) -> Result<ValueRef, OptimizeError> {
     let uint = Type::Constructed(TypeName::UInt(32), vec![]);
     let literal = |n| ValueRef::Const(ConstantValue::U32(n));
@@ -3479,7 +3521,8 @@ pub(super) fn cooperative_filter(
             let dest = arithmetic(b, BinaryOperator::Add, previous, index_in_tile)?;
             let place = output.at(b, dest, element)?;
             let item = input.read(b, index, element)?;
-            store(b, place, item)
+            let mapped = map_survivor(b, item)?;
+            store(b, place, mapped)
         })?;
         let tile_count = shared.read(b, literal(width - 1), &uint)?;
         let total_count = arithmetic(b, BinaryOperator::Add, previous, tile_count)?;

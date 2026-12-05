@@ -793,7 +793,7 @@ fn graphics_root_composes_multiple_computations_and_source_results() {
                     .any(|&b| program.binding_resource(*pipeline, b).unwrap() == id)
             }));
         }
-        let Operation::Draw { pipeline } = entry.operations[draw] else {
+        let Operation::Draw { pipeline, .. } = entry.operations[draw] else {
             unreachable!()
         };
         assert!(program

@@ -2,7 +2,7 @@ use std::fmt::Write;
 
 use crate::{
     Access, Allocation, Binding, BlendMode, BufferLen, BufferSource, CullMode, DepthTest, DrawCall,
-    DrawCount, Entry, Expr, FillMode, FrameResourceKind, FrontFace, HostError, IndexFormat, Operation,
+    Entry, Expr, FillMode, FrameResourceKind, FrontFace, HostError, IndexFormat, Operation,
     Pipeline, PrimitiveTopology, Program, ResourceId, ResultLayout, ResultScalar, ResultShape,
     SamplerBindingType, ScalarSource, Scissor, ShaderFormat, ShaderStage, StorageImageFormat,
     TextureSampleType, TextureViewDimension, UniformMember, VertexFormat, Viewport,
@@ -516,7 +516,7 @@ impl Program {
     ) -> Result<(), HostError> {
         for op in operations {
             let pipeline = match op {
-                Operation::Dispatch { pipeline, .. } | Operation::Draw { pipeline } => Some(*pipeline),
+                Operation::Dispatch { pipeline, .. } | Operation::Draw { pipeline, .. } => Some(*pipeline),
                 _ => None,
             };
             if let Some(pipeline) = pipeline {
@@ -555,7 +555,7 @@ impl Program {
                     writeln!(out, "    {}", self.whl_scalar_task(*pipeline, &task)?)?;
                 }
                 Operation::Dispatch { pipeline: p, stage: s, groups } => writeln!(out, "    (gpu-dispatch 'kernel-{p}-{s}\n      :groups (list {} {} {})\n      :args (list {}))", groups[0].to_whl()?, groups[1].to_whl()?, groups[2].to_whl()?, self.arguments(*p, Some(*s))?)?,
-                Operation::Draw { pipeline } => self.write_draw(out, *pipeline)?,
+                Operation::Draw { pipeline, count } => self.write_draw(out, *pipeline, count.as_ref())?,
             }
             if pipeline.is_some() {
                 writeln!(out, "    )")?;
@@ -767,7 +767,7 @@ impl Program {
             .map(|a| a.join(" "))
     }
 
-    fn write_draw(&self, out: &mut String, p: usize) -> Result<(), HostError> {
+    fn write_draw(&self, out: &mut String, p: usize, count: Option<&Expr>) -> Result<(), HostError> {
         let Pipeline::Graphics(g) = &self.interface.pipelines[p] else {
             return Err(HostError::Invalid("draw references compute".into()));
         };
@@ -824,7 +824,7 @@ impl Program {
             IndexFormat::Uint16 => ":u16",
             IndexFormat::Uint32 => ":u32",
         };
-        let count = |c: &DrawCount, buffer: &crate::DrawBufferRef| self.draw_count(p, c, buffer)?.to_whl();
+        let count = || count.ok_or_else(|| HostError::Invalid("missing draw count".into()))?.to_whl();
         match &g.invocation.draw {
             DrawCall::Direct {
                 vertex_count,
@@ -838,11 +838,11 @@ impl Program {
             DrawCall::Indexed {
                 indices,
                 index_format,
-                index_count,
                 instance_count,
                 first_index,
                 vertex_offset,
                 first_instance,
+                ..
             } => {
                 let id = self.draw_resource(p, indices)?;
                 write!(
@@ -850,20 +850,16 @@ impl Program {
                     ":indexed {} {} {} {instance_count} {first_index} {vertex_offset} {first_instance}",
                     resource(id),
                     index_name(index_format),
-                    count(index_count, indices)?
+                    count()?
                 )?;
             }
-            DrawCall::Indirect {
-                commands,
-                offset,
-                draw_count,
-            } => {
+            DrawCall::Indirect { commands, offset, .. } => {
                 let id = self.draw_resource(p, commands)?;
                 write!(
                     out,
                     ":indirect {} {offset} {} 16",
                     resource(id),
-                    count(draw_count, commands)?
+                    count()?
                 )?;
             }
             DrawCall::IndexedIndirect {
@@ -871,7 +867,7 @@ impl Program {
                 index_format,
                 commands,
                 offset,
-                draw_count,
+                ..
             } => {
                 let id = self.draw_resource(p, commands)?;
                 write!(
@@ -880,7 +876,7 @@ impl Program {
                     resource(self.draw_resource(p, indices)?),
                     index_name(index_format),
                     resource(id),
-                    count(draw_count, commands)?
+                    count()?
                 )?;
             }
         }

@@ -1,0 +1,63 @@
+; Plan a device result needed before the host can allocate a kernel output.
+(ruleset allocation-readback-entries)
+(function ExistingDispatchChain (String) bool :merge (or old new))
+(rule ((GeneratedStages) (AutomaticGrid name)
+       (= (Launch1D 1 1 (SerialRange)) (EntryLaunch name))
+       (= entry (EntryDef name body)) (= extent (PublishedCapacity entry slot)))
+      ((set (ExistingDispatchChain name) false)) :ruleset allocation-readback-entries)
+(rule ((= plan (EntryDispatches name)))
+      ((set (ExistingDispatchChain name) true)) :ruleset allocation-readback-entries)
+
+(ruleset allocation-readback-demands)
+(relation AllocationExtentDemand (Entry Region i64 Extent))
+(relation AllocationScalarDemand (Entry Region i64 Expr))
+(relation AllocationResultDemand (Entry Region i64 EventId))
+(function AllocationResultInputs (Entry) ExecutionMembers :merge (set-union old new))
+(rule ((= false (ExistingDispatchChain name)) (= entry (EntryDef name body))
+       (KernelReturnRegion name region outputs) (= extent (PublishedCapacity entry slot)))
+      ((AllocationExtentDemand entry region slot extent)) :ruleset allocation-readback-demands)
+(rule ((AllocationExtentDemand entry region slot extent) (ExtentChild extent child))
+      ((AllocationExtentDemand entry region slot child)) :ruleset allocation-readback-demands)
+(rule ((AllocationExtentDemand entry region slot extent) (ExtentScalarInput extent value))
+      ((AllocationScalarDemand entry region slot value)) :ruleset allocation-readback-demands)
+(rule ((AllocationScalarDemand entry region slot value) (LoopInput value i child))
+      ((AllocationScalarDemand entry region slot child)) :ruleset allocation-readback-demands)
+(rule ((AllocationScalarDemand entry region slot value) (LoopProjectionBase value child))
+      ((AllocationScalarDemand entry region slot child)) :ruleset allocation-readback-demands)
+(rule ((AllocationScalarDemand entry region slot (Result id result-slot))
+       (ActiveRegionMember region (Eval id op args types)))
+      ((AllocationResultDemand entry region slot id)
+       (set (AllocationResultInputs entry) (set-of id))) :ruleset allocation-readback-demands)
+
+; The existing producer dispatch can export a single closed, cooperative fold.
+(ruleset allocation-readback-producers)
+(rule ((AllocationResultDemand entry region slot id) (= entry (EntryDef name body))
+       (= (set-of id) (AllocationResultInputs entry))
+       (ActiveRegionMember region producer) (= producer (Eval id (Reduce callback) args types))
+       (= 2 (vec-length args)) (= (Param sym source) (vec-get args 1))
+       (= 1 (vec-length types)) (= ty (vec-get types 0)) (HostTransferInteger ty)
+       (StorageShaderParameter sym) (ParallelMapCallback callback))
+      ((ProducerDispatchCandidate name region (set-of producer) (set-of id) id
+          (set-of (ReadbackDispatchValue id ty)) (Launch1D 1 128 (WorkgroupFold)) (FixedExtent 1))
+       (GroupPlacement region (set-of id) id)) :ruleset allocation-readback-producers)
+
+; The host can reuse the allocation's evaluated extent for that output's length.
+; Availability belongs to this selected dispatch chain and its output slot.
+(ruleset allocation-readback-lengths)
+(relation ReadbackAllocationLength (Entry i64 Extent))
+(rule ((AllocationResultDemand entry region slot id) (= entry (EntryDef name body))
+       (ProducerDispatchCandidate name region events members id exports launch capacity)
+       (= (set-of (ReadbackDispatchValue id ty)) exports) (HostTransferInteger ty)
+       (= chain (EntryDispatches name))
+       (= chain (DispatchChain (vec-of (ProduceDispatch events exports launch capacity)) (TransferCapacity)))
+       (= extent (PublishedCapacity entry slot)) (ReturnedValue name slot value)
+       (= extent (LogicalExtent value)))
+      ((ReadbackAllocationLength entry slot extent) (set (LengthPriority entry slot) 1))
+      :ruleset allocation-readback-lengths)
+(rule ((= 1 (LengthPriority entry slot)) (ReadbackAllocationLength entry slot extent))
+      ((set (PublishedLength entry slot) (HostLength extent))) :ruleset publish-lengths)
+
+(run-schedule
+    allocation-readback-entries (saturate allocation-readback-demands) allocation-readback-producers
+    execution-group-demand (saturate planning-bodies) (saturate execution-group-legality)
+    execution-group-selection producer-dispatch-selection allocation-readback-lengths publish-lengths)

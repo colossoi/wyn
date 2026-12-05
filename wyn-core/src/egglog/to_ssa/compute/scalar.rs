@@ -140,7 +140,10 @@ pub(in crate::egglog) fn planned_extent_value(
             };
             return intrinsic(src.usize(*id)?, src.vector(*args)?, ty);
         }
-        ("Result", [site, _]) => {
+        ("Result", [site, slot]) => {
+            if let (Some(value), 0) = (arrays.prefix_scalar_reads.get(site), src.number(*slot)?) {
+                return Ok(Some(value.clone()));
+            }
             let Some(event) = src.extent_instruction(*site) else {
                 return Ok(None);
             };

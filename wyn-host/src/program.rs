@@ -273,6 +273,7 @@ pub enum Operation {
     },
     Draw {
         pipeline: usize,
+        count: Option<Expr>,
     },
 }
 
@@ -284,7 +285,7 @@ impl Operation {
             | Self::JoinBuffer { pipeline, .. }
             | Self::Scalar { pipeline, .. }
             | Self::Dispatch { pipeline, .. }
-            | Self::Draw { pipeline } => Some(*pipeline),
+            | Self::Draw { pipeline, .. } => Some(*pipeline),
         }
     }
 }
@@ -462,7 +463,8 @@ impl Program {
                     let Some(stage) = g.stages.first() else {
                         return Err(HostError::Invalid("graphics pipeline without stages".into()));
                     };
-                    (stage.owner.clone(), Operation::Draw { pipeline })
+                    let count = program.draw_count(pipeline, &g.invocation.draw)?;
+                    (stage.owner.clone(), Operation::Draw { pipeline, count })
                 }
             };
             let entry = entries.entry(owner.clone()).or_insert_with(|| Entry {
@@ -731,13 +733,14 @@ impl Program {
                 .any(|r| r.shape.offsets().iter().any(|s| s.resource().is_ok_and(|r| r == id)))
     }
 
-    pub(crate) fn draw_count(
-        &self,
-        pipeline: usize,
-        count: &DrawCount,
-        buffer: &DrawBufferRef,
-    ) -> Result<Expr, HostError> {
-        Ok(match count {
+    fn draw_count(&self, pipeline: usize, draw: &DrawCall) -> Result<Option<Expr>, HostError> {
+        let (count, buffer) = match draw {
+            DrawCall::Indexed { index_count, indices, .. } => (index_count, indices),
+            DrawCall::Indirect { draw_count, commands, .. }
+            | DrawCall::IndexedIndirect { draw_count, commands, .. } => (draw_count, commands),
+            DrawCall::Direct { .. } => return Ok(None),
+        };
+        Ok(Some(match count {
             DrawCount::Fixed(n) => Expr::Integer(i64::from(*n)),
             DrawCount::BufferLength => {
                 if let Some((_, count)) = &buffer.elements {
@@ -749,7 +752,7 @@ impl Program {
                     ))
                 }
             }
-        })
+        }))
     }
 
     pub fn resource_binding(&self, id: ResourceId) -> Option<&Binding> {
@@ -1087,29 +1090,15 @@ impl Program {
                 dependencies.writes.insert(id);
                 dependencies.scalar(value, |source| self.scalar_resource(*pipeline, source))?;
             }
-            Operation::Dispatch { pipeline, .. } | Operation::Draw { pipeline } => {
+            Operation::Dispatch { pipeline, .. } | Operation::Draw { pipeline, .. } => {
                 let stage = if let Operation::Dispatch { stage, groups, .. } = operation {
                     for group in groups {
                         group.dependencies(&mut dependencies)?;
                     }
                     *stage
                 } else {
-                    if let Pipeline::Graphics(graphics) = &self.interface.pipelines[*pipeline] {
-                        let count = match &graphics.invocation.draw {
-                            DrawCall::Indexed {
-                                index_count, indices, ..
-                            } => Some(self.draw_count(*pipeline, index_count, indices)?),
-                            DrawCall::Indirect {
-                                draw_count, commands, ..
-                            }
-                            | DrawCall::IndexedIndirect {
-                                draw_count, commands, ..
-                            } => Some(self.draw_count(*pipeline, draw_count, commands)?),
-                            DrawCall::Direct { .. } => None,
-                        };
-                        if let Some(count) = count {
-                            count.dependencies(&mut dependencies)?;
-                        }
+                    if let Operation::Draw { count: Some(count), .. } = operation {
+                        count.dependencies(&mut dependencies)?;
                     }
                     0
                 };

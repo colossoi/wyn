@@ -29,6 +29,7 @@ pub(in crate::egglog) struct Arrays {
     pub scratch: Vec<StorageBindingDecl>,
     pub next: u32,
     pub prefix_results: LookupMap<TermId, Option<ValueRef>>,
+    pub prefix_scalar_reads: LookupMap<TermId, (ScalarExpr, ScalarType)>,
     pub fold_input: Option<ValueRef>,
     pub partial_reduction_inputs: LookupMap<TermId, ValueRef>,
     pub reduction_map: Option<super::reduction::ReductionMap>,
