@@ -7,7 +7,6 @@ use super::memory::{view, Arrays, FlatLayout};
 use super::reduction::{grid_count, grid_dispatch};
 use crate::ast::Span;
 use crate::builtins::catalog;
-use crate::egglog::collections::collection_element;
 use crate::egglog::destinations::Traversal;
 use crate::egglog::extract::{invalid, Decode};
 use crate::egglog::OptimizeError;
@@ -40,7 +39,6 @@ pub(super) fn prepare(
     let width = src.u32(*width)?;
     let traversal = match src.app(*mode)? {
         ("RectangularMap", []) => Traversal::RectangularMap(width),
-        ("GridStride", []) => Traversal::GridStride(width),
         ("SerialRange", []) => Traversal::SerialRange,
         _ => return Err(invalid("producer traversal")),
     };
@@ -60,7 +58,6 @@ pub(super) fn prepare(
         return Err(invalid("scheduled producer dispatch members"));
     }
     let mut exported = Vec::new();
-    let mut buffers = crate::LookupMap::default();
     let mut scalars = crate::LookupMap::default();
     for &export in src.set(exports)? {
         let id = match src.app(export)? {
@@ -69,24 +66,6 @@ pub(super) fn prepare(
                 let ty = src.ty(*ty)?;
                 let binding = arrays.scratch_binding(&ty, ScalarExpr::U32(1))?;
                 scalars.insert(*id, (binding, ty));
-                *id
-            }
-            ("LinearDispatchValue", [id, extent]) => {
-                let Some(event) = schedule.iter().find(|event| event.id == *id) else {
-                    return Err(invalid("producer dispatch export member"));
-                };
-                let [ty] = src.vector(event.types)? else {
-                    return Err(invalid("producer dispatch export type"));
-                };
-                let ty = src.ty(*ty)?;
-                let element =
-                    collection_element(&ty).ok_or_else(|| invalid("producer dispatch element"))?;
-                let ("FixedExtent", [length]) = src.app(*extent)? else {
-                    return Err(invalid("linear dispatch extent"));
-                };
-                let length = src.u32(*length)?;
-                let binding = arrays.scratch_binding(&element, ScalarExpr::U32(length))?;
-                buffers.insert(*id, (binding, element, length));
                 *id
             }
             _ => return Err(invalid("producer dispatch export")),
@@ -100,14 +79,8 @@ pub(super) fn prepare(
     builder.track_buffer_accesses();
     let (locals, mut accesses) = bind_inputs(src, &mut builder, &arrays.inputs, params, region)?;
     let layouts = std::mem::take(&mut arrays.flat_layouts);
-    for (&id, &(binding, ..)) in &buffers {
-        arrays.outputs.insert(id, binding);
-    }
     let values =
         lower_dispatch_members(src, &mut builder, locals, arrays, &schedule, &exported, traversal)?;
-    for id in buffers.keys() {
-        arrays.outputs.remove(id);
-    }
     let produced_layouts = std::mem::replace(&mut arrays.flat_layouts, layouts);
     for event in &schedule {
         arrays.prefix_results.insert(event.id, None);
@@ -120,11 +93,6 @@ pub(super) fn prepare(
             store(&mut builder, slot, value)?;
             let reader = ArrayPlace::Value(view(consumer, binding, &ty, literal(1))?);
             let value = reader.read(consumer, literal(0), &ty)?;
-            arrays.prefix_results.insert(id, Some(value));
-            continue;
-        }
-        if let Some((binding, element, length)) = buffers.remove(&id) {
-            let value = view(consumer, binding, &element, literal(length))?;
             arrays.prefix_results.insert(id, Some(value));
             continue;
         }

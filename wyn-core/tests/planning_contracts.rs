@@ -692,31 +692,42 @@ fn sliced_results_wait_for_their_producer_dispatch() {
 }
 
 #[test]
-fn fixed_length_row_selection_keeps_both_producer_backings() {
-    let artifact = compile("entry main(xs:[137]i32,i:i32) i32=[map(|x|x+1,xs),map(|x|x+2,xs)][i][0]");
-    let stages = &artifact.compute().stages;
-    assert_eq!(stages.len(), 2, "produce rows, then select one");
-    assert_eq!(stages[0].writes.len(), 2, "two distinct row backings");
-    let selector = &artifact.shader.entry_points.last().unwrap().function;
-    let reads = selector
+fn fixed_length_row_selection_reads_only_the_selected_map_element() {
+    let artifact = compile(
+        "entry main(xs:[137]i32,ys:[137]i32,i:i32,j:i32) i32=[map(|x|x+1,xs),map(|x|x+2,ys)][i][j]",
+    );
+    let [stage] = artifact.compute().stages.as_slice() else {
+        panic!("one dispatch for row selection");
+    };
+    assert_eq!(stage.writes, [artifact.result(0)]);
+
+    let [entry] = artifact.shader.entry_points.as_slice() else {
+        panic!("one shader for row selection");
+    };
+    let function = &entry.function;
+    let reads = function
         .expressions
         .iter()
-        .filter_map(|(_, expression)| {
+        .filter_map(|(handle, expression)| {
             let naga::Expression::Load { pointer } = expression else {
                 return None;
             };
-            let global = storage_root(selector, *pointer)?;
-            let binding = artifact.shader.global_variables[global].binding.as_ref()?;
-            Some((binding.group, binding.binding))
+            let global = storage_root(function, *pointer)?;
+            let array = &artifact.shader.types[artifact.shader.global_variables[global].ty].inner;
+            matches!(array, naga::TypeInner::Array { .. }).then_some((handle, global))
         })
-        .collect::<BTreeSet<_>>();
-    for &written in &stages[0].writes {
-        let slot = artifact.compute().bindings[written].slot().unwrap();
-        assert!(
-            reads.contains(&slot),
-            "runtime row selection must retain producer {slot:?}: {reads:?}"
-        );
-    }
+        .collect::<Vec<_>>();
+    assert_eq!(reads.len(), 2, "one element load per alternative");
+    assert_ne!(reads[0].1, reads[1].1, "each branch reads its own input");
+    let mut conditional_reads = 0;
+    visit(&function.body, 0, &mut |statement, guards| match statement {
+        naga::Statement::Loop { .. } => panic!("row selection should not traverse an array"),
+        naga::Statement::Emit(range) if guards > 0 => {
+            conditional_reads += range.clone().filter(|expr| reads.iter().any(|read| read.0 == *expr)).count();
+        }
+        _ => {}
+    });
+    assert_eq!(conditional_reads, reads.len(), "only the selected input is read");
 }
 
 #[test]

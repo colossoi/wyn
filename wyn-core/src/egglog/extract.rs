@@ -606,16 +606,6 @@ impl Decode<'_> {
         Ok(Some(ty))
     }
 
-    pub(super) fn staged_row_reader(&self, event: TermId) -> Result<Option<i64>, OptimizeError> {
-        let id = self.event_number(event)?;
-        self.graph.read(|db| {
-            let Some(site) = db.eclass_of("Ev", id)? else {
-                return Err(invalid("staged row selection event"));
-            };
-            Ok(db.lookup("StagedRowReader", site)?.map(|value| db.value_to_base::<i64>(value)))
-        })
-    }
-
     pub(super) fn event_number(&self, id: TermId) -> Result<i64, OptimizeError> {
         let ("Ev", [number]) = self.app(id)? else {
             return Err(invalid("event identity"));

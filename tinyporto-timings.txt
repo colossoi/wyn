@@ -121,3 +121,6 @@
 6.338 s | Release wyn build on unchanged TinyPorto, producer dispatches for row selection, rectangular slicing, and scalar epilogues, plus direct range scatter and bounded device-sized slices, run 1 of 3.
 5.407 s | Release wyn build on unchanged TinyPorto, producer dispatches for row selection, rectangular slicing, and scalar epilogues, plus direct range scatter and bounded device-sized slices, run 2 of 3.
 5.390 s | Release wyn build on unchanged TinyPorto, producer dispatches for row selection, rectangular slicing, and scalar epilogues, plus direct range scatter and bounded device-sized slices, run 3 of 3.
+5.340 s | Release wyn build on unchanged TinyPorto, demand-driven row selection via virtual element reads in place of a producer dispatch, run 1 of 3.
+5.204 s | Release wyn build on unchanged TinyPorto, demand-driven row selection via virtual element reads in place of a producer dispatch, run 2 of 3.
+5.231 s | Release wyn build on unchanged TinyPorto, demand-driven row selection via virtual element reads in place of a producer dispatch, run 3 of 3.

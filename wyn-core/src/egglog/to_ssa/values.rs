@@ -394,59 +394,6 @@ impl Values<'_, '_> {
         }
     }
 
-    fn staged_row_read(
-        &mut self,
-        base: TermId,
-        row: TermId,
-        reader: i64,
-        members: &[Event],
-        span: Option<Span>,
-    ) -> Result<(), OptimizeError> {
-        let src = self.src;
-        let mut selected = None;
-        for &member in members {
-            if src.event_number(member.id)? == reader {
-                selected = Some(member);
-                break;
-            }
-        }
-        let read = selected.ok_or_else(|| invalid("staged row reader"))?;
-        let ([_, column], [element]) = (src.vector(read.args)?, src.vector(read.types)?) else {
-            return Err(invalid("staged row reader operands"));
-        };
-        let ("ArrayLit", [_, fields]) = src.app(base)? else {
-            return Err(invalid("staged row backings"));
-        };
-        let element = src.ty(*element)?;
-        let row = self.value(row)?;
-        let column = self.value(*column)?;
-        let mut cells = Vec::new();
-        for &field in src.vector(*fields)? {
-            cells.push(self.array_place(field)?.read(self.builder, column, &element)?);
-        }
-        let array = self.builder.push_inst(
-            InstKind::Op {
-                tag: OpTag::ArrayLit,
-                operands: cells,
-            },
-            types::sized_array(src.vector(*fields)?.len(), element.clone()),
-        )?;
-        let value = self.builder.push_evaluation(
-            InstKind::Op {
-                tag: OpTag::Index,
-                operands: vec![array.into(), row],
-            },
-            element,
-            span,
-        )?;
-        let target = self.event_destination(read)?;
-        self.results.insert(
-            (read.id, 0),
-            Output::Value(value.into()).deliver(target, self.builder)?,
-        );
-        Ok(())
-    }
-
     fn storage_index_address(
         &self,
         site: TermId,
@@ -591,10 +538,7 @@ impl Values<'_, '_> {
                     let [mapper] = src.vector(*callbacks)? else {
                         return Err(invalid("streamed map mapper"));
                     };
-                    let array = VirtualArray::Map {
-                        input: *input,
-                        mapper: *mapper,
-                    };
+                    let array = self.virtual_map(*input, *mapper)?;
                     return Ok(Some(Output::VirtualArray(array).deliver(to, self.builder)?));
                 }
                 let [ty] = types else {
@@ -887,9 +831,21 @@ impl Values<'_, '_> {
                 let [element] = types else {
                     return Err(invalid("indexed result type"));
                 };
-                if let Some(reader) = src.staged_row_reader(event.id)? {
-                    self.staged_row_read(*base, *index, reader, members, span)?;
-                    return Ok(None);
+                if src.event_has_plan(event.id, "VirtualRows")? {
+                    let ("ArrayLit", [_, rows]) = src.app(*base)? else {
+                        return Err(invalid("virtual row alternatives"));
+                    };
+                    let array = VirtualArray::Rows {
+                        rows: *rows,
+                        index: self.value(*index)?,
+                        row_type: *element,
+                    };
+                    return Ok(Some(Output::VirtualArray(array).deliver(to, self.builder)?));
+                }
+                if let Some(array) = VirtualArray::lookup(src, &self.results, *base)? {
+                    let index = self.value(*index)?;
+                    let value = array.element_at(src, &self.results, self.builder, index)?;
+                    return Ok(Some(Output::Value(value).deliver(to, self.builder)?));
                 }
                 if let Some(load) = src.storage_index_load(event.id)? {
                     let output = self.storage_index(*base, *index, *element, load, span)?;

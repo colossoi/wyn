@@ -6,9 +6,10 @@ use super::{
 use crate::egglog::OptimizeError;
 use crate::egglog::collections::collection_element;
 use crate::egglog::extract::{Decode, invalid};
+use crate::flow::ControlHeader;
 use crate::op::BinaryOperator;
 use crate::ssa::builder::FuncBuilder;
-use crate::ssa::types::{InstKind, PlaceId, ValueRef};
+use crate::ssa::types::{ConstantValue, InstKind, PlaceId, Terminator, ValueRef};
 use crate::types::{self, Type, TypeName};
 use crate::{LookupMap, SymbolId};
 use egglog_engine::TermId;
@@ -22,9 +23,20 @@ pub(super) enum VirtualArray {
         array_type: TermId,
     },
     Map {
-        input: TermId,
+        input: VirtualMapInput,
         mapper: TermId,
     },
+    Rows {
+        rows: TermId,
+        index: ValueRef,
+        row_type: TermId,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum VirtualMapInput {
+    Array(ArrayPlace),
+    Virtual(TermId),
 }
 
 impl VirtualArray {
@@ -68,14 +80,30 @@ impl VirtualArray {
         Ok(array)
     }
 
-    fn length(self, src: &Decode<'_>, results: &EventResults) -> Result<ValueRef, OptimizeError> {
+    fn length(
+        self,
+        src: &Decode<'_>,
+        results: &EventResults,
+        builder: &mut FuncBuilder,
+    ) -> Result<ValueRef, OptimizeError> {
         match self {
             Self::Slice { length, .. } => Ok(length),
-            Self::Map { input, .. } => Self::source(src, results, input)?.length(src, results),
+            Self::Map {
+                input: VirtualMapInput::Array(base),
+                ..
+            } => base.length(builder),
+            Self::Map {
+                input: VirtualMapInput::Virtual(input),
+                ..
+            } => Self::source(src, results, input)?.length(src, results, builder),
+            Self::Rows { rows, .. } => {
+                let first = *src.vector(rows)?.first().ok_or_else(|| invalid("virtual rows"))?;
+                Self::source(src, results, first)?.length(src, results, builder)
+            }
         }
     }
 
-    fn element_at(
+    pub(super) fn element_at(
         self,
         src: &Decode<'_>,
         results: &EventResults,
@@ -98,10 +126,15 @@ impl VirtualArray {
                 base.read(builder, index, &element)
             }
             Self::Map { input, mapper } => {
-                let value = Self::source(src, results, input)?.element_at(src, results, builder, index)?;
                 let (params, body) = callback_body(src, mapper)?;
-                let [(parameter, _)] = params.as_slice() else {
+                let [(parameter, element)] = params.as_slice() else {
                     return Err(invalid("streamed mapper arity"));
+                };
+                let value = match input {
+                    VirtualMapInput::Array(base) => base.read(builder, index, element)?,
+                    VirtualMapInput::Virtual(input) => {
+                        Self::source(src, results, input)?.element_at(src, results, builder, index)?
+                    }
                 };
                 let locals = LookupMap::from_iter([(*parameter, value)]);
                 let Some(mapped) = lower_region(src, body, builder, locals, Destination::Virtual, None)?
@@ -110,8 +143,70 @@ impl VirtualArray {
                 };
                 Ok(mapped)
             }
+            Self::Rows {
+                rows,
+                index: row,
+                row_type,
+            } => {
+                let ty = src.ty(row_type)?;
+                let element = collection_element(&ty).ok_or_else(|| invalid("virtual row element"))?;
+                selected_element(src, results, builder, src.vector(rows)?, row, index, &element, 0)
+            }
         }
     }
+}
+
+fn selected_element(
+    src: &Decode<'_>,
+    results: &EventResults,
+    builder: &mut FuncBuilder,
+    rows: &[TermId],
+    row: ValueRef,
+    column: ValueRef,
+    ty: &Type,
+    position: i32,
+) -> Result<ValueRef, OptimizeError> {
+    let Some((&first, rest)) = rows.split_first() else {
+        return Err(invalid("nonempty virtual row alternatives"));
+    };
+    let first = VirtualArray::source(src, results, first)?;
+    if rest.is_empty() {
+        return first.element_at(src, results, builder, column);
+    }
+    let cond = scan_binary(
+        builder,
+        BinaryOperator::Equal,
+        row,
+        ValueRef::Const(ConstantValue::I32(position)),
+        &types::bool_type(),
+    )?;
+    let header = builder.current_block().ok_or_else(|| invalid("virtual row selection header"))?;
+    let selected = builder.create_block();
+    let remaining = builder.create_block();
+    let merge = builder.create_block();
+    let value = builder.add_block_param(merge, ty.clone());
+    builder.set_control_header(header, ControlHeader::Selection { merge });
+    builder.terminate(Terminator::CondBranch {
+        cond,
+        then_target: selected,
+        then_args: vec![],
+        else_target: remaining,
+        else_args: vec![],
+    })?;
+    builder.switch_to_block(selected)?;
+    let cell = first.element_at(src, results, builder, column)?;
+    builder.terminate(Terminator::Branch {
+        target: merge,
+        args: vec![cell],
+    })?;
+    builder.switch_to_block(remaining)?;
+    let cell = selected_element(src, results, builder, rest, row, column, ty, position + 1)?;
+    builder.terminate(Terminator::Branch {
+        target: merge,
+        args: vec![cell],
+    })?;
+    builder.switch_to_block(merge)?;
+    Ok(value.into())
 }
 
 struct Accumulator {
@@ -127,6 +222,19 @@ impl Accumulator {
 }
 
 impl Values<'_, '_> {
+    pub(super) fn virtual_map(
+        &mut self,
+        input: TermId,
+        mapper: TermId,
+    ) -> Result<VirtualArray, OptimizeError> {
+        let input = if VirtualArray::lookup(self.src, &self.results, input)?.is_some() {
+            VirtualMapInput::Virtual(input)
+        } else {
+            VirtualMapInput::Array(self.array_place(input)?)
+        };
+        Ok(VirtualArray::Map { input, mapper })
+    }
+
     pub(super) fn fold_stream(
         &mut self,
         event: Event,
@@ -148,7 +256,7 @@ impl Values<'_, '_> {
         }
 
         let results = &self.results;
-        let length = array.length(src, results)?;
+        let length = array.length(src, results, self.builder)?;
         serial_range(self.builder, length, |builder, index| {
             let item = array.element_at(src, results, builder, index)?;
             for (_, acc) in &accumulators {
