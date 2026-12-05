@@ -929,6 +929,22 @@ compiler may but need not execute them in parallel; programs must not
 depend on a specific evaluation order beyond what the operator itself
 promises.
 
+### Inclusive prefix scan
+
+`scan(op, ne, xs)` returns one value for each input element. At index `i`,
+the result combines the prefix `xs[0..i+1]` in input order. An empty input
+produces an empty result.
+
+The caller supplies a pure, associative combiner `op` and a two-sided
+identity `ne`. For all values `a`, `b`, and `c` of the element type,
+`op(op(a, b), c) = op(a, op(b, c))` and
+`op(ne, a) = op(a, ne) = a`. The compiler may regroup combinations
+while preserving input order. Commutativity is optional.
+
+For array-valued elements, the identity, the input elements, and the
+combiner's results must all have the same shape. Wyn does not verify the
+algebraic laws. A scan that violates them has an unspecified result.
+
 ### Grammar
 
 ```ebnf

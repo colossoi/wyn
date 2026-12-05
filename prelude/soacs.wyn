@@ -5,12 +5,12 @@
 -- themselves live in the type checker; the functions here are written
 -- in Wyn and lower into the same primitives.
 --
--- For SOACs that take an operator (`reduce`, `scan`, `reduce_by_index`
--- and anything built on them) the operator must be **associative**
--- *and* **commutative**: Wyn's GPU lowering is free to reorder
--- combinations, and unlike Futhark there is no separate
--- `reduce_comm` to opt into the stricter requirement. A non-
--- commutative operator yields an unspecified result.
+-- `scan(op, ne, xs)` computes inclusive prefixes in input order. It
+-- requires a pure, associative operator and a two-sided identity `ne`.
+-- The operator can be noncommutative.
+--
+-- `reduce` and `reduce_by_index` require associative, commutative
+-- operators because their lowering can reorder inputs.
 
 ------------------------------------------------------------
 -- Zipping and unzipping

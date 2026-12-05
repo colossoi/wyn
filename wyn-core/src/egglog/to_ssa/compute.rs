@@ -163,7 +163,13 @@ pub(super) fn lower(
         };
         let ty = src.ty(*ty)?;
         if let Some(producer) = src.output_producer(entry, i)? {
-            arrays.outputs.entry(producer).or_insert(binding);
+            if !arrays.outputs.contains_key(&producer) {
+                let target = match src.packed_bucket(entry, i) {
+                    Some(plan) => packed::producer_binding(src, &mut arrays, plan, binding)?,
+                    None => binding,
+                };
+                arrays.outputs.insert(producer, target);
+            }
         }
         slots.push((ty, binding, *aliases, borrowed.is_some()));
     }
@@ -230,23 +236,19 @@ pub(super) fn lower(
         dispatch = plan.dispatch;
     } else if let Some(generated) = generated {
         for step in generated.steps {
-            let dispatch::Step::Compact {
-                event,
-                capacity,
-                width,
-            } = step
-            else {
+            let dispatch::Step::Compact { event, extent, width } = step else {
                 return Err(invalid("compute dispatch step"));
             };
             prefix.push(filter::compact(
                 src,
                 name,
                 body,
+                &params,
                 &mut builder,
                 &mut arrays,
                 ids.next_id(),
                 event,
-                capacity,
+                extent,
                 width,
                 generated.length,
             )?);

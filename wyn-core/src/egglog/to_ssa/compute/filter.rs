@@ -1,9 +1,10 @@
 //! Emit a compaction dispatch selected by egglog.
+use super::super::graphics::bind_inputs;
 use super::super::values::{
     ArrayPlace, Destination, callback_body, cooperative_filter, guard_if, invocation_value,
     lower_pure_value, lower_region, store,
 };
-use super::dispatch::{ArrayTransfer, Length};
+use super::dispatch::{ArrayTransfer, CompactionExtent, Length};
 use super::memory::Arrays;
 use crate::ast::Span;
 use crate::builtins::catalog;
@@ -17,18 +18,19 @@ use crate::op::{BinaryOperator, OpTag};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::{ConstantValue, InstKind, Terminator, ValueRef};
 use crate::types::{self, Type, TypeName};
-use crate::{EntryId, LookupMap};
+use crate::{EntryId, LookupMap, SymbolId};
 use egglog_engine::TermId;
 
 pub(super) fn compact(
     src: &Decode<'_>,
     name: &str,
     region: TermId,
+    parameters: &[(SymbolId, Type)],
     consumer: &mut FuncBuilder,
     arrays: &mut Arrays,
     id: EntryId,
     event: i64,
-    capacity: u32,
+    extent: CompactionExtent,
     width: u32,
     length: Length,
 ) -> Result<(EntryPoint, DispatchSize), OptimizeError> {
@@ -59,17 +61,55 @@ pub(super) fn compact(
 
     let uint = Type::Constructed(TypeName::UInt(32), vec![]);
     let literal = |value| ValueRef::Const(ConstantValue::U32(value));
-    let transfer = ArrayTransfer::allocate(arrays, &element, ScalarExpr::U32(capacity), length)?;
-    let mut builder = FuncBuilder::new(vec![], types::unit());
+    let (parameters, inputs) = match extent {
+        CompactionExtent::Fixed(_) => (&[][..], vec![]),
+        CompactionExtent::Input(symbol) => {
+            let Some(&index) = arrays.parameters.get(&symbol) else {
+                return Err(invalid("compaction input binding"));
+            };
+            (
+                std::slice::from_ref(&parameters[index]),
+                vec![arrays.inputs[index].clone()],
+            )
+        }
+    };
+    let mut builder = FuncBuilder::new(
+        inputs.iter().map(|input| input.ty.clone()).collect(),
+        types::unit(),
+    );
     builder.track_buffer_accesses();
-    let input = lower_pure_value(src, &mut builder, LookupMap::default(), *input)?;
-    let output = transfer.output(&mut builder, literal(capacity))?;
+    let (locals, mut accesses) = bind_inputs(src, &mut builder, &inputs, parameters, producer.args)?;
+    let input = lower_pure_value(src, &mut builder, locals, *input)?;
+    let (capacity, host_capacity) = match extent {
+        CompactionExtent::Fixed(count) => (literal(count), ScalarExpr::U32(count)),
+        CompactionExtent::Input(symbol) => {
+            let Some(host_capacity) = arrays.input_length(symbol)? else {
+                return Err(invalid("compaction input length"));
+            };
+            let capacity = builder
+                .push_inst(
+                    InstKind::Op {
+                        tag: OpTag::StorageViewLen,
+                        operands: vec![input],
+                    },
+                    uint.clone(),
+                )?
+                .into();
+            (capacity, host_capacity)
+        }
+    };
+    let transfer = if let Some(&binding) = arrays.outputs.get(&producer.id) {
+        ArrayTransfer::bind(arrays, &element, binding, length)?
+    } else {
+        ArrayTransfer::allocate(arrays, &element, host_capacity, length)?
+    };
+    let output = transfer.output(&mut builder, capacity)?;
     let length = cooperative_filter(
         &mut builder,
         width,
         ArrayPlace::Value(input),
         ArrayPlace::Value(output),
-        literal(capacity),
+        capacity,
         &element,
         |builder, value| {
             lower_region(
@@ -97,7 +137,9 @@ pub(super) fn compact(
         store(builder, place, length)
     })?;
     builder.terminate(Terminator::Return(None))?;
-    let accesses = builder.take_buffer_accesses();
+    for (binding, access) in builder.take_buffer_accesses() {
+        accesses.entry(binding).and_modify(|prior| *prior = prior.merge(access)).or_insert(access);
+    }
 
     let result = transfer.input(consumer)?;
     arrays.prefix_results.insert(producer.id, result);
@@ -108,8 +150,8 @@ pub(super) fn compact(
             local_size: (width, 1, 1),
         },
         body: builder.finish()?,
-        parameter_inputs: vec![],
-        inputs: vec![],
+        parameter_inputs: (0..inputs.len()).map(|index| vec![index]).collect(),
+        inputs,
         outputs: vec![],
         storage_bindings: arrays.scratch.clone(),
         stage_descriptor_storage_accesses: accesses.clone(),

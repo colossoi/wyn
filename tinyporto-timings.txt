@@ -115,3 +115,6 @@
 5.376 s | Release wyn build on unchanged TinyPorto, shared group placement requires a unique analyzed region body, run 1 of 3.
 5.330 s | Release wyn build on unchanged TinyPorto, shared group placement requires a unique analyzed region body, run 2 of 3.
 5.417 s | Release wyn build on unchanged TinyPorto, shared group placement requires a unique analyzed region body, run 3 of 3.
+5.690 s | Release wyn build on unchanged TinyPorto, storage-backed compaction, buffered scan column reads, nested row copies, segmented literals, and staged row scans, run 1 of 3.
+5.129 s | Release wyn build on unchanged TinyPorto, storage-backed compaction, buffered scan column reads, nested row copies, segmented literals, and staged row scans, run 2 of 3.
+5.191 s | Release wyn build on unchanged TinyPorto, storage-backed compaction, buffered scan column reads, nested row copies, segmented literals, and staged row scans, run 3 of 3.

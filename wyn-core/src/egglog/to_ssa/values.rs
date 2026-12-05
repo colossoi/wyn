@@ -1989,7 +1989,13 @@ impl Values<'_, '_> {
         } else {
             None
         };
-        let traversal = self.traversal;
+        let traversal = if matches!(self.traversal, Some(Traversal::StagedScan(_)))
+            && src.event_has_plan(event, "StagedScanPrivateSeed")?
+        {
+            None
+        } else {
+            self.traversal
+        };
         let grid = self.arrays.as_ref().and_then(|arrays| arrays.grid);
         let mut emit = |builder: &mut FuncBuilder, index| {
             let mut operands = inputs
@@ -2652,9 +2658,20 @@ impl ArrayPlace {
     ) -> Result<ValueRef, OptimizeError> {
         if let Self::Value(value @ ValueRef::Ssa(id)) = self {
             let ty = builder.func().value_type(id).clone();
-            if let (Some(fields), Type::Constructed(TypeName::Tuple(_), elements)) =
-                (types::as_soa_tuple(&ty), element)
-            {
+            if let Some(fields) = types::as_soa_tuple(&ty) {
+                let unpacked;
+                let row = if matches!(element, Type::Constructed(TypeName::Tuple(_), _)) {
+                    element
+                } else {
+                    let Some(row) = collection_element(&ty) else {
+                        return Err(invalid("component collection element"));
+                    };
+                    unpacked = row;
+                    &unpacked
+                };
+                let Type::Constructed(TypeName::Tuple(_), elements) = row else {
+                    return Err(invalid("component collection row"));
+                };
                 if fields.len() != elements.len() {
                     return Err(invalid("tuple collection element arity"));
                 }
@@ -2663,15 +2680,27 @@ impl ArrayPlace {
                     let value = project_field(builder, value, field as u32, array)?;
                     operands.push(Self::Value(value).read(builder, index, ty)?);
                 }
-                return Ok(builder
+                let value = builder
                     .push_inst(
                         InstKind::Op {
                             tag: OpTag::Tuple,
                             operands,
                         },
-                        element.clone(),
+                        row.clone(),
                     )?
-                    .into());
+                    .into();
+                // A fixed row reconstructed from component arrays is an inline value.
+                if let (Some(Type::Variable(_)), Some(Type::Constructed(TypeName::Size(size), _))) =
+                    (element.array_variant(), element.array_size())
+                {
+                    if element.array_rank() == Some(1) {
+                        let Some(item) = element.elem_type() else {
+                            return Err(invalid("component row element type"));
+                        };
+                        return storage_cast(builder, value, &types::sized_array(*size, item.clone()));
+                    }
+                }
+                return storage_cast(builder, value, element);
             }
             if builder.func().value_type(id).array_variant().is_some_and(|v| {
                 types::is_array_variant_composite(v)
@@ -3038,7 +3067,7 @@ pub(super) fn storage_cast(
     }
     if target.array_variant().is_some_and(types::is_array_variant_composite) {
         if let Some(Type::Constructed(TypeName::Size(size), _)) = target.array_size() {
-            if ty.is_array() {
+            if ty.is_array() || types::as_soa_tuple(&ty).is_some() {
                 let Some(element) = target.elem_type() else {
                     return Err(invalid("composite element"));
                 };

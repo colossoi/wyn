@@ -2,13 +2,13 @@
 use super::super::values::ArrayPlace;
 use super::memory::{Arrays, view};
 use super::reduction::physical_length;
-use crate::BindingRef;
 use crate::egglog::OptimizeError;
 use crate::egglog::extract::{Decode, invalid};
 use crate::host::ScalarExpr;
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::{ConstantValue, ValueRef};
 use crate::types::{Type, TypeName};
+use crate::{BindingRef, SymbolId};
 use egglog_engine::sort::VecContainer;
 use egglog_engine::{Core, RawValues, Read, ReadState, Value};
 
@@ -16,11 +16,17 @@ use egglog_engine::{Core, RawValues, Read, ReadState, Value};
 pub(super) enum Step {
     Compact {
         event: i64,
-        capacity: u32,
+        extent: CompactionExtent,
         width: u32,
     },
     ScanChunks(u32),
     ScanCarries(u32),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CompactionExtent {
+    Fixed(u32),
+    Input(SymbolId),
 }
 
 #[derive(Clone, Copy)]
@@ -66,14 +72,14 @@ fn decode_step(db: &ReadState<'_, '_>, step: Value) -> Result<Step, OptimizeErro
     db.enodes_for_eclass("CompactDispatch", step, |node| {
         compact = Some((
             db.value_to_base::<i64>(node.children[0]),
-            positive_u32(db, node.children[1], "compaction capacity"),
+            node.children[1],
             positive_u32(db, node.children[2], "compaction width"),
         ));
     })?;
-    if let Some((event, capacity, width)) = compact {
+    if let Some((event, extent, width)) = compact {
         return Ok(Step::Compact {
             event,
-            capacity: capacity?,
+            extent: compaction_extent(db, extent)?,
             width: width?,
         });
     }
@@ -88,6 +94,29 @@ fn decode_step(db: &ReadState<'_, '_>, step: Value) -> Result<Step, OptimizeErro
         return Err(invalid("generated dispatch step"));
     };
     scan
+}
+
+fn compaction_extent(db: &ReadState<'_, '_>, extent: Value) -> Result<CompactionExtent, OptimizeError> {
+    let mut size = None;
+    db.enodes_for_eclass("FixedExtent", extent, |node| {
+        size = Some(positive_u32(db, node.children[0], "compaction capacity"));
+    })?;
+    if let Some(size) = size {
+        return Ok(CompactionExtent::Fixed(size?));
+    }
+    let mut symbol = None;
+    db.enodes_for_eclass("InputExtent", extent, |node| symbol = Some(node.children[0]))?;
+    let Some(symbol) = symbol else {
+        return Err(invalid("compaction extent"));
+    };
+    let mut number = None;
+    db.enodes_for_eclass("Sym", symbol, |node| {
+        number = Some(positive_u32(db, node.children[0], "compaction input symbol"));
+    })?;
+    let Some(number) = number else {
+        return Err(invalid("compaction input symbol"));
+    };
+    Ok(CompactionExtent::Input(SymbolId(number?)))
 }
 
 fn positive_u32(db: &ReadState<'_, '_>, value: Value, label: &'static str) -> Result<u32, OptimizeError> {
@@ -108,6 +137,15 @@ impl ArrayTransfer {
         length: Length,
     ) -> Result<Self, OptimizeError> {
         let data = arrays.scratch_binding(element, capacity)?;
+        Self::bind(arrays, element, data, length)
+    }
+
+    pub fn bind(
+        arrays: &mut Arrays,
+        element: &Type,
+        data: BindingRef,
+        length: Length,
+    ) -> Result<Self, OptimizeError> {
         let count = match length {
             Length::BufferCapacity => None,
             Length::DeviceCount => Some(arrays.scratch_binding(&uint(), ScalarExpr::U32(1))?),

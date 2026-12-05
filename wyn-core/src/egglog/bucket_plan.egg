@@ -1,6 +1,6 @@
 ; Pack bucket results with variable-length range payloads into a leaf buffer and
 ; two offset tables. Reserve space for all initial and incoming leaf elements.
-(datatype PackedLayout (PackedSegments i64 i64 Extent))
+(datatype PackedLayout (PackedSegments i64 i64 Extent) (PackedRows Type i64 Extent))
 (function PackedBucketLayout (Entry i64) PackedLayout :no-merge)
 (ruleset plan-packed-buckets)
 (relation PackCandidate (EventId Expr Expr Expr i64 i64))
@@ -56,6 +56,19 @@
        (PackBucket id dest items outer inner) (= initial (PackExtent dest))
        (= incoming (PackExtent items)))
       ((set (PackedBucketLayout entry 0) (PackedSegments outer inner (SumExtent initial incoming))))
+      :ruleset plan-packed-buckets)
+
+; Pack a returned nested literal when every row has a planned leaf capacity.
+(relation PackRows (Entry i64 Expr Type i64))
+(rule ((ProgramEntry entry) (= entry (EntryDef name (KernelBody owner inputs outputs body)))
+       (ReturnedValue name slot value) (= value (ArrayLit ty fields))
+       (= (StorageOutput declared set binding aliases) (vec-get outputs slot))
+       (RuntimeRowType declared) (CollectionRank ty 2) (> (vec-length fields) 0)
+       (= (Launch1D 1 1 (SerialRange)) (EntryLaunch name)))
+      ((PackRows entry slot value ty (vec-length fields)) (PackDemand value))
+      :ruleset plan-packed-buckets)
+(rule ((PackRows entry slot value ty count) (= size (PackExtent value)))
+      ((set (PackedBucketLayout entry slot) (PackedRows ty count size)))
       :ruleset plan-packed-buckets)
 
 (run-schedule (saturate plan-packed-buckets))

@@ -102,7 +102,7 @@ pub(super) fn prepare(
                 element,
                 output: None,
             });
-        } else if scan.replace(event).is_some() {
+        } else if !src.event_has_plan(event.id, "StagedScanPrivateSeed")? && scan.replace(event).is_some() {
             return Err(invalid("chunk scan region"));
         }
     }
