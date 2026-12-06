@@ -508,6 +508,18 @@ impl Decode<'_> {
         Ok(declared)
     }
 
+    pub(super) fn fixed_carry_length(&self, event: TermId) -> Result<Option<u32>, OptimizeError> {
+        let Some(extents) = self.physical.fixed_carries.get(&event) else {
+            return Ok(None);
+        };
+        for extent in extents {
+            if let ("CarryRoot", []) = self.app(extent.path)? {
+                return u32::try_from(extent.size).map(Some).map_err(|_| invalid("fixed carry length"));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn function_body(
         &self,
         mut region: TermId,

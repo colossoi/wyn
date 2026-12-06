@@ -27,6 +27,8 @@ pub(super) enum Step {
         extents: TermId,
     },
     Region(TermId),
+    Repeat(TermId),
+    CopyBuffer(TermId),
     SelectBuffer(TermId),
     PublishBuffer(TermId),
     Body(TermId),
@@ -65,7 +67,7 @@ pub(super) fn plan(src: &Decode<'_>, name: &str) -> Result<Option<Plan>, Optimiz
     Ok(Some(Plan { steps, length }))
 }
 
-fn decode_step(src: &Decode<'_>, step: TermId) -> Result<Step, OptimizeError> {
+pub(super) fn decode_step(src: &Decode<'_>, step: TermId) -> Result<Step, OptimizeError> {
     match src.app(step)? {
         ("CompactDispatch", [event, extent, width]) => Ok(Step::Compact {
             event: src.number(*event)?,
@@ -81,6 +83,8 @@ fn decode_step(src: &Decode<'_>, step: TermId) -> Result<Step, OptimizeError> {
             extents: *extents,
         }),
         ("RegionDispatch", _) => Ok(Step::Region(step)),
+        ("Repeat", _) => Ok(Step::Repeat(step)),
+        ("CopyBuffer", _) => Ok(Step::CopyBuffer(step)),
         ("SelectBuffer", _) => Ok(Step::SelectBuffer(step)),
         ("PublishBuffer", _) => Ok(Step::PublishBuffer(step)),
         ("BodyDispatch", [launch]) => Ok(Step::Body(*launch)),

@@ -31,14 +31,23 @@
 
 ; The existing producer dispatch can export a single closed, cooperative fold.
 (ruleset allocation-readback-producers)
-(rule ((AllocationResultDemand entry region slot id) (= entry (EntryDef name body))
-       (= (set-of id) (AllocationResultInputs entry))
+(relation IntegerReadbackDemand (Region EventId))
+(relation IntegerReadbackDispatch (Region EventId DispatchStep))
+(rule ((AllocationResultDemand entry region slot id) (= (set-of id) (AllocationResultInputs entry)))
+      ((IntegerReadbackDemand region id)) :ruleset allocation-readback-producers)
+(rule ((IntegerReadbackDemand region id)
        (ActiveRegionMember region producer) (= producer (Eval id (Reduce callback) args types))
        (= 2 (vec-length args)) (= (Param sym source) (vec-get args 1))
        (= 1 (vec-length types)) (= ty (vec-get types 0)) (HostTransferInteger ty)
        (StorageShaderParameter sym) (ParallelMapCallback callback))
-      ((ProducerDispatchCandidate name region (set-of producer) (set-of id) id
-          (set-of (ReadbackDispatchValue id ty)) (Launch1D 1 128 (WorkgroupFold)) (FixedExtent 1))
+      ((IntegerReadbackDispatch region id
+          (ProduceDispatch (set-of producer) (set-of (ReadbackDispatchValue id ty))
+                           (Launch1D 1 128 (WorkgroupFold)) (FixedExtent 1))))
+      :ruleset allocation-readback-producers)
+(rule ((AllocationResultDemand entry region slot id) (= entry (EntryDef name body))
+       (= (set-of id) (AllocationResultInputs entry))
+       (IntegerReadbackDispatch region id (ProduceDispatch events exports launch capacity)))
+      ((ProducerDispatchCandidate name region events (set-of id) id exports launch capacity)
        (GroupPlacement region (set-of id) id)) :ruleset allocation-readback-producers)
 
 ; The host can reuse the allocation's evaluated extent for that output's length.
@@ -58,6 +67,6 @@
       ((set (PublishedLength entry slot) (HostLength extent))) :ruleset publish-lengths)
 
 (run-schedule
-    allocation-readback-entries (saturate allocation-readback-demands) allocation-readback-producers
+    allocation-readback-entries (saturate allocation-readback-demands) (saturate allocation-readback-producers)
     execution-group-demand (saturate planning-bodies) (saturate execution-group-legality)
     execution-group-selection producer-dispatch-selection allocation-readback-lengths publish-lengths)

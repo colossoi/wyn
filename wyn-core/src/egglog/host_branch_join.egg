@@ -50,8 +50,8 @@
        (let left-groups (SelectedExtent condition (GroupCountExtent a 128 1 65535) zero))
        (let right-groups (SelectedExtent condition zero (GroupCountExtent b 128 1 65535)))
        (set (HostBranchSteps name region id)
-            (vec-of (RegionDispatch yes left buffer a launch left-groups)
-                    (RegionDispatch no right buffer b launch right-groups)
+            (vec-of (RegionDispatch yes left (vec-empty) buffer a launch left-groups)
+                    (RegionDispatch no right (vec-empty) buffer b launch right-groups)
                     (PublishBuffer id target element extent))))
       :ruleset host-branch-plans)
 

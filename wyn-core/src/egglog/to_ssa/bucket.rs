@@ -86,6 +86,7 @@ impl Values<'_, '_> {
                 self.arrays.as_deref_mut(),
                 src.callback_storage(self.placement)?,
                 Default::default(),
+                Default::default(),
             )?
             .ok_or_else(|| invalid("bucket callback result"))?;
             let Type::Constructed(TypeName::Tuple(3), fields) = b.func().value_ref_type(result) else {

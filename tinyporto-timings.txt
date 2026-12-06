@@ -145,3 +145,12 @@
 6.133 s | Release wyn build on unchanged TinyPorto, shared destination and guarded direct arm writes for host-controlled branches, run 1 of 3.
 5.499 s | Release wyn build on unchanged TinyPorto, shared destination and guarded direct arm writes for host-controlled branches, run 2 of 3.
 5.639 s | Release wyn build on unchanged TinyPorto, shared destination and guarded direct arm writes for host-controlled branches, run 3 of 3.
+6.172 s | Release wyn build on unchanged TinyPorto, buffer-backed nested carries and shape-planned row accumulators, run 1 of 3.
+5.652 s | Release wyn build on unchanged TinyPorto, buffer-backed nested carries and shape-planned row accumulators, run 2 of 3.
+5.729 s | Release wyn build on unchanged TinyPorto, buffer-backed nested carries and shape-planned row accumulators, run 3 of 3.
+6.340 s | Release wyn build on unchanged TinyPorto, planned nested carries, fixed row layouts and host-controlled counted dispatches with device trip-count readback, run 1 of 3.
+5.534 s | Release wyn build on unchanged TinyPorto, planned nested carries, fixed row layouts and host-controlled counted dispatches with device trip-count readback, run 2 of 3.
+5.677 s | Release wyn build on unchanged TinyPorto, planned nested carries, fixed row layouts and host-controlled counted dispatches with device trip-count readback, run 3 of 3.
+5.708 s | Release wyn build on unchanged TinyPorto, composed repeat with region dispatches, explicit carries and planned completion, run 1 of 3.
+5.531 s | Release wyn build on unchanged TinyPorto, composed repeat with region dispatches, explicit carries and planned completion, run 2 of 3.
+5.617 s | Release wyn build on unchanged TinyPorto, composed repeat with region dispatches, explicit carries and planned completion, run 3 of 3.

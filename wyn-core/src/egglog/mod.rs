@@ -205,7 +205,7 @@ pub fn prepare_host(
             ),
             (
                 "egglog / carry and collection layouts",
-                "(run-schedule (saturate carry-extents) carry-candidates (saturate choose-carry) \
+                "(run-schedule (saturate carry-extents) carry-candidates (saturate nested-carry-candidates) (saturate choose-carry) \
                  backing-candidates choose-backing)",
             ),
             (
@@ -285,6 +285,9 @@ pub fn prepare_host(
     })?;
     timing::time("egglog / host branch joins", || {
         program.graph.parse_and_run_program(Some("host branch joins".into()), include_str!("host_branch_join.egg"))
+    })?;
+    timing::time("egglog / host dispatch loops", || {
+        program.graph.parse_and_run_program(Some("host dispatch loops".into()), include_str!("host_dispatch_loop.egg"))
     })?;
     timing::time("egglog / partial evaluation reuse", || {
         program.graph.parse_and_run_program(Some("partial reuse".into()), include_str!("partial_reuse.egg"))

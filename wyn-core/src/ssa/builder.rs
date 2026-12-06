@@ -4,6 +4,7 @@
 //! place metadata and exposes exactly the surface the egglog elaborator needs.
 
 use crate::ast::{Span, TypeName};
+use crate::builtins::catalog;
 use crate::op::OpTag;
 use crate::ssa;
 use crate::ssa::ir::ValueDef;
@@ -12,8 +13,8 @@ use polytype::Type;
 
 pub use super::ir::BuilderError;
 use super::types::{
-    AtomicOp, BlockId, ControlHeader, FuncBody, InstId, InstKind, PlaceId, PlaceInfo, PlaceOrigin,
-    Terminator, ValueId, ValueRef,
+    AtomicOp, BlockId, ConstantValue, ControlHeader, FuncBody, InstId, InstKind, PlaceId, PlaceInfo,
+    PlaceOrigin, Terminator, ValueId, ValueRef,
 };
 use slotmap::SlotMap;
 
@@ -25,7 +26,8 @@ struct BufferAccesses {
 
 enum BufferUse {
     View(PlaceId, BindingRef),
-    Access(PlaceId, ResourceAccess),
+    PlaceAccess(PlaceId, ResourceAccess),
+    BindingAccess(BindingRef, ResourceAccess),
 }
 
 /// Builder for constructing SSA functions.
@@ -137,16 +139,34 @@ impl FuncBuilder {
         ty: Type<TypeName>,
         span: Option<Span>,
     ) -> Result<ValueId, BuilderError> {
-        let access = match &kind {
+        let access = self.buffer_accesses.as_ref().and_then(|_| match &kind {
             InstKind::Load { place }
             | InstKind::Atomic {
                 place,
                 op: AtomicOp::Load,
                 ..
-            } => Some((*place, ResourceAccess::Read)),
-            InstKind::Atomic { place, .. } => Some((*place, ResourceAccess::ReadWrite)),
+            } => Some(BufferUse::PlaceAccess(*place, ResourceAccess::Read)),
+            InstKind::Atomic { place, .. } => {
+                Some(BufferUse::PlaceAccess(*place, ResourceAccess::ReadWrite))
+            }
+            InstKind::Op {
+                tag: OpTag::Intrinsic { id, .. },
+                operands,
+            } if *id == catalog().known().storage_len => {
+                let [
+                    ValueRef::Const(ConstantValue::U32(set)),
+                    ValueRef::Const(ConstantValue::U32(binding)),
+                ] = operands.as_slice()
+                else {
+                    return None;
+                };
+                Some(BufferUse::BindingAccess(
+                    BindingRef::new(*set, *binding),
+                    ResourceAccess::Read,
+                ))
+            }
             _ => None,
-        };
+        });
         let length = match &kind {
             InstKind::Op {
                 tag: OpTag::StorageView(_) | OpTag::ArrayRange { .. },
@@ -155,8 +175,8 @@ impl FuncBuilder {
             _ => None,
         };
         let value = self.inner.push_inst_with_span(kind, ty, span)?;
-        if let Some((place, access)) = access {
-            self.record_buffer_use(BufferUse::Access(place, access));
+        if let Some(access) = access {
+            self.record_buffer_use(access);
         }
         if let Some(length) = length {
             self.lengths.insert(value, length);
@@ -180,7 +200,7 @@ impl FuncBuilder {
                 crate::types::array_view_buffer(&self.func().value_ref_type(*view))
                     .map(|binding| BufferUse::View(*result, binding))
             }
-            InstKind::Store { place, .. } => Some(BufferUse::Access(*place, ResourceAccess::Write)),
+            InstKind::Store { place, .. } => Some(BufferUse::PlaceAccess(*place, ResourceAccess::Write)),
             _ => None,
         });
         let id = self.inner.push_void_inst_with_span(kind, span)?;
@@ -202,20 +222,20 @@ impl FuncBuilder {
         let Some(accesses) = &mut self.buffer_accesses else {
             return;
         };
-        match event {
+        let (binding, access) = match event {
             BufferUse::View(place, binding) => {
                 accesses.places.insert(place, binding);
+                return;
             }
-            BufferUse::Access(place, access) => {
-                if let Some(&binding) = accesses.places.get(&place) {
-                    accesses
-                        .bindings
-                        .entry(binding)
-                        .and_modify(|old| *old = old.merge(access))
-                        .or_insert(access);
-                }
+            BufferUse::PlaceAccess(place, access) => {
+                let Some(&binding) = accesses.places.get(&place) else {
+                    return;
+                };
+                (binding, access)
             }
-        }
+            BufferUse::BindingAccess(binding, access) => (binding, access),
+        };
+        accesses.bindings.entry(binding).and_modify(|old| *old = old.merge(access)).or_insert(access);
     }
 
     pub(crate) fn record_length(&mut self, value: ValueRef, length: ValueRef) {

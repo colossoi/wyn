@@ -36,6 +36,7 @@ mod filter;
 pub(super) mod memory;
 mod packed;
 mod producer;
+mod repeated;
 pub(super) mod reduction;
 pub(super) mod scalar;
 pub(super) mod scan;
@@ -234,7 +235,9 @@ pub(super) fn lower(
         dispatch = plan.dispatch;
     } else if let Some(generated) = generated {
         let output = |slot: usize| slots.get(slot).map(|slot| slot.1);
-        for step in generated.steps {
+        let mut steps = generated.steps;
+        steps.reverse();
+        while let Some(step) = steps.pop() {
             let phase = match step {
                 dispatch::Step::Compact { event, extent, width } => filter::compact(
                     src,
@@ -270,6 +273,21 @@ pub(super) fn lower(
                 dispatch::Step::Region(plan) => bindings.region(
                     src, plan, name, &params, &mut arrays, ids.next_id(), prefix.len(), output,
                 )?,
+                dispatch::Step::Repeat(plan) => {
+                    let completion = repeated::emit(
+                        src, plan, name, &params, &mut arrays, &mut bindings, module, ids, &mut prefix,
+                    )?;
+                    for &step in src.vector(completion)?.iter().rev() {
+                        steps.push(dispatch::decode_step(src, step)?);
+                    }
+                    continue;
+                }
+                dispatch::Step::CopyBuffer(plan) => {
+                    let (width, copy) = bindings.copy(src, plan, &locals, &mut builder, &mut arrays, output)?;
+                    local_size = (width, 1, 1);
+                    dispatch = copy;
+                    continue;
+                }
                 dispatch::Step::PublishBuffer(plan) => {
                     bindings.publish(src, plan, &locals, &mut builder, &mut arrays)?;
                     continue;

@@ -117,6 +117,7 @@ pub(in crate::egglog) fn lower_region(
         None,
         src.storage_for(Activation::Invocation)?,
         LookupMap::default(),
+        ExtentBindings::default(),
     )
 }
 
@@ -139,6 +140,7 @@ pub(super) fn lower_region_with_arrays(
         Some(arrays),
         src.storage_for(Activation::Dispatch)?,
         LookupMap::default(),
+        ExtentBindings::default(),
     )
 }
 
@@ -152,12 +154,13 @@ fn emit_region(
     arrays: Option<&mut Arrays>,
     placement: StoragePlacement,
     values: LookupMap<TermId, ValueRef>,
+    extents: ExtentBindings,
 ) -> Result<Option<ValueRef>, OptimizeError> {
     let output = Values {
         calls: &mut Vec::new(),
         arrays,
         placement,
-        extents: ExtentBindings::default(),
+        extents,
         traversal,
         actual,
         src,
@@ -1654,6 +1657,7 @@ impl Values<'_, '_> {
                 self.arrays.as_deref_mut(),
                 src.callback_storage(self.placement)?,
                 LookupMap::default(),
+                ExtentBindings::default(),
             )?
             .ok_or_else(|| invalid("scatter index and value"))?;
             let Type::Constructed(TypeName::Tuple(2), fields) = builder.func().value_ref_type(pair) else {
@@ -1738,6 +1742,7 @@ impl Values<'_, '_> {
                     self.arrays.as_deref_mut(),
                     src.callback_storage(self.placement)?,
                     LookupMap::default(),
+                    ExtentBindings::default(),
                 )?
                 .ok_or_else(|| invalid("indexed reduction result"))?;
                 let place = target.at(builder, index, element)?;
@@ -1948,19 +1953,27 @@ impl Values<'_, '_> {
             )?;
             return result.deliver(to, self.builder);
         }
-        let accumulator = self.builder.new_place(params[0].1.clone());
+        let accumulator_type = src.carry_type(event, params[0].1.clone())?;
+        let item_type = src.carry_type(event, params[1].1.clone())?;
+        let mut extents = ExtentBindings::default();
+        if let Some(length) = src.fixed_carry_length(event)? {
+            for (symbol, _) in &params[..2] {
+                let length = crate::host::ScalarExpr::U32(length);
+                extents.lengths.insert(*symbol, length.clone());
+                extents.capacities.insert(*symbol, length);
+            }
+        }
+        let accumulator = self.builder.new_place(accumulator_type.clone());
         self.builder.push_void_inst(InstKind::Alloca { result: accumulator })?;
         store(self.builder, accumulator, neutral)?;
 
         // The serial traversal is a legal execution for this ordered combine.
         // The dispatch planner must opt into a parallel algorithm explicitly.
         let destination = if scan {
-            let element = collection_element(types::strip_existentials(&result_ty))
-                .ok_or_else(|| invalid("scan element"))?;
             Some(self.collective_target(
                 event,
                 types::strip_existentials(&result_ty),
-                &element,
+                &accumulator_type,
                 length,
                 to,
             )?)
@@ -1968,8 +1981,8 @@ impl Values<'_, '_> {
             None
         };
         serial_range(self.builder, length, |builder, index| {
-            let acc = builder.push_inst(InstKind::Load { place: accumulator }, params[0].1.clone())?.into();
-            let item = input.read(builder, index, &params[1].1)?;
+            let acc = builder.push_inst(InstKind::Load { place: accumulator }, accumulator_type.clone())?.into();
+            let item = input.read(builder, index, &item_type)?;
             let values = params
                 .iter()
                 .map(|(symbol, _)| *symbol)
@@ -1985,11 +1998,12 @@ impl Values<'_, '_> {
                 self.arrays.as_deref_mut(),
                 src.callback_storage(self.placement)?,
                 LookupMap::default(),
+                extents,
             )?
             .ok_or_else(|| invalid("combiner result"))?;
             store(builder, accumulator, next)?;
             if let Some(output) = &destination {
-                output.store(builder, index, &params[0].1, next)?;
+                output.store(builder, index, &accumulator_type, next)?;
             }
             Ok(())
         })?;
@@ -1997,7 +2011,7 @@ impl Values<'_, '_> {
             return result.finish(self.builder)?.deliver(to, self.builder);
         }
         let result =
-            self.builder.push_inst(InstKind::Load { place: accumulator }, params[0].1.clone())?.into();
+            self.builder.push_inst(InstKind::Load { place: accumulator }, accumulator_type)?.into();
         Output::Value(result).deliver(to, self.builder)
     }
 
@@ -2027,10 +2041,23 @@ impl Values<'_, '_> {
         let captured = captures.iter().map(|c| self.value(*c)).collect::<Result<Vec<_>, _>>()?;
         let mut steps = Vec::with_capacity(callbacks.len());
         for (index, &callback) in callbacks.iter().enumerate() {
-            let (params, body) = callback_body(src, callback)?;
+            let (mut params, body) = callback_body(src, callback)?;
             let operands = if index == 0 { inputs.len() } else { 1 };
             if params.len() != operands + captured.len() {
                 return Err(invalid("callback capture arity"));
+            }
+            if index == 0 {
+                for ((_, ty), &input) in params.iter_mut().zip(inputs) {
+                    let rank = nested_array_rank(ty);
+                    if rank > 0 {
+                        if let ("Result", [producer, slot]) = src.app(input)? {
+                            if src.usize(*slot)? == 0 {
+                                let extents = src.static_extents(*producer, rank + 1)?;
+                                *ty = resolve_static_extents(ty, &mut extents.into_iter().skip(1));
+                            }
+                        }
+                    }
+                }
             }
             steps.push((params, body));
         }
@@ -2166,6 +2193,7 @@ impl Values<'_, '_> {
                     self.arrays.as_deref_mut(),
                     src.callback_storage(self.placement)?,
                     LookupMap::default(),
+                    ExtentBindings::default(),
                 )?
                 .ok_or_else(|| invalid("filter predicate"))?;
                 let header = builder.current_block().ok_or_else(|| invalid("filter block"))?;
@@ -2223,6 +2251,7 @@ impl Values<'_, '_> {
                     self.arrays.as_deref_mut(),
                     src.callback_storage(self.placement)?,
                     uploads,
+                    ExtentBindings::default(),
                 )?;
                 if let Destination::Virtual = target {
                     output.store(
@@ -3837,7 +3866,7 @@ pub(super) fn invocation_value(
     }
 }
 
-fn grid_stride(
+pub(super) fn grid_stride(
     builder: &mut FuncBuilder,
     length: ValueRef,
     grid: Option<(u32, u32, u32)>,

@@ -184,7 +184,8 @@ pub(super) fn prepare(
             Step::ScanChunks(width) => (true, chunk_name.clone(), width),
             Step::ScanCarries(width) => (false, format!("{name}_carries"), width),
             Step::Compact { .. } | Step::Produce { .. } | Step::Continue { .. } | Step::Fold(_)
-            | Step::Region(_) | Step::SelectBuffer(_) | Step::PublishBuffer(_) | Step::Body(_) => {
+            | Step::Region(_) | Step::Repeat(_) | Step::CopyBuffer(_)
+            | Step::SelectBuffer(_) | Step::PublishBuffer(_) | Step::Body(_) => {
                 return Err(invalid("scan dispatch step"))
             }
         };
