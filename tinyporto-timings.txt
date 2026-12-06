@@ -136,3 +136,12 @@
 5.962 s | Release wyn build on unchanged TinyPorto, allocation-driven scalar readback through ProduceDispatch and shared draw count, run 1 of 3.
 5.537 s | Release wyn build on unchanged TinyPorto, allocation-driven scalar readback through ProduceDispatch and shared draw count, run 2 of 3.
 5.464 s | Release wyn build on unchanged TinyPorto, allocation-driven scalar readback through ProduceDispatch and shared draw count, run 3 of 3.
+6.177 s | Release wyn build on unchanged TinyPorto, guarded array producers and a host backing join for host-known branches, run 1 of 3.
+5.499 s | Release wyn build on unchanged TinyPorto, guarded array producers and a host backing join for host-known branches, run 2 of 3.
+5.455 s | Release wyn build on unchanged TinyPorto, guarded array producers and a host backing join for host-known branches, run 3 of 3.
+6.337 s | Release wyn build on unchanged TinyPorto, planned branch destinations, capacities, extents, and ordered region dispatches in egglog, run 1 of 3.
+5.395 s | Release wyn build on unchanged TinyPorto, planned branch destinations, capacities, extents, and ordered region dispatches in egglog, run 2 of 3.
+5.426 s | Release wyn build on unchanged TinyPorto, planned branch destinations, capacities, extents, and ordered region dispatches in egglog, run 3 of 3.
+6.133 s | Release wyn build on unchanged TinyPorto, shared destination and guarded direct arm writes for host-controlled branches, run 1 of 3.
+5.499 s | Release wyn build on unchanged TinyPorto, shared destination and guarded direct arm writes for host-controlled branches, run 2 of 3.
+5.639 s | Release wyn build on unchanged TinyPorto, shared destination and guarded direct arm writes for host-controlled branches, run 3 of 3.

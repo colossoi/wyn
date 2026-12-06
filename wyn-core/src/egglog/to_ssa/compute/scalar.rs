@@ -121,13 +121,13 @@ pub(in crate::egglog) fn planned_extent_value(
         ("Eq", [_, a, b]) => return binary(BinaryOperator::Equal, *a, *b),
         ("BinaryValue", [_, op, a, b]) => return binary(binary_operator(src, *op)?, *a, *b),
         ("If", [cond, yes, no]) => {
-            let (Some((cond, _)), Some((yes, ty)), Some((no, _))) = (read(*cond)?, read(*yes)?, read(*no)?)
+            let (Some(cond), Some((yes, ty)), Some((no, _))) = (read(*cond)?, read(*yes)?, read(*no)?)
             else {
                 return Ok(None);
             };
             (
                 ScalarExpr::If {
-                    condition: Box::new(cond),
+                    condition: Box::new(convert(cond, ScalarType::Bool)?),
                     yes: Box::new(yes),
                     no: Box::new(no),
                 },

@@ -283,6 +283,9 @@ pub fn prepare_host(
             include_str!("allocation_readback.egg"),
         )
     })?;
+    timing::time("egglog / host branch joins", || {
+        program.graph.parse_and_run_program(Some("host branch joins".into()), include_str!("host_branch_join.egg"))
+    })?;
     timing::time("egglog / partial evaluation reuse", || {
         program.graph.parse_and_run_program(Some("partial reuse".into()), include_str!("partial_reuse.egg"))
     })?;

@@ -380,6 +380,11 @@ impl Values<'_, '_> {
     }
 
     fn event_destination(&self, event: Event) -> Result<Destination, OptimizeError> {
+        if let Some((writer, view)) = self.arrays.as_ref().and_then(|arrays| arrays.dispatch_output) {
+            if event.id == writer {
+                return Ok(Destination::Buffer(view));
+            }
+        }
         match self.src.vector(event.types)? {
             [] => Ok(Destination::Discard),
             [_] => match self.src.output_dest(event.id, 0)? {

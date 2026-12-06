@@ -183,7 +183,8 @@ pub(super) fn prepare(
         let (chunks, stage_name, width) = match *step {
             Step::ScanChunks(width) => (true, chunk_name.clone(), width),
             Step::ScanCarries(width) => (false, format!("{name}_carries"), width),
-            Step::Compact { .. } | Step::Produce { .. } | Step::Continue { .. } | Step::Fold(_) => {
+            Step::Compact { .. } | Step::Produce { .. } | Step::Continue { .. } | Step::Fold(_)
+            | Step::Region(_) | Step::SelectBuffer(_) | Step::PublishBuffer(_) | Step::Body(_) => {
                 return Err(invalid("scan dispatch step"))
             }
         };

@@ -140,6 +140,7 @@
     (Virtual)
     (BufferView ResourceId i64 Dimensions Dimensions) ; element offset, shape, element strides
     (OutputParameter i64)
+    (DispatchTemporary EventId i64)
     (Discard))
 (function OutputDest (EventId i64) DestId :no-merge)
 (function DestRep (DestId) Destination :no-merge)

@@ -29,6 +29,7 @@ pub(in crate::egglog) struct Arrays {
     pub scratch: Vec<StorageBindingDecl>,
     pub next: u32,
     pub prefix_results: LookupMap<TermId, Option<ValueRef>>,
+    pub dispatch_output: Option<(TermId, ValueRef)>,
     pub prefix_scalar_reads: LookupMap<TermId, (ScalarExpr, ScalarType)>,
     pub fold_input: Option<ValueRef>,
     pub partial_reduction_inputs: LookupMap<TermId, ValueRef>,
@@ -194,6 +195,14 @@ impl Arrays {
                     args: vec![end, start],
                 };
                 Ok(Some(super::scalar::convert((count, to), ScalarType::U32)?))
+            }
+            ("GroupCountExtent", [domain, width, minimum, maximum]) => {
+                let Some(domain) = self.extent_in_scope(src, *domain, scope)? else {
+                    return Ok(None);
+                };
+                Ok(Some(super::reduction::chunk_count(
+                    &domain, src.u32(*width)?, src.u32(*minimum)?, src.u32(*maximum)?,
+                )))
             }
             ("MaximumExtent", [a, b]) => {
                 let (Some(a), Some(b)) = (

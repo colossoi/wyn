@@ -26,6 +26,7 @@
     (SelectedExtent Expr Extent Extent)
     (MaximumExtent Extent Extent)
     (SumExtent Extent Extent)
+    (GroupCountExtent Extent i64 i64 i64)
     (LayoutExtent))
 (function LogicalExtent (Expr) Extent :no-merge)
 (function ScalarExtent (Expr) Extent :no-merge)

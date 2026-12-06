@@ -295,7 +295,12 @@
     (ReadbackDispatchValue EventId Type))
 (sort DispatchValues (Set DispatchValue))
 (sort DispatchExtents (Set Extent))
+(datatype DispatchAllocation (DispatchBuffer Destination Type Extent))
 (datatype DispatchStep
+    (RegionDispatch Region EventId DispatchAllocation Extent Launch Extent)
+    (SelectBuffer EventId DispatchAllocation Expr Destination Destination Destination Extent)
+    (PublishBuffer EventId Destination Type Extent)
+    (BodyDispatch Launch)
     (CompactDispatch i64 Extent i64)
     (ScanChunksDispatch i64)
     (FoldDispatch i64)

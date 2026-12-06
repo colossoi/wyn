@@ -162,6 +162,21 @@ fn cpu_known_branch_shapes_need_no_device_readback() {
 
 #[test]
 fn branch_selects_the_buffer_and_length_from_the_same_arm() {
+    #[derive(Default)]
+    struct BranchTrace {
+        backend: Trace,
+        allocations: Vec<u64>,
+    }
+
+    impl Backend for BranchTrace {
+        fn call(&mut self, program: &Program, name: &str, args: &[Value]) -> Result<Value> {
+            if name == "gpu-alloc" {
+                self.allocations.push(args[0].u64()?);
+            }
+            self.backend.call(program, name, args)
+        }
+    }
+
     let source = pipeline::source(
         "entry choose(xs: []i32, ys: []i32) []i32 =
            if length(xs) > 2 then map(|x| x + 1, xs)
@@ -174,20 +189,28 @@ fn branch_selects_the_buffer_and_length_from_the_same_arm() {
             ShaderFormat::Wgsl => lower_ssa_to_wgsl_with_program(ssa.clone()).unwrap().program,
         };
         let entry = &compiled.entries[0];
-        let joins: Vec<_> = entry
-            .operations
-            .iter()
-            .filter_map(|op| match op {
-                Operation::JoinBuffer { target, .. } => Some(*target),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(entry.results, joins);
-        assert!(entry.allocations().all(|allocation| !joins.contains(&allocation.resource())));
+        assert!(entry.operations.iter().all(|op| !matches!(op, Operation::JoinBuffer { .. })));
+        let [result] = entry.results.as_slice() else {
+            panic!("one array result")
+        };
+        assert_eq!(
+            entry.allocations().map(|allocation| allocation.resource()).collect::<Vec<_>>(),
+            [*result]
+        );
+        assert_eq!(
+            compiled
+                .interface
+                .frame_graph
+                .passes
+                .iter()
+                .filter(|pass| pass.writes.iter().any(|write| write.resource == result.0))
+                .count(),
+            2
+        );
         compiled.to_rust_wgpu("branch", format).unwrap();
         let program = Program::parse(&compiled.to_whl("branch", format).unwrap()).unwrap();
         for (xs, ys, expected) in [(1, 5, 5), (3, 5, 3), (1, 0, 0)] {
-            let mut backend = Trace::default();
+            let mut backend = BranchTrace::default();
             let inputs = program
                 .entry("choose")
                 .unwrap()
@@ -199,10 +222,117 @@ fn branch_selects_the_buffer_and_length_from_the_same_arm() {
                         "ys" => ys,
                         name => panic!("unexpected input {name}"),
                     };
-                    backend.input(vec![0; count * 4])
+                    backend.backend.input(vec![0; count * 4])
                 })
                 .collect::<Vec<_>>();
             let result = program.run("choose", &inputs, &mut backend).unwrap();
+            assert_eq!(backend.allocations, [u64::try_from(expected.max(1) * 4).unwrap()]);
+            assert_eq!(
+                backend.backend.buffers[&result.handle().unwrap()].len(),
+                expected * 4
+            );
+            assert_eq!(
+                backend.backend.dispatches.iter().filter(|(_, groups)| !groups.contains(&0)).count(),
+                1
+            );
+            assert!(backend.backend.device_reads.is_empty());
+        }
+    }
+}
+
+#[test]
+fn independent_branch_joins_select_each_result_extent() {
+    let source = pipeline::source(
+        "entry choose_both(xs:[]i32,ys:[]i32,zs:[]i32,ws:[]i32) ([]i32,[]i32) =
+            let a = if length(xs) > 2 then map(|x|x+1,xs) else map(|y|y*2,ys) in
+            let b = if length(zs) > 3 then map(|z|z+2,zs) else map(|w|w*3,ws) in
+            (a,b)",
+    );
+    let ssa = pipeline::lower(&source, CodegenTarget::Wgsl);
+    let compiled = lower_ssa_to_wgsl_with_program(ssa).unwrap().program;
+    let entry = &compiled.entries[0];
+    assert!(entry.operations.iter().all(|op| !matches!(op, Operation::JoinBuffer { .. })));
+    assert_eq!(entry.results.len(), 2);
+    assert_eq!(
+        entry
+            .allocations()
+            .map(|allocation| allocation.resource())
+            .collect::<std::collections::BTreeSet<_>>(),
+        entry.results.iter().copied().collect(),
+    );
+    for result in &entry.results {
+        assert_eq!(
+            compiled
+                .interface
+                .frame_graph
+                .passes
+                .iter()
+                .filter(|pass| pass.writes.iter().any(|write| write.resource == result.0))
+                .count(),
+            2
+        );
+    }
+    let host = Program::parse(&compiled.to_whl("joins", ShaderFormat::Wgsl).unwrap()).unwrap();
+    let entry = host.entry("choose_both").unwrap();
+    for (lengths, expected) in [([1, 5, 6, 7], [5, 6]), ([3, 5, 1, 7], [3, 7])] {
+        let mut backend = Trace::default();
+        let args = entry
+            .parameters
+            .iter()
+            .map(|parameter| {
+                let i = ["xs", "ys", "zs", "ws"]
+                    .iter()
+                    .position(|&name| name == parameter.source_name())
+                    .unwrap();
+                backend.input(vec![0; lengths[i] * 4])
+            })
+            .collect::<Vec<_>>();
+        let result = host.run("choose_both", &args, &mut backend).unwrap();
+        let results = result.list().unwrap();
+        assert_eq!(results.len(), 2);
+        for (result, length) in results.iter().zip(expected) {
+            assert_eq!(backend.buffers[&result.handle().unwrap()].len(), length * 4);
+        }
+        assert_ne!(results[0].handle().unwrap(), results[1].handle().unwrap());
+        assert_eq!(
+            backend.dispatches.iter().filter(|(_, groups)| !groups.contains(&0)).count(),
+            2
+        );
+        assert!(backend.device_reads.is_empty());
+    }
+}
+
+#[test]
+fn scan_consumes_the_selected_branch_buffer_and_extent() {
+    let source = pipeline::source(
+        "entry scanned(xs:[]i32, ys:[]i32) []i32 =
+            let selected = if length(xs) > 2 then map(|x|x+1,xs) else map(|y|y*2,ys) in
+            scan((+),0i32,selected)",
+    );
+    let ssa = pipeline::lower(&source, CodegenTarget::Portable);
+    for format in [ShaderFormat::Spirv, ShaderFormat::Wgsl] {
+        let host = match format {
+            ShaderFormat::Spirv => lower_ssa_to_spirv(ssa.clone()).unwrap().program,
+            ShaderFormat::Wgsl => lower_ssa_to_wgsl_with_program(ssa.clone()).unwrap().program,
+        };
+        assert_shared_branch_backing(&host);
+        let program = Program::parse(&host.to_whl("scan", format).unwrap()).unwrap();
+        let entry = program.entry("scanned").unwrap();
+        for (x, y, expected) in [(1, 5, 5), (3, 5, 3), (1, 0, 0)] {
+            let mut backend = Trace::default();
+            let args = entry
+                .parameters
+                .iter()
+                .map(|parameter| {
+                    let len = match parameter.source_name() {
+                        "xs" => x,
+                        "ys" => y,
+                        name => panic!("unexpected input {name}"),
+                    };
+                    backend.input(vec![0; len * 4])
+                })
+                .collect::<Vec<_>>();
+            let result = program.run("scanned", &args, &mut backend).unwrap();
             assert_eq!(backend.buffers[&result.handle().unwrap()].len(), expected * 4);
             assert!(backend.device_reads.is_empty());
         }
@@ -244,26 +374,39 @@ fn a_later_dispatch_consumes_the_selected_branch_buffer() {
     );
     let ssa = pipeline::lower(&source, CodegenTarget::Wgsl);
     let compiled = lower_ssa_to_wgsl_with_program(ssa).unwrap().program;
-    let operations = &compiled.entries[0].operations;
-    let (join, target) = operations
+    assert_shared_branch_backing(&compiled);
+}
+
+fn assert_shared_branch_backing(program: &wyn_host::Program) {
+    let entry = &program.entries[0];
+    assert!(entry.operations.iter().all(|op| !matches!(op, Operation::JoinBuffer { .. })));
+    let dispatches = entry
+        .operations
         .iter()
-        .enumerate()
-        .find_map(|(index, op)| match op {
-            Operation::JoinBuffer { target, .. } => Some((index, *target)),
-            _ => None,
+        .filter_map(|operation| {
+            let Operation::Dispatch { pipeline, stage, .. } = operation else {
+                return None;
+            };
+            program
+                .interface
+                .frame_graph
+                .passes
+                .iter()
+                .find(|pass| pass.pipeline_index == *pipeline && pass.stage_index == *stage)
         })
-        .expect("selected array backing");
-    let consumer = compiled
-        .interface
-        .frame_graph
-        .passes
-        .iter()
-        .find(|pass| pass.reads.iter().any(|read| read.resource == target.0))
-        .expect("dispatch reading the selected array");
-    assert!(operations[join + 1..].iter().any(|operation| matches!(operation,
-        Operation::Dispatch { pipeline, stage, .. }
-            if (*pipeline, *stage) == (consumer.pipeline_index, consumer.stage_index)
-    )));
+        .collect::<Vec<_>>();
+    let [first, second, rest @ ..] = dispatches.as_slice() else {
+        panic!("branch producers")
+    };
+    assert_eq!(first.writes, second.writes);
+    let [backing] = first.writes.as_slice() else {
+        panic!("one shared branch backing")
+    };
+    assert_eq!(
+        entry.allocations().filter(|allocation| allocation.resource().0 == backing.resource).count(),
+        1
+    );
+    assert!(rest.iter().any(|pass| pass.reads.iter().any(|read| read.resource == backing.resource)));
 }
 
 #[test]

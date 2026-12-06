@@ -26,6 +26,10 @@ pub(super) enum Step {
         maps: TermId,
         extents: TermId,
     },
+    Region(TermId),
+    SelectBuffer(TermId),
+    PublishBuffer(TermId),
+    Body(TermId),
     Produce {
         events: TermId,
         exports: TermId,
@@ -76,6 +80,10 @@ fn decode_step(src: &Decode<'_>, step: TermId) -> Result<Step, OptimizeError> {
             maps: *maps,
             extents: *extents,
         }),
+        ("RegionDispatch", _) => Ok(Step::Region(step)),
+        ("SelectBuffer", _) => Ok(Step::SelectBuffer(step)),
+        ("PublishBuffer", _) => Ok(Step::PublishBuffer(step)),
+        ("BodyDispatch", [launch]) => Ok(Step::Body(*launch)),
         ("ProduceDispatch", [events, exports, launch, extent]) => Ok(Step::Produce {
             events: *events,
             exports: *exports,

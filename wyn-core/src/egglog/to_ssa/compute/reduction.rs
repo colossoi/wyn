@@ -290,7 +290,7 @@ pub(super) fn leader(builder: &mut FuncBuilder) -> Result<ValueRef, OptimizeErro
 
 pub(super) fn grid_count(grid: Option<(u32, u32, u32)>, count: &ScalarExpr, width: u32) -> ScalarExpr {
     grid.map_or_else(
-        || chunk_count(count, width, 65_535),
+        || chunk_count(count, width, 1, 65_535),
         |(x, y, z)| ScalarExpr::U32(x * y * z),
     )
 }
@@ -305,7 +305,7 @@ pub(super) fn collective_grid_count(
     if grid.is_some() {
         return Ok(grid_count(grid, count, width));
     }
-    Ok(chunk_count(count, width, src.staged_workgroup_limit(name)?))
+    Ok(chunk_count(count, width, 1, src.staged_workgroup_limit(name)?))
 }
 
 pub(super) fn grid_dispatch(
@@ -328,9 +328,9 @@ pub(super) fn grid_dispatch(
     }
 }
 
-fn chunk_count(count: &ScalarExpr, width: u32, limit: u32) -> ScalarExpr {
+pub(super) fn chunk_count(count: &ScalarExpr, width: u32, minimum: u32, limit: u32) -> ScalarExpr {
     if let ScalarExpr::U32(count) = count {
-        return ScalarExpr::U32(count.div_ceil(width).clamp(1, limit));
+        return ScalarExpr::U32(count.div_ceil(width).clamp(minimum, limit));
     }
     let apply = |op: &str, args| ScalarExpr::Apply {
         op: op.into(),
@@ -346,7 +346,7 @@ fn chunk_count(count: &ScalarExpr, width: u32, limit: u32) -> ScalarExpr {
         no: Box::new(ScalarExpr::U32(0)),
     };
     let rounded = apply("add", vec![div, extra]);
-    let nonempty = apply("max", vec![rounded, ScalarExpr::U32(1)]);
+    let nonempty = apply("max", vec![rounded, ScalarExpr::U32(minimum)]);
     apply("min", vec![nonempty, ScalarExpr::U32(limit)])
 }
 

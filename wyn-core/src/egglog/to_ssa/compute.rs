@@ -24,12 +24,13 @@ use crate::ssa::builder::FuncBuilder;
 use crate::ssa::layout::storage_value_type;
 use crate::ssa::types::{ConstantValue, EntryPoint as ShaderEntry, InstKind, Terminator, ValueRef};
 use crate::types::{self, Type, TypeExt, TypeName};
-use crate::{BindingRef, EntryId, LookupMap, ResourceAccess};
+use crate::{BindingRef, EntryId, LookupMap, LookupSet, ResourceAccess};
 use egglog_engine::TermId;
 use memory::{bytes, view, Arrays, LoopUpload};
 use std::num::NonZeroU32;
 use wyn_base::IdSource;
 
+mod branch;
 mod dispatch;
 mod filter;
 pub(super) mod memory;
@@ -141,6 +142,7 @@ pub(super) fn lower(
         scratch: vec![],
         next: *next,
         prefix_results: LookupMap::default(),
+        dispatch_output: None,
         prefix_scalar_reads: LookupMap::default(),
         fold_input: None,
         partial_reduction_inputs: LookupMap::default(),
@@ -200,22 +202,9 @@ pub(super) fn lower(
         }
         slots.push((ty, binding, *aliases, borrowed.is_some()));
     }
-    let mut actual = None;
-    if let ([(_, binding, _, _)], ("Result", [event, _])) = (slots.as_slice(), src.app(ret)?) {
-        if let Some([cond, yes, no]) = src.conditional_map_inputs(*event)? {
-            let get = |id| locals.get(&id).copied().ok_or_else(|| invalid("conditional map input"));
-            let yes = array_length(&mut builder, get(yes)?)?;
-            let no = array_length(&mut builder, get(no)?)?;
-            let uint = Type::Constructed(TypeName::UInt(32), vec![]);
-            let size = builder.push_inst(InstKind::select(no, yes, get(cond)?), uint)?.into();
-            let (ty, _, _, _) = &slots[0];
-            let element = collection_element(types::strip_existentials(ty))
-                .ok_or_else(|| invalid("conditional map element"))?;
-            let dest = view(&mut builder, *binding, &element, size)?;
-            actual = Some(dest);
-        }
-    }
     let mut prefix = Vec::new();
+    let mut joined_bindings = LookupSet::default();
+    let mut bindings = branch::Bindings::default();
     let generated = dispatch::plan(src, name)?;
     let mut single_publisher = None;
     if let Traversal::StagedScan(width) = traversal {
@@ -244,6 +233,7 @@ pub(super) fn lower(
         prefix.extend(plan.stages);
         dispatch = plan.dispatch;
     } else if let Some(generated) = generated {
+        let output = |slot: usize| slots.get(slot).map(|slot| slot.1);
         for step in generated.steps {
             let phase = match step {
                 dispatch::Step::Compact { event, extent, width } => filter::compact(
@@ -277,6 +267,33 @@ pub(super) fn lower(
                     launch,
                     extent,
                 )?,
+                dispatch::Step::Region(plan) => bindings.region(
+                    src, plan, name, &params, &mut arrays, ids.next_id(), prefix.len(), output,
+                )?,
+                dispatch::Step::PublishBuffer(plan) => {
+                    bindings.publish(src, plan, &locals, &mut builder, &mut arrays)?;
+                    continue;
+                }
+                dispatch::Step::SelectBuffer(plan) => {
+                    let (binding, join) = bindings.join(
+                        src, plan, &locals, &mut builder, &mut arrays, module.pipelines.len(), output,
+                    )?;
+                    joined_bindings.insert(binding);
+                    module.buffer_joins.push(join);
+                    continue;
+                }
+                dispatch::Step::Body(launch) => {
+                    let ("Launch1D", [groups, width, mode]) = src.app(launch)? else {
+                        return Err(invalid("dispatch body launch"));
+                    };
+                    if !matches!(src.app(*mode)?, ("SerialRange", [])) {
+                        return Err(invalid("dispatch body traversal"));
+                    }
+                    traversal = Traversal::SerialRange;
+                    local_size = (src.u32(*width)?, 1, 1);
+                    dispatch = DispatchSize::Fixed { x: src.u32(*groups)?, y: 1, z: 1, explicit: true };
+                    continue;
+                }
                 dispatch::Step::Fold(width) => {
                     traversal = Traversal::StagedFold(width);
                     continue;
@@ -401,6 +418,21 @@ pub(super) fn lower(
         let value = upload_scalar(src, transfer, &shader_name, &mut arrays, &mut builder, module)?;
         arrays.map_uploads.entry(event).or_default().insert(expression, value);
     }
+    let mut actual = None;
+    if let ([(_, binding, _, _)], ("Result", [event, _])) = (slots.as_slice(), src.app(ret)?) {
+        if let Some([cond, yes, no]) = src.conditional_map_inputs(*event)?.filter(|_| !arrays.prefix_results.contains_key(event)) {
+            let get = |id| locals.get(&id).copied().ok_or_else(|| invalid("conditional map input"));
+            let yes = array_length(&mut builder, get(yes)?)?;
+            let no = array_length(&mut builder, get(no)?)?;
+            let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+            let size = builder.push_inst(InstKind::select(no, yes, get(cond)?), uint)?.into();
+            let (ty, _, _, _) = &slots[0];
+            let element = collection_element(types::strip_existentials(ty))
+                .ok_or_else(|| invalid("conditional map element"))?;
+            let dest = view(&mut builder, *binding, &element, size)?;
+            actual = Some(dest);
+        }
+    }
     let host_result =
         if src.executes_on_host(name)? { Some(scalar::lower(src, body, &arrays)?) } else { None };
     let result = lower_region_with_arrays(
@@ -448,7 +480,10 @@ pub(super) fn lower(
             (live, length, shape)
         } else if let Some(element) = element {
             let source = if borrowed { Some(binding) } else { types::array_view_buffer(&physical) };
-            let extent = src.published_capacity(entry, i)?;
+            let extent = match bindings.capacity(binding) {
+                Some(capacity) => capacity,
+                None => src.published_capacity(entry, i)?,
+            };
             let count = if matches!(src.app(extent)?, ("LayoutExtent", [])) {
                 flat_layout.as_ref().ok_or_else(|| invalid("planned layout capacity"))?.count.clone()
             } else {
@@ -616,7 +651,9 @@ pub(super) fn lower(
                     target: None,
                 },
             });
-            accesses.insert(binding, ResourceAccess::Write);
+            if bindings.capacity(binding).is_none() && !joined_bindings.contains(&binding) {
+                accesses.insert(binding, ResourceAccess::Write);
+            }
         }
         for &alias in src.vector(aliases)? {
             let ("SourceField", [ordinal, label, kind]) = src.app(alias)? else {
