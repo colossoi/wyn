@@ -163,22 +163,21 @@ pub fn schedule_with_cost_model(
             None,
             &format!("(ResidentWorkgroups {})", costs.resident_workgroups),
         )?;
+        program.graph.parse_and_run_program(
+            None,
+            "(run-schedule (saturate map-legality) (saturate parallel-maps) indexed-group-scheduling)",
+        )?;
+        program.graph.parse_and_run_program(
+            Some("row collective candidates".into()),
+            include_str!("workgroup_rows.egg"),
+        )?;
         if subgroups {
-            program.graph.parse_and_run_program(
-                None,
-                "(run-schedule (saturate map-legality) (saturate parallel-maps) indexed-group-scheduling)",
-            )?;
             program.graph.parse_and_run_program(
                 Some("native subgroup planning".into()),
                 include_str!("subgroups.egg"),
             )?;
-            program.graph.parse_and_run_program(None, "(run-schedule execution-geometry)")
-        } else {
-            program.graph.parse_and_run_program(
-                None,
-                "(run-schedule (saturate map-legality) (saturate parallel-maps) indexed-group-scheduling execution-geometry)",
-            )
         }
+        program.graph.parse_and_run_program(None, "(run-schedule row-collective-launch execution-geometry)")
     })?;
     Ok(program.advance())
 }

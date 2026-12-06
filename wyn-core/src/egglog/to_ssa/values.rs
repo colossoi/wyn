@@ -30,6 +30,8 @@ mod rectangular;
 mod stream;
 #[path = "subgroups.rs"]
 mod subgroups;
+#[path = "workgroup_rows.rs"]
+mod workgroup_rows;
 use stream::VirtualArray;
 
 /// Actual output of one invocation in this SSA function.
@@ -2027,6 +2029,12 @@ impl Values<'_, '_> {
             };
             return self.subgroup_rows(event, *input, array_type, to, plan);
         }
+        if let Some(Traversal::WorkgroupRows(plan)) = self.traversal {
+            let ([callback], [input]) = (callbacks, inputs) else {
+                return Err(invalid("workgroup row operands"));
+            };
+            return self.workgroup_rows(event, *callback, *input, array_type, to, plan);
+        }
         if let Some(Traversal::RectangularMap(width)) = self.traversal {
             return self.rectangular_map(event, callbacks, inputs, captures, array_type, to, Some(width));
         }
@@ -2286,7 +2294,8 @@ impl Values<'_, '_> {
                 | Traversal::AtomicIndexed(_)
                 | Traversal::RangeScatter { .. }
                 | Traversal::WorkgroupFilter(_)
-                | Traversal::SubgroupRows(_),
+                | Traversal::SubgroupRows(_)
+                | Traversal::WorkgroupRows(_),
             ) => {
                 return Err(invalid("workgroup collective selected for map"));
             }
@@ -3302,7 +3311,7 @@ fn scan_phase(
             literal(0),
             length,
             read,
-            values,
+            ArrayPlace::Value(values),
             neutral,
             element,
             combine,
@@ -3318,7 +3327,7 @@ fn scan_phase(
             carries,
         } => {
             let total = scan_tiles(
-                builder, width, first, count, read, output, neutral, element, combine,
+                builder, width, first, count, read, ArrayPlace::Value(output), neutral, element, combine,
             )?;
             let slot = ArrayPlace::Value(carries).at(builder, group, element)?;
             let lane = invocation_value(builder, known.local_id, &uint)?;
@@ -3386,7 +3395,7 @@ fn scan_tiles(
     first: ValueRef,
     count: ValueRef,
     read: impl Fn(&mut FuncBuilder, ValueRef) -> Result<ValueRef, OptimizeError>,
-    output: ValueRef,
+    output: ArrayPlace,
     neutral: ValueRef,
     element: &Type,
     combine: impl Fn(&mut FuncBuilder, ValueRef, ValueRef) -> Result<ValueRef, OptimizeError>,
@@ -3421,7 +3430,7 @@ fn scan_tiles(
         let previous = builder.push_inst(InstKind::Load { place: carry }, element.clone())?.into();
         let prefix = combine(builder, previous, prefix)?;
         guard_if(builder, active, |builder| {
-            let slot = ArrayPlace::Value(output).at(builder, index, element)?;
+            let slot = output.at(builder, index, element)?;
             store(builder, slot, prefix)
         })?;
         store(builder, own, prefix)?;

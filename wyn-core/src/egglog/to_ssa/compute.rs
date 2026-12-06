@@ -172,6 +172,13 @@ pub(super) fn lower(
         dispatch = DispatchSize::linear(extent_expr(count), launch.width)
             .map_err(|error| OptimizeError::Output(error.to_string()))?;
     }
+    if let Traversal::WorkgroupRows(plan) = traversal {
+        let Some(rows) = arrays.input_length(plan.source)? else {
+            return Err(invalid("workgroup row count"));
+        };
+        let groups = reduction::chunk_count(&rows, 1, 0, plan.limit);
+        dispatch = reduction::grid_dispatch(None, rows, groups);
+    }
     let mut slots = Vec::new();
     let fields = src.vector(outputs)?;
     for (i, &slot) in fields.iter().enumerate() {

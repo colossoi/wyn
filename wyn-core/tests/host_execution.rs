@@ -691,21 +691,30 @@ fn empty_maps_launch_no_work_despite_nonzero_storage_capacity() {
 }
 
 #[test]
-fn segmented_collectives_launch_per_row_without_row_scratch_allocations() {
-    let source = "entry main(xs:[][513]i32) [][513]i32=map(|row|scan((+),0,row),xs)";
+fn segmented_collectives_choose_launches_by_row_width_without_scratch_allocations() {
+    let source = "
+        entry short_rows(xs:[][4]i32) [][4]i32=map(|row|scan((+),0,row),xs)
+        entry wide_rows(xs:[][513]i32) [][513]i32=map(|row|scan((+),0,row),xs)
+    ";
     let program = generated(source);
-    for rows in [0, 1, 3, 129] {
-        let mut backend = Trace::default();
-        let input = backend.input(vec![0; rows * 513 * 4]);
-        let result = program.run("main", &[input], &mut backend).unwrap();
-        assert!(backend.buffers[&result.handle().unwrap()].len() >= rows * 513 * 4);
-        assert_eq!(backend.dispatches.len(), 1);
-        assert_eq!(backend.dispatches[0].1, [rows as u32, 1, 1]);
-        assert_eq!(
-            backend.buffers.len(),
-            2,
-            "only the input and final result are allocated"
-        );
+    for (entry, columns, rows_per_group) in [("short_rows", 4, 128), ("wide_rows", 513, 1)] {
+        for rows in [0usize, 1, 3, 129] {
+            let mut backend = Trace::default();
+            let input = backend.input(vec![0; rows * columns * 4]);
+            let result = program.run(entry, &[input], &mut backend).unwrap();
+            assert!(backend.buffers[&result.handle().unwrap()].len() >= rows * columns * 4);
+            assert_eq!(backend.dispatches.len(), 1, "{entry}");
+            assert_eq!(
+                backend.dispatches[0].1,
+                [rows.div_ceil(rows_per_group) as u32, 1, 1],
+                "{entry}"
+            );
+            assert_eq!(
+                backend.buffers.len(),
+                2,
+                "{entry} only allocates the input and final result"
+            );
+        }
     }
 }
 

@@ -1,0 +1,38 @@
+; Recognize direct folds over fixed-width rows independently of launch policy.
+(ruleset row-collective-candidates)
+(relation RowCollectiveOp (Operation Expr bool))
+(rule ((= op (Scan combine))) ((RowCollectiveOp op combine true)) :ruleset row-collective-candidates)
+(rule ((= op (Reduce combine))) ((RowCollectiveOp op combine false)) :ruleset row-collective-candidates)
+(relation RowCollectiveCallback (Expr i64 Expr Expr Type bool))
+(rule ((RectangularLane callback body row)
+       (= body (RegionDef (set-of (Eval fold op operands results)) orders (Result fold 0)))
+       (RowCollectiveOp op combine scan)
+       (= 2 (vec-length operands)) (= seed (vec-get operands 0))
+       (= (Param row row-type) (vec-get operands 1))
+       (FixedScalarArrayLength row-type columns)
+       (ScalarArrayElement row-type element) (!= element (TyBool)))
+      ((RowCollectiveCallback callback columns combine seed element scan)) :ruleset row-collective-candidates)
+(relation RowCollectiveCandidate (String SymbolId Type i64 Expr Expr Type bool))
+(rule ((KernelRegion name region) (AutomaticGrid name) (ImplicitKernelOutput name 0)
+       (= region (RegionDef (set-of (Eval map (Map (vec-of callback)) inputs outputs)) orders (Result map 0)))
+       (= inputs (vec-of (Param source source-type))) (StorageShaderParameter source)
+       (CollectionRank source-type 2) (FixedCollectionAxis source-type 1 columns)
+       (RowCollectiveCallback callback columns combine seed element scan) (> columns 0))
+      ((RowCollectiveCandidate name source source-type columns combine seed element scan))
+      :ruleset row-collective-candidates)
+
+; A short row can finish in one invocation without paying for a shared bank
+; or barriers. This cutoff is a portable heuristic.
+(let $row-lane-limit 16)
+(ruleset row-collective-launch)
+(rule ((RowCollectiveCandidate name source ty columns combine seed element scan)
+       (ParallelMapCallback combine) (ReductionScalarLiteral seed) (<= columns $row-lane-limit))
+      ((set (EntryLaunch name) (Launch1D 0 128 (GridStride)))) :ruleset row-collective-launch)
+
+; Longer rows tile within a workgroup when native subgroup selection did not apply.
+(rule ((RowCollectiveCandidate name source ty columns combine seed element scan)
+       (ParallelMapCallback combine) (ReductionScalarLiteral seed) (> columns $row-lane-limit))
+      ((set (EntryLaunch name) (Launch1D 0 128 (WorkgroupRows source columns 65535 scan))))
+      :ruleset row-collective-launch)
+
+(run-schedule (saturate row-collective-candidates))

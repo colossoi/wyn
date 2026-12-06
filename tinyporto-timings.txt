@@ -157,3 +157,9 @@
 5.447 s | Release wyn build on unchanged TinyPorto, explicit shader length bindings and fixed nested product row extents and destinations, run 1 of 3.
 5.476 s | Release wyn build on unchanged TinyPorto, explicit shader length bindings and fixed nested product row extents and destinations, run 2 of 3.
 5.501 s | Release wyn build on unchanged TinyPorto, explicit shader length bindings and fixed nested product row extents and destinations, run 3 of 3.
+6.313 s | Release wyn build on unchanged TinyPorto, cooperative fixed-width row scans and reductions with one workgroup per row, run 1 of 3.
+5.399 s | Release wyn build on unchanged TinyPorto, cooperative fixed-width row scans and reductions with one workgroup per row, run 2 of 3.
+5.494 s | Release wyn build on unchanged TinyPorto, cooperative fixed-width row scans and reductions with one workgroup per row, run 3 of 3.
+6.053 s | Release wyn build on unchanged TinyPorto, shared row-collective candidates with per-invocation short rows and cooperative wide rows, run 1 of 3.
+5.628 s | Release wyn build on unchanged TinyPorto, shared row-collective candidates with per-invocation short rows and cooperative wide rows, run 2 of 3.
+5.544 s | Release wyn build on unchanged TinyPorto, shared row-collective candidates with per-invocation short rows and cooperative wide rows, run 3 of 3.
