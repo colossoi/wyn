@@ -154,3 +154,6 @@
 5.708 s | Release wyn build on unchanged TinyPorto, composed repeat with region dispatches, explicit carries and planned completion, run 1 of 3.
 5.531 s | Release wyn build on unchanged TinyPorto, composed repeat with region dispatches, explicit carries and planned completion, run 2 of 3.
 5.617 s | Release wyn build on unchanged TinyPorto, composed repeat with region dispatches, explicit carries and planned completion, run 3 of 3.
+5.447 s | Release wyn build on unchanged TinyPorto, explicit shader length bindings and fixed nested product row extents and destinations, run 1 of 3.
+5.476 s | Release wyn build on unchanged TinyPorto, explicit shader length bindings and fixed nested product row extents and destinations, run 2 of 3.
+5.501 s | Release wyn build on unchanged TinyPorto, explicit shader length bindings and fixed nested product row extents and destinations, run 3 of 3.

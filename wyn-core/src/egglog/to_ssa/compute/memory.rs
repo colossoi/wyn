@@ -51,6 +51,14 @@ pub(in crate::egglog) struct ExtentBindings {
     pub field_capacities: LookupMap<(SymbolId, u32), ScalarExpr>,
 }
 
+impl ExtentBindings {
+    pub(in crate::egglog) fn bind_fixed_collection(&mut self, symbol: SymbolId, length: u32) {
+        let length = ScalarExpr::U32(length);
+        self.lengths.insert(symbol, length.clone());
+        self.capacities.insert(symbol, length);
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::egglog) struct FlatLayout {
     pub binding: BindingRef,

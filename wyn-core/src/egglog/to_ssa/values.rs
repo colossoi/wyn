@@ -1762,7 +1762,7 @@ impl Values<'_, '_> {
     ) -> Result<(ArrayPlace, Output), OptimizeError> {
         match self.collective_target(event, array, element, length, to)? {
             CollectiveTarget::Array(place, output) => Ok((place, output)),
-            CollectiveTarget::Product(_) => Err(invalid("single collection destination")),
+            CollectiveTarget::Product(..) => Err(invalid("single collection destination")),
         }
     }
 
@@ -1777,9 +1777,7 @@ impl Values<'_, '_> {
         use CollectiveTarget::Array;
         match to {
             Destination::Buffer(view) => return Ok(Array(ArrayPlace::Value(view), Output::Delivered(to))),
-            Destination::Place(place) => {
-                return Ok(Array(ArrayPlace::Local(place, length), Output::Delivered(to)));
-            }
+            Destination::Place(place) => return CollectiveTarget::into_place(self.builder, place, length),
             Destination::Virtual | Destination::Discard => {}
         }
         match self.src.collection_storage(event, self.placement)? {
@@ -1958,9 +1956,7 @@ impl Values<'_, '_> {
         let mut extents = ExtentBindings::default();
         if let Some(length) = src.fixed_carry_length(event)? {
             for (symbol, _) in &params[..2] {
-                let length = crate::host::ScalarExpr::U32(length);
-                extents.lengths.insert(*symbol, length.clone());
-                extents.capacities.insert(*symbol, length);
+                extents.bind_fixed_collection(*symbol, length);
             }
         }
         let accumulator = self.builder.new_place(accumulator_type.clone());
@@ -2040,6 +2036,7 @@ impl Values<'_, '_> {
         let src = self.src;
         let captured = captures.iter().map(|c| self.value(*c)).collect::<Result<Vec<_>, _>>()?;
         let mut steps = Vec::with_capacity(callbacks.len());
+        let mut callback_extents = ExtentBindings::default();
         for (index, &callback) in callbacks.iter().enumerate() {
             let (mut params, body) = callback_body(src, callback)?;
             let operands = if index == 0 { inputs.len() } else { 1 };
@@ -2047,13 +2044,18 @@ impl Values<'_, '_> {
                 return Err(invalid("callback capture arity"));
             }
             if index == 0 {
-                for ((_, ty), &input) in params.iter_mut().zip(inputs) {
+                for ((symbol, ty), &input) in params.iter_mut().zip(inputs) {
                     let rank = nested_array_rank(ty);
                     if rank > 0 {
                         if let ("Result", [producer, slot]) = src.app(input)? {
                             if src.usize(*slot)? == 0 {
                                 let extents = src.static_extents(*producer, rank + 1)?;
-                                *ty = resolve_static_extents(ty, &mut extents.into_iter().skip(1));
+                                *ty = resolve_static_extents(ty, &extents[1..]);
+                                if let (1, Some(length)) = (callbacks.len(), extents[1]) {
+                                    let length = u32::try_from(length)
+                                        .map_err(|_| invalid("map input row extent"))?;
+                                    callback_extents.bind_fixed_collection(*symbol, length);
+                                }
                             }
                         }
                     }
@@ -2068,7 +2070,7 @@ impl Values<'_, '_> {
         let resolved;
         let array = if !filter && rank > 1 {
             let extents = src.static_extents(event, rank)?;
-            resolved = resolve_static_extents(array, &mut extents.into_iter());
+            resolved = resolve_static_extents(array, &extents);
             &resolved
         } else {
             array
@@ -2193,7 +2195,7 @@ impl Values<'_, '_> {
                     self.arrays.as_deref_mut(),
                     src.callback_storage(self.placement)?,
                     LookupMap::default(),
-                    ExtentBindings::default(),
+                    std::mem::take(&mut callback_extents),
                 )?
                 .ok_or_else(|| invalid("filter predicate"))?;
                 let header = builder.current_block().ok_or_else(|| invalid("filter block"))?;
@@ -2233,7 +2235,7 @@ impl Values<'_, '_> {
                     CollectiveTarget::Array(place, _) => {
                         Destination::Place(place.at(builder, index, output_element)?)
                     }
-                    CollectiveTarget::Product(_) => Destination::Virtual,
+                    CollectiveTarget::Product(..) => Destination::Virtual,
                 };
                 let uploads = self
                     .arrays
@@ -2251,7 +2253,7 @@ impl Values<'_, '_> {
                     self.arrays.as_deref_mut(),
                     src.callback_storage(self.placement)?,
                     uploads,
-                    ExtentBindings::default(),
+                    std::mem::take(&mut callback_extents),
                 )?;
                 if let Destination::Virtual = target {
                     output.store(
@@ -2690,7 +2692,7 @@ impl Values<'_, '_> {
 
 enum CollectiveTarget {
     Array(ArrayPlace, Output),
-    Product(Vec<CollectiveTarget>),
+    Product(Vec<CollectiveTarget>, Option<PlaceId>),
 }
 
 impl CollectiveTarget {
@@ -2698,6 +2700,7 @@ impl CollectiveTarget {
         if let Some(fields) = types::as_soa_tuple(array) {
             return Ok(Self::Product(
                 fields.iter().map(|field| Self::fixed(builder, field, size)).collect::<Result<_, _>>()?,
+                None,
             ));
         }
         let element = array.elem_type().ok_or_else(|| invalid("private collection element"))?;
@@ -2716,6 +2719,28 @@ impl CollectiveTarget {
         ))
     }
 
+    fn into_place(builder: &mut FuncBuilder, place: PlaceId, length: ValueRef) -> Result<Self, OptimizeError> {
+        let destination = Destination::Place(place);
+        let Some(fields) = types::as_soa_tuple(builder.place_elem_ty(place)).map(<[_]>::to_vec) else {
+            return Ok(Self::Array(ArrayPlace::Local(place, length), Output::Delivered(destination)));
+        };
+        let fields = fields
+            .into_iter()
+            .enumerate()
+            .map(|(index, ty)| {
+                let field = builder.new_place(ty);
+                let index = u32::try_from(index).map_err(|_| invalid("collection field index"))?;
+                builder.push_void_inst(InstKind::PlaceIndex {
+                    place,
+                    index: ValueRef::Const(ConstantValue::U32(index)),
+                    result: field,
+                })?;
+                Self::into_place(builder, field, length)
+            })
+            .collect::<Result<_, OptimizeError>>()?;
+        Ok(Self::Product(fields, Some(place)))
+    }
+
     fn store(
         &self,
         builder: &mut FuncBuilder,
@@ -2728,7 +2753,7 @@ impl CollectiveTarget {
                 let target = place.at(builder, index, element)?;
                 store(builder, target, value)
             }
-            Self::Product(fields) => {
+            Self::Product(fields, _) => {
                 let Type::Constructed(TypeName::Tuple(_), types) = builder.func().value_ref_type(value)
                 else {
                     return Err(invalid("collective product element"));
@@ -2751,7 +2776,8 @@ impl CollectiveTarget {
     fn finish(self, builder: &mut FuncBuilder) -> Result<Output, OptimizeError> {
         match self {
             Self::Array(_, output) => Ok(output),
-            Self::Product(fields) => {
+            Self::Product(_, Some(place)) => Ok(Output::Delivered(Destination::Place(place))),
+            Self::Product(fields, None) => {
                 let mut operands = Vec::with_capacity(fields.len());
                 let mut types = Vec::with_capacity(fields.len());
                 for field in fields {
@@ -3061,12 +3087,17 @@ fn same_local_representation(physical: &Type, declared: &Type) -> bool {
 fn nested_array_rank(ty: &Type) -> usize {
     if ty.is_array() {
         ty.as_tensor().map_or(0, |tensor| tensor.dims.len() + nested_array_rank(tensor.elem))
+    } else if let Some(fields) = types::as_soa_tuple(ty) {
+        fields.iter().map(nested_array_rank).max().unwrap_or(0)
     } else {
         0
     }
 }
 
-fn resolve_static_extents(ty: &Type, extents: &mut impl Iterator<Item = Option<usize>>) -> Type {
+fn resolve_static_extents(ty: &Type, extents: &[Option<usize>]) -> Type {
+    if let Some(fields) = types::as_soa_tuple(ty) {
+        return types::tuple(fields.iter().map(|field| resolve_static_extents(field, extents)).collect());
+    }
     let Type::Constructed(TypeName::Array, args) = ty else {
         return ty.clone();
     };
@@ -3075,8 +3106,9 @@ fn resolve_static_extents(ty: &Type, extents: &mut impl Iterator<Item = Option<u
     };
     let dimensions: Vec<_> = dimensions
         .iter()
-        .map(|dim| {
-            let extent = extents.next().flatten();
+        .enumerate()
+        .map(|(axis, dim)| {
+            let extent = extents.get(axis).copied().flatten();
             if let (Some(extent), Type::Variable(_) | Type::Constructed(TypeName::SizePlaceholder, _)) =
                 (extent, dim)
             {
@@ -3086,7 +3118,8 @@ fn resolve_static_extents(ty: &Type, extents: &mut impl Iterator<Item = Option<u
             }
         })
         .collect();
-    let mut args = vec![resolve_static_extents(element, extents), variant.clone()];
+    let inner = &extents[dimensions.len().min(extents.len())..];
+    let mut args = vec![resolve_static_extents(element, inner), variant.clone()];
     args.extend(dimensions);
     args.push(region.clone());
     Type::Constructed(TypeName::Array, args)
