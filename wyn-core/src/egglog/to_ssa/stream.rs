@@ -1,7 +1,7 @@
 //! Lower the selected virtual array and its consumers without materializing elements.
 use super::{
     ArrayPlace, Destination, Event, EventResults, Output, Values, callback_body, combine_reduction,
-    integer_cast, lower_region, scan_binary, serial_range, store,
+    integer_cast, lower_pure_value, lower_region, scan_binary, serial_range, store,
 };
 use crate::egglog::OptimizeError;
 use crate::egglog::collections::collection_element;
@@ -14,8 +14,9 @@ use crate::types::{self, Type, TypeName};
 use crate::{LookupMap, SymbolId};
 use egglog_engine::TermId;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum VirtualArray {
+    Array(ArrayPlace),
     Slice {
         base: ArrayPlace,
         offset: ValueRef,
@@ -25,6 +26,7 @@ pub(super) enum VirtualArray {
     Map {
         input: VirtualMapInput,
         mapper: TermId,
+        captures: Vec<ValueRef>,
     },
     Rows {
         rows: TermId,
@@ -59,35 +61,40 @@ impl VirtualArray {
         })
     }
 
-    pub(super) fn lookup(
+    pub(super) fn lookup<'a>(
         src: &Decode<'_>,
-        results: &EventResults,
+        results: &'a EventResults,
         input: TermId,
-    ) -> Result<Option<Self>, OptimizeError> {
+    ) -> Result<Option<&'a Self>, OptimizeError> {
         let ("Result", [event, slot]) = src.app(input)? else {
             return Ok(None);
         };
         Ok(match results.get(&(*event, src.usize(*slot)?)) {
-            Some(Output::VirtualArray(array)) => Some(*array),
+            Some(Output::VirtualArray(array)) => Some(array),
             _ => None,
         })
     }
 
-    fn source(src: &Decode<'_>, results: &EventResults, input: TermId) -> Result<Self, OptimizeError> {
+    fn source<'a>(
+        src: &Decode<'_>,
+        results: &'a EventResults,
+        input: TermId,
+    ) -> Result<&'a Self, OptimizeError> {
         let Some(array) = Self::lookup(src, results, input)? else {
             return Err(invalid("virtual array producer"));
         };
         Ok(array)
     }
 
-    fn length(
-        self,
+    pub(super) fn length(
+        &self,
         src: &Decode<'_>,
         results: &EventResults,
         builder: &mut FuncBuilder,
     ) -> Result<ValueRef, OptimizeError> {
         match self {
-            Self::Slice { length, .. } => Ok(length),
+            Self::Array(base) => base.length(builder),
+            Self::Slice { length, .. } => Ok(*length),
             Self::Map {
                 input: VirtualMapInput::Array(base),
                 ..
@@ -95,48 +102,60 @@ impl VirtualArray {
             Self::Map {
                 input: VirtualMapInput::Virtual(input),
                 ..
-            } => Self::source(src, results, input)?.length(src, results, builder),
+            } => Self::source(src, results, *input)?.length(src, results, builder),
             Self::Rows { rows, .. } => {
-                let first = *src.vector(rows)?.first().ok_or_else(|| invalid("virtual rows"))?;
+                let first = *src.vector(*rows)?.first().ok_or_else(|| invalid("virtual rows"))?;
                 Self::source(src, results, first)?.length(src, results, builder)
             }
         }
     }
 
     pub(super) fn element_at(
-        self,
+        &self,
         src: &Decode<'_>,
         results: &EventResults,
         builder: &mut FuncBuilder,
         index: ValueRef,
+        element_type: &Type,
     ) -> Result<ValueRef, OptimizeError> {
         match self {
+            Self::Array(base) => base.read(builder, index, element_type),
             Self::Slice {
                 base,
                 offset,
                 array_type,
                 ..
             } => {
-                let array_type = src.ty(array_type)?;
+                let array_type = src.ty(*array_type)?;
                 let Some(element) = collection_element(types::strip_existentials(&array_type)) else {
                     return Err(invalid("virtual slice element type"));
                 };
                 let uint = Type::Constructed(TypeName::UInt(32), vec![]);
-                let index = scan_binary(builder, BinaryOperator::Add, offset, index, &uint)?;
+                let index = scan_binary(builder, BinaryOperator::Add, *offset, index, &uint)?;
                 base.read(builder, index, &element)
             }
-            Self::Map { input, mapper } => {
-                let (params, body) = callback_body(src, mapper)?;
-                let [(parameter, element)] = params.as_slice() else {
+            Self::Map {
+                input,
+                mapper,
+                captures,
+            } => {
+                let (params, body) = callback_body(src, *mapper)?;
+                let [(_, element), capture_params @ ..] = params.as_slice() else {
                     return Err(invalid("streamed mapper arity"));
                 };
+                if capture_params.len() != captures.len() {
+                    return Err(invalid("streamed mapper capture arity"));
+                }
                 let value = match input {
                     VirtualMapInput::Array(base) => base.read(builder, index, element)?,
-                    VirtualMapInput::Virtual(input) => {
-                        Self::source(src, results, input)?.element_at(src, results, builder, index)?
-                    }
+                    VirtualMapInput::Virtual(input) => Self::source(src, results, *input)?
+                        .element_at(src, results, builder, index, element)?,
                 };
-                let locals = LookupMap::from_iter([(*parameter, value)]);
+                let locals = params
+                    .iter()
+                    .map(|(symbol, _)| *symbol)
+                    .zip(std::iter::once(value).chain(captures.iter().copied()))
+                    .collect();
                 let Some(mapped) = lower_region(src, body, builder, locals, Destination::Virtual, None)?
                 else {
                     return Err(invalid("streamed map result"));
@@ -148,11 +167,66 @@ impl VirtualArray {
                 index: row,
                 row_type,
             } => {
-                let ty = src.ty(row_type)?;
+                let ty = src.ty(*row_type)?;
                 let element = collection_element(&ty).ok_or_else(|| invalid("virtual row element"))?;
-                selected_element(src, results, builder, src.vector(rows)?, row, index, &element, 0)
+                selected_element(
+                    src,
+                    results,
+                    builder,
+                    src.vector(*rows)?,
+                    *row,
+                    index,
+                    &element,
+                    0,
+                )
             }
         }
+    }
+
+    pub(super) fn from_expr(
+        src: &Decode<'_>,
+        builder: &mut FuncBuilder,
+        locals: &LookupMap<SymbolId, ValueRef>,
+        region: TermId,
+        input: TermId,
+    ) -> Result<Self, OptimizeError> {
+        let ("Result", [id, _]) = src.app(input)? else {
+            return Ok(Self::Array(ArrayPlace::Value(lower_pure_value(
+                src,
+                builder,
+                locals.clone(),
+                input,
+            )?)));
+        };
+        let schedule = src.schedule(region)?;
+        let map = schedule
+            .events
+            .iter()
+            .find(|event| event.id == *id)
+            .ok_or_else(|| invalid("virtual map producer"))?;
+        let mapper = match src.app(map.op)? {
+            ("CapturedMap", [mapper]) => *mapper,
+            ("Map", [callbacks]) => {
+                let [mapper] = src.vector(*callbacks)? else {
+                    return Err(invalid("virtual map callback"));
+                };
+                *mapper
+            }
+            _ => return Err(invalid("planned virtual map")),
+        };
+        let [base, captures @ ..] = src.vector(map.args)? else {
+            return Err(invalid("virtual map operands"));
+        };
+        let base = lower_pure_value(src, builder, locals.clone(), *base)?;
+        let captures = captures
+            .iter()
+            .map(|capture| lower_pure_value(src, builder, locals.clone(), *capture))
+            .collect::<Result<_, _>>()?;
+        Ok(Self::Map {
+            input: VirtualMapInput::Array(ArrayPlace::Value(base)),
+            mapper,
+            captures,
+        })
     }
 }
 
@@ -171,7 +245,7 @@ fn selected_element(
     };
     let first = VirtualArray::source(src, results, first)?;
     if rest.is_empty() {
-        return first.element_at(src, results, builder, column);
+        return first.element_at(src, results, builder, column, ty);
     }
     let cond = scan_binary(
         builder,
@@ -194,7 +268,7 @@ fn selected_element(
         else_args: vec![],
     })?;
     builder.switch_to_block(selected)?;
-    let cell = first.element_at(src, results, builder, column)?;
+    let cell = first.element_at(src, results, builder, column, ty)?;
     builder.terminate(Terminator::Branch {
         target: merge,
         args: vec![cell],
@@ -232,7 +306,11 @@ impl Values<'_, '_> {
         } else {
             VirtualMapInput::Array(self.array_place(input)?)
         };
-        Ok(VirtualArray::Map { input, mapper })
+        Ok(VirtualArray::Map {
+            input,
+            mapper,
+            captures: vec![],
+        })
     }
 
     pub(super) fn fold_stream(
@@ -258,7 +336,7 @@ impl Values<'_, '_> {
         let results = &self.results;
         let length = array.length(src, results, self.builder)?;
         serial_range(self.builder, length, |builder, index| {
-            let item = array.element_at(src, results, builder, index)?;
+            let item = array.element_at(src, results, builder, index, &accumulators[0].1.params[1].1)?;
             for (_, acc) in &accumulators {
                 let left = acc.load(builder)?;
                 let next = combine_reduction(src, builder, &acc.params, acc.body, &[], left, item)?;

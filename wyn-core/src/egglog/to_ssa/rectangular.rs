@@ -353,7 +353,7 @@ fn strides(
     Ok((total, strides))
 }
 
-fn extent_product(extents: &[ScalarExpr]) -> ScalarExpr {
+pub(super) fn extent_product(extents: &[ScalarExpr]) -> ScalarExpr {
     extents.iter().fold(ScalarExpr::U32(1), |left, right| ScalarExpr::Apply {
         op: "checked-mul".into(),
         ty: ScalarType::U32,

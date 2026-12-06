@@ -1,100 +1,196 @@
-//! Lower row folds into workgroup-uniform traversals of the planned outer domain.
+//! Emit the row traversal selected in egglog over stored or virtual inputs.
+use super::super::compute::memory::{ExtentBindings, FlatLayout};
+use super::super::compute::scalar::planned_extent_value;
+use super::rectangular::extent_product;
 use super::{
-    array_length, callback_body, collection_element, combine_reduction, cooperative_reduce, guard_if,
-    index_range, invocation_value, scan_binary, scan_tiles, store, view, workgroup_geometry, ArrayPlace,
-    Destination, Output, Values,
+    ArrayPlace, Destination, Output, Values, VirtualArray, callback_body, clamp_range_length,
+    combine_reduction, grid_stride, guard_if, index_range, integer_cast, invocation_value,
+    lower_pure_value, reduce_workgroup, scan_binary, scan_tiles, serial_range, store, view,
+    workgroup_geometry,
 };
+use crate::LookupMap;
 use crate::builtins::catalog;
-use crate::egglog::destinations::WorkgroupRows;
-use crate::egglog::extract::invalid;
 use crate::egglog::OptimizeError;
+use crate::egglog::destinations::RowCollectives;
+use crate::egglog::extract::invalid;
 use crate::op::BinaryOperator;
+use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::{ConstantValue, InstKind, ValueRef};
 use crate::types::{self, Type, TypeName};
 use egglog_engine::TermId;
 
 impl Values<'_, '_> {
-    pub(super) fn workgroup_rows(
+    pub(super) fn row_collective(
         &mut self,
         event: TermId,
         callback: TermId,
         input: TermId,
-        array: TermId,
+        captures: &[TermId],
         to: Destination,
-        plan: WorkgroupRows,
+        plan: RowCollectives,
     ) -> Result<Output, OptimizeError> {
         let src = self.src;
-        let (_, body) = callback_body(src, callback)?;
-        let (events, _, _) = src.region_parts(body)?;
-        let [fold] = events else {
-            return Err(invalid("row fold region"));
-        };
-        let ("Eval", [_, op, operands, _]) = src.app(*fold)? else {
-            return Err(invalid("row fold event"));
-        };
-        let ("Scan" | "Reduce", [combine]) = src.app(*op)? else {
-            return Err(invalid("row fold operation"));
-        };
-        let [neutral, _] = src.vector(*operands)? else {
-            return Err(invalid("row fold operands"));
+        let ("RowFoldPlan", [combine, seed, source, extent, layout]) = src.app(src.row_fold(event)?)?
+        else {
+            return Err(invalid("row fold plan"));
         };
         let (params, combine) = callback_body(src, *combine)?;
-        let [(_, element), _] = params.as_slice() else {
-            return Err(invalid("row fold combiner"));
+        let [(_, element), (_, input_element)] = params.as_slice() else {
+            return Err(invalid("row combiner"));
         };
-        let neutral = self.value(*neutral)?;
-        let input = self.value(input)?;
-        let row = types::sized_array(plan.columns as usize, element.clone());
-        let array = src.ty(array)?;
-        let result = collection_element(types::strip_existentials(&array))
-            .ok_or_else(|| invalid("row fold result element"))?;
-        let Some(binding) = self.arrays.as_ref().and_then(|arrays| arrays.outputs.get(&event)).copied()
-        else {
-            return Err(invalid("row fold destination"));
+        let (row_params, body) = callback_body(src, callback)?;
+        let [(row, row_type), capture_params @ ..] = row_params.as_slice() else {
+            return Err(invalid("row callback"));
         };
+        if capture_params.len() != captures.len() {
+            return Err(invalid("row capture arity"));
+        }
+        let neutral = self.value(*seed)?;
+        let input = self.array_place(input)?;
+        let mut locals = LookupMap::default();
+        for ((symbol, _), capture) in capture_params.iter().zip(captures) {
+            locals.insert(*symbol, self.value(*capture)?);
+        }
+        let arrays = self.arrays.as_deref_mut().ok_or_else(|| invalid("row layout"))?;
+        let binding = *arrays.outputs.get(&event).ok_or_else(|| invalid("row destination"))?;
         let builder = &mut *self.builder;
-        let rows = array_length(builder, input)?;
-        let output = view(builder, binding, &result, rows)?;
-        let (group, groups) = workgroup_geometry(builder, None)?;
-        let cols = ValueRef::Const(ConstantValue::U32(plan.columns));
-        let zero = ValueRef::Const(ConstantValue::U32(0));
+        let rows = input.length(builder)?;
         let uint = Type::Constructed(TypeName::UInt(32), vec![]);
-        let lane = invocation_value(builder, catalog().known().local_id, &uint)?;
-        let leader = scan_binary(builder, BinaryOperator::Equal, lane, zero, &types::bool_type())?;
-        index_range(builder, rows, group, groups, |builder, index| {
-            let input = ArrayPlace::Local(ArrayPlace::Value(input).at(builder, index, &row)?, cols);
-            let place = ArrayPlace::Value(output).at(builder, index, &result)?;
-            if plan.scan {
-                scan_tiles(
+        let zero = ValueRef::Const(ConstantValue::U32(0));
+        let columns = match src.app(*extent)? {
+            ("FixedExtent", [n]) => Some(src.u32(*n)?),
+            ("RangeExtent", [_]) => None,
+            _ => return Err(invalid("row extent")),
+        };
+        let (layout, _) = src.app(*layout)?;
+        let scan = layout != "ScalarRows";
+        let mut flat_width = None;
+        let output = match layout {
+            "ScalarRows" => view(builder, binding, element, rows)?,
+            "InlineRows" => {
+                let width = columns.ok_or_else(|| invalid("inline row extent"))?;
+                view(
                     builder,
-                    plan.width,
-                    zero,
-                    cols,
-                    |b, i| input.read(b, i, element),
-                    ArrayPlace::Local(place, cols),
-                    neutral,
-                    element,
-                    |b, a, c| combine_reduction(src, b, &params, combine, &[], a, c),
+                    binding,
+                    &types::sized_array(width as usize, element.clone()),
+                    rows,
+                )?
+            }
+            "FlatRows" => {
+                let ("RangeExtent", [width]) = src.app(*extent)? else {
+                    return Err(invalid("flat row extent"));
+                };
+                let mut scope = ExtentBindings::default();
+                for ((symbol, _), capture) in capture_params.iter().zip(captures) {
+                    let host = planned_extent_value(src, arrays, &scope, *capture)?
+                        .ok_or_else(|| invalid("host row extent capture"))?;
+                    scope.scalar.insert(*symbol, host);
+                }
+                let host_extents = vec![
+                    arrays.input_length(plan.source)?.ok_or_else(|| invalid("host row count"))?,
+                    arrays
+                        .extent_in_scope(src, *extent, &scope)?
+                        .ok_or_else(|| invalid("host row width"))?,
+                ];
+                let width = lower_pure_value(src, builder, locals.clone(), *width)?;
+                let width = clamp_range_length(builder, width)?;
+                let width = integer_cast(builder, width, &uint)?;
+                let cells = scan_binary(builder, BinaryOperator::Multiply, rows, width, &uint)?;
+                let output = view(builder, binding, element, cells)?;
+                let count = extent_product(&host_extents);
+                arrays.flat_layouts.insert(
+                    output,
+                    FlatLayout {
+                        binding,
+                        logical_element: element.clone(),
+                        extents: vec![rows, width],
+                        host_extents,
+                        count,
+                    },
+                );
+                flat_width = Some(width);
+                output
+            }
+            _ => return Err(invalid("row output layout")),
+        };
+        let output_place = ArrayPlace::Value(output);
+        let results = &self.results;
+        let one_lane = plan.rows_per_group > 1;
+        let emit = |builder: &mut FuncBuilder, index| {
+            let source = if let Some(columns) = columns {
+                let row = input.at(builder, index, row_type)?;
+                VirtualArray::Array(ArrayPlace::Local(
+                    row,
+                    ValueRef::Const(ConstantValue::U32(columns)),
+                ))
+            } else {
+                locals.insert(*row, input.read(builder, index, row_type)?);
+                VirtualArray::from_expr(src, builder, &locals, body, *source)?
+            };
+            let length = source.length(src, results, builder)?;
+            let read = |b: &mut FuncBuilder, i| source.element_at(src, results, b, i, input_element);
+            let combine =
+                |b: &mut FuncBuilder, a, c| combine_reduction(src, b, &params, combine, &[], a, c);
+            let row_base = flat_width
+                .map(|width| scan_binary(builder, BinaryOperator::Multiply, index, width, &uint))
+                .transpose()?;
+            let row_place = if row_base.is_none() {
+                Some(output_place.at(builder, index, element)?)
+            } else {
+                None
+            };
+            let write = |b: &mut FuncBuilder, i, value| {
+                let place = match row_base {
+                    Some(base) => {
+                        let offset = scan_binary(b, BinaryOperator::Add, base, i, &uint)?;
+                        output_place.at(b, offset, element)?
+                    }
+                    None => {
+                        let row = row_place.ok_or_else(|| invalid("inline row destination"))?;
+                        if scan { ArrayPlace::Local(row, length).at(b, i, element)? } else { row }
+                    }
+                };
+                store(b, place, value)
+            };
+            if one_lane {
+                let accumulator = builder.new_place(element.clone());
+                builder.push_void_inst(InstKind::Alloca { result: accumulator })?;
+                store(builder, accumulator, neutral)?;
+                serial_range(builder, length, |b, i| {
+                    let prev = b.push_inst(InstKind::Load { place: accumulator }, element.clone())?;
+                    let item = read(b, i)?;
+                    let next = combine(b, prev.into(), item)?;
+                    store(b, accumulator, next)?;
+                    if scan {
+                        write(b, i, next)?;
+                    }
+                    Ok(())
+                })?;
+                if !scan {
+                    let value =
+                        builder.push_inst(InstKind::Load { place: accumulator }, element.clone())?;
+                    write(builder, zero, value.into())?;
+                }
+            } else if scan {
+                scan_tiles(
+                    builder, plan.width, zero, length, read, write, neutral, element, combine,
                 )?;
             } else {
-                let value = cooperative_reduce(
-                    src,
-                    builder,
-                    plan.width,
-                    input,
-                    neutral,
-                    zero,
-                    cols,
-                    &params,
-                    combine,
-                    &[],
-                    None,
-                )?;
-                guard_if(builder, leader, |b| store(b, place, value))?;
+                let value =
+                    reduce_workgroup(builder, plan.width, neutral, zero, length, element, read, combine)?;
+                let lane = invocation_value(builder, catalog().known().local_id, &uint)?;
+                let leader = scan_binary(builder, BinaryOperator::Equal, lane, zero, &types::bool_type())?;
+                guard_if(builder, leader, |b| write(b, zero, value))?;
                 builder.push_void_inst(InstKind::ControlBarrier)?;
             }
             Ok(())
-        })?;
+        };
+        if one_lane {
+            grid_stride(builder, rows, None, plan.width, emit)?;
+        } else {
+            let (group, groups) = workgroup_geometry(builder, None)?;
+            index_range(builder, rows, group, groups, emit)?;
+        }
         Output::Value(output).deliver(to, builder)
     }
 }

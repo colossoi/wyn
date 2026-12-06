@@ -43,7 +43,7 @@ pub(in crate::egglog) enum Destination {
     Discard,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Output {
     Value(ValueRef),
     VirtualArray(VirtualArray),
@@ -56,8 +56,8 @@ enum Output {
 type EventResults = LookupMap<(TermId, usize), Output>;
 
 impl Output {
-    fn value(self, builder: &mut FuncBuilder) -> Result<ValueRef, OptimizeError> {
-        match self {
+    fn value(&self, builder: &mut FuncBuilder) -> Result<ValueRef, OptimizeError> {
+        match *self {
             Self::Value(value) | Self::Scratch(ArrayPlace::Value(value)) => Ok(value),
             Self::PrivateArray(place, length) | Self::Scratch(ArrayPlace::Local(place, length)) => {
                 let value = builder
@@ -74,19 +74,19 @@ impl Output {
 
     fn deliver(self, to: Destination, builder: &mut FuncBuilder) -> Result<Self, OptimizeError> {
         match (self, to) {
-            (Self::VirtualArray(_), Destination::Virtual) => Ok(self),
+            (output @ Self::VirtualArray(_), Destination::Virtual) => Ok(output),
             (_, Destination::Discard) => Ok(Self::Delivered(to)),
             (
-                Self::Value(_) | Self::PrivateArray(..) | Self::Scratch(_) | Self::IndexedAddress(..),
+                output @ (Self::Value(_) | Self::PrivateArray(..) | Self::Scratch(_) | Self::IndexedAddress(..)),
                 Destination::Virtual,
-            ) => Ok(self),
-            (Self::Value(_) | Self::PrivateArray(..) | Self::Scratch(_), Destination::Place(place)) => {
-                let value = self.value(builder)?;
+            ) => Ok(output),
+            (output @ (Self::Value(_) | Self::PrivateArray(..) | Self::Scratch(_)), Destination::Place(place)) => {
+                let value = output.value(builder)?;
                 store(builder, place, value)?;
                 Ok(Self::Delivered(to))
             }
-            (Self::Value(_) | Self::PrivateArray(..) | Self::Scratch(_), Destination::Buffer(buffer)) => {
-                let value = self.value(builder)?;
+            (output @ (Self::Value(_) | Self::PrivateArray(..) | Self::Scratch(_)), Destination::Buffer(buffer)) => {
+                let value = output.value(builder)?;
                 let ty = builder.func().value_ref_type(value);
                 let element = collection_element(&ty)
                     .filter(|_| ty.is_array())
@@ -95,7 +95,7 @@ impl Output {
                 copy_array(builder, value, buffer, &element, length)?;
                 Ok(Self::Delivered(to))
             }
-            (Self::Delivered(previous), _) if previous == to => Ok(self),
+            (output @ Self::Delivered(previous), _) if previous == to => Ok(output),
             _ => Err(invalid("matching forwarded destination")),
         }
     }
@@ -358,8 +358,8 @@ impl Values<'_, '_> {
             } else {
                 self.event(*event, target, &schedule.events)?
             };
-            if let (Some(id), Some(Output::Value(value))) = (number, value) {
-                self.reusable.insert(id, value);
+            if let (Some(id), Some(Output::Value(value))) = (number, &value) {
+                self.reusable.insert(id, *value);
             }
             if let Some(value) = value {
                 if self.results.insert((event.id, 0), value).is_some() {
@@ -373,7 +373,7 @@ impl Values<'_, '_> {
                 let Some(output) = self.results.get(&(*site, self.src.usize(*slot)?)) else {
                     return Err(invalid("scheduled region result"));
                 };
-                Some(output.deliver(to, self.builder)?)
+                Some(output.clone().deliver(to, self.builder)?)
             }
             _ if to == Destination::Discard => Some(Output::Delivered(to)),
             _ => Some(Output::Value(self.value(schedule.result)?).deliver(to, self.builder)?),
@@ -515,10 +515,10 @@ impl Values<'_, '_> {
 
     fn array_place(&mut self, term: TermId) -> Result<ArrayPlace, OptimizeError> {
         if let ("Result", [site, slot]) = self.src.app(term)? {
-            if let Some(&result) = self.results.get(&(*site, self.src.usize(*slot)?)) {
+            if let Some(result) = self.results.get(&(*site, self.src.usize(*slot)?)) {
                 match result {
-                    Output::PrivateArray(place, length) => return Ok(ArrayPlace::Local(place, length)),
-                    Output::Scratch(place) => return Ok(place),
+                    Output::PrivateArray(place, length) => return Ok(ArrayPlace::Local(*place, *length)),
+                    Output::Scratch(place) => return Ok(*place),
                     _ => {}
                 }
             }
@@ -634,7 +634,7 @@ impl Values<'_, '_> {
             }
             ((head @ ("Reduce" | "Scan"), [callback]), [neutral, input, captures @ ..]) => {
                 if let ("Reduce", Some(array)) = (head, VirtualArray::lookup(src, &self.results, *input)?) {
-                    return Ok(Some(self.fold_stream(event, array, members, to)?));
+                    return Ok(Some(self.fold_stream(event, array.clone(), members, to)?));
                 }
                 let [ty] = types else {
                     return Err(invalid("collective result type"));
@@ -875,9 +875,12 @@ impl Values<'_, '_> {
                     };
                     return Ok(Some(Output::VirtualArray(array).deliver(to, self.builder)?));
                 }
-                if let Some(array) = VirtualArray::lookup(src, &self.results, *base)? {
+                if let Some(array) = VirtualArray::lookup(src, &self.results, *base)?.cloned() {
                     let index = self.value(*index)?;
-                    let value = array.element_at(src, &self.results, self.builder, index)?;
+                    let [ty] = types else {
+                        return Err(invalid("virtual array element type"));
+                    };
+                    let value = array.element_at(src, &self.results, self.builder, index, &src.ty(*ty)?)?;
                     return Ok(Some(Output::Value(value).deliver(to, self.builder)?));
                 }
                 if let Some(load) = src.storage_index_load(event.id)? {
@@ -2029,11 +2032,11 @@ impl Values<'_, '_> {
             };
             return self.subgroup_rows(event, *input, array_type, to, plan);
         }
-        if let Some(Traversal::WorkgroupRows(plan)) = self.traversal {
+        if let Some(Traversal::RowCollectives(plan)) = self.traversal {
             let ([callback], [input]) = (callbacks, inputs) else {
                 return Err(invalid("workgroup row operands"));
             };
-            return self.workgroup_rows(event, *callback, *input, array_type, to, plan);
+            return self.row_collective(event, *callback, *input, captures, to, plan);
         }
         if let Some(Traversal::RectangularMap(width)) = self.traversal {
             return self.rectangular_map(event, callbacks, inputs, captures, array_type, to, Some(width));
@@ -2295,7 +2298,7 @@ impl Values<'_, '_> {
                 | Traversal::RangeScatter { .. }
                 | Traversal::WorkgroupFilter(_)
                 | Traversal::SubgroupRows(_)
-                | Traversal::WorkgroupRows(_),
+                | Traversal::RowCollectives(_),
             ) => {
                 return Err(invalid("workgroup collective selected for map"));
             }
@@ -2927,7 +2930,9 @@ impl ArrayPlace {
                 .elem_type()
                 .cloned()
                 .ok_or_else(|| invalid("storage view element"))?,
-            Self::Local(..) => element.clone(),
+            Self::Local(place, _) => {
+                collection_element(builder.place_elem_ty(place)).unwrap_or_else(|| element.clone())
+            }
         };
         let result = builder.new_place(element);
         builder.push_void_inst(match self {
@@ -3311,7 +3316,10 @@ fn scan_phase(
             literal(0),
             length,
             read,
-            ArrayPlace::Value(values),
+            |builder, index, value| {
+                let slot = ArrayPlace::Value(values).at(builder, index, element)?;
+                store(builder, slot, value)
+            },
             neutral,
             element,
             combine,
@@ -3327,7 +3335,18 @@ fn scan_phase(
             carries,
         } => {
             let total = scan_tiles(
-                builder, width, first, count, read, ArrayPlace::Value(output), neutral, element, combine,
+                builder,
+                width,
+                first,
+                count,
+                read,
+                |builder, index, value| {
+                    let slot = ArrayPlace::Value(output).at(builder, index, element)?;
+                    store(builder, slot, value)
+                },
+                neutral,
+                element,
+                combine,
             )?;
             let slot = ArrayPlace::Value(carries).at(builder, group, element)?;
             let lane = invocation_value(builder, known.local_id, &uint)?;
@@ -3395,7 +3414,7 @@ fn scan_tiles(
     first: ValueRef,
     count: ValueRef,
     read: impl Fn(&mut FuncBuilder, ValueRef) -> Result<ValueRef, OptimizeError>,
-    output: ArrayPlace,
+    write: impl Fn(&mut FuncBuilder, ValueRef, ValueRef) -> Result<(), OptimizeError>,
     neutral: ValueRef,
     element: &Type,
     combine: impl Fn(&mut FuncBuilder, ValueRef, ValueRef) -> Result<ValueRef, OptimizeError>,
@@ -3429,10 +3448,7 @@ fn scan_tiles(
         let prefix = workgroup_prefix(builder, width, lane, shared, acc, element, &combine)?;
         let previous = builder.push_inst(InstKind::Load { place: carry }, element.clone())?.into();
         let prefix = combine(builder, previous, prefix)?;
-        guard_if(builder, active, |builder| {
-            let slot = output.at(builder, index, element)?;
-            store(builder, slot, prefix)
-        })?;
+        guard_if(builder, active, |builder| write(builder, index, prefix))?;
         store(builder, own, prefix)?;
         builder.push_void_inst(InstKind::ControlBarrier)?;
         let last = shared.read(builder, literal(width - 1), element)?;

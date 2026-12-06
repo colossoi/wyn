@@ -695,14 +695,21 @@ fn segmented_collectives_choose_launches_by_row_width_without_scratch_allocation
     let source = "
         entry short_rows(xs:[][4]i32) [][4]i32=map(|row|scan((+),0,row),xs)
         entry wide_rows(xs:[][513]i32) [][513]i32=map(|row|scan((+),0,row),xs)
+        entry short_ranges(xs:[]i32) [][]i32=map(|x|scan((+),0,map(|i|x+i,iota(4))),xs)
+        entry wide_ranges(xs:[]i32) [][]i32=map(|x|scan((+),0,map(|i|x+i,iota(513))),xs)
     ";
     let program = generated(source);
-    for (entry, columns, rows_per_group) in [("short_rows", 4, 128), ("wide_rows", 513, 1)] {
+    for (entry, input_width, output_width, rows_per_group) in [
+        ("short_rows", 4, 4, 128),
+        ("wide_rows", 513, 513, 1),
+        ("short_ranges", 1, 4, 128),
+        ("wide_ranges", 1, 513, 1),
+    ] {
         for rows in [0usize, 1, 3, 129] {
             let mut backend = Trace::default();
-            let input = backend.input(vec![0; rows * columns * 4]);
+            let input = backend.input(vec![0; rows * input_width * 4]);
             let result = program.run(entry, &[input], &mut backend).unwrap();
-            assert!(backend.buffers[&result.handle().unwrap()].len() >= rows * columns * 4);
+            assert!(backend.buffers[&result.handle().unwrap()].len() >= rows * output_width * 4);
             assert_eq!(backend.dispatches.len(), 1, "{entry}");
             assert_eq!(
                 backend.dispatches[0].1,

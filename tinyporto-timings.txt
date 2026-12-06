@@ -163,3 +163,9 @@
 6.053 s | Release wyn build on unchanged TinyPorto, shared row-collective candidates with per-invocation short rows and cooperative wide rows, run 1 of 3.
 5.628 s | Release wyn build on unchanged TinyPorto, shared row-collective candidates with per-invocation short rows and cooperative wide rows, run 2 of 3.
 5.544 s | Release wyn build on unchanged TinyPorto, shared row-collective candidates with per-invocation short rows and cooperative wide rows, run 3 of 3.
+6.115 s | Release wyn build on unchanged TinyPorto, cooperative generated row scans and reductions with planned flat extents and ranked result layouts, run 1 of 3.
+5.544 s | Release wyn build on unchanged TinyPorto, cooperative generated row scans and reductions with planned flat extents and ranked result layouts, run 2 of 3.
+5.542 s | Release wyn build on unchanged TinyPorto, cooperative generated row scans and reductions with planned flat extents and ranked result layouts, run 3 of 3.
+6.225 s | Release wyn build on unchanged TinyPorto, shared virtual row sources, collective emission, and short-row selection, run 1 of 3.
+5.464 s | Release wyn build on unchanged TinyPorto, shared virtual row sources, collective emission, and short-row selection, run 2 of 3.
+5.465 s | Release wyn build on unchanged TinyPorto, shared virtual row sources, collective emission, and short-row selection, run 3 of 3.

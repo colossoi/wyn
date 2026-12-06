@@ -179,35 +179,38 @@ pub(super) enum Traversal {
     WorkgroupFilter(u32),
     RectangularMap(u32),
     SubgroupRows(RowFold),
-    WorkgroupRows(WorkgroupRows),
+    RowCollectives(RowCollectives),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct WorkgroupRows {
+pub(super) struct RowCollectives {
     pub source: SymbolId,
-    pub columns: u32,
     pub limit: u32,
     pub width: u32,
-    pub scan: bool,
+    pub rows_per_group: u32,
 }
 
-fn workgroup_rows(db: &ReadState<'_, '_>, mode: Value, width: u32) -> Result<Option<WorkgroupRows>, OptimizeError> {
+fn row_collectives(db: &ReadState<'_, '_>, mode: Value, width: u32) -> Result<Option<RowCollectives>, OptimizeError> {
     let mut plan = None;
-    db.enodes_for_eclass("WorkgroupRows", mode, |node| {
-        plan = Some((node.children[0], db.value_to_base::<i64>(node.children[1]),
-                     db.value_to_base::<i64>(node.children[2]), db.value_to_base::<bool>(node.children[3])));
+    db.enodes_for_eclass("RowCollectives", mode, |node| {
+        plan = Some((
+            node.children[0],
+            db.value_to_base::<i64>(node.children[1]),
+            db.value_to_base::<i64>(node.children[2]),
+        ));
     })?;
-    let Some((source, columns, limit, scan)) = plan else { return Ok(None); };
+    let Some((source, limit, rows_per_group)) = plan else {
+        return Ok(None);
+    };
     let mut symbol = None;
     db.enodes_for_eclass("Sym", source, |node| {
         symbol = u32::try_from(db.value_to_base::<i64>(node.children[0])).ok().map(SymbolId);
     })?;
-    Ok(Some(WorkgroupRows {
+    Ok(Some(RowCollectives {
         source: symbol.ok_or_else(|| invalid("row source symbol"))?,
-        columns: u32::try_from(columns).map_err(|_| invalid("row column count"))?,
         limit: u32::try_from(limit).map_err(|_| invalid("row workgroup limit"))?,
         width,
-        scan,
+        rows_per_group: u32::try_from(rows_per_group).map_err(|_| invalid("rows per workgroup"))?,
     }))
 }
 
@@ -461,8 +464,8 @@ impl Decode<'_> {
                 Traversal::RectangularMap(width)
             } else if db.eclass_of("WorkgroupFilter", RawValues(vec![]))? == Some(mode) {
                 Traversal::WorkgroupFilter(width)
-            } else if let Some(plan) = workgroup_rows(&db, mode, width)? {
-                Traversal::WorkgroupRows(plan)
+            } else if let Some(plan) = row_collectives(&db, mode, width)? {
+                Traversal::RowCollectives(plan)
             } else {
                 let mut subgroup = None;
                 db.enodes_for_eclass("SubgroupRows", mode, |node| {

@@ -1,7 +1,7 @@
 //! Resolve the capacities of shader arrays to host expressions and allocate their storage.
 use crate::builtins::catalog;
 use crate::egglog::OptimizeError;
-use crate::egglog::collections::fixed_collection_size;
+use crate::egglog::collections::{collection_element, fixed_collection_size};
 use crate::egglog::extract::{Decode, invalid};
 use crate::host::{BufferLen, Expr, ScalarExpr, ScalarSource, ScalarType};
 use crate::interface::lowering::AUTO_STORAGE_SET;
@@ -25,6 +25,7 @@ pub(in crate::egglog) struct Arrays {
     pub inputs: Vec<EntryInput>,
     pub parameters: LookupMap<SymbolId, usize>,
     pub outputs: LookupMap<TermId, BindingRef>,
+    pub output_types: LookupMap<TermId, Type>,
     pub grid: Option<(u32, u32, u32)>,
     pub scratch: Vec<StorageBindingDecl>,
     pub next: u32,
@@ -134,7 +135,19 @@ impl Arrays {
         count: ScalarExpr,
     ) -> Result<ValueRef, OptimizeError> {
         match self.outputs.get(&producer).copied() {
-            Some(binding) => view(builder, binding, elem, len),
+            Some(binding) => {
+                // The external row layout comes from the entry's declared destination.
+                let abi_row = self
+                    .output_types
+                    .get(&producer)
+                    .and_then(|ty| collection_element(types::strip_existentials(ty)));
+                if let Some(row) = abi_row.filter(|row| row.is_array() && types::as_soa_tuple(elem).is_some()) {
+                    let row = crate::interface::results::output_type(&row, elem)
+                        .ok_or_else(|| invalid("published row layout"))?;
+                    return view(builder, binding, &row, len);
+                }
+                view(builder, binding, elem, len)
+            }
             None => self.scratch_view(builder, elem, len, count),
         }
     }
@@ -251,7 +264,7 @@ impl Arrays {
         plan.map_or(Ok(None), |extent| self.planned_extent(src, extent))
     }
 
-    pub(super) fn input_length(&self, symbol: SymbolId) -> Result<Option<ScalarExpr>, OptimizeError> {
+    pub(in crate::egglog) fn input_length(&self, symbol: SymbolId) -> Result<Option<ScalarExpr>, OptimizeError> {
         let Some(input) = self.parameters.get(&symbol).map(|&i| &self.inputs[i]) else {
             return Ok(None);
         };

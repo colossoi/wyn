@@ -37,6 +37,9 @@
 (function InitialLength (EventId i64) Extent :no-merge)
 (function CollectionCapacity (Expr) Extent :no-merge)
 (function AllocationExtent (EventId) Extent :no-merge)
+(datatype RowOutput (ScalarRows) (InlineRows) (FlatRows))
+(datatype RowPlan (RowFoldPlan Expr Expr Expr Extent RowOutput))
+(function PlannedRowFold (EventId) RowPlan :no-merge)
 (relation PreservesExtent (EventId Expr))
 (relation BoundsExtent (EventId Expr))
 

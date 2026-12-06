@@ -343,6 +343,10 @@
 
 (relation FlattenedResult (EventId))
 (rule ((FlattenStorageForLayout id)) ((FlattenedResult id)) :ruleset publication-candidates)
+(rule ((KernelReturnField name slot (Result id 0))
+       (= (Launch1D groups width (RowCollectives source limit rows-per-group)) (EntryLaunch name))
+       (= (RowFoldPlan combine seed input extent (FlatRows)) (PlannedRowFold id)))
+      ((FlattenedResult id)) :ruleset publication-candidates)
 (rule ((KernelReturnField name slot (Result id 0)) (= (Launch1D groups width (RectangularMap)) (EntryLaunch name)))
       ((FlattenedResult id)) :ruleset publication-candidates)
 (rule ((LayoutTransform id event input))

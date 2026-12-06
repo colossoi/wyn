@@ -20,7 +20,7 @@
        (= 0 (set-length events)) (SubgroupAddCombiner value t))
       ((SubgroupAddCombiner f t)) :ruleset native-subgroups)
 
-(rule ((RowCollectiveCandidate name source input-type columns combine seed t scan)
+(rule ((RowCollectiveCandidate name id source input-type columns combine seed t scan input)
        (SubgroupAddCombiner combine t) (SubgroupZero seed t)
        (FixedCollectionAxis input-type 0 rows)
        (> rows 0) (<= rows 65535) (> columns $row-lane-limit) (<= columns 128))

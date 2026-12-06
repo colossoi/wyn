@@ -351,7 +351,7 @@
       ((set (OutputDest inner j) d)) :ruleset destination-forwarding)
 
 (datatype IndexedReducer (IndexedAdd) (IndexedAnd) (IndexedOr) (IndexedXor) (IndexedMax))
-(datatype Traversal (AtomicIndexed i64 i64 i64 IndexedReducer) (RangeScatter i64 i64) (InvocationX) (SerialRange) (GridStride) (WorkgroupFold) (StagedFold) (WorkgroupScan) (StagedScan) (WorkgroupFilter) (RectangularMap) (SubgroupRows i64 bool) (WorkgroupRows SymbolId i64 i64 bool))
+(datatype Traversal (AtomicIndexed i64 i64 i64 IndexedReducer) (RangeScatter i64 i64) (InvocationX) (SerialRange) (GridStride) (WorkgroupFold) (StagedFold) (WorkgroupScan) (StagedScan) (WorkgroupFilter) (RectangularMap) (SubgroupRows i64 bool) (RowCollectives SymbolId i64 i64))
 (datatype Launch (Launch1D i64 i64 Traversal)) ; workgroup count, workgroup width, indexing policy
 ; The parallel pass runs before the serial default is installed.
 (function EntryLaunch (String) Launch :merge old)

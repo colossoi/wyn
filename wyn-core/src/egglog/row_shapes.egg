@@ -92,6 +92,12 @@
 (rule ((MapShapeCallback x f) (RowCallbackBody f params region n)
        (= region (RegionDef events orders value)) (StaticExtent value dim len))
       ((StaticExtent x (+ dim 1) len)) :ruleset row-shapes)
+; A length-preserving callback inherits its row length from the map input.
+(rule ((MapShapeCallback x f) (StaticExtentFrom x input)
+       (RowCallbackBody f params region 1) (= (Bind row ty) (vec-get params 0))
+       (= region (RegionDef events orders value)) (StaticExtentFrom value (Param row ty))
+       (StaticExtent input 1 len))
+      ((StaticExtent x 1 len)) :ruleset row-shapes)
 (rule ((= value (Result id 0)) (StaticExtent value dim len))
       ((set (StaticResultExtent id dim) len)) :ruleset row-shapes)
 

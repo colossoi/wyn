@@ -139,6 +139,7 @@ pub(super) fn lower(
         inputs,
         parameters: params.iter().enumerate().map(|(index, (symbol, _))| (*symbol, index)).collect(),
         outputs: Default::default(),
+        output_types: LookupMap::default(),
         grid: launch.grid,
         scratch: vec![],
         next: *next,
@@ -172,11 +173,11 @@ pub(super) fn lower(
         dispatch = DispatchSize::linear(extent_expr(count), launch.width)
             .map_err(|error| OptimizeError::Output(error.to_string()))?;
     }
-    if let Traversal::WorkgroupRows(plan) = traversal {
+    if let Traversal::RowCollectives(plan) = traversal {
         let Some(rows) = arrays.input_length(plan.source)? else {
             return Err(invalid("workgroup row count"));
         };
-        let groups = reduction::chunk_count(&rows, 1, 0, plan.limit);
+        let groups = reduction::chunk_count(&rows, plan.rows_per_group, 0, plan.limit);
         dispatch = reduction::grid_dispatch(None, rows, groups);
     }
     let mut slots = Vec::new();
@@ -206,6 +207,7 @@ pub(super) fn lower(
                     None => binding,
                 };
                 arrays.outputs.insert(producer, target);
+                arrays.output_types.insert(producer, ty.clone());
             }
         }
         slots.push((ty, binding, *aliases, borrowed.is_some()));

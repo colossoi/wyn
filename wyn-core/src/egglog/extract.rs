@@ -33,6 +33,7 @@ pub(super) struct PhysicalPlan {
     capacities: LookupMap<TermId, TermId>,
     logical_lengths: LookupMap<TermId, TermId>,
     event_lengths: LookupMap<TermId, TermId>,
+    row_folds: LookupMap<TermId, TermId>,
     extent_instructions: LookupMap<TermId, TermId>,
     scalar_extents: LookupMap<TermId, TermId>,
     expression_capacities: LookupMap<TermId, TermId>,
@@ -90,6 +91,8 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
         graph.get_sort_by_name("HostScalarTransfer").ok_or_else(|| invalid("host scalar transfer sort"))?;
     let dispatch_sort =
         graph.get_sort_by_name("DispatchPlan").ok_or_else(|| invalid("dispatch plan sort"))?;
+    let row_plan_sort =
+        graph.get_sort_by_name("RowPlan").ok_or_else(|| invalid("row plan sort"))?;
     let extractor = Extractor::compute_costs_from_rootsorts(
         Some(vec![
             entry_sort.clone(),
@@ -103,6 +106,7 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
             host_loop_sort.clone(),
             host_scalar_sort.clone(),
             dispatch_sort.clone(),
+            row_plan_sort.clone(),
         ]),
         graph,
         TreeAdditiveCostModel::default(),
@@ -216,13 +220,15 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
             extract(instruction, instruction_sort.clone())?,
         );
     }
-    let mut lengths = Vec::with_capacity(graph.get_size("EventExtent"));
-    graph.function_entries("EventExtent", |row| lengths.push((row.inputs[0], row.output)))?;
-    for (event, extent) in lengths {
-        physical.event_lengths.insert(
-            extract(event, event_sort.clone())?,
-            extract(extent, size_sort.clone())?,
-        );
+    for (table, sort, map) in [
+        ("EventExtent", size_sort.clone(), &mut physical.event_lengths),
+        ("PlannedRowFold", row_plan_sort.clone(), &mut physical.row_folds),
+    ] {
+        let mut rows = Vec::with_capacity(graph.get_size(table));
+        graph.function_entries(table, |row| rows.push((row.inputs[0], row.output)))?;
+        for (event, plan) in rows {
+            map.insert(extract(event, event_sort.clone())?, extract(plan, sort.clone())?);
+        }
     }
     for (table, map) in [
         ("InitialCapacity", &mut physical.initial_capacities),
@@ -409,6 +415,10 @@ impl Decode<'_> {
 
     pub(super) fn draws_use_output_length(&self, name: &str, slot: usize) -> Result<bool, OptimizeError> {
         self.graph.read(|db| Ok(db.contains("DrawOutputLength", (name, slot as i64))?))
+    }
+
+    pub(super) fn row_fold(&self, event: TermId) -> Result<TermId, OptimizeError> {
+        self.physical.row_folds.get(&event).copied().ok_or_else(|| invalid("row fold plan"))
     }
 
     pub(super) fn published_length(
