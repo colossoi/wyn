@@ -354,19 +354,19 @@ pub(super) fn physical_length(
     builder: &mut FuncBuilder,
     binding: BindingRef,
 ) -> Result<ValueRef, OptimizeError> {
-    Ok(builder
-        .push_inst(
-            InstKind::Op {
-                tag: OpTag::Intrinsic {
-                    id: catalog().known().storage_len,
-                    overload_idx: 0,
-                },
-                operands: vec![
-                    ValueRef::Const(ConstantValue::U32(binding.set)),
-                    ValueRef::Const(ConstantValue::U32(binding.binding)),
-                ],
+    let length = builder.push_inst(
+        InstKind::Op {
+            tag: OpTag::Intrinsic {
+                id: catalog().known().storage_len,
+                overload_idx: 0,
             },
-            Type::Constructed(TypeName::UInt(32), vec![]),
-        )?
-        .into())
+            operands: vec![
+                ValueRef::Const(ConstantValue::U32(binding.set)),
+                ValueRef::Const(ConstantValue::U32(binding.binding)),
+            ],
+        },
+        Type::Constructed(TypeName::UInt(32), vec![]),
+    )?;
+    builder.record_buffer_access(binding, ResourceAccess::Read);
+    Ok(length.into())
 }

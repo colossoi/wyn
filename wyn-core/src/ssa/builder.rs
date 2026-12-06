@@ -4,7 +4,6 @@
 //! place metadata and exposes exactly the surface the egglog elaborator needs.
 
 use crate::ast::{Span, TypeName};
-use crate::builtins::catalog;
 use crate::op::OpTag;
 use crate::ssa;
 use crate::ssa::ir::ValueDef;
@@ -13,7 +12,7 @@ use polytype::Type;
 
 pub use super::ir::BuilderError;
 use super::types::{
-    AtomicOp, BlockId, ConstantValue, ControlHeader, FuncBody, InstId, InstKind, PlaceId, PlaceInfo,
+    AtomicOp, BlockId, ControlHeader, FuncBody, InstId, InstKind, PlaceId, PlaceInfo,
     PlaceOrigin, Terminator, ValueId, ValueRef,
 };
 use slotmap::SlotMap;
@@ -149,22 +148,6 @@ impl FuncBuilder {
             InstKind::Atomic { place, .. } => {
                 Some(BufferUse::PlaceAccess(*place, ResourceAccess::ReadWrite))
             }
-            InstKind::Op {
-                tag: OpTag::Intrinsic { id, .. },
-                operands,
-            } if *id == catalog().known().storage_len => {
-                let [
-                    ValueRef::Const(ConstantValue::U32(set)),
-                    ValueRef::Const(ConstantValue::U32(binding)),
-                ] = operands.as_slice()
-                else {
-                    return None;
-                };
-                Some(BufferUse::BindingAccess(
-                    BindingRef::new(*set, *binding),
-                    ResourceAccess::Read,
-                ))
-            }
             _ => None,
         });
         let length = match &kind {
@@ -212,6 +195,10 @@ impl FuncBuilder {
 
     pub(crate) fn track_buffer_accesses(&mut self) {
         self.buffer_accesses.get_or_insert_with(BufferAccesses::default);
+    }
+
+    pub(crate) fn record_buffer_access(&mut self, binding: BindingRef, access: ResourceAccess) {
+        self.record_buffer_use(BufferUse::BindingAccess(binding, access));
     }
 
     pub(crate) fn take_buffer_accesses(&mut self) -> LookupMap<BindingRef, ResourceAccess> {
