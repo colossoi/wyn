@@ -4,7 +4,7 @@
 // retains the parent module's unwrap/expect bans.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use super::{validate_wgsl_identifier, wgsl_mangle, TypeEmitter};
+use super::{tuple_field, validate_wgsl_identifier, wgsl_mangle, TypeEmitter};
 use crate::ast::TypeName;
 use crate::ssa;
 use crate::types;
@@ -13,6 +13,13 @@ use crate::CodegenTarget;
 use polytype::Type as PolyType;
 
 // ---------- wgsl_mangle: per-char cases ----------
+
+#[test]
+fn large_tuple_fields_have_legal_wgsl_identifiers() {
+    for index in [16, 32, 64] {
+        validate_wgsl_identifier(&tuple_field(index)).unwrap();
+    }
+}
 
 #[test]
 fn mangle_plain_passthrough() {

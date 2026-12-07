@@ -1,0 +1,13 @@
+; A separate sort preserves distinct body shapes within a single Region e-class.
+(ruleset planning-bodies)
+(datatype PlanningBody (BodyShape Events Orders Expr))
+(relation PlanningRegionDemand (Region))
+(function FirstPlanningBody (Region) PlanningBody :merge old)
+(function PlanningBodyConflict (Region) bool :merge (or old new))
+
+(rule ((PlanningRegionDemand region) (= region (RegionDef events orders result)))
+      ((set (FirstPlanningBody region) (BodyShape events orders result))
+       (set (PlanningBodyConflict region) false)) :ruleset planning-bodies)
+(rule ((PlanningRegionDemand region) (= region (RegionDef events orders result))
+       (= first (FirstPlanningBody region)) (!= first (BodyShape events orders result)))
+      ((set (PlanningBodyConflict region) true)) :ruleset planning-bodies)

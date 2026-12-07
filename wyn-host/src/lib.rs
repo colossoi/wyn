@@ -14,8 +14,8 @@ mod whl;
 
 pub use interface::{
     Access, BackingRef, Binding, BlendMode, BufferJoin, BufferLen, BufferSource, BufferUsage,
-    ComputePipeline, ComputeStage, CullMode, DepthTest, DispatchLoop, DispatchLoopControl, DispatchSize,
-    DrawBufferRef, DrawCall, DrawCount, FillMode, FragmentOutput, FragmentState, FrameAccess,
+    ComputePipeline, ComputeStage, CullMode, DepthTest, DispatchBranch, DispatchLoop, DispatchLoopControl,
+    DispatchSize, DrawBufferRef, DrawCall, DrawCount, FillMode, FragmentOutput, FragmentState, FrameAccess,
     FrameBindingRef, FrameGraph, FramePass, FramePassKind, FrameResource, FrameResourceExtent,
     FrameResourceKind, FrontFace, GraphicsInvocation, GraphicsPipeline, GraphicsStage, IndexFormat,
     InitialContents, LoopCarry, ModuleInterface, Pipeline, PrimitiveTopology, RasterState, ResultShape,

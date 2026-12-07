@@ -1,16 +1,14 @@
 //! Publish source result types using the shader's storage layout rules.
 use crate::host::{ResultField, ResultLayout, ResultScalar};
-use crate::ssa::layout::{std430_matrix_stride, std430_struct_layout, storage_elem_stride, type_byte_size};
+use crate::ssa::layout::{
+    std430_matrix_stride, std430_struct_layout, storage_elem_stride, storage_value_type, type_byte_size,
+};
 use crate::types::{self, strip_existentials, Type, TypeExt, TypeName};
 
 #[cfg(test)]
 #[path = "results_tests.rs"]
 mod results_tests;
 
-#[cfg(test)]
-use crate::ssa::layout::storage_value_type;
-
-#[cfg(test)]
 pub(crate) fn result_layout(ty: &Type) -> ResultLayout {
     result_layout_with_storage(ty, &storage_value_type(ty))
 }
@@ -62,6 +60,65 @@ pub(crate) fn output_type(declared: &Type, lowered: &Type) -> Option<Type> {
         size,
         types::no_buffer(),
     ))
+}
+
+/// The storage ABI for a row whose fields are independently sized word arrays.
+pub(crate) fn descriptor_rows(ty: &Type) -> Option<ResultLayout> {
+    fn field(ty: &Type) -> Option<ResultLayout> {
+        match strip_existentials(ty) {
+            Type::Constructed(kind @ (TypeName::Tuple(_) | TypeName::Record(_)), members) => {
+                let mut size = 0u32;
+                let mut fields = Vec::with_capacity(members.len());
+                for (index, member) in members.iter().enumerate() {
+                    let layout = field(member)?;
+                    let offset = size;
+                    size = size.checked_add(layout.byte_size()?)?;
+                    let name = match kind {
+                        TypeName::Record(names) => names.0.get(index)?.clone(),
+                        _ => format!("result_{index}"),
+                    };
+                    fields.push(ResultField { name, offset, layout });
+                }
+                Some(match kind {
+                    TypeName::Record(_) => ResultLayout::Record { fields, size },
+                    _ => ResultLayout::Tuple { fields, size },
+                })
+            }
+            ty if ty.is_array() => {
+                let scalar = ty.elem_type()?;
+                if !matches!(
+                    scalar,
+                    Type::Constructed(TypeName::Int(32) | TypeName::UInt(32), _)
+                ) {
+                    return None;
+                }
+                Some(ResultLayout::BufferSlice {
+                    element: Box::new(result_layout(scalar)),
+                    stride: 4,
+                })
+            }
+            _ => None,
+        }
+    }
+    let root = strip_existentials(ty);
+    let row = root.elem_type()?;
+    if !root.is_array()
+        || !matches!(
+            row,
+            Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)
+        )
+    {
+        return None;
+    }
+    if storage_elem_stride(&storage_value_type(row)).is_some() {
+        return None;
+    }
+    let element = field(row)?;
+    Some(ResultLayout::Array {
+        stride: element.byte_size()?,
+        element: Box::new(element),
+        length: None,
+    })
 }
 
 /// Logical counts describe values; physical types supply strides and field offsets.

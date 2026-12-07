@@ -103,6 +103,47 @@ pub(crate) fn unify(
     result
 }
 
+/// Array elements can be supplied by an unmaterialized range or a composite
+/// value. Their element types, dimensions and resource bindings must still unify.
+pub(crate) fn unify_argument(
+    context: &mut Context<TypeName>,
+    actual: &Type,
+    expected: &Type,
+) -> Result<(), UnificationError<TypeName>> {
+    let checkpoint = context.len();
+    let Err(error) = unify(context, actual, expected) else {
+        return Ok(());
+    };
+    context.rollback(checkpoint);
+    if let (Type::Constructed(a, xs), Type::Constructed(b, ys)) =
+        (actual.apply(context), expected.apply(context))
+    {
+        if a == b && xs.len() == ys.len() {
+            match (&a, xs.as_slice(), ys.as_slice()) {
+                (TypeName::Array, [x, xr, xn, xb], [y, yr, yn, yb]) => {
+                    let value_rep = |r: &Type| {
+                        super::is_array_variant_virtual(r) || super::is_array_variant_composite(r)
+                    };
+                    if !(value_rep(xr) && value_rep(yr)) {
+                        unify(context, xr, yr)?;
+                    }
+                    unify(context, xn, yn)?;
+                    unify(context, xb, yb)?;
+                    return unify_argument(context, x, y);
+                }
+                (TypeName::Tuple(_) | TypeName::Record(_), xs, ys) => {
+                    for (x, y) in xs.iter().zip(ys) {
+                        unify_argument(context, x, y)?;
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+    }
+    Err(error)
+}
+
 fn unify_reduced(
     context: &mut Context<TypeName>,
     left: &Type,

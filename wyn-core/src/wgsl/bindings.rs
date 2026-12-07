@@ -55,7 +55,9 @@ pub(super) fn place_bindings(body: &FuncBody, tree: &mut Body) -> LookupSet<Valu
         if let Some(binding) = analysis.bindings.get(&value) {
             if !binding.global && (binding.assigned || binding.definition != binding.owner) {
                 declarations[binding.owner.0].push(value);
-            } else if binding.global || binding.same_scope_uses {
+            } else if (binding.global || binding.same_scope_uses)
+                && !body.inner.inst_of_value(value).is_some_and(|inst| body.inner.insts[inst].required)
+            {
                 inline.insert(value);
             }
         }

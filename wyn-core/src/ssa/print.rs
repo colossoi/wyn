@@ -359,6 +359,9 @@ fn format_inst_kind(out: &mut fmt::Formatter<'_>, kind: &InstKind) -> fmt::Resul
         InstKind::ControlBarrier => {
             write!(out, "control_barrier")?;
         }
+        InstKind::StorageBarrier => {
+            write!(out, "storage_barrier")?;
+        }
         InstKind::Copy {
             destination,
             source,

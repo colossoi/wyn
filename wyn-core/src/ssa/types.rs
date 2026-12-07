@@ -185,6 +185,9 @@ pub enum InstKind<R = BindingRef> {
     /// it synchronizes. Emitted by the workgroup-parallel reduce phase 2.
     ControlBarrier,
 
+    /// Workgroup execution barrier that orders storage-buffer accesses.
+    StorageBarrier,
+
     /// Synchronized read of the same workgroup location by every lane.
     WorkgroupUniformLoad {
         place: PlaceId,
@@ -212,7 +215,8 @@ impl<R: Clone> InstKind<R> {
             | InstKind::OutputSlot { .. }
             | InstKind::Load { .. }
             | InstKind::WorkgroupUniformLoad { .. }
-            | InstKind::ControlBarrier => vec![],
+            | InstKind::ControlBarrier
+            | InstKind::StorageBarrier => vec![],
             InstKind::Store { value, .. } => vec![*value],
             InstKind::Copy {
                 destination,
@@ -290,7 +294,8 @@ impl<R: Clone> InstKind<R> {
             | InstKind::OutputSlot { .. }
             | InstKind::Load { .. }
             | InstKind::WorkgroupUniformLoad { .. }
-            | InstKind::ControlBarrier => {}
+            | InstKind::ControlBarrier
+            | InstKind::StorageBarrier => {}
         }
     }
 
@@ -307,7 +312,10 @@ impl<R: Clone> InstKind<R> {
                 sub(place);
                 sub(result);
             }
-            InstKind::Op { .. } | InstKind::Copy { .. } | InstKind::ControlBarrier => {}
+            InstKind::Op { .. }
+            | InstKind::Copy { .. }
+            | InstKind::ControlBarrier
+            | InstKind::StorageBarrier => {}
         }
     }
 
@@ -362,6 +370,7 @@ impl<R> InstKind<R> {
             InstKind::PlaceIndex { place, index, result } => InstKind::PlaceIndex { place, index, result },
             InstKind::OutputSlot { index, result } => InstKind::OutputSlot { index, result },
             InstKind::ControlBarrier => InstKind::ControlBarrier,
+            InstKind::StorageBarrier => InstKind::StorageBarrier,
         })
     }
 }
@@ -413,14 +422,7 @@ impl FuncBody {
     }
 
     pub(crate) fn value_ref_type(&self, value: ValueRef) -> Type<TypeName> {
-        let name = match value {
-            ValueRef::Ssa(value) => return self.get_value_type(value).clone(),
-            ValueRef::Const(ConstantValue::I32(_)) => TypeName::Int(32),
-            ValueRef::Const(ConstantValue::U32(_)) => TypeName::UInt(32),
-            ValueRef::Const(ConstantValue::F32(_)) => TypeName::Float(32),
-            ValueRef::Const(ConstantValue::Bool(_)) => TypeName::Bool,
-        };
-        Type::Constructed(name, vec![])
+        self.inner.value_ref_type(value)
     }
 
     /// Get a block by ID.
@@ -731,5 +733,18 @@ impl<I, O, S> EntryPoint<I, O, S> {
             accesses.insert(binding, access);
         }
         accesses
+    }
+}
+
+impl super::ir::Function<InstKind, Type<TypeName>> {
+    pub(crate) fn value_ref_type(&self, value: ValueRef) -> Type<TypeName> {
+        let name = match value {
+            ValueRef::Ssa(value) => return self.value_type(value).clone(),
+            ValueRef::Const(ConstantValue::I32(_)) => TypeName::Int(32),
+            ValueRef::Const(ConstantValue::U32(_)) => TypeName::UInt(32),
+            ValueRef::Const(ConstantValue::F32(_)) => TypeName::Float(32),
+            ValueRef::Const(ConstantValue::Bool(_)) => TypeName::Bool,
+        };
+        Type::Constructed(name, vec![])
     }
 }

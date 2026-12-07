@@ -1,0 +1,18 @@
+; Index surviving region bodies once after the last structural rewrite.
+; Keep uses from every surviving alternative. Layout plans separately require
+; a unique body when they depend on its particular ordering or representation.
+(ruleset active-dependencies)
+(relation ActiveEventSetSlot (Events i64))
+
+(rule ((= region (RegionDef events orders result)))
+      ((ActiveRegionReturn region result)) :ruleset active-dependencies)
+(rule ((= region (RegionDef events orders result)) (> (set-length events) 0))
+      ((ActiveEventSetSlot events 0)) :ruleset active-dependencies)
+(rule ((ActiveEventSetSlot events slot) (< (+ slot 1) (set-length events)))
+      ((ActiveEventSetSlot events (+ slot 1))) :ruleset active-dependencies)
+(rule ((= region (RegionDef events orders result)) (ActiveEventSetSlot events slot))
+      ((ActiveRegionMember region (set-get events slot))) :ruleset active-dependencies)
+(rule ((ActiveRegionMember region ev) (= ev (Eval id op args types)) (LoopSlot args slot))
+      ((ActiveEventInput ev slot (vec-get args slot))) :ruleset active-dependencies)
+
+(run-schedule (saturate active-dependencies))

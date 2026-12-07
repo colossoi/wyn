@@ -67,6 +67,8 @@ pub(crate) fn evaluate(name: &str, args: &[Value]) -> Result<Value> {
                 ("add", [a, b]) => a.wrapping_add(*b),
                 ("sub", [a, b]) => a.wrapping_sub(*b),
                 ("mul", [a, b]) => a.wrapping_mul(*b),
+                ("checked-add", [a, b]) => a.checked_add(*b).ok_or_else(|| invalid(name))?,
+                ("checked-mul", [a, b]) => a.checked_mul(*b).ok_or_else(|| invalid(name))?,
                 ("div", [a, b]) => {
                     let Some(n) = a.checked_div(*b) else {
                         return Err(invalid(name));

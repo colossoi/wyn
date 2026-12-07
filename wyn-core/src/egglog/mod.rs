@@ -1,256 +1,322 @@
-//! Compiler mid-end using [egglog](https://github.com/egraphs-good/egglog).
-//! Pass order is enforced by typestate:
-//! [`from_tlc`] → [`fuse`] → [`optimize`] → [`place`] → [`schedule`]
-//! → [`prepare_interfaces`] → [`prepare_host`] → [`to_ssa`].
-//!
-//! Egglog owns logical shapes, effects, aliasing, and transformation legality.
-//! Host preparation reads those proofs to freeze dispatch recipes and storage requirements.
-//! SSA emission instantiates the recipes with concrete bindings and operands;
-//! physical eligibility and kernel policies remain queryable in egglog.
-use self::dataflow::edit;
-use crate::egglog::graph::Graph;
-use crate::ssa::stage::Elaborated;
-use crate::tlc::stage::OwnershipApplied;
-use crate::{CodegenTarget, PipelineTopologyPolicy, SymbolId};
-use egglog_engine::Error;
-use wyn_base::Interner;
+//! The mid-end owns the egglog graph from TLC import through SSA extraction.
+use crate::ssa::builder::BuilderError;
+use crate::types::TypeName;
+use crate::PipelineTopologyPolicy;
+use egglog_engine::EGraph;
+use std::marker::PhantomData;
+use wyn_base::timing;
 
-mod analysis;
-mod bindings;
+mod collections;
 pub mod cost;
-pub(crate) mod dataflow;
-mod executable_field;
-mod execution;
+mod destinations;
+mod extract;
 mod from_tlc;
-mod fusion;
-mod graph;
-mod host;
-mod memory;
-mod payload;
-mod planning;
-mod query;
-mod representation;
-mod scalar;
-#[cfg(test)]
-mod test_graph;
-mod timing;
+mod loop_benchmark;
+mod optimization;
+mod region;
 mod to_ssa;
 
-pub use timing::with_timings;
+pub use from_tlc::{from_tlc, TlcTerm};
+pub use to_ssa::to_ssa;
+
+const FUNDAMENTAL_TYPES: &[(TypeName, &str)] = &[
+    (TypeName::Bool, "TyBool"),
+    (TypeName::Int(8), "TyI8"),
+    (TypeName::Int(16), "TyI16"),
+    (TypeName::Int(32), "TyI32"),
+    (TypeName::Int(64), "TyI64"),
+    (TypeName::UInt(8), "TyU8"),
+    (TypeName::UInt(16), "TyU16"),
+    (TypeName::UInt(32), "TyU32"),
+    (TypeName::UInt(64), "TyU64"),
+    (TypeName::Float(16), "TyF16"),
+    (TypeName::Float(32), "TyF32"),
+    (TypeName::Float(64), "TyF64"),
+    (TypeName::Unit, "TyUnit"),
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum OptimizeError {
     #[error("egglog optimization: {0}")]
-    Engine(#[from] Error),
-    #[error("egglog extraction: {0}")]
-    Extraction(String),
+    Engine(#[from] egglog_engine::Error),
+    #[error("SSA lowering: {0}")]
+    Ssa(#[from] BuilderError),
+    #[error("unsupported in the egglog mid-end: {0}")]
+    Unsupported(&'static str),
     #[error("egglog output: {0}")]
     Output(String),
 }
 
-/// Internalize typed TLC, preserving logical products and array nesting.
-pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<'_, Imported>, OptimizeError> {
-    let _timing = timing::span("egglog import");
-    let (graph, symbols) = from_tlc::import(source)?;
-    timing::tables(&graph, "after-import");
-    Ok(Program {
-        source,
-        graph,
-        symbols,
-        costs: cost::CostModel::default(),
-        _stage: Imported,
-    })
+pub struct Program<Stage> {
+    graph: EGraph,
+    types: wyn_base::IdArena<u32, crate::types::Type>,
+    stage: PhantomData<Stage>,
 }
 
-/// Simplify regions and fuse parallel statements in the common IR.
-pub fn fuse(mut program: Program<'_, Imported>) -> Result<Program<'_, Fused>, OptimizeError> {
-    memory::inline(&mut program.graph, false)?;
-    memory::simplify(&mut program.graph, false)?;
-    planning::analyze(&mut program.graph)?;
-    program.graph.parse_and_run_program(
-        None,
-        "(run-schedule (saturate regularity-index type-sizes) (saturate regularity))",
-    )?;
-    if query::Query(&program.graph).first("IrregularResult")?.is_some() {
-        return Err(output_error(
-            "map callback results must have the same array shape for every input element",
-        ));
-    }
-    // Fuse adjacent producers before hoisting invariant work between them.
-    loop {
-        let revision = edit::revision(&program.graph)?;
-        fusion::run(&mut program.graph)?;
-        memory::simplify(&mut program.graph, true)?;
-        if edit::revision(&program.graph)? == revision {
-            break;
-        }
-    }
-    analysis::ensure(&mut program.graph)?;
-    Ok(program.advance(Fused))
-}
-
-/// Choose execution domains and rematerialization. This is execution placement;
-/// scalar loop-invariant and common-branch hoisting belongs to the local optimizer.
-pub fn place(
-    program: Program<'_, Optimized>,
-    topology: PipelineTopologyPolicy,
-) -> Result<Program<'_, Placed>, OptimizeError> {
-    place_with_cost_model(program, topology, cost::CostModel::default())
-}
-
-pub fn place_with_cost_model(
-    mut program: Program<'_, Optimized>,
-    topology: PipelineTopologyPolicy,
-    costs: cost::CostModel,
-) -> Result<Program<'_, Placed>, OptimizeError> {
-    let costs = costs.validate().map_err(output_error)?;
-    let _timing = timing::span("egglog placement");
-    planning::place(&mut program.graph, topology, costs)?;
-    Ok(program.advance(Placed))
-}
-
-/// Select logical execution strategies; host preparation completes physical planning.
-pub fn schedule(program: Program<'_, Placed>) -> Result<Program<'_, Scheduled>, OptimizeError> {
-    schedule_with_subgroups(program, false)
-}
-
-/// Enable native subgroup arithmetic on devices supporting that shader feature.
-/// Without it, scheduling retains portable workgroup collectives.
-pub fn schedule_with_subgroups(
-    program: Program<'_, Placed>,
-    enabled: bool,
-) -> Result<Program<'_, Scheduled>, OptimizeError> {
-    schedule_with_cost_model(program, enabled, cost::CostModel::default())
-}
-
-pub fn schedule_with_cost_model(
-    mut program: Program<'_, Placed>,
-    enabled: bool,
-    costs: cost::CostModel,
-) -> Result<Program<'_, Scheduled>, OptimizeError> {
-    let costs = costs.validate().map_err(output_error)?;
-    timing::evaluate(
-        &mut program.graph,
-        None,
-        &format!("(set (SubgroupsEnabled) {enabled})"),
-    )?;
-    let _timing = timing::span("egglog scheduling");
-    planning::schedule(&mut program.graph)?;
-    program.costs = costs;
-    Ok(program.advance(Scheduled))
-}
-
-/// Validate memory bindings after executable rewrites and logical scheduling.
-pub fn prepare_interfaces(
-    program: Program<'_, Scheduled>,
-) -> Result<Program<'_, InterfacesPrepared>, OptimizeError> {
-    let _timing = timing::span("egglog interface preparation");
-    // Scheduling only changes execution annotations; placement's dataflow proofs remain valid.
-    analysis::validate(&program.graph)?;
-    Ok(program.advance(InterfacesPrepared))
-}
-
-/// Simplify the authoritative statement bodies.
-pub fn optimize(program: Program<'_, Fused>) -> Result<Program<'_, Optimized>, OptimizeError> {
-    optimize_with_policy(program, ScalarOptimization::Full)
-}
-
-/// Basic retains reducing rewrites and safety analysis; Full additionally
-/// inlines nonrecursive helpers with fresh graph identities.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScalarOptimization {
-    Basic,
-    Full,
-}
-
-pub fn optimize_with_policy(
-    mut program: Program<'_, Fused>,
-    policy: ScalarOptimization,
-) -> Result<Program<'_, Optimized>, OptimizeError> {
-    scalar::run(&mut program.graph, policy)?;
-    analysis::ensure(&mut program.graph)?;
-    timing::tables(&program.graph, "after-optimization");
-    Ok(program.advance(Optimized))
-}
-
-/// Finish graph analysis and freeze physical execution and storage choices.
-pub fn prepare_host(
-    mut program: Program<'_, InterfacesPrepared>,
-) -> Result<HostPrepared<'_>, OptimizeError> {
-    let _timing = timing::span("egglog host preparation");
-    let roots = program
-        .graph
-        .entries()
-        .into_iter()
-        .map(|(function, _)| program.graph.function_root(function))
-        .collect::<Result<Vec<_>, _>>()?;
-    let live = analysis::liveness(&mut program.graph, &roots)?;
-    let speculate = planning::epilogues(&mut program.graph)?;
-    let execution = execution::Planner::build(&mut program, &live, speculate)?;
-    Ok(HostPrepared { program, execution })
-}
-
-/// Emit shader SSA and host interfaces from the prepared physical plan.
-pub fn to_ssa(program: HostPrepared<'_>, target: CodegenTarget) -> Result<Elaborated, OptimizeError> {
-    let _timing = timing::span("SSA emission");
-    to_ssa::lower(&program.program, &program.execution, target)
-}
-
-/// TLC retains source and public-interface metadata. The graph owns the logical
-/// program and logical execution choices. Host preparation freezes the physical plan.
-pub struct Program<'source, Stage> {
-    source: &'source OwnershipApplied,
-    graph: Graph,
-    symbols: Interner<i64, SymbolId>,
-    costs: cost::CostModel,
-    _stage: Stage,
-}
-
-impl<'source, Stage> Program<'source, Stage> {
-    fn advance<Next>(self, stage: Next) -> Program<'source, Next> {
+impl<Stage> Program<Stage> {
+    fn advance<Next>(self) -> Program<Next> {
         Program {
-            source: self.source,
             graph: self.graph,
-            symbols: self.symbols,
-            costs: self.costs,
-            _stage: stage,
+            types: self.types,
+            stage: PhantomData,
         }
     }
 }
 
 pub struct Imported;
 pub struct Fused;
-pub struct Placed;
-
-/// Executable rewrites are complete and logical execution strategies are selected.
-pub struct Scheduled;
-
-pub struct InterfacesPrepared;
-
 pub struct Optimized;
+pub struct Placed;
+pub struct Scheduled;
+pub struct InterfacesPrepared;
+pub struct HostPrepared;
 
-pub struct HostPrepared<'source> {
-    program: Program<'source, InterfacesPrepared>,
-    execution: execution::ExecutionPlan,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalarOptimization {
+    Basic,
+    Full,
+}
+
+pub fn fuse(mut program: Program<Imported>) -> Result<Program<Fused>, OptimizeError> {
+    timing::time("egglog / row shapes", || {
+        program.graph.parse_and_run_program(Some("row shapes".into()), include_str!("row_shapes.egg"))
+    })?;
+    if program.graph.get_size("UnequalRowExtents") != 0 {
+        return Err(OptimizeError::Output(
+            "array literal rows must have the same shape".into(),
+        ));
+    }
+    if program.graph.get_size("VaryingRows") != 0 {
+        return Err(OptimizeError::Output(
+            "map callback results must have the same array shape".into(),
+        ));
+    }
+    Ok(program.advance())
+}
+
+pub fn optimize(program: Program<Fused>) -> Result<Program<Optimized>, OptimizeError> {
+    optimize_with_policy(program, ScalarOptimization::Full)
+}
+
+pub fn optimize_with_policy(
+    mut program: Program<Fused>,
+    policy: ScalarOptimization,
+) -> Result<Program<Optimized>, OptimizeError> {
+    timing::time("egglog / scalar folding", || {
+        program.graph.parse_and_run_program(None, "(run-schedule (saturate scalar-folding))")
+    })?;
+    timing::time("egglog / optimization loop", || optimization::run(&mut program))?;
+    if policy == ScalarOptimization::Basic {
+        program.graph.parse_and_run_program(
+            Some("scalar helper outlining".into()),
+            include_str!("scalar_outline.egg"),
+        )?;
+    }
+    // Finish expression rewrites before placement commits use-sensitive plans.
+    timing::time("egglog / texture read demand", || {
+        program.graph.parse_and_run_program(
+            Some("texture read demand".into()),
+            include_str!("texture_reads.egg"),
+        )
+    })?;
+    timing::time("egglog / refresh dependency facts", || {
+        program.graph.parse_and_run_program(None, "(run-schedule (saturate loop-dependencies))")
+    })?;
+    timing::time("egglog / active event operands", || {
+        program.graph.parse_and_run_program(
+            Some("active dependencies".into()),
+            include_str!("active_dependencies.egg"),
+        )
+    })?;
+    Ok(program.advance())
+}
+
+pub fn place(
+    program: Program<Optimized>,
+    topology: PipelineTopologyPolicy,
+) -> Result<Program<Placed>, OptimizeError> {
+    place_with_cost_model(program, topology, cost::CostModel::default())
+}
+
+pub fn place_with_cost_model(
+    mut program: Program<Optimized>,
+    topology: PipelineTopologyPolicy,
+    costs: cost::CostModel,
+) -> Result<Program<Placed>, OptimizeError> {
+    costs.validate().map_err(|message| OptimizeError::Output(message.into()))?;
+    if topology == PipelineTopologyPolicy::AllowGenerated {
+        program.graph.parse_and_run_program(None, "(GeneratedStages)")?;
+    }
+    timing::time("egglog / destinations", || {
+        destinations::assign(&mut program.graph)
+    })?;
+    Ok(program.advance())
+}
+
+pub fn schedule(program: Program<Placed>) -> Result<Program<Scheduled>, OptimizeError> {
+    schedule_with_cost_model(program, false, cost::CostModel::default())
+}
+
+pub fn schedule_with_cost_model(
+    mut program: Program<Placed>,
+    subgroups: bool,
+    costs: cost::CostModel,
+) -> Result<Program<Scheduled>, OptimizeError> {
+    costs.validate().map_err(|message| OptimizeError::Output(message.into()))?;
+    timing::time("egglog / execution geometry", || {
+        program.graph.parse_and_run_program(
+            None,
+            &format!("(ResidentWorkgroups {})", costs.resident_workgroups),
+        )?;
+        program.graph.parse_and_run_program(
+            None,
+            "(run-schedule (saturate map-legality) (saturate parallel-maps) indexed-group-scheduling)",
+        )?;
+        program.graph.parse_and_run_program(
+            Some("row collective candidates".into()),
+            include_str!("workgroup_rows.egg"),
+        )?;
+        if subgroups {
+            program.graph.parse_and_run_program(
+                Some("native subgroup planning".into()),
+                include_str!("subgroups.egg"),
+            )?;
+        }
+        program.graph.parse_and_run_program(None, "(run-schedule row-collective-launch (saturate row-region-launch) invocation-row-launch pointwise-launch grid-stride-default execution-geometry)")
+    })?;
+    Ok(program.advance())
+}
+
+pub fn prepare_interfaces(
+    program: Program<Scheduled>,
+) -> Result<Program<InterfacesPrepared>, OptimizeError> {
+    Ok(program.advance())
+}
+
+pub fn prepare_host(
+    mut program: Program<InterfacesPrepared>,
+) -> Result<Program<HostPrepared>, OptimizeError> {
+    timing::time("egglog / physical planning", || {
+        program.graph.parse_and_run_program(
+            Some("conditional backing".into()),
+            include_str!("conditional_plan.egg"),
+        )?;
+        for (label, schedule) in [
+            (
+                "egglog / physical facts",
+                "(run-schedule (saturate physical-planning) carry-field-bodies \
+                 (saturate planning-bodies) (saturate physical-planning))",
+            ),
+            (
+                "egglog / carry and collection layouts",
+                "(run-schedule (saturate carry-extents) carry-candidates (saturate nested-carry-candidates) (saturate choose-carry) \
+                 backing-candidates choose-backing)",
+            ),
+            (
+                "egglog / integer bounds",
+                "(run-schedule stream-bounds-demand (saturate integer-bounds))",
+            ),
+            (
+                "egglog / collection and conditional layouts",
+                "(run-schedule \
+                 (saturate collection-candidates) choose-collection \
+                 array-join-candidates (saturate plan-conditional-results))",
+            ),
+            (
+                "egglog / nested index plans",
+                "(run-schedule (saturate storage-index-planning))",
+            ),
+            (
+                "egglog / virtual array planning",
+                "(run-schedule stream-fold-analysis (saturate stream-fold-plans))",
+            ),
+            (
+                "egglog / execution group legality",
+                "(run-schedule (saturate producer-dispatch-candidates) execution-group-demand \
+                 (saturate planning-bodies) (saturate execution-group-legality) execution-group-selection \
+                 stream-fold-group-selection (saturate scalar-dispatch-transfers) producer-dispatch-selection)",
+            ),
+            ("egglog / update deferral", "(run-schedule update-deferral)"),
+            (
+                "egglog / scratch map demand",
+                "(run-schedule (saturate scratch-map-demand) scratch-map-elision)",
+            ),
+        ] {
+            timing::time(label, || program.graph.parse_and_run_program(None, schedule))?;
+        }
+        if timing::enabled() {
+            for table in [
+                "FilterHandoffCandidate",
+                "SliceWindowCandidate",
+                "VirtualMapCandidate",
+                "ValidSliceWindow",
+                "ProducerUses",
+                "FoldUses",
+                "StreamFoldConsumer",
+                "StreamableMap",
+                "VirtualMap",
+                "GroupPlacement",
+                "CanPlaceGroupAt",
+                "StreamFoldGroup",
+            ] {
+                eprintln!(
+                    "egglog planning rows / {table}: {}",
+                    program.graph.get_size(table)
+                );
+            }
+        }
+        Ok::<(), OptimizeError>(())
+    })?;
+    timing::time("egglog / rectangular output shapes", || {
+        program.graph.parse_and_run_program(
+            Some("rectangular output shapes".into()),
+            include_str!("rectangular_shapes.egg"),
+        )
+    })?;
+    timing::time("egglog / host execution", || {
+        program.graph.parse_and_run_program(Some("host execution".into()), include_str!("host_plan.egg"))
+    })?;
+    timing::time("egglog / allocation readbacks", || {
+        program.graph.parse_and_run_program(
+            Some("allocation readbacks".into()),
+            include_str!("allocation_readback.egg"),
+        )
+    })?;
+    timing::time("egglog / region plans", || {
+        program.graph.parse_and_run_program(
+            Some("collective groups".into()),
+            include_str!("collective_regions.egg"),
+        )?;
+        program
+            .graph
+            .parse_and_run_program(Some("region plans".into()), include_str!("region_planning.egg"))
+    })?;
+    if timing::enabled() {
+        eprintln!(
+            "egglog planning rows / EntryDispatches: {}",
+            program.graph.get_size("EntryDispatches")
+        );
+    }
+    timing::time("egglog / partial evaluation reuse", || {
+        program.graph.parse_and_run_program(Some("partial reuse".into()), include_str!("partial_reuse.egg"))
+    })?;
+    timing::time("egglog / input lengths", || {
+        program.graph.parse_and_run_program(Some("input lengths".into()), include_str!("input_lengths.egg"))
+    })?;
+    Ok(program.advance())
+}
+
+pub fn with_timings<T>(verbose: bool, f: impl FnOnce() -> T) -> T {
+    wyn_base::timing::with_enabled(verbose, || {
+        let _span = wyn_base::timing::Span::new("egglog");
+        f()
+    })
 }
 
 #[cfg(test)]
-mod pipeline_tests;
+#[path = "schema_tests.rs"]
+mod tests;
 
 #[cfg(test)]
-fn optimize_for_test(program: Program<'_, Fused>) -> Result<Program<'_, Optimized>, OptimizeError> {
-    optimize_with_policy(program, ScalarOptimization::Basic)
-}
-
-#[cfg(test)]
-fn finish_for_test(
-    program: Program<'_, InterfacesPrepared>,
-    target: CodegenTarget,
-) -> Result<Elaborated, OptimizeError> {
-    let program = prepare_host(program)?;
-    to_ssa(program, target)
-}
-
-pub(super) fn output_error(message: impl Into<String>) -> OptimizeError {
-    OptimizeError::Output(message.into())
-}
+#[path = "execution_groups_tests.rs"]
+mod execution_groups_tests;

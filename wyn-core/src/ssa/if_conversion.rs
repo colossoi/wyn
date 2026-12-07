@@ -200,7 +200,7 @@ fn candidate(body: &FuncBody, header: BlockId, budget: usize) -> Option<Candidat
 
 fn cheap_cost(body: &FuncBody, instruction: InstId) -> Option<usize> {
     let node = &body.inner.insts[instruction];
-    if !is_speculatable(&node.data) {
+    if node.required || !is_speculatable(&node.data) {
         return None;
     }
     let ty = body.get_value_type(node.result?);

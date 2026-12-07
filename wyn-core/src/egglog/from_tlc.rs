@@ -1,1832 +1,1560 @@
-//! Import typed TLC into flat operation, region, and value relationships.
-use super::bindings::Bindings;
-use super::dataflow::ir::{self, Bounds, Code, Name, OperationId, Parameter, RegionId};
-use super::payload::Payload;
-use super::{fusion, output_error, OptimizeError};
+//! Import TLC as values and region-owned evaluation events.
+use super::{Imported, OptimizeError, Program, FUNDAMENTAL_TYPES};
 use crate::ast::Span;
-use crate::builtins::{by_id, catalog, BuiltinId, Purity};
-use crate::egglog::graph::CollectiveInput;
-use crate::egglog::graph::Formula;
-use crate::egglog::graph::{ArgumentSite, Graph, ScalarExpressionId, State};
-use crate::egglog::graph::{Dimension, IterationDomain};
-use crate::egglog::graph::{OutputBinding, ParallelResults};
+use crate::binding_layout::{
+    extract_io_decoration, extract_sampler_binding, extract_storage_binding, extract_texture_backing,
+    extract_texture_binding, extract_texture_resource, extract_uniform_binding,
+};
+use crate::builtins::lowering::PrimOp;
+use crate::builtins::{by_id, catalog, BuiltinKind, BuiltinLowering, Purity};
+use crate::host::{
+    BlendMode, DepthTest, DrawCall, DrawCount, IndexFormat, PrimitiveTopology, RasterState, ResultKind,
+};
+use crate::interface::lowering::{entry_output_arity, AUTO_STORAGE_SET};
+use crate::interface::{
+    Attribute, DrawBufferOperand, EntryKind, EntryParamBindingKind, GraphicsStageGroup, IoDecoration,
+};
 use crate::op::BinaryOperator;
-use crate::tlc::data::{ExplicitCapturesPayload, ExplicitClosurePayload};
+use crate::ssa::layout::{std430_type_layout, storage_value_type};
+use crate::tlc::data::{ExplicitCapturesPayload, ExplicitClosurePayload, PinnedEntry};
 use crate::tlc::stage::OwnershipApplied;
 use crate::tlc::{
-    self, extract_lambda_params_ref, ArrayExpr, DefMeta, LoopKind, SoacBody, SoacOp, TermKind, VarRef,
+    self, extract_lambda_params_ref, ArrayExpr, DefMeta, EntryPoint, LoopKind, SoacOp, TermKind, VarRef,
 };
-use crate::types::{self, extract_function_signature, strip_existentials, Diet, Type, TypeExt, TypeName};
-use crate::{LookupMap, LookupSet, SymbolId};
-use egglog_engine::sort::VecContainer;
-use egglog_engine::{Core, IntoValues, RawValues, Value, Write};
-use smallvec::SmallVec;
-use wyn_base::{IdSource, Interner};
+use crate::types::{self, Type, TypeExt, TypeName};
+use crate::{BindingRef, LookupMap, SymbolId};
+use egglog_engine::sort::{SetContainer, VecContainer};
+use egglog_engine::{Core, EGraph, FullState, RawValues, Value, Write};
+use std::collections::BTreeSet;
+use std::marker::PhantomData;
+use std::mem;
+use wyn_base::timing;
 
-#[cfg(test)]
-#[path = "from_tlc_tests.rs"]
-mod tests;
+pub type TlcTerm = tlc::Term<ExplicitClosurePayload, ExplicitCapturesPayload>;
 
-pub(super) type Term = tlc::Term<ExplicitClosurePayload, ExplicitCapturesPayload>;
-type Callback = SoacBody<ExplicitClosurePayload, ExplicitCapturesPayload>;
-type SourceArray = ArrayExpr<ExplicitClosurePayload, ExplicitCapturesPayload>;
-type Operator = SoacOp<ExplicitClosurePayload, ExplicitCapturesPayload>;
-mod bounded_loop;
-mod flatmap;
-mod layout;
-use layout::Layout;
+// Linked arrays cross the shader ABI by value, with their declared dimensions.
+fn linked_value_type(ty: &Type) -> Type {
+    let Type::Constructed(name, args) = ty else {
+        return ty.clone();
+    };
+    let mut args = args.iter().map(linked_value_type).collect::<Vec<_>>();
+    if let (TypeName::Array, [_, variant, dims @ .., buffer]) = (name, args.as_mut_slice()) {
+        if !dims.is_empty() && dims.iter().all(|dim| matches!(dim, Type::Constructed(TypeName::Size(_), _)))
+        {
+            *variant = types::array_variant_composite();
+            *buffer = types::no_buffer();
+        }
+    }
+    Type::Constructed(name.clone(), args)
+}
 
-pub(super) fn import(source: &OwnershipApplied) -> Result<(Graph, Interner<i64, SymbolId>), OptimizeError> {
-    let mut graph = fusion::new_graph()?;
-    let mut symbols = Interner::default();
-    graph.update(|sink| {
-        let mut import = Import {
-            sink,
-            symbols: &mut symbols,
-            source,
-            names: IdSource::new(),
-            statements: IdSource::new(),
-            regions: IdSource::new(),
-            domains: IdSource::new(),
-            bindings: Bindings::default(),
-            layouts: LookupMap::new(),
-            transpose_functions: layout::transpose_functions(source),
-            span: Span::generated(),
-        };
-        Ok(import.program())
+pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, OptimizeError> {
+    let mut graph = timing::time("egglog / initialize", || -> Result<_, OptimizeError> {
+        let mut graph = EGraph::default();
+        graph.parse_and_run_program(Some("TLC schema".into()), include_str!("schema.egg"))?;
+        graph.parse_and_run_program(Some("physical plan".into()), include_str!("physical_plan.egg"))?;
+        Ok(graph)
+    })?;
+    let mut types = wyn_base::Interner::new();
+    timing::time("egglog / import TLC", || {
+        graph.update(|sink| {
+            Ok(Import {
+                sink,
+                types: &mut types,
+                locals: LookupMap::default(),
+                next_event: 0,
+                definition_symbol: None,
+                region: OpenRegion::default(),
+            }
+            .program(source))
+        })
     })??;
-    super::dataflow::edit::intern_scalars(&mut graph)?;
-    Ok((graph, symbols))
+    if std::env::var_os("WYN_EGGLOG_PROFILE").is_some() {
+        super::loop_benchmark::snapshot(&graph, "import")?;
+        let count = graph.get_size("DefinitionBody");
+        if count != source.defs.len() {
+            return Err(OptimizeError::Output(format!(
+                "imported {count} of {} definitions",
+                source.defs.len()
+            )));
+        }
+    }
+    timing::time("egglog / type queries", || {
+        graph.parse_and_run_program(None, "(run-schedule (saturate value-types))")
+    })?;
+    Ok(Program {
+        graph,
+        types: types.into_arena(),
+        stage: PhantomData,
+    })
 }
-#[derive(Clone)]
-struct Leaf {
-    name: Value,
-    info: Value,
+
+#[derive(Clone, Copy)]
+enum Binding {
+    Local(Operand),
+    ParameterProjection(Operand),
+    Parameter,
+}
+
+// The latest dependency identifies captures from an enclosing evaluation region.
+#[derive(Clone, Copy)]
+struct Operand {
+    value: Value,
+    latest: Option<i64>,
+}
+
+#[derive(Default)]
+struct OpenRegion {
+    first_id: i64,
+    last: Option<i64>,
+    capture: Option<i64>,
+    events: BTreeSet<Value>,
+    orders: BTreeSet<Value>,
+}
+
+struct StorageParameterField {
+    symbol: SymbolId,
     ty: Type,
+    binding: BindingRef,
 }
 
-#[derive(Clone)]
-enum Imported<'source> {
-    Leaf(Leaf),
-    Callable(&'source Term, Vec<Imported<'source>>),
+struct Import<'a, 'db, 't> {
+    sink: FullState<'a, 'db>,
+    types: &'t mut wyn_base::Interner<u32, Type>,
+    locals: LookupMap<SymbolId, Binding>,
+    next_event: i64,
+    definition_symbol: Option<Value>,
+    region: OpenRegion,
 }
 
-struct Scope {
-    region: RegionId,
-    statements: Vec<OperationId>,
-    parameters: Vec<Parameter>,
-}
+impl Import<'_, '_, '_> {
+    fn ty(&mut self, ty: &Type) -> Result<Value, OptimizeError> {
+        if let Type::Constructed(name, args) = ty {
+            if args.is_empty() {
+                if let Some((_, head)) = FUNDAMENTAL_TYPES.iter().find(|(primitive, _)| primitive == name) {
+                    return Ok(self.sink.add(head, RawValues(vec![]))?);
+                }
+            }
+        }
+        let value = self.sink.add("TypeRef", i64::from(self.types.intern(ty)))?;
+        if ty.array_variant().is_some_and(types::is_array_variant_view) {
+            self.sink.add("StorageArrayType", value)?;
+        }
+        if ty.array_variant().is_some_and(types::is_array_variant_composite) {
+            self.sink.add("LocalArrayValueType", value)?;
+        }
+        let unwrapped = types::strip_existentials(ty);
+        if crate::interface::results::descriptor_rows(unwrapped).is_some() {
+            self.sink.add("DescriptorRowsType", value)?;
+        }
+        if unwrapped.is_array() || types::as_soa_tuple(unwrapped).is_some() {
+            self.sink.add("CollectionType", value)?;
+            if let Some(extent) = super::collections::fixed_collection_size(unwrapped) {
+                let extent =
+                    i64::try_from(extent).map_err(|_| OptimizeError::Unsupported("array extent"))?;
+                let table =
+                    if unwrapped.is_array() { "FixedCollectionExtent" } else { "FixedProductCollection" };
+                self.sink.add(table, (value, extent))?;
+            } else {
+                self.sink.add("RuntimeCollectionType", value)?;
+            }
+        }
+        if unwrapped.elem_type().is_some_and(|element| {
+            !matches!(
+                element,
+                Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)
+            )
+        }) {
+            self.sink.add("DirectMapResult", value)?;
+        }
+        let member = types::as_soa_tuple(unwrapped).and_then(|fields| fields.first()).unwrap_or(unwrapped);
+        if member.is_array() {
+            let mut axis = 0_i64;
+            let mut array = member;
+            while let Some(tensor) = array.as_tensor().filter(|_| array.is_array()) {
+                for dim in tensor.dims {
+                    if let Type::Constructed(TypeName::Size(size), _) = dim {
+                        let size =
+                            i64::try_from(*size).map_err(|_| OptimizeError::Unsupported("array extent"))?;
+                        self.sink.add("FixedCollectionAxis", (value, axis, size))?;
+                    }
+                    axis += 1;
+                }
+                array = tensor.elem;
+            }
+            self.sink.add("CollectionRank", (value, axis))?;
+            if axis > 1 && unwrapped.is_array() {
+                let leaf = self.ty(array)?;
+                self.sink.add("RectangularLeaf", (value, leaf))?;
+            }
+        }
+        if member.elem_type().is_some_and(|row| {
+            let row = types::strip_existentials(row);
+            (row.is_array() || types::as_soa_tuple(row).is_some())
+                && crate::ssa::layout::storage_elem_stride(&crate::ssa::layout::storage_value_type(row))
+                    .is_none()
+        }) || member.array_dims().is_some_and(|dims| {
+            dims.iter().skip(1).any(|dim| !matches!(dim, Type::Constructed(TypeName::Size(_), _)))
+        }) {
+            self.sink.add("RuntimeRowType", value)?;
+        }
+        if unwrapped.array_rank() == Some(1) {
+            self.sink.add("RankOneArray", value)?;
+        }
+        if member.array_rank() == Some(1) {
+            let stride = super::collections::collection_element(unwrapped).and_then(|element| {
+                crate::ssa::layout::storage_elem_stride(&crate::ssa::layout::storage_value_type(&element))
+            });
+            if let Some(stride) = stride {
+                self.sink.add("StridedArrayType", value)?;
+                self.sink.add("StridedArrayElementBytes", (value, i64::from(stride)))?;
+                if unwrapped.array_rank() == Some(1) {
+                    let element = self.ty(unwrapped.elem_type().expect("rank-one array element"))?;
+                    self.sink.add("StridedArrayElementType", (value, element))?;
+                }
+            }
+        }
+        if matches!(
+            unwrapped,
+            Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)
+        ) && crate::ssa::layout::storage_elem_stride(&crate::ssa::layout::storage_value_type(unwrapped))
+            .is_some()
+        {
+            self.sink.add("StridedProductType", value)?;
+            if matches!(unwrapped, Type::Constructed(TypeName::Tuple(_), _)) {
+                self.sink.add("StorageIndexTuple", value)?;
+            }
+        }
+        if ty.array_rank() == Some(1)
+            && matches!(
+                ty.elem_type(),
+                Some(Type::Constructed(
+                    TypeName::Bool | TypeName::Int(32) | TypeName::UInt(32) | TypeName::Float(32),
+                    _
+                ))
+            )
+        {
+            self.sink.add("ScalarArrayType", value)?;
+            if let Some(element) = ty.elem_type() {
+                let element = self.ty(element)?;
+                self.sink.add("ScalarArrayElement", (value, element))?;
+            }
+            if let Some(Type::Constructed(TypeName::Size(size), _)) = ty.array_size() {
+                let size = i64::try_from(*size).map_err(|_| OptimizeError::Unsupported("array length"))?;
+                self.sink.add("FixedScalarArrayLength", (value, size))?;
+                if ty.elem_type() == Some(&types::i32()) {
+                    self.sink.add("FixedI32ArrayLength", (value, size))?;
+                }
+                if size > 256 {
+                    self.sink.add("StagedScanArray", value)?;
+                }
+            } else {
+                self.sink.add("StagedScanArray", value)?;
+            }
+        }
+        Ok(value)
+    }
 
-struct Domain {
-    key: Value,
-    parameters: Vec<Parameter>,
-}
+    fn program(&mut self, source: &OwnershipApplied) -> Result<(), OptimizeError> {
+        let mut bindings = source.global_context.auto_storage_binding_ids.clone();
+        let mut entries = 0;
+        let mut last_symbol = None;
 
-enum Clause {
-    Collect(Vec<Name>),
-    Compact {
-        predicate: Value,
-        values: Vec<Name>,
-    },
-    Contribute(Vec<Name>),
-    Fold {
-        kind: Value,
-        scan: bool,
-        neutral: Vec<Name>,
-        combine: RegionId,
-        values: Vec<Name>,
-    },
-}
+        for builtin in catalog().defs() {
+            if builtin.raw.purity == crate::builtins::Purity::Pure {
+                for (overload, info) in builtin.overloads().iter().enumerate() {
+                    if info.lowering.is_reusable() && !info.lowering.is_speculatable() {
+                        self.sink
+                            .add("ReusableBuiltin", (builtin.id.as_index() as i64, overload as i64))?;
+                    }
+                }
+            }
+        }
+        self.sink.add("ViewSliceBuiltin", catalog().known().slice.as_index() as i64)?;
+        let known = catalog().known();
+        self.sink.add("LengthBuiltin", known.length.as_index() as i64)?;
+        self.sink.add("RecordUpdateBuiltin", known.record_with.as_index() as i64)?;
+        self.sink.add("TextureLoadBuiltin", known.texture_load.as_index() as i64)?;
+        self.sink.add("ImmutableArrayUpdateBuiltin", known.array_with.as_index() as i64)?;
+        for builtin in [
+            known.array_with,
+            known.array_with_in_place,
+            known.scratch_annotation,
+        ] {
+            self.sink.add("CopiesExtentBuiltin", builtin.as_index() as i64)?;
+        }
+        self.sink.add(
+            "ScratchAnnotationBuiltin",
+            known.scratch_annotation.as_index() as i64,
+        )?;
+        self.sink.add("ExplicitExtentBuiltin", known.scratch_alloc.as_index() as i64)?;
+        self.sink.add("HostScalarIntrinsic", known.select.as_index() as i64)?;
+        let host_types = [
+            TypeName::Bool,
+            TypeName::Int(32),
+            TypeName::UInt(32),
+            TypeName::Float(32),
+        ];
+        for from in &host_types {
+            for to in &host_types {
+                if let Some(id) = catalog().conversion(to, from) {
+                    self.sink.add("HostScalarIntrinsic", id.as_index() as i64)?;
+                }
+            }
+        }
+        for id in [known.transpose, known.flatten] {
+            self.sink.add("LayoutTransformBuiltin", id.as_index() as i64)?;
+        }
+        for builtin in catalog().defs() {
+            for (overload, signature) in builtin.overloads().iter().enumerate() {
+                if (builtin.id == known.max
+                    || matches!(signature.lowering, BuiltinLowering::PrimOp(PrimOp::GlslExt(42))))
+                    && builtin.is_speculatable(overload)
+                {
+                    self.sink.add(
+                        "IntegerMaxBuiltin",
+                        (builtin.id.as_index() as i64, overload as i64),
+                    )?;
+                }
+            }
+            if builtin.raw.purity == Purity::Effectful || builtin.raw.kind == BuiltinKind::InternalIntrinsic
+            {
+                self.sink.add("SerialBuiltin", builtin.id.as_index() as i64)?;
+            }
+        }
+        if let Some(cast) = catalog().conversion(&TypeName::Int(32), &TypeName::Float(32)) {
+            self.sink.add("ShapeCastBuiltin", cast.as_index() as i64)?;
+        }
+        for def in &source.defs {
+            let sym = self.symbol(def.name)?;
+            self.definition_symbol = Some(sym);
+            let mut split = LookupMap::default();
+            if let DefMeta::EntryPoint(entry) = &def.meta {
+                if entry
+                    .data
+                    .param_bindings
+                    .iter()
+                    .flatten()
+                    .any(|param| matches!(&param.kind, EntryParamBindingKind::TupleOfViews(_)))
+                {
+                    let (_, params) = extract_lambda_params_ref(&def.body);
+                    let last = last_symbol
+                        .get_or_insert_with(|| source.symbols.ids().map(|id| id.0).max().unwrap_or(0));
+                    for ((symbol, ty), binding) in params.iter().zip(&entry.data.param_bindings) {
+                        let Some(EntryParamBindingKind::TupleOfViews(bindings)) =
+                            binding.as_ref().map(|binding| &binding.kind)
+                        else {
+                            continue;
+                        };
+                        let Type::Constructed(TypeName::Tuple(_), fields) = types::strip_existentials(ty)
+                        else {
+                            return Err(OptimizeError::Unsupported("split storage parameter type"));
+                        };
+                        if fields.len() != bindings.len() {
+                            return Err(OptimizeError::Unsupported("split storage parameter arity"));
+                        }
+                        let mut storage_fields = Vec::with_capacity(fields.len());
+                        for (ty, binding) in fields.iter().zip(bindings) {
+                            *last = last
+                                .checked_add(1)
+                                .ok_or(OptimizeError::Unsupported("split storage parameter symbols"))?;
+                            storage_fields.push(StorageParameterField {
+                                symbol: SymbolId(*last),
+                                ty: ty.clone(),
+                                binding: binding.binding,
+                            });
+                        }
+                        split.insert(*symbol, storage_fields);
+                    }
+                }
+            }
+            let (expr, result_region, has_events) = self.definition(&def.body, &split)?;
+            self.definition_symbol = None;
+            self.sink.set("DefinitionBody", sym, expr)?;
+            if let DefMeta::Function = &def.meta {
+                if let Some(name) = source.symbols.get(def.name) {
+                    self.sink.set("DefinitionName", sym, name.as_str())?;
+                }
+            }
+            let DefMeta::EntryPoint(entry) = &def.meta else {
+                continue;
+            };
+            entries += 1;
+            let decl = &entry.declaration;
+            let (result, params) = extract_lambda_params_ref(&def.body);
+            for ((symbol, _), diet) in params.iter().zip(&def.param_diets) {
+                if diet.is_consuming_at_root() {
+                    let sym = self.symbol(*symbol)?;
+                    self.sink.add("ConsumingShaderParameter", sym)?;
+                }
+            }
+            let compute = decl.entry_kind == EntryKind::Compute
+                && decl.compute_dispatch.is_none()
+                && decl.source_entry.is_none()
+                && decl.graphics_group.is_none()
+                && !decl.buffer_demand;
+            let name = decl.name.as_str();
+            if decl.entry_kind == EntryKind::Compute {
+                self.sink.add("ComputeEntryRegion", (name, result_region))?;
+            }
+            if let Some(grid) = &decl.compute_dispatch {
+                let grid =
+                    self.sink.add("Grid", (i64::from(grid.x), i64::from(grid.y), i64::from(grid.z)))?;
+                self.sink.set("AuthoredGrid", name, grid)?;
+            } else {
+                self.sink.add("AutomaticGrid", name)?;
+            }
+            let body = match (&decl.graphics_group, decl.outputs.as_slice()) {
+                (Some(group), _) => {
+                    let owner = source
+                        .symbols
+                        .get(group.root)
+                        .ok_or(OptimizeError::Unsupported("graphics owner"))?;
+                    let interface =
+                        self.graphics_interface(entry, &def.body, group, owner.as_str(), source, &split)?;
+                    let kind = match decl.entry_kind {
+                        EntryKind::Vertex => "VertexBody",
+                        EntryKind::Fragment => "FragmentBody",
+                        _ => return Err(OptimizeError::Unsupported("non-graphics stage in selected draw")),
+                    };
+                    for slot in 0..decl.outputs.len() as i64 {
+                        let actual = self.sink.add("OutputParameter", slot)?;
+                        self.sink.set("EntryOutput", (name, slot), actual)?;
+                    }
+                    self.sink.add(kind, (interface, expr))?
+                }
+                (None, []) if compute && params.is_empty() && result.ty == types::unit() => {
+                    if !has_events {
+                        self.sink.add("EmptyBody", RawValues(vec![]))?
+                    } else {
+                        self.sink.add("UnitBody", result_region)?
+                    }
+                }
+                (None, [out])
+                    if compute
+                        && out.attribute.is_none()
+                        && params.is_empty()
+                        && out.ty == types::i32()
+                        && result.ty == types::i32() =>
+                {
+                    self.buffer_output(name, BindingRef::new(AUTO_STORAGE_SET, bindings.next_id()), 1)?;
+                    self.sink.add("ReturnBody", result_region)?
+                }
+                (None, _) if decl.entry_kind == EntryKind::Compute => {
+                    if decl.buffer_demand {
+                        self.sink.add("GeneratedResultKernel", name)?;
+                    }
+                    let inputs = self.shader_inputs(entry, &def.body, &split)?;
+                    let owner = decl.source_entry.as_ref().map_or(name, |source| source.name.as_str());
+                    let mut outputs = Vec::new();
+                    let demanded_output =
+                        (decl.buffer_demand && decl.outputs.is_empty()).then_some((&result.ty, None));
+                    let record_fields =
+                        match (decl.outputs.as_slice(), types::strip_existentials(&result.ty)) {
+                            ([output], Type::Constructed(TypeName::Record(_), fields))
+                                if output.attribute.is_none()
+                                    && entry_output_arity(decl, &result.ty) > 1
+                                    && fields.iter().any(|ty| types::strip_existentials(ty).is_array()) =>
+                            {
+                                Some(fields.as_slice())
+                            }
+                            _ => None,
+                        };
+                    let interface_outputs = decl
+                        .outputs
+                        .iter()
+                        .flat_map(|output| {
+                            let fields = record_fields.unwrap_or_else(|| std::slice::from_ref(&output.ty));
+                            fields.iter().map(move |ty| (ty, output.attribute.as_ref()))
+                        })
+                        .chain(demanded_output);
+                    for (i, (ty, attribute)) in interface_outputs.enumerate() {
+                        if attribute.is_none() && !decl.buffer_demand {
+                            self.sink.add("ImplicitKernelOutput", (name, i as i64))?;
+                        }
+                        let binding = match attribute {
+                            Some(Attribute::Storage { set, binding, .. }) => {
+                                BindingRef::new(*set, *binding)
+                            }
+                            None => BindingRef::new(AUTO_STORAGE_SET, bindings.next_id()),
+                            _ => return Err(OptimizeError::Unsupported("compute output decoration")),
+                        };
+                        let resource = self
+                            .sink
+                            .add("Resource", (i64::from(binding.set), i64::from(binding.binding)))?;
+                        self.sink.set("ComputeOutputBuffer", (name, i as i64), resource)?;
+                        let mut aliases = Vec::new();
+                        if let Some(source) = &decl.source_entry {
+                            for field in source
+                                .outputs
+                                .get(i)
+                                .ok_or(OptimizeError::Unsupported("source output mapping"))?
+                            {
+                                let kind = match field.kind {
+                                    ResultKind::Value => "value",
+                                    ResultKind::TupleField => "tuple",
+                                    ResultKind::RecordField => "record",
+                                };
+                                aliases.push(
+                                    self.sink.add(
+                                        "SourceField",
+                                        (field.index as i64, field.name.as_str(), kind),
+                                    )?,
+                                );
+                            }
+                        } else if !decl.buffer_demand {
+                            let (label, kind) = if decl.outputs.len() == 1 && record_fields.is_none() {
+                                (name.to_owned(), "value")
+                            } else if let Type::Constructed(TypeName::Record(fields), _) =
+                                types::strip_existentials(&result.ty)
+                            {
+                                (
+                                    fields
+                                        .0
+                                        .get(i)
+                                        .ok_or_else(|| {
+                                            OptimizeError::Output(format!("missing result field {i}"))
+                                        })?
+                                        .clone(),
+                                    "record",
+                                )
+                            } else {
+                                (format!("result_{i}"), "tuple")
+                            };
+                            aliases.push(self.sink.add("SourceField", (i as i64, label.as_str(), kind))?);
+                        }
+                        let aliases = self.vector(aliases);
+                        let physical = types::strip_existentials(ty);
+                        if physical.is_array() || types::as_soa_tuple(physical).is_some() {
+                            self.sink.add("CollectionOutput", (name, i as i64))?;
+                        }
+                        let ty = self.ty(ty)?;
+                        outputs.push(self.sink.add(
+                            "StorageOutput",
+                            (ty, i64::from(binding.set), i64::from(binding.binding), aliases),
+                        )?);
+                    }
+                    let outputs = self.vector(outputs);
+                    self.sink.add("KernelBody", (owner, inputs, outputs, expr))?
+                }
+                _ => return Err(OptimizeError::Unsupported("entry invocation")),
+            };
+            let entry = self.sink.add("EntryDef", (decl.name.as_str(), body))?;
+            self.sink.add("ProgramEntry", entry)?;
+            self.sink.set("EntryOrder", entry, entries as i64)?;
+        }
+        self.sink.set(
+            "FirstScratchBinding",
+            RawValues(vec![]),
+            i64::from(bindings.peek_id()),
+        )?;
+        if entries == 0 {
+            return Err(OptimizeError::Output("program has no entries".into()));
+        }
+        Ok(())
+    }
 
-struct AccumulatorInput {
-    array: Value,
-    policy: Value,
-    combine: Option<RegionId>,
-}
+    fn buffer_output(&mut self, name: &str, binding: BindingRef, length: i64) -> Result<(), OptimizeError> {
+        let resource = self.sink.add("Resource", (i64::from(binding.set), i64::from(binding.binding)))?;
+        self.sink.set("ComputeOutputBuffer", (name, 0_i64), resource)?;
+        let n = self.sink.base_to_value(length);
+        let one = self.sink.base_to_value(1_i64);
+        let shape = self.vector(vec![n]);
+        let strides = self.vector(vec![one]);
+        let view = self.sink.add("BufferView", (resource, 0_i64, shape, strides))?;
+        self.sink.set("EntryOutput", (name, 0_i64), view)?;
+        Ok(())
+    }
 
-struct Import<'graph, 'db, 'operations, 'ids, 'source> {
-    sink: State<'graph, 'db, 'operations>,
-    symbols: &'ids mut Interner<i64, SymbolId>,
-    source: &'source OwnershipApplied,
-    names: IdSource<i64>,
-    statements: IdSource<i64>,
-    regions: IdSource<i64>,
-    domains: IdSource<i64>,
-    bindings: Bindings<SymbolId, Imported<'source>>,
-    layouts: LookupMap<Value, Layout>,
-    transpose_functions: LookupSet<SymbolId>,
-    span: Span,
-}
+    fn graphics_interface(
+        &mut self,
+        entry: &EntryPoint<PinnedEntry>,
+        body: &TlcTerm,
+        group: &GraphicsStageGroup,
+        owner: &str,
+        source: &OwnershipApplied,
+        split: &LookupMap<SymbolId, Vec<StorageParameterField>>,
+    ) -> Result<Value, OptimizeError> {
+        let invocation = &group.invocation;
+        if invocation.raster_state != RasterState::default() {
+            return Err(OptimizeError::Unsupported("draw raster state"));
+        }
+        let depth = match invocation.fragment_state.depth_test {
+            DepthTest::Disabled => "DepthDisabled",
+            DepthTest::Never => "DepthNever",
+            DepthTest::Less => "DepthLess",
+            DepthTest::LessEqual => "DepthLessEqual",
+            DepthTest::Equal => "DepthEqual",
+            DepthTest::GreaterEqual => "DepthGreaterEqual",
+            DepthTest::Greater => "DepthGreater",
+            DepthTest::Always => "DepthAlways",
+        };
+        let depth = self.sink.add(depth, RawValues(vec![]))?;
+        let blend = match invocation.fragment_state.blend {
+            BlendMode::Replace => "BlendReplace",
+            BlendMode::SourceOver => "BlendSourceOver",
+            BlendMode::Add => "BlendAdd",
+        };
+        let blend = self.sink.add(blend, RawValues(vec![]))?;
+        let topology = match invocation.topology {
+            PrimitiveTopology::TriangleList => "Triangles",
+            PrimitiveTopology::TriangleStrip => "TriangleStrip",
+            PrimitiveTopology::LineList => "Lines",
+            PrimitiveTopology::LineStrip => "LineStrip",
+            PrimitiveTopology::PointList => "Points",
+        };
+        let topology = self.sink.add(topology, RawValues(vec![]))?;
+        let fragment = self.sink.add(
+            "DrawFragment",
+            (
+                depth,
+                invocation.fragment_state.depth_write,
+                blend,
+                invocation.fragment_state.color_write,
+            ),
+        )?;
+        let draw = match &invocation.draw {
+            DrawCall::Direct {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            } => self.sink.add(
+                "DirectDraw",
+                (
+                    i64::from(*vertex_count),
+                    i64::from(*instance_count),
+                    i64::from(*first_vertex),
+                    i64::from(*first_instance),
+                ),
+            )?,
+            DrawCall::Indirect {
+                commands,
+                offset,
+                draw_count,
+            } => {
+                let buffer = self.draw_buffer(commands, source)?;
+                let count = self.draw_count(*draw_count)?;
+                let offset =
+                    i64::try_from(*offset).map_err(|_| OptimizeError::Unsupported("indirect offset"))?;
+                self.sink.add("IndirectDraw", (buffer, offset, count))?
+            }
+            DrawCall::Indexed {
+                indices,
+                index_format,
+                index_count,
+                instance_count,
+                first_index,
+                vertex_offset,
+                first_instance,
+            } => {
+                let indices = self.draw_indices(indices, *index_format, source)?;
+                let count = self.draw_count(*index_count)?;
+                self.sink.add(
+                    "IndexedDraw",
+                    (
+                        indices,
+                        count,
+                        i64::from(*instance_count),
+                        i64::from(*first_index),
+                        i64::from(*vertex_offset),
+                        i64::from(*first_instance),
+                    ),
+                )?
+            }
+            DrawCall::IndexedIndirect {
+                indices,
+                index_format,
+                commands,
+                offset,
+                draw_count,
+            } => {
+                let indices = self.draw_indices(indices, *index_format, source)?;
+                let commands = self.draw_buffer(commands, source)?;
+                let count = self.draw_count(*draw_count)?;
+                let offset =
+                    i64::try_from(*offset).map_err(|_| OptimizeError::Unsupported("indirect offset"))?;
+                self.sink.add("IndexedIndirectDraw", (indices, commands, offset, count))?
+            }
+        };
+        let decl = &entry.declaration;
+        let inputs = self.shader_inputs(entry, body, split)?;
+        let mut outputs = Vec::new();
+        for out in &decl.outputs {
+            let ty = self.ty(&out.ty)?;
+            outputs.push(match &out.attribute {
+                Some(Attribute::BuiltIn(b)) => self.sink.add("BuiltinOutput", (ty, *b as i64))?,
+                Some(Attribute::Varying(n)) => self.sink.add("LocationOutput", (ty, i64::from(*n)))?,
+                Some(Attribute::Target(name)) => self.sink.add("ColorTarget", (ty, name.as_str()))?,
+                _ => return Err(OptimizeError::Unsupported("graphics output decoration")),
+            });
+        }
+        let outputs = self.vector(outputs);
+        let invocation = self.sink.add("Invocation", (draw, topology, fragment))?;
+        Ok(self.sink.add(
+            "StageDef",
+            (owner, i64::from(group.operation), invocation, inputs, outputs),
+        )?)
+    }
 
-impl<'source> Import<'_, '_, '_, '_, 'source> {
-    fn scope(&mut self) -> Result<Scope, OptimizeError> {
-        let id = self.regions.next_id();
-        Ok(Scope {
-            region: RegionId(self.node("RegionId", id)?),
-            statements: Vec::new(),
-            parameters: Vec::new(),
+    fn draw_buffer(
+        &mut self,
+        operand: &DrawBufferOperand,
+        source: &OwnershipApplied,
+    ) -> Result<Value, OptimizeError> {
+        Ok(match operand {
+            DrawBufferOperand::Input(input) => {
+                if input.elements.is_some() {
+                    return Err(OptimizeError::Unsupported(
+                        "imported draw input with computed extent",
+                    ));
+                }
+                let set = i64::from(input.set);
+                let binding = i64::from(input.binding);
+                if let Some(resource) = &input.resource {
+                    self.sink.add(
+                        "NamedDrawBuffer",
+                        (input.name.as_str(), resource.as_str(), set, binding),
+                    )?
+                } else {
+                    self.sink.add("InputDrawBuffer", (input.name.as_str(), set, binding))?
+                }
+            }
+            DrawBufferOperand::Result { entry, slot } => {
+                let Some(producer) = source.defs.iter().find_map(|def| {
+                    if let DefMeta::EntryPoint(entrypoint) = &def.meta {
+                        (def.name == *entry).then_some(&entrypoint.declaration.name)
+                    } else {
+                        None
+                    }
+                }) else {
+                    return Err(OptimizeError::Unsupported("draw producer"));
+                };
+                self.sink.add("ResultDrawBuffer", (producer.as_str(), *slot as i64))?
+            }
         })
     }
 
-    fn node(&mut self, name: &str, values: impl IntoValues) -> Result<Value, OptimizeError> {
-        Ok(self.sink.add(name, values)?)
+    fn draw_indices(
+        &mut self,
+        operand: &DrawBufferOperand,
+        format: IndexFormat,
+        source: &OwnershipApplied,
+    ) -> Result<Value, OptimizeError> {
+        let buffer = self.draw_buffer(operand, source)?;
+        let width: i64 = match format {
+            IndexFormat::Uint16 => 16,
+            IndexFormat::Uint32 => 32,
+        };
+        Ok(self.sink.add("DrawIndices", (buffer, width))?)
     }
 
-    fn unit(&mut self, name: &str) -> Result<Value, OptimizeError> {
-        self.node(name, RawValues(Vec::new()))
+    fn draw_count(&mut self, count: DrawCount) -> Result<Value, OptimizeError> {
+        Ok(match count {
+            DrawCount::Fixed(count) => self.sink.add("DrawLengthFixed", i64::from(count))?,
+            DrawCount::BufferLength => self.sink.add("DrawLengthBuffer", RawValues(vec![]))?,
+        })
     }
 
-    fn vector(&mut self, values: Vec<Value>) -> Value {
+    fn shader_inputs(
+        &mut self,
+        entry: &EntryPoint<PinnedEntry>,
+        body: &TlcTerm,
+        split: &LookupMap<SymbolId, Vec<StorageParameterField>>,
+    ) -> Result<Value, OptimizeError> {
+        let decl = &entry.declaration;
+        let (_, params) = extract_lambda_params_ref(body);
+        if params.len() != decl.params.len() {
+            return Err(OptimizeError::Output(
+                "entry parameter count differs from its declaration".into(),
+            ));
+        }
+        let mut inputs = Vec::new();
+        let mut constant_offset = 0u32;
+        for (idx, ((sym, ty), param)) in params.iter().zip(&decl.params).enumerate() {
+            if let Some(fields) = split.get(sym) {
+                for (index, field) in fields.iter().enumerate() {
+                    let name = format!("{}_{index}", param.name);
+                    let ty = self.ty(&field.ty)?;
+                    let sym = self.symbol(field.symbol)?;
+                    self.sink.add("StorageShaderParameter", sym)?;
+                    let storage = self.sink.add(
+                        "StorageInput",
+                        (i64::from(field.binding.set), i64::from(field.binding.binding)),
+                    )?;
+                    inputs.push(self.sink.add("ShaderParam", (name.as_str(), ty, storage))?);
+                }
+                continue;
+            }
+            let pinned = match entry.data.param_bindings.get(idx).and_then(Option::as_ref).map(|p| &p.kind)
+            {
+                Some(EntryParamBindingKind::Single { binding, .. }) => Some(*binding),
+                Some(EntryParamBindingKind::TupleOfViews(_)) => {
+                    return Err(OptimizeError::Unsupported("missing split storage parameters"));
+                }
+                None => None,
+            };
+            let input = if let Some(d) = extract_io_decoration(param) {
+                match d {
+                    IoDecoration::BuiltIn(b) => self.sink.add("BuiltinInput", b as i64)?,
+                    IoDecoration::Location(n) => self.sink.add("LocationInput", i64::from(n))?,
+                }
+            } else {
+                let binding = if let Some(b) = pinned.or_else(|| extract_storage_binding(param)) {
+                    Some(("StorageInput", b))
+                } else if let Some(b) = extract_uniform_binding(param) {
+                    Some(("UniformInput", b))
+                } else if let Some(b) = extract_sampler_binding(param) {
+                    Some(("SamplerInput", b))
+                } else {
+                    extract_texture_binding(param).map(|b| ("TextureInput", b))
+                };
+                if let Some((kind, binding)) = binding {
+                    if kind == "StorageInput" && ty.is_array() {
+                        let sym = self.symbol(*sym)?;
+                        self.sink.add("StorageShaderParameter", sym)?;
+                    }
+                    if kind == "UniformInput" {
+                        let sym = self.symbol(*sym)?;
+                        self.sink.add("UniformShapeParameter", sym)?;
+                        self.sink.add("HostEntryParameter", sym)?;
+                    }
+                    let mut input =
+                        self.sink.add(kind, (i64::from(binding.set), i64::from(binding.binding)))?;
+                    if kind == "TextureInput" {
+                        if let Some(resource) = extract_texture_resource(param) {
+                            input = self.sink.add("NamedInput", (input, resource.as_str()))?;
+                        }
+                        if let Some(backing) = extract_texture_backing(param) {
+                            input = self.sink.add(
+                                "BackedInput",
+                                (input, i64::from(backing.set), i64::from(backing.binding)),
+                            )?;
+                        }
+                    }
+                    input
+                } else if decl.entry_kind == EntryKind::Compute {
+                    let Some((size, align)) = std430_type_layout(&storage_value_type(ty)) else {
+                        return Err(OptimizeError::Output(format!(
+                            "entry input {} has no fixed layout",
+                            param.name
+                        )));
+                    };
+                    let offset = constant_offset.div_ceil(align) * align;
+                    constant_offset = offset + size;
+                    let sym = self.symbol(*sym)?;
+                    self.sink.add("HostEntryParameter", sym)?;
+                    self.sink.add("PushConstantInput", (i64::from(offset), i64::from(size)))?
+                } else {
+                    return Err(OptimizeError::Output(format!(
+                        "unsupported entry input {}",
+                        param.name
+                    )));
+                }
+            };
+            let ty = self.ty(ty)?;
+            inputs.push(self.sink.add("ShaderParam", (param.name.as_str(), ty, input))?);
+        }
+        Ok(self.vector(inputs))
+    }
+
+    fn vector(&mut self, data: Vec<Value>) -> Value {
         self.sink.container_to_value(VecContainer {
-            data: values,
+            data,
             do_rebuild: true,
         })
     }
 
-    fn fresh(&mut self, constructor: &str) -> Result<Value, OptimizeError> {
-        let id = self.names.next_id();
-        self.node(constructor, id)
-    }
-
-    fn binding(&self, leaf: &Leaf) -> Name {
-        Name::Value(leaf.name)
-    }
-
-    fn operation(&mut self, code: Code, inputs: &[Name]) -> Result<OperationId, OptimizeError> {
-        let id = self.statements.next_id();
-        let operation = ir::operation(&mut self.sink, id, code, inputs)?;
-        if !self.span.is_generated() {
-            self.sink.set_span(operation.0, self.span)?;
-        }
-        Ok(operation)
-    }
-
-    fn statement(
+    // Keep the innermost invocation region as the entry root as well as the lambda body.
+    // This prevents minting a second identity for the same static event site.
+    fn definition(
         &mut self,
-        pattern: Vec<Name>,
-        expression: OperationId,
-        scope: &mut Scope,
-    ) -> Result<(), OptimizeError> {
-        ir::outputs(&mut self.sink, expression, &pattern)?;
-        scope.statements.push(expression);
-        Ok(())
-    }
-
-    fn function_name(&mut self, symbol: SymbolId) -> Result<Value, OptimizeError> {
-        let id = self.symbols.intern(&symbol);
-        let Some(name) = self.source.symbols.get(symbol) else {
-            return Err(output_error("function has no source name"));
-        };
-        let linkage = self
-            .source
-            .defs
-            .iter()
-            .find(|definition| definition.name == symbol)
-            .and_then(
-                |definition| match extract_lambda_params_ref(&definition.body).0.kind {
-                    TermKind::Extern(ref linkage) => Some(linkage.as_str()),
-                    _ => None,
+        mut term: &TlcTerm,
+        split: &LookupMap<SymbolId, Vec<StorageParameterField>>,
+    ) -> Result<(Value, Value, bool), OptimizeError> {
+        let mut layers = Vec::new();
+        while let TermKind::Lambda(lambda) = &term.kind {
+            let ty = self.ty(&term.ty)?;
+            let mut binders = Vec::new();
+            for (sym, ty) in &lambda.params {
+                if let Some(fields) = split.get(sym) {
+                    let mut values = Vec::with_capacity(fields.len());
+                    for field in fields {
+                        let sym = self.symbol(field.symbol)?;
+                        let ty = self.ty(&field.ty)?;
+                        binders.push(self.sink.add("Bind", (sym, ty))?);
+                        values.push(self.sink.add("Param", (sym, ty))?);
+                    }
+                    let ty = self.ty(ty)?;
+                    let values = self.vector(values);
+                    let value = self.sink.add("Tuple", (ty, values))?;
+                    self.locals.insert(*sym, Binding::Local(Operand { value, latest: None }));
+                } else {
+                    binders.push(self.parameter(*sym, ty)?);
+                }
+            }
+            let binders = self.vector(binders);
+            layers.push((ty, binders, &lambda.params));
+            term = &lambda.body;
+        }
+        let (scope, result) = self.scoped(term)?;
+        let has_events = !scope.events.is_empty();
+        let mut full = self.finish_region(scope, result)?;
+        let body = full.value;
+        for (ty, binders, params) in layers.into_iter().rev() {
+            for (sym, _) in params {
+                self.locals.remove(sym);
+            }
+            let lambda = self.sink.add("Lambda", (ty, binders, full.value))?;
+            full = self.finish_region(
+                OpenRegion::default(),
+                Operand {
+                    value: lambda,
+                    latest: None,
                 },
-            )
-            .unwrap_or(name.as_str());
-        self.node("FunctionId", (id, linkage))
-    }
-
-    fn resolve(&mut self, symbol: SymbolId) -> Result<Imported<'source>, OptimizeError> {
-        if let Some(value) = self.bindings.get(&symbol) {
-            return Ok(value.clone());
+            )?;
         }
-        let Some(definition) = self.source.defs.iter().find(|definition| definition.name == symbol) else {
-            return Err(output_error(format!("unbound source symbol {symbol:?}")));
-        };
-        Ok(Imported::Callable(&definition.body, Vec::new()))
+        Ok((full.value, body, has_events))
     }
 
-    fn leaf(value: Imported<'source>) -> Result<Leaf, OptimizeError> {
-        let Imported::Leaf(leaf) = value else {
-            return Err(output_error("expected one primitive or array value"));
-        };
-        Ok(leaf)
+    fn binders(&mut self, params: &[(SymbolId, Type)]) -> Result<Value, OptimizeError> {
+        let binders = params.iter().map(|(sym, ty)| self.parameter(*sym, ty)).collect::<Result<_, _>>()?;
+        Ok(self.vector(binders))
     }
 
-    fn atom(&mut self, term: &'source Term, scope: &mut Scope) -> Result<Value, OptimizeError> {
-        let value = Self::leaf(self.visit(term, scope)?)?;
-        Ok(value.name)
+    fn parameter(&mut self, sym: SymbolId, ty: &Type) -> Result<Value, OptimizeError> {
+        self.locals.insert(sym, Binding::Parameter);
+        let sym = self.symbol(sym)?;
+        let ty = self.ty(ty)?;
+        Ok(self.sink.add("Bind", (sym, ty))?)
     }
 
-    fn primitive_type(&mut self, ty: &Type) -> Result<Value, OptimizeError> {
-        let name = match strip_existentials(ty) {
-            Type::Constructed(TypeName::Int(8), _) => "I8",
-            Type::Constructed(TypeName::Int(16), _) => "I16",
-            Type::Constructed(TypeName::Int(32), _) => "I32",
-            Type::Constructed(TypeName::Int(64), _) => "I64",
-            Type::Constructed(TypeName::UInt(8), _) => "U8",
-            Type::Constructed(TypeName::UInt(16), _) => "U16",
-            Type::Constructed(TypeName::UInt(32), _) => "U32",
-            Type::Constructed(TypeName::UInt(64), _) => "U64",
-            Type::Constructed(TypeName::Float(16), _) => "F16",
-            Type::Constructed(TypeName::Float(32), _) => "F32",
-            Type::Constructed(TypeName::Float(64), _) => "F64",
-            Type::Constructed(TypeName::Bool, _) => "Bool",
-            Type::Constructed(TypeName::Unit, _) => "UnitType",
-            _ => {
-                return Err(output_error(format!(
-                    "memory scalar type is not primitive: {ty:?}"
-                )));
-            }
-        };
-        self.unit(name)
+    fn symbol(&mut self, sym: SymbolId) -> Result<Value, OptimizeError> {
+        Ok(self.sink.add("Sym", i64::from(sym.0))?)
     }
 
-    fn element(&mut self, ty: &Type) -> Result<Value, OptimizeError> {
-        if let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) = strip_existentials(ty)
-        {
-            let elements = fields.iter().map(|ty| self.element(ty)).collect::<Result<Vec<_>, _>>()?;
-            let elements = self.vector(elements);
-            return self.node("ProductElement", elements);
-        }
-        if ty.is_mat() {
-            let (Some(element), Some(rows), Some(columns)) = (ty.elem_type(), ty.mat_rows(), ty.mat_cols())
-            else {
-                return Err(output_error("matrix dimensions missing"));
-            };
-            let primitive = self.primitive_type(element)?;
-            return self.node("MatrixElement", (primitive, rows as i64, columns as i64));
-        }
-        if let Some(size) = ty.vec_size() {
-            let Some(element) = ty.elem_type() else {
-                return Err(output_error("vector element type missing"));
-            };
-            let primitive = self.primitive_type(element)?;
-            self.node("VectorElement", (primitive, size as i64))
-        } else {
-            let primitive = self.primitive_type(ty)?;
-            self.node("ScalarElement", primitive)
+    fn scoped(&mut self, term: &TlcTerm) -> Result<(OpenRegion, Operand), OptimizeError> {
+        let parent = mem::replace(
+            &mut self.region,
+            OpenRegion {
+                first_id: self.next_event,
+                ..OpenRegion::default()
+            },
+        );
+        let result = self.term(term);
+        let child = mem::replace(&mut self.region, parent);
+        self.capture(child.capture);
+        Ok((child, result?))
+    }
+
+    fn capture(&mut self, id: Option<i64>) {
+        if id.is_some_and(|id| id < self.region.first_id) {
+            self.region.capture = self.region.capture.max(id);
         }
     }
 
-    fn resource_type(&mut self, ty: &Type) -> Result<Option<Value>, OptimizeError> {
-        Ok(match strip_existentials(ty) {
-            Type::Constructed(TypeName::Texture2D, _) => Some(self.unit("TextureType")?),
-            Type::Constructed(TypeName::Sampler, _) => Some(self.unit("SamplerType")?),
-            Type::Constructed(TypeName::StorageTexture, _) => {
-                let Some(binding) = types::storage_image_buffer(ty) else {
-                    return Err(output_error("storage image has no descriptor identity"));
-                };
-                Some(self.node("ImageType", (i64::from(binding.set), i64::from(binding.binding)))?)
-            }
-            _ => None,
+    fn finish_region(&mut self, child: OpenRegion, result: Operand) -> Result<Operand, OptimizeError> {
+        // Each adjacent pair of local events is explicitly ordered during import.
+        let exit = child.last.filter(|_| child.events.len() > 1);
+        let events = self.sink.container_to_value(SetContainer {
+            data: child.events.clone(),
+            do_rebuild: true,
+        });
+        let orders = self.sink.container_to_value(SetContainer {
+            data: child.orders,
+            do_rebuild: true,
+        });
+        let region = self.sink.add("RegionDef", (events, orders, result.value))?;
+        for event in child.events {
+            self.sink.add("RegionMember", (region, event))?;
+        }
+        if let Some(last) = exit {
+            let id = self.sink.add("Ev", last)?;
+            self.sink.add("RunsLast", (region, id))?;
+        }
+        Ok(Operand {
+            value: region,
+            latest: child.capture,
         })
     }
 
-    fn literal(
-        &mut self,
-        ty: &Type,
-        bits: i64,
-        scope: &mut Scope,
-    ) -> Result<Imported<'source>, OptimizeError> {
-        let code = Code::Constant { ty: ty.clone(), bits };
-        let info = self.value_info(ty)?;
-        let (expression, fresh) = self.sink.intern_scalar(scope.region.0, code.clone(), &[], info);
-        let value = self.scalar_leaf(expression, ty, info, fresh)?;
-        if fresh {
-            let operation = self.operation(code, &[])?;
-            self.statement(vec![Name::Value(value.name)], operation, scope)?;
-            self.sink.bind_scalar(operation.0, expression)?;
-        }
-        Ok(Imported::Leaf(value))
+    fn region(&mut self, term: &TlcTerm) -> Result<Operand, OptimizeError> {
+        let (child, result) = self.scoped(term)?;
+        self.finish_region(child, result)
     }
 
-    fn primitive(
-        &mut self,
-        payload: Payload,
-        atoms: Vec<Value>,
-        ty: &Type,
-        pure: bool,
-        scope: &mut Scope,
-    ) -> Result<Imported<'source>, OptimizeError> {
-        let scalar = ty.as_tensor().map_or(ty, |tensor| tensor.elem);
-        let pure = pure
-            || (matches!(
-                payload,
-                Payload::Binary(BinaryOperator::Divide | BinaryOperator::Remainder)
-            ) && matches!(scalar, Type::Constructed(TypeName::Float(_), _)));
-        let repeatable = match payload {
-            Payload::Binary(_) => true,
-            Payload::Intrinsic { id, overload } => {
-                let builtin = by_id(id);
-                let Some(overload) = builtin.overloads().get(overload) else {
-                    return Err(output_error("invalid builtin overload"));
-                };
-                builtin.raw.purity == Purity::Pure && overload.lowering.is_reusable()
-            }
-            _ => pure,
+    fn source_span(&mut self, span: Span) -> Result<Option<Value>, OptimizeError> {
+        let Some(module) = span.module() else {
+            return Ok(None);
         };
-        let code = Code::Scalar(payload);
-        let info = self.value_info(ty)?;
-        let inputs: Vec<_> = atoms.into_iter().map(Name::Value).collect();
-        let lane_dependent = if let Payload::Intrinsic { id, .. } = payload {
-            let known = catalog().known();
-            [
-                known.thread_id,
-                known.thread_id_y,
-                known.thread_id_z,
-                known.local_id,
-                known.workgroup_id,
-                known.num_workgroups,
-            ]
-            .contains(&id)
-        } else {
-            false
-        };
-        let (value, expression) = if pure && repeatable && !lane_dependent {
-            let values = inputs
-                .iter()
-                .map(|input| input.fact(&mut self.sink))
-                .collect::<Result<SmallVec<[Value; 2]>, _>>()?;
-            let (expression, fresh) = self.sink.intern_scalar(scope.region.0, code.clone(), &values, info);
-            let value = self.scalar_leaf(expression, ty, info, fresh)?;
-            if !fresh {
-                return Ok(Imported::Leaf(value));
-            }
-            (value, Some(expression))
-        } else {
-            (self.typed_leaf(ty, info)?, None)
-        };
-        let operation = self.operation(code, &inputs)?;
-        if pure {
-            self.sink.add("DiscardableOperation", operation.0)?;
-        } else {
-            self.sink.add("OrderedOperation", operation.0)?;
-        }
-        if repeatable {
-            self.sink.add("RepeatableOperation", operation.0)?;
-        }
-        if lane_dependent {
-            self.sink.add("LaneDependentOperation", operation.0)?;
-        }
-        self.statement(vec![Name::Value(value.name)], operation, scope)?;
-        if let Some(expression) = expression {
-            self.sink.bind_scalar(operation.0, expression)?;
-        }
-        Ok(Imported::Leaf(value))
+        let range = span.range();
+        Ok(Some(self.sink.add(
+            "SourceRange",
+            (
+                i64::from(u32::from(module)),
+                i64::from(range.start()),
+                i64::from(range.end()),
+            ),
+        )?))
     }
 
-    fn scalar_leaf(
+    fn event(
         &mut self,
-        expression: ScalarExpressionId,
-        ty: &Type,
-        info: Value,
-        fresh: bool,
-    ) -> Result<Leaf, OptimizeError> {
-        let name = self.node("ScalarValue", expression.index())?;
-        if fresh {
-            self.sink.set_value_type(name, info)?;
+        op: Value,
+        args: Value,
+        result_ty: &Type,
+        span: Span,
+    ) -> Result<Operand, OptimizeError> {
+        let n = self.next_event;
+        self.next_event += 1;
+        let id = self.sink.add("Ev", n)?;
+        let unit = *result_ty == types::unit();
+        let types = if unit {
+            self.vector(vec![])
+        } else {
+            let ty = self.ty(result_ty)?;
+            self.vector(vec![ty])
+        };
+        let event = self.sink.add("Eval", (id, op, args, types))?;
+        if let Some(span) = self.source_span(span)? {
+            self.sink.set("EventSpan", id, span)?;
         }
-        Ok(Leaf {
-            name,
-            info,
-            ty: strip_existentials(ty).clone(),
+        self.region.events.insert(event);
+        // A rewrite can erase a Result operand. Required source order survives on this edge.
+        if let Some(prev) = self.region.last {
+            let prev = self.sink.add("Ev", prev)?;
+            self.region.orders.insert(self.sink.add("MustPrecede", (prev, id))?);
+        }
+        self.region.last = Some(n);
+        if unit {
+            // Unit has no result edge. Its evaluation stays live through region membership.
+            return Ok(Operand {
+                value: self.sink.add("UnitLit", RawValues(vec![]))?,
+                latest: None,
+            });
+        }
+        Ok(Operand {
+            value: self.sink.add("Result", (id, 0_i64))?,
+            latest: Some(n),
         })
     }
 
-    fn index(&mut self, term: &'source Term, scope: &mut Scope) -> Result<Value, OptimizeError> {
-        let leaf = Self::leaf(self.visit(term, scope)?)?;
-        self.node("IndexValue", leaf.name)
+    fn operands(&mut self, items: &[Operand]) -> Operand {
+        Operand {
+            value: self.vector(items.iter().map(|v| v.value).collect()),
+            latest: items.iter().filter_map(|v| v.latest).max(),
+        }
     }
 
-    fn apply(
-        &mut self,
-        function: &'source Term,
-        arguments: &'source [Term],
-        ty: &Type,
-        scope: &mut Scope,
-    ) -> Result<Imported<'source>, OptimizeError> {
-        let arguments =
-            arguments.iter().map(|arg| self.visit(arg, scope)).collect::<Result<Vec<_>, _>>()?;
-        if let TermKind::Var(VarRef::Symbol(symbol)) = function.kind {
-            if !self.bindings.contains_key(&symbol) {
-                return self.call(symbol, arguments, ty, scope);
-            }
-        }
-        let Imported::Callable(function, captures) = self.visit(function, scope)? else {
-            return Err(output_error("application target is not callable"));
-        };
-        self.apply_value(function, arguments, captures, ty, scope)
+    fn terms(&mut self, terms: &[TlcTerm]) -> Result<Operand, OptimizeError> {
+        let items = terms.iter().map(|t| self.term(t)).collect::<Result<Vec<_>, _>>()?;
+        Ok(self.operands(&items))
     }
 
-    fn apply_value(
+    fn array_operand(
         &mut self,
-        function: &'source Term,
-        mut arguments: Vec<Imported<'source>>,
-        captures: Vec<Imported<'source>>,
-        ty: &Type,
-        scope: &mut Scope,
-    ) -> Result<Imported<'source>, OptimizeError> {
-        arguments.extend(captures);
-        if matches!(function.kind, TermKind::Lambda(_)) {
-            let (body, params) = extract_lambda_params_ref(function);
-            if params.len() != arguments.len() {
-                return Err(output_error("call argument count differs from parameter count"));
-            }
-            let checkpoint = self.bindings.checkpoint();
-            for ((name, _), argument) in params.iter().zip(arguments) {
-                self.bindings.insert(*name, argument);
-            }
-            let result = self.visit(body, scope);
-            self.bindings.restore(checkpoint);
-            return result;
+        array: &ArrayExpr<ExplicitClosurePayload, ExplicitCapturesPayload>,
+    ) -> Result<Operand, OptimizeError> {
+        if let ArrayExpr::Var(VarRef::Symbol(sym), ty) = array {
+            let ty = self.ty(ty)?;
+            return self.variable(*sym, ty);
         }
-        let (payload, pure) = match &function.kind {
-            TermKind::BinOp(operator) => (Payload::Binary(operator.op), operator.op.is_speculatable()),
-            TermKind::UnOp(operator) => (Payload::Unary(operator.op), true),
-            TermKind::Var(VarRef::Builtin { id, overload_idx }) => {
-                if let Some(value) = self.array_builtin(*id, &arguments, ty, scope)? {
-                    return Ok(value);
+        if let ArrayExpr::Zip(inputs) = array {
+            let ty = types::tuple(inputs.iter().map(ArrayExpr::array_type).collect());
+            let ty = self.ty(&ty)?;
+            let items =
+                inputs.iter().map(|input| self.array_operand(input)).collect::<Result<Vec<_>, _>>()?;
+            let items = self.operands(&items);
+            return Ok(Operand {
+                value: self.sink.add("Tuple", (ty, items.value))?,
+                latest: items.latest,
+            });
+        }
+        let ty = self.ty(&array.array_type())?;
+        let (head, args) = match array {
+            ArrayExpr::Literal(items) => ("ArrayLit", self.terms(items)?),
+            ArrayExpr::Range { start, len, step } => {
+                let mut args = vec![self.term(start)?, self.term(len)?];
+                if let Some(step) = step {
+                    args.push(self.term(step)?);
                 }
-                let builtin = by_id(*id);
-                let Some(overload) = builtin.overloads().get(*overload_idx) else {
-                    return Err(output_error("invalid builtin overload"));
-                };
-                (
-                    Payload::Intrinsic {
-                        id: *id,
-                        overload: *overload_idx,
-                    },
-                    builtin.raw.purity == Purity::Pure && overload.lowering.is_speculatable(),
-                )
+                ("RangeValue", self.operands(&args))
             }
-            TermKind::Var(VarRef::Symbol(symbol)) => {
-                return self.call(*symbol, arguments, ty, scope);
-            }
-            _ => return Err(output_error("non-callable source expression")),
+            _ => return Err(OptimizeError::Unsupported("non-atomic collection input")),
         };
-        let aggregate_update = matches!(&function.kind,
-            TermKind::Var(VarRef::Builtin { id, .. }) if *id == catalog().known().record_with);
-        let mut atoms = Vec::new();
-        for argument in arguments {
-            let leaf = Self::leaf(argument)?;
-            if leaf.ty.is_array() && !aggregate_update {
-                return Err(output_error(
-                    "array operation was not normalized to memory statements",
-                ));
-            }
-            atoms.push(leaf.name);
-        }
-        self.primitive(payload, atoms, ty, pure, scope)
-    }
-
-    fn logical_type(&mut self, ty: &Type) -> Result<Value, OptimizeError> {
-        let ty = strip_existentials(ty);
-        if let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) = ty {
-            let fields = fields.iter().map(|ty| self.logical_type(ty)).collect::<Result<Vec<_>, _>>()?;
-            let fields = self.vector(fields);
-            return self.node("ProductType", fields);
-        }
-        if ty.is_array() {
-            let Some(element) = ty.elem_type() else {
-                return Err(output_error("array element type missing"));
-            };
-            let element = self.logical_type(element)?;
-            let ownership = self.unit(if ty.array_variant().is_some_and(types::is_array_variant_view) {
-                "StorageArray"
-            } else {
-                "ValueArray"
-            })?;
-            let Some(dimensions) = ty.array_dims() else {
-                return Err(output_error("array dimensions missing"));
-            };
-            let mut extents = Vec::new();
-            for dimension in dimensions {
-                let extent = match dimension {
-                    Type::Constructed(TypeName::Size(size), _) => self.node(
-                        "FixedExtent",
-                        i64::try_from(*size).map_err(|_| output_error("array extent exceeds i64"))?,
-                    )?,
-                    _ => self.unit("UnspecifiedExtent")?,
-                };
-                extents.push(extent);
-            }
-            let extents = self.vector(extents);
-            return self.node("ArrayType", (ownership, extents, element));
-        }
-        if let Some(resource) = self.resource_type(ty)? {
-            return self.node("ResourceValue", resource);
-        }
-        let element = self.element(ty)?;
-        self.node("ElementValue", element)
-    }
-
-    fn value_info(&mut self, ty: &Type) -> Result<Value, OptimizeError> {
-        let ty = strip_existentials(ty);
-        if ty.is_array()
-            || matches!(
-                strip_existentials(ty),
-                Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)
-            )
-        {
-            let ty = self.logical_type(ty)?;
-            self.node("LogicalValue", ty)
-        } else if let Some(resource) = self.resource_type(ty)? {
-            self.node("ResourceInfo", resource)
-        } else {
-            let element = self.element(ty)?;
-            self.node("ScalarInfo", element)
-        }
-    }
-
-    fn scalar(&mut self, ty: &Type) -> Result<Leaf, OptimizeError> {
-        let info = self.value_info(ty)?;
-        self.typed_leaf(ty, info)
-    }
-
-    fn typed_leaf(&mut self, ty: &Type, info: Value) -> Result<Leaf, OptimizeError> {
-        let ty = strip_existentials(ty);
-        let name = self.fresh("ValueId")?;
-        self.sink.set_value_type(name, info)?;
-        Ok(Leaf {
-            name,
-            info,
-            ty: ty.clone(),
+        Ok(Operand {
+            value: self.sink.add(head, (ty, args.value))?,
+            latest: args.latest,
         })
     }
 
-    fn return_info(&mut self, ty: &Type) -> Result<Value, OptimizeError> {
-        let ty = strip_existentials(ty);
-        if ty.is_array()
-            || matches!(
-                strip_existentials(ty),
-                Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)
-            )
-        {
-            let ty = self.logical_type(ty)?;
-            self.node("LogicalReturn", ty)
-        } else if let Some(resource) = self.resource_type(ty)? {
-            self.node("ReturnResource", resource)
-        } else {
-            let element = self.element(ty)?;
-            self.node("ReturnScalar", element)
-        }
-    }
-
-    fn diet(&mut self, diet: &Diet) -> Result<Value, OptimizeError> {
-        if diet.is_consuming_at_root() {
-            return self.unit("Consume");
-        }
-        if let Diet::Aggregate { components, .. } = diet {
-            let fields = components.iter().map(|diet| self.diet(diet)).collect::<Result<Vec<_>, _>>()?;
-            let fields = self.vector(fields);
-            return self.node("ProductDiet", fields);
-        }
-        self.unit("Observe")
-    }
-
-    fn emit(
-        &mut self,
-        expression: OperationId,
-        ty: &Type,
-        scope: &mut Scope,
-    ) -> Result<Imported<'source>, OptimizeError> {
-        let value = self.scalar(ty)?;
-        let binding = self.binding(&value);
-        self.statement(vec![binding], expression, scope)?;
-        Ok(Imported::Leaf(value))
-    }
-
-    fn finish_region(
-        &mut self,
-        scope: Scope,
-        results: &[Name],
-        returns: &[Value],
-    ) -> Result<RegionId, OptimizeError> {
-        let region = scope.region;
-        ir::place_region(&mut self.sink, region, &scope.statements)?;
-        ir::parameters(&mut self.sink, region, &scope.parameters)?;
-        ir::yields(&mut self.sink, region, results)?;
-        for (index, &info) in returns.iter().enumerate() {
-            self.sink.set("RegionReturnType", (region.0, index as i64), info)?;
-        }
-        Ok(region)
-    }
-
-    fn finish(&mut self, scope: Scope, value: &Imported<'source>) -> Result<RegionId, OptimizeError> {
-        let value = Self::leaf(value.clone())?;
-        let result = self.binding(&value);
-        let info = self.return_info(&value.ty)?;
-        self.finish_region(scope, &[result], &[info])
-    }
-
-    fn program(&mut self) -> Result<(), OptimizeError> {
-        if !self.source.defs.iter().any(|definition| matches!(definition.meta, DefMeta::EntryPoint(_))) {
-            self.sink.set("RetainAllFunctions", RawValues(Vec::new()), true)?;
-        }
-        for definition in &self.source.defs {
-            let name = self.function_name(definition.name)?;
-            self.sink.set("InvocationEntry", name, false)?;
-            let (body, source_params) = extract_lambda_params_ref(&definition.body);
-            let checkpoint = self.bindings.checkpoint();
-            let mut params = Vec::new();
-            let (external_params, result_type) = if matches!(&body.kind, TermKind::Extern(_)) {
-                extract_function_signature(&body.ty)
-            } else {
-                (Vec::new(), body.ty.clone())
-            };
-            for (i, (symbol, ty)) in source_params.iter().enumerate() {
-                let value = self.scalar(ty)?;
-                let diet = self.diet(&definition.param_diets.get(i).cloned().unwrap_or_default())?;
-                params.push(Parameter {
-                    name: self.binding(&value),
-                    info: value.info,
-                    diet,
-                });
-                self.bindings.insert(*symbol, Imported::Leaf(value));
-            }
-            for (i, ty) in external_params.iter().enumerate() {
-                let value = self.scalar(ty)?;
-                let diet = self.diet(&definition.param_diets.get(i).cloned().unwrap_or_default())?;
-                params.push(Parameter {
-                    name: self.binding(&value),
-                    info: value.info,
-                    diet,
-                });
-            }
-            let result = self.return_info(&result_type)?;
-            self.sink.set("FunctionResultCount", name, 1_i64)?;
-            self.sink.set("FunctionResultType", (name, 0_i64), result)?;
-            if matches!(&body.kind, TermKind::Extern(_)) {
-                let mut parameters = Vec::with_capacity(params.len());
-                for parameter in params {
-                    let Name::Value(name) = parameter.name else {
-                        return Err(output_error("external parameter is an accumulator capability"));
-                    };
-                    parameters.push(super::graph::ExternalParameter {
-                        name,
-                        info: parameter.info,
-                        diet: parameter.diet,
-                    });
-                }
-                self.sink.set_external(name, parameters);
-                let behavior = self.unit("MayTrapCall")?;
-                self.sink.set("FunctionBehavior", name, behavior)?;
-            } else {
-                let mut scope = Scope {
-                    parameters: params,
-                    ..self.scope()?
-                };
-                let value = self.visit(body, &mut scope)?;
-                let body = self.finish(scope, &value)?;
-
-                self.sink.set_function_root(name, body.0);
-            }
-            self.bindings.restore(checkpoint);
-            if let DefMeta::EntryPoint(entry) = &definition.meta {
-                let id = self.symbols.intern(&definition.name);
-                self.sink.set_entry(name, id);
-                if entry.declaration.entry_kind != crate::interface::EntryKind::Compute {
-                    self.sink.set("InvocationEntry", name, true)?;
-                }
-                let grid = if let Some(grid) = entry.declaration.compute_dispatch {
-                    let groups = [grid.x, grid.y, grid.z]
-                        .into_iter()
-                        .map(|n| self.node("IndexConstant", i64::from(n)))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let one = self.node("IndexConstant", 1_i64)?;
-                    let width = self.node("IndexConstant", 128_i64)?;
-                    let groups = self.vector(groups);
-                    let sizes = self.vector(vec![width, one, one]);
-                    self.node("Grid3D", (groups, sizes))?
-                } else {
-                    self.unit("AutomaticGrid")?
-                };
-                self.sink.set("EntryGrid", name, grid)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn call(
-        &mut self,
-        symbol: SymbolId,
-        arguments: Vec<Imported<'source>>,
-        ty: &Type,
-        scope: &mut Scope,
-    ) -> Result<Imported<'source>, OptimizeError> {
-        let name = self.function_name(symbol)?;
-        let Some(definition) = self.source.defs.iter().find(|definition| definition.name == symbol) else {
-            return Err(output_error("call target has no definition"));
+    fn pending(&mut self, term: &TlcTerm) -> Result<Operand, OptimizeError> {
+        let name = match &term.kind {
+            TermKind::Soac(s) => match s {
+                SoacOp::Map { .. } => "Map",
+                SoacOp::Reduce { .. } => "Reduce",
+                SoacOp::Scan { .. } => "Scan",
+                SoacOp::Filter { .. } => "Filter",
+                SoacOp::FlatMap { .. } => "FlatMap",
+                SoacOp::ScatterRanges { .. } => "ScatterRanges",
+                SoacOp::Scatter { .. } => "Scatter",
+                SoacOp::BucketScatter { .. } => "BucketScatter",
+                SoacOp::ReduceByIndex { .. } => "ReduceByIndex",
+            },
+            TermKind::ArrayExpr(a) => match a {
+                ArrayExpr::Literal(_) => "ArrayLiteral",
+                ArrayExpr::Range { .. } => "Range",
+                ArrayExpr::Zip(_) => "Zip",
+                ArrayExpr::Var(..) => "ArrayVar",
+            },
+            _ => return Err(OptimizeError::Unsupported("unexpected pending operation")),
         };
-        let mut inputs = Vec::new();
-        let mut diets = Vec::new();
-        for (i, argument) in arguments.into_iter().enumerate() {
-            let value = Self::leaf(argument)?;
-            inputs.push(self.binding(&value));
-            diets.push(self.diet(&definition.param_diets.get(i).cloned().unwrap_or_default())?);
-        }
-        let operation = self.operation(Code::Call, &inputs)?;
-        self.sink.set_call_target(operation.0, name);
-        for (index, &diet) in diets.iter().enumerate() {
-            self.sink.set("InputDiet", (operation.0, index as i64), diet)?;
-        }
-        let result = self.return_info(ty)?;
-        self.sink.set("CallReturnType", (operation.0, 0_i64), result)?;
-        self.emit(operation, ty, scope)
+        // Pending operators have no emitter. Their callbacks must not execute at definition.
+        let mut children = Vec::new();
+        let mut result = Ok(());
+        term.for_each_child(&mut |child| {
+            if result.is_ok() {
+                result = self.region(child).map(|region| children.push(region));
+            }
+        });
+        result?;
+        let children = self.operands(&children);
+        let op = self.sink.add("PendingOp", (name, children.value))?;
+        let args = self.vector(vec![]);
+        self.event(op, args, &term.ty, term.span)
     }
 
-    fn visit(
-        &mut self,
-        term: &'source Term,
-        scope: &mut Scope,
-    ) -> Result<Imported<'source>, OptimizeError> {
-        let previous = std::mem::replace(&mut self.span, term.span);
-        let result = self.visit_term(term, scope);
-        self.span = previous;
-        result
+    fn variable(&mut self, sym: SymbolId, ty: Value) -> Result<Operand, OptimizeError> {
+        let head = match self.locals.get(&sym).copied() {
+            Some(Binding::Local(v) | Binding::ParameterProjection(v)) => {
+                self.capture(v.latest);
+                return Ok(v);
+            }
+            Some(Binding::Parameter) => "Param",
+            None => "Var",
+        };
+        let sym = self.symbol(sym)?;
+        if let Some(caller) = self.definition_symbol.filter(|_| head == "Var") {
+            self.sink.add("DefinitionReference", (caller, sym))?;
+        }
+        Ok(Operand {
+            value: self.sink.add(head, (sym, ty))?,
+            latest: None,
+        })
     }
 
-    fn visit_term(
-        &mut self,
-        term: &'source Term,
-        scope: &mut Scope,
-    ) -> Result<Imported<'source>, OptimizeError> {
-        let mut term = term;
-        while let TermKind::Coerce { inner, .. } = &term.kind {
-            term = inner;
-        }
-        match &term.kind {
-            TermKind::Var(VarRef::Symbol(symbol)) => self.resolve(*symbol),
-            TermKind::Let { name, rhs, body, .. } => {
-                let value = self.visit(rhs, scope)?;
-                let checkpoint = self.bindings.checkpoint();
-                self.bindings.insert(*name, value);
-                let result = self.visit(body, scope);
-                self.bindings.restore(checkpoint);
-                result
-            }
-            TermKind::Coerce { .. } => unreachable!("coercions were peeled before import"),
-            TermKind::Tuple(fields) => {
-                let fields =
-                    fields.iter().map(|field| self.atom(field, scope)).collect::<Result<Vec<_>, _>>()?;
-                let fields = fields.into_iter().map(Name::Value).collect::<Vec<_>>();
-                let operation = self.operation(Code::Product, &fields)?;
-                self.emit(operation, &term.ty, scope)
-            }
-            TermKind::TupleProj { tuple, idx } => {
-                let value = Self::leaf(self.visit(tuple, scope)?)?;
-                let atom = value.name;
-                if value.ty.is_vec() {
-                    let index =
-                        u32::try_from(*idx).map_err(|_| output_error("vector projection is too large"))?;
-                    self.primitive(Payload::Project(index), vec![atom], &term.ty, true, scope)
-                } else {
-                    let operation = self.operation(Code::Project { index: *idx }, &[Name::Value(atom)])?;
-                    self.emit(operation, &term.ty, scope)
+    fn term(&mut self, term: &TlcTerm) -> Result<Operand, OptimizeError> {
+        if let Some(owner) = self.definition_symbol {
+            match &term.kind {
+                TermKind::Var(VarRef::Builtin { id, .. }) => {
+                    self.sink.add("DefinitionBuiltin", (owner, id.as_index() as i64))?;
                 }
+                TermKind::App { func, .. } => {
+                    if let TermKind::Var(VarRef::Builtin { id, .. }) = func.kind {
+                        self.sink.add("DefinitionBuiltin", (owner, id.as_index() as i64))?;
+                    }
+                }
+                TermKind::Soac(_) | TermKind::Extern(_) => {
+                    self.sink.add("DefinitionCollection", owner)?;
+                }
+                _ => {}
             }
-            TermKind::Lambda(_)
-            | TermKind::BinOp(_)
-            | TermKind::UnOp(_)
-            | TermKind::Var(VarRef::Builtin { .. }) => Ok(Imported::Callable(term, Vec::new())),
-            TermKind::Closure(closure) => {
-                let Imported::Callable(function, _) = self.resolve(closure.code)? else {
-                    return Err(output_error("closure code is not callable"));
-                };
-                let captures = closure
-                    .captures
-                    .iter()
-                    .map(|capture| self.visit(capture, scope))
-                    .collect::<Result<_, _>>()?;
-                Ok(Imported::Callable(function, captures))
-            }
-            TermKind::App { func, args } => self.apply(func, args, &term.ty, scope),
-            TermKind::IntLit(text) => {
-                let bits = text
-                    .parse::<i64>()
-                    .or_else(|_| text.parse::<u64>().map(|n| n as i64))
-                    .map_err(|_| output_error("invalid integer literal"))?;
-                self.literal(&term.ty, bits, scope)
-            }
-            TermKind::FloatLit(number) => {
-                let bits = if matches!(
-                    strip_existentials(&term.ty),
-                    Type::Constructed(TypeName::Float(64), _)
+        }
+        let ty = self.ty(&term.ty)?;
+        let mut latest = None;
+        let value = match &term.kind {
+            TermKind::Var(VarRef::Symbol(id))
+            | TermKind::ArrayExpr(ArrayExpr::Var(VarRef::Symbol(id), _)) => {
+                let operand = self.variable(*id, ty)?;
+                if matches!(
+                    self.locals.get(id),
+                    Some(Binding::Local(_) | Binding::ParameterProjection(_))
                 ) {
-                    f64::from(*number).to_bits() as i64
-                } else {
-                    i64::from(number.to_bits())
-                };
-                self.literal(&term.ty, bits, scope)
+                    return Ok(operand);
+                }
+                operand.value
             }
-            TermKind::BoolLit(value) => self.literal(&term.ty, i64::from(*value), scope),
-            TermKind::UnitLit => self.literal(&term.ty, 0, scope),
+            TermKind::Var(VarRef::Builtin { id, overload_idx }) => {
+                self.sink.add("Builtin", (ty, id.as_index() as i64, *overload_idx as i64))?
+            }
+            TermKind::BinOp(op) => {
+                let op = self.sink.add("Binary", op.op.symbol())?;
+                self.sink.add("BinOp", (ty, op))?
+            }
+            TermKind::UnOp(op) => {
+                let op = self.sink.add("Unary", op.op.symbol())?;
+                self.sink.add("UnOp", (ty, op))?
+            }
+            TermKind::IntLit(n) if term.ty == types::i32() => {
+                let n: i32 =
+                    n.parse().map_err(|_| OptimizeError::Unsupported("i32 literal out of range"))?;
+                self.sink.add("I32", i64::from(n))?
+            }
+            TermKind::IntLit(n) => self.sink.add("IntLit", (ty, n.as_str()))?,
+            TermKind::FloatLit(n) if term.ty == types::f32() => {
+                self.sink.add("F32", i64::from(n.to_bits()))?
+            }
+            TermKind::FloatLit(n) => self.sink.add("FloatLit", (ty, i64::from(n.to_bits())))?,
+            TermKind::BoolLit(b) => self.sink.add("BoolLit", *b)?,
+            TermKind::UnitLit => self.sink.add("UnitLit", RawValues(vec![]))?,
+            TermKind::App { func, args } => match (&func.kind, args.as_slice()) {
+                (TermKind::BinOp(op), [a, b]) => {
+                    let a = self.term(a)?;
+                    let b = self.term(b)?;
+                    if !op.op.is_speculatable() {
+                        let op = self.sink.add("Binary", op.op.symbol())?;
+                        let op = self.sink.add("ApplyBinary", op)?;
+                        let args = self.vector(vec![a.value, b.value]);
+                        return self.event(op, args, &term.ty, term.span);
+                    }
+                    latest = a.latest.max(b.latest);
+                    let (a, b) = (a.value, b.value);
+                    match op.op {
+                        BinaryOperator::Add => self.sink.add("Add", (ty, a, b))?,
+                        BinaryOperator::Subtract => self.sink.add("Sub", (ty, a, b))?,
+                        BinaryOperator::Multiply => self.sink.add("Mul", (ty, a, b))?,
+                        BinaryOperator::Equal => self.sink.add("Eq", (ty, a, b))?,
+                        op => {
+                            let op = self.sink.add("Binary", op.symbol())?;
+                            self.sink.add("BinaryValue", (ty, op, a, b))?
+                        }
+                    }
+                }
+                (TermKind::UnOp(op), [arg]) => {
+                    let arg = self.term(arg)?;
+                    latest = arg.latest;
+                    let op = self.sink.add("Unary", op.op.symbol())?;
+                    self.sink.add("UnaryValue", (ty, op, arg.value))?
+                }
+                (TermKind::Var(VarRef::Builtin { id, overload_idx }), [arg])
+                    if *id == catalog().known().length
+                        && matches!(&arg.kind, TermKind::Var(VarRef::Symbol(symbol))
+                        if matches!(
+                            self.locals.get(symbol),
+                            Some(Binding::Parameter | Binding::ParameterProjection(_))
+                        )) =>
+                {
+                    // A parameter field has its own descriptor in the bound product.
+                    let args = self.terms(args)?;
+                    latest = args.latest;
+                    self.sink.add(
+                        "Intrinsic",
+                        (ty, id.as_index() as i64, *overload_idx as i64, args.value),
+                    )?
+                }
+                (TermKind::Var(VarRef::Builtin { id, overload_idx }), _)
+                    if by_id(*id).is_speculatable(*overload_idx) =>
+                {
+                    let args = self.terms(args)?;
+                    latest = args.latest;
+                    self.sink.add(
+                        "Intrinsic",
+                        (ty, id.as_index() as i64, *overload_idx as i64, args.value),
+                    )?
+                }
+                _ => {
+                    let func = self.term(func)?;
+                    let args = self.terms(args)?;
+                    let op = self.sink.add("Call", func.value)?;
+                    return self.event(op, args.value, &term.ty, term.span);
+                }
+            },
+            TermKind::Let { name, rhs, body, .. } => {
+                let rhs = self.term(rhs)?;
+                let previous = self.locals.insert(*name, Binding::Local(rhs));
+                let result = self.term(body);
+                if let Some(p) = previous {
+                    self.locals.insert(*name, p);
+                } else {
+                    self.locals.remove(name);
+                }
+                return result;
+            }
             TermKind::If {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                let condition = self.atom(cond, scope)?;
-                let mut left = self.scope()?;
-                let mut right = self.scope()?;
-                let yes = self.visit(then_branch, &mut left)?;
-                let no = self.visit(else_branch, &mut right)?;
-                let yes = self.finish(left, &yes)?;
-                let no = self.finish(right, &no)?;
-                let expression = self.operation(Code::Branch, &[Name::Value(condition)])?;
-                self.sink.set_control(expression.0, 0_i64, yes.0);
-                self.sink.set_control(expression.0, 1_i64, no.0);
-                self.emit(expression, &term.ty, scope)
+                let cond = self.term(cond)?;
+                let (yes_region, yes) = self.scoped(then_branch)?;
+                let (no_region, no) = self.scoped(else_branch)?;
+                if yes_region.events.is_empty() && no_region.events.is_empty() {
+                    latest = cond.latest.max(yes.latest).max(no.latest);
+                    self.sink.add("If", (cond.value, yes.value, no.value))?
+                } else {
+                    let yes = self.finish_region(yes_region, yes)?;
+                    let no = self.finish_region(no_region, no)?;
+                    let op = self.sink.add("Choose", (yes.value, no.value))?;
+                    let args = self.vector(vec![cond.value]);
+                    return self.event(op, args, &term.ty, term.span);
+                }
             }
-            TermKind::ArrayExpr(array) => self.array(array, scope),
+            TermKind::Tuple(fields) | TermKind::VecLit(fields) => {
+                let fields = self.terms(fields)?;
+                latest = fields.latest;
+                let head = if matches!(term.kind, TermKind::Tuple(_)) { "Tuple" } else { "VecLit" };
+                self.sink.add(head, (ty, fields.value))?
+            }
+            TermKind::TupleProj { tuple, idx } => {
+                let tuple = self.term(tuple)?;
+                latest = tuple.latest;
+                self.sink.add("TupleProj", (ty, tuple.value, *idx as i64))?
+            }
+            TermKind::Lambda(lam) => {
+                let binders = self.binders(&lam.params)?;
+                let body = self.region(&lam.body)?;
+                for (sym, _) in &lam.params {
+                    self.locals.remove(sym);
+                }
+                latest = body.latest;
+                self.sink.add("Lambda", (ty, binders, body.value))?
+            }
+            TermKind::Closure(closure) => {
+                let code = self.symbol(closure.code)?;
+                let captures = self.terms(&closure.captures)?;
+                latest = captures.latest;
+                self.sink.add("Closure", (ty, code, closure.param_count as i64, captures.value))?
+            }
+            TermKind::Coerce { inner, target_ty } => {
+                if inner.ty == *target_ty && term.ty == *target_ty {
+                    return self.term(inner);
+                }
+                let inner = self.term(inner)?;
+                let target = self.ty(target_ty)?;
+                let op = self.sink.add("ConvertTo", target)?;
+                let args = self.vector(vec![inner.value]);
+                return self.event(op, args, &term.ty, term.span);
+            }
             TermKind::Index { array, index } => {
-                let array = Self::leaf(self.visit(array, scope)?)?;
-                let index = self.atom(index, scope)?;
-                if array.ty.is_vec() {
-                    let array = array.name;
-                    self.primitive(Payload::Index, vec![array, index], &term.ty, true, scope)
-                } else {
-                    let operation = self.index_operation(array.name, index)?;
-                    self.emit(operation, &term.ty, scope)
-                }
+                let array = self.term(array)?;
+                let index = self.term(index)?;
+                let op = self.sink.add("IndexAt", RawValues(vec![]))?;
+                let args = self.vector(vec![array.value, index.value]);
+                return self.event(op, args, &term.ty, term.span);
             }
-            TermKind::VecLit(fields) => {
-                let atoms =
-                    fields.iter().map(|field| self.atom(field, scope)).collect::<Result<Vec<_>, _>>()?;
-                self.primitive(Payload::Vector, atoms, &term.ty, true, scope)
+            TermKind::Extern(name) => {
+                let signature = self.ty(&linked_value_type(&term.ty))?;
+                self.sink.add("Extern", (signature, name.as_str()))?
             }
-            TermKind::Soac(operator) => self.soac(operator, &term.ty, scope),
-            TermKind::Loop { .. } => self.loop_expression(term, scope),
-            TermKind::Extern(_) => Err(output_error("external declaration in an expression")),
-        }
-    }
-
-    fn array_names(
-        &mut self,
-        arrays: &'source [SourceArray],
-        scope: &mut Scope,
-    ) -> Result<Vec<Name>, OptimizeError> {
-        arrays
-            .iter()
-            .map(|array| {
-                let value = Self::leaf(self.array(array, scope)?)?;
-                Ok(Name::Value(value.name))
-            })
-            .collect()
-    }
-
-    fn index_operation(&mut self, source: Value, index: Value) -> Result<OperationId, OptimizeError> {
-        self.operation(Code::Index, &[Name::Value(source), Name::Value(index)])
-    }
-
-    fn traversal_input(&mut self, source: Value, index: Value) -> Result<OperationId, OptimizeError> {
-        self.operation(Code::TraversalInput, &[Name::Value(source), Name::Value(index)])
-    }
-
-    fn row_type(ty: &Type) -> Result<Type, OptimizeError> {
-        if let Type::Constructed(name @ (TypeName::Tuple(_) | TypeName::Record(_)), fields) =
-            strip_existentials(ty)
-        {
-            let fields = fields.iter().map(Self::row_type).collect::<Result<Vec<_>, _>>()?;
-            return Ok(Type::Constructed(name.clone(), fields));
-        }
-        let Type::Constructed(TypeName::Array, mut fields) = strip_existentials(ty).clone() else {
-            return Err(output_error(format!("array input type missing: {ty:?}")));
-        };
-        if ty.array_rank().is_some_and(|rank| rank > 1) {
-            fields.remove(2);
-            Ok(Type::Constructed(TypeName::Array, fields))
-        } else {
-            Ok(fields.remove(0))
-        }
-    }
-
-    fn iteration(&mut self, input: &Leaf, scope: &mut Scope) -> Result<(Domain, Leaf), OptimizeError> {
-        let length = self.operation(Code::Length { axis: 0 }, &[Name::Value(input.name)])?;
-        let length = Self::leaf(self.emit(length, &types::i32(), scope)?)?;
-        let count = self.node("IndexValue", length.name)?;
-        let (domain, mut axes) = self.domain(&[count])?;
-        let Some(axis) = axes.pop() else {
-            return Err(output_error("iteration domain is missing its axis"));
-        };
-        Ok((domain, axis))
-    }
-
-    fn domain(&mut self, extents: &[Value]) -> Result<(Domain, Vec<Leaf>), OptimizeError> {
-        let ordinal = self.scalar(&types::i32())?;
-        let id = self.domains.next_id();
-        let domain = self.node("DomainId", id)?;
-        let mut dimensions = Vec::with_capacity(extents.len());
-        let mut axes = Vec::with_capacity(extents.len());
-        for &extent in extents {
-            let index = self.scalar(&types::i32())?;
-            dimensions.push(Dimension::new(index.name, extent));
-            axes.push(index);
-        }
-        self.sink.set_domain(
-            domain,
-            IterationDomain {
-                ordinal: Some(ordinal.name),
-                dimensions,
-            },
-        );
-        let observe = self.unit("Observe")?;
-        let parameters = std::iter::once(&ordinal)
-            .chain(&axes)
-            .map(|value| Parameter {
-                name: Name::Value(value.name),
-                info: value.info,
-                diet: observe,
-            })
-            .collect();
-        Ok((
-            Domain {
-                key: domain,
-                parameters,
-            },
-            axes,
-        ))
-    }
-
-    fn parallel_operation(
-        &mut self,
-        domain: Domain,
-        mut inner: Scope,
-        clauses: Vec<Clause>,
-    ) -> Result<OperationId, OptimizeError> {
-        inner.parameters = domain.parameters;
-        let body = self.finish_region(inner, &[], &[])?;
-        let operation = self.operation(Code::Parallel, &[])?;
-        self.sink.set_operation_domain(operation.0, domain.key);
-        self.sink.set_control(operation.0, 0_i64, body.0);
-        let execution = self.unit("Unscheduled")?;
-        self.sink.set("OperationExecution", operation.0, execution)?;
-        let mut results = ParallelResults::default();
-        for (index, clause) in clauses.into_iter().enumerate() {
-            let index = index as i64;
-            let (kind, role, values) = match clause {
-                Clause::Collect(values) => (self.unit("Collected")?, self.unit("CollectedOutput")?, values),
-                Clause::Compact { predicate, values } => {
-                    self.sink.set_collective_inputs(
-                        operation.0,
-                        index,
-                        CollectiveInput::Predicate,
-                        vec![predicate],
-                    )?;
-                    (self.unit("Compacted")?, self.unit("CompactedOutput")?, values)
-                }
-                Clause::Contribute(values) => {
-                    (self.unit("Contributed")?, self.unit("UpdatedOutput")?, values)
-                }
-                Clause::Fold {
-                    kind,
-                    scan,
-                    neutral,
-                    combine,
-                    values,
-                } => {
-                    self.sink.set_reducer(operation.0, index, combine.0);
-                    let neutral = neutral
-                        .into_iter()
-                        .map(|value| value.fact(&mut self.sink))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    self.sink.set_collective_inputs(
-                        operation.0,
-                        index,
-                        CollectiveInput::Neutral,
-                        neutral,
-                    )?;
-                    (
-                        self.node("Folded", kind)?,
-                        self.unit(if scan { "PrefixOutput" } else { "TotalOutput" })?,
-                        values,
-                    )
-                }
-            };
-            results.kinds.push(Some(kind));
-            let values = values
-                .into_iter()
-                .map(|value| value.fact(&mut self.sink))
-                .collect::<Result<Vec<_>, _>>()?;
-            for field in 0..values.len() {
-                results.bindings.push(OutputBinding::new(index, field as i64, role));
-            }
-            self.sink.set_collective_inputs(operation.0, index, CollectiveInput::Contribution, values)?;
-        }
-        self.sink.set_parallel_results(operation.0, results);
-        Ok(operation)
-    }
-
-    fn parallel(
-        &mut self,
-        domain: Domain,
-        inner: Scope,
-        clauses: Vec<Clause>,
-        ty: &Type,
-        scope: &mut Scope,
-    ) -> Result<Imported<'source>, OptimizeError> {
-        let operation = self.parallel_operation(domain, inner, clauses)?;
-        self.emit(operation, ty, scope)
-    }
-
-    fn result(&self, value: &Imported<'source>) -> Result<Name, OptimizeError> {
-        let value = Self::leaf(value.clone())?;
-        Ok(Name::Value(value.name))
-    }
-
-    fn array(
-        &mut self,
-        array: &'source SourceArray,
-        scope: &mut Scope,
-    ) -> Result<Imported<'source>, OptimizeError> {
-        match array {
-            ArrayExpr::Var(VarRef::Symbol(symbol), _) => self.resolve(*symbol),
-            ArrayExpr::Var(VarRef::Builtin { .. }, _) => Err(output_error("builtin used as an array")),
-            ArrayExpr::Literal(elements) => {
-                let elements =
-                    elements.iter().map(|term| self.atom(term, scope)).collect::<Result<Vec<_>, _>>()?;
-                let inputs = elements.into_iter().map(Name::Value).collect::<Vec<_>>();
-                let expression = self.operation(Code::ArrayLiteral, &inputs)?;
-                self.emit(expression, &array.array_type(), scope)
-            }
-            ArrayExpr::Zip(inputs) => {
-                let values = inputs
-                    .iter()
-                    .map(|input| Self::leaf(self.array(input, scope)?))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let Some(first) = values.first() else {
-                    return Err(output_error("zip has no inputs"));
+            TermKind::Loop {
+                loop_var,
+                loop_var_ty,
+                init,
+                init_bindings,
+                kind,
+                body,
+            } => {
+                let init = self.term(init)?;
+                let mut inputs = vec![init];
+                let iteration = match kind {
+                    LoopKind::For { var, var_ty, iter }
+                    | LoopKind::ForRange {
+                        var,
+                        var_ty,
+                        bound: iter,
+                    } => {
+                        inputs.push(self.term(iter)?);
+                        Some((*var, self.parameter(*var, var_ty)?))
+                    }
+                    LoopKind::While { .. } => None,
                 };
-                let (domain, index) = self.iteration(first, scope)?;
-                let mut inner = self.scope()?;
-                let mut fields = Vec::new();
-                let mut types = Vec::new();
-                for source in values {
-                    let row_type = Self::row_type(&source.ty)?;
-                    let expression = self.traversal_input(source.name, index.name)?;
-                    let value = Self::leaf(self.emit(expression, &row_type, &mut inner)?)?;
-                    fields.push(value.name);
-                    types.push(row_type);
+                let accumulator = self.parameter(*loop_var, loop_var_ty)?;
+                // TLC loop-pattern bindings are projections of the accumulator parameter.
+                for (sym, _, projection) in init_bindings {
+                    let (scope, value) = self.scoped(projection)?;
+                    if !scope.events.is_empty() {
+                        return Err(OptimizeError::Unsupported("effectful loop pattern"));
+                    }
+                    self.locals.insert(*sym, Binding::ParameterProjection(value));
                 }
-                let inputs = fields.into_iter().map(Name::Value).collect::<Vec<_>>();
-                let expression = self.operation(Code::Product, &inputs)?;
-                let value = self.emit(expression, &types::tuple(types), &mut inner)?;
-                let result = self.result(&value)?;
-                let clause = Clause::Collect(vec![result]);
-                self.parallel(domain, inner, vec![clause], &array.array_type(), scope)
-            }
-            ArrayExpr::Range { start, len, step } => {
-                let start_atom = self.atom(start, scope)?;
-                let length = self.index(len, scope)?;
-                let step = if let Some(step) = step {
-                    self.atom(step, scope)?
-                } else {
-                    let bits = match strip_existentials(&start.ty) {
-                        Type::Constructed(TypeName::Float(64), _) => 1.0f64.to_bits() as i64,
-                        Type::Constructed(TypeName::Float(_), _) => i64::from(1.0f32.to_bits()),
-                        _ => 1,
-                    };
-                    Self::leaf(self.literal(&start.ty, bits, scope)?)?.name
+                let body = self.region(body)?;
+                let args = self.operands(&inputs);
+                let op = match (kind, iteration) {
+                    (LoopKind::While { cond }, None) => {
+                        let cond = self.region(cond)?;
+                        self.sink.add("WhileLoop", (accumulator, cond.value, body.value))?
+                    }
+                    (_, Some((sym, binder))) => {
+                        self.locals.remove(&sym);
+                        let head =
+                            if matches!(kind, LoopKind::For { .. }) { "ForEach" } else { "ForRange" };
+                        self.sink.add(head, (accumulator, binder, body.value))?
+                    }
+                    _ => return Err(OptimizeError::Unsupported("loop form")),
                 };
-                let expression =
-                    self.operation(Code::Range, &[Name::Value(start_atom), Name::Value(step)])?;
-                self.sink.set_formula(expression.0, Formula::Index, length)?;
-                self.emit(expression, &array.array_type(), scope)
-            }
-        }
-    }
-
-    fn array_builtin(
-        &mut self,
-        id: BuiltinId,
-        arguments: &[Imported<'source>],
-        ty: &Type,
-        scope: &mut Scope,
-    ) -> Result<Option<Imported<'source>>, OptimizeError> {
-        let known = catalog().known();
-        if id == known.transpose || id == known.flatten {
-            let [source] = arguments else {
-                return Err(output_error("array layout transform expects one array"));
-            };
-            return self
-                .array_layout(
-                    Self::leaf(source.clone())?,
-                    ty,
-                    (id == known.transpose).then_some(0),
-                    scope,
-                )
-                .map(Some);
-        }
-        if ![
-            known.length,
-            known.storage_len,
-            known.storage_index,
-            known.slice,
-            known.array_with,
-            known.array_with_in_place,
-            known.scratch_annotation,
-            known.scratch_alloc,
-        ]
-        .contains(&id)
-        {
-            return Ok(None);
-        }
-        let values = arguments.iter().cloned().map(Self::leaf).collect::<Result<Vec<_>, _>>()?;
-        let Some(source) = values.first() else {
-            return Err(output_error("array operand missing"));
-        };
-        let expression = if id == known.length || id == known.storage_len {
-            self.operation(Code::Length { axis: 0 }, &[Name::Value(source.name)])?
-        } else if id == known.scratch_annotation {
-            self.operation(Code::Scratch, &[Name::Value(source.name)])?
-        } else if id == known.scratch_alloc {
-            let count = self.node("IndexValue", source.name)?;
-            let shape = self.vector(vec![count]);
-            let operation = self.operation(Code::Scratch, &[])?;
-            self.sink.set_formula(operation.0, Formula::Extents, shape)?;
-            operation
-        } else {
-            let Some(index) = values.get(1) else {
-                return Err(output_error("array index missing"));
-            };
-            if id == known.storage_index {
-                self.index_operation(source.name, index.name)?
-            } else {
-                let index = self.node("IndexValue", index.name)?;
-                let Some(value) = values.get(2) else {
-                    return Err(output_error("array final operand missing"));
-                };
-                if id == known.slice {
-                    let end = self.node("IndexValue", value.name)?;
-                    let count = self.node("IndexSub", (end, index))?;
-                    let one = self.node("IndexConstant", 1_i64)?;
-                    let slice = self.node("Slice", (index, count, one))?;
-                    let slices = self.vector(vec![slice]);
-                    let operation = self.operation(Code::View, &[Name::Value(source.name)])?;
-                    self.sink.set_formula(operation.0, Formula::Slices, slices)?;
-                    operation
-                } else {
-                    let destination = if id == known.array_with
-                        && !source.ty.array_variant().is_some_and(types::is_array_variant_view)
-                    {
-                        let copy = self.operation(Code::Copy, &[Name::Value(source.name)])?;
-                        Self::leaf(self.emit(copy, &source.ty, scope)?)?.name
-                    } else {
-                        source.name
-                    };
-                    let slice = self.node("At", index)?;
-                    let slices = self.vector(vec![slice]);
-                    let operation = self.operation(
-                        Code::Update {
-                            bounds: Bounds::Ignore,
-                        },
-                        &[Name::Value(destination), Name::Value(value.name)],
-                    )?;
-                    self.sink.set_formula(operation.0, Formula::Slices, slices)?;
-                    operation
+                self.locals.remove(loop_var);
+                for (sym, _, _) in init_bindings {
+                    self.locals.remove(sym);
                 }
+                return self.event(op, args.value, &term.ty, term.span);
             }
-        };
-        self.emit(expression, ty, scope).map(Some)
-    }
-
-    fn apply_callback(
-        &mut self,
-        callback: &'source Callback,
-        arguments: Vec<Imported<'source>>,
-        scope: &mut Scope,
-    ) -> Result<Imported<'source>, OptimizeError> {
-        let checkpoint = self.bindings.checkpoint();
-        let captures = callback
-            .data
-            .captures
-            .iter()
-            .map(|(name, _, term)| self.visit(term, scope).map(|value| (*name, value)))
-            .collect::<Result<Vec<_>, _>>()?;
-        if callback.lam.params.len() != arguments.len() {
-            return Err(output_error("callback parameter count mismatch"));
-        }
-        for ((name, _), value) in callback.lam.params.iter().zip(&arguments) {
-            self.bindings.insert(*name, value.clone());
-        }
-        for (name, value) in &captures {
-            self.bindings.insert(*name, value.clone());
-        }
-        let body = &callback.lam.body;
-        let result = if matches!(body.kind, TermKind::Var(VarRef::Symbol(_))) {
-            let Imported::Callable(function, closure) = self.visit(body, scope)? else {
-                return Err(output_error("callback envelope does not reference a function"));
-            };
-            let mut arguments = arguments;
-            arguments.extend(captures.into_iter().map(|(_, value)| value));
-            self.apply_value(function, arguments, closure, &callback.lam.ret_ty, scope)
-        } else {
-            self.visit(body, scope)
-        };
-        self.bindings.restore(checkpoint);
-        result
-    }
-
-    fn soac(
-        &mut self,
-        operator: &'source Operator,
-        ty: &Type,
-        scope: &mut Scope,
-    ) -> Result<Imported<'source>, OptimizeError> {
-        match operator {
-            SoacOp::Map { lam, inputs } => {
-                let inputs = inputs
-                    .iter()
-                    .map(|input| Self::leaf(self.array(input, scope)?))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let Some(first) = inputs.first() else {
-                    return Err(output_error("map has no inputs"));
-                };
-                if inputs.len() == 1 && layout::transposes_input(lam, &self.transpose_functions) {
-                    return self.array_layout(first.clone(), ty, Some(1), scope);
-                }
-                let (domain, index) = self.iteration(first, scope)?;
-                let mut inner = self.scope()?;
-                let mut arguments = Vec::new();
+            TermKind::Soac(SoacOp::Map { lam, inputs }) => {
+                let mut operands = Vec::new();
                 for input in inputs {
-                    let expression = self.traversal_input(input.name, index.name)?;
-                    arguments.push(self.emit(expression, &Self::row_type(&input.ty)?, &mut inner)?);
+                    operands.push(self.array_operand(input)?.value);
                 }
-                let value = self.apply_callback(lam, arguments, &mut inner)?;
-                let result = self.result(&value)?;
-                let clause = Clause::Collect(vec![result]);
-                self.parallel(domain, inner, vec![clause], ty, scope)
-            }
-            SoacOp::Reduce { op, ne, input } | SoacOp::Scan { op, ne, input } => {
-                let input = Self::leaf(self.array(input, scope)?)?;
-                let neutral = self.atom(ne, scope)?;
-                let combine = self.callback(op, scope)?;
-                let (domain, index) = self.iteration(&input, scope)?;
-                let mut inner = self.scope()?;
-                let expression = self.traversal_input(input.name, index.name)?;
-                let value = self.emit(expression, &Self::row_type(&input.ty)?, &mut inner)?;
-                let result = self.result(&value)?;
-                let kind = self.unit(if matches!(operator, SoacOp::Scan { .. }) {
-                    "InclusiveScan"
+                let callback = self.term(&lam.lam.body)?;
+                for (_, _, capture) in &lam.data.captures {
+                    operands.push(self.term(capture)?.value);
+                }
+                let callbacks = self.vector(vec![callback.value]);
+                let op = if inputs.len() != 1 {
+                    self.sink.add("MultiInputMap", (callback.value, inputs.len() as i64))?
+                } else if operands.len() == 1 {
+                    self.sink.add("Map", callbacks)?
                 } else {
-                    "Total"
-                })?;
-                let clause = Clause::Fold {
-                    kind,
-                    scan: matches!(operator, SoacOp::Scan { .. }),
-                    neutral: vec![Name::Value(neutral)],
-                    combine,
-                    values: vec![result],
+                    self.sink.add("CapturedMap", callback.value)?
                 };
-                self.parallel(domain, inner, vec![clause], ty, scope)
+                let args = self.vector(operands);
+                return self.event(op, args, &term.ty, term.span);
             }
-            SoacOp::Filter { pred, input } => {
-                let input = Self::leaf(self.array(input, scope)?)?;
-                let (domain, index) = self.iteration(&input, scope)?;
-                let mut inner = self.scope()?;
-                let expression = self.traversal_input(input.name, index.name)?;
-                let value = self.emit(expression, &Self::row_type(&input.ty)?, &mut inner)?;
-                let condition = Self::leaf(self.apply_callback(pred, vec![value.clone()], &mut inner)?)?;
-                let condition = condition.name;
-                let result = self.result(&value)?;
-                let clause = Clause::Compact {
-                    predicate: condition,
-                    values: vec![result],
-                };
-                self.parallel(domain, inner, vec![clause], ty, scope)
-            }
-            SoacOp::Scatter { dest, lam, inputs } => self.scatter(dest, lam, inputs, ty, scope),
-            SoacOp::ReduceByIndex {
+            TermKind::Soac(SoacOp::ReduceByIndex {
                 dest,
                 op,
                 ne,
                 indices,
                 values,
-            } => self.indexed_fold(dest, op, ne, indices, values, ty, scope),
-            SoacOp::FlatMap { dest, lam, inputs } => self.segmented_flatmap(dest, lam, inputs, ty, scope),
-            SoacOp::ScatterRanges {
-                dest,
-                lam,
-                emit,
-                inputs,
-            } => self.scatter_ranges(dest, lam, emit, inputs, ty, scope),
-            SoacOp::BucketScatter {
+            }) => {
+                let dest = self.term(dest)?;
+                let neutral = self.term(ne)?;
+                let indices = self.array_operand(indices)?;
+                let values = self.array_operand(values)?;
+                let callback = self.term(&op.lam.body)?;
+                let mut operands = vec![dest.value, neutral.value, indices.value, values.value];
+                for (_, _, capture) in &op.data.captures {
+                    operands.push(self.term(capture)?.value);
+                }
+                let operation = self.sink.add("ReduceByIndex", callback.value)?;
+                let args = self.vector(operands);
+                return self.event(operation, args, &term.ty, term.span);
+            }
+            TermKind::Soac(SoacOp::BucketScatter {
                 dest,
                 lam,
                 inputs,
                 input_dimensions,
                 domain_rank,
-            } => {
-                let destination = Self::leaf(self.visit(dest, scope)?)?;
-                let arrays = self.array_names(inputs, scope)?;
-                let mut inputs = vec![Name::Value(destination.name)];
-                inputs.extend(arrays);
-                let callback = self.callback(lam, scope)?;
-                let coordinates = input_dimensions
-                    .iter()
-                    .map(|axes| axes.iter().map(|&axis| i64::from(axis)).collect())
-                    .collect();
-                let expression = self.operation(
-                    Code::BucketScatter {
-                        coordinates,
-                        depth: *domain_rank as usize,
-                    },
-                    &inputs,
-                )?;
-                self.sink.set_control(expression.0, 0_i64, callback.0);
-                self.emit(expression, ty, scope)
-            }
-        }
-    }
-
-    fn accumulator(
-        &mut self,
-        destination: &Leaf,
-        policy: Value,
-        combine: Option<RegionId>,
-        inputs: &mut Vec<AccumulatorInput>,
-        parameters: &mut Vec<Parameter>,
-    ) -> Result<(Value, Value), OptimizeError> {
-        let ty = self.logical_type(&destination.ty)?;
-        let info = self.node("LogicalAccumulator", ty)?;
-        let token = self.fresh("AccumulatorId")?;
-        self.sink.set("AccumulatorType", token, info)?;
-        let consume = self.unit("Consume")?;
-        parameters.push(Parameter {
-            name: Name::Accumulator(token),
-            info,
-            diet: consume,
-        });
-        inputs.push(AccumulatorInput {
-            array: destination.name,
-            policy,
-            combine,
-        });
-        Ok((token, info))
-    }
-
-    fn contribute(
-        &mut self,
-        tokens: Vec<(Value, Value)>,
-        domain: Domain,
-        lane: Scope,
-        inputs: Vec<AccumulatorInput>,
-        parameters: Vec<Parameter>,
-        ty: &Type,
-        scope: &mut Scope,
-    ) -> Result<Imported<'source>, OptimizeError> {
-        let names = tokens.iter().map(|&(name, _)| Name::Accumulator(name)).collect();
-        let parallel = self.parallel_operation(domain, lane, vec![Clause::Contribute(names)])?;
-        let mut pattern = Vec::new();
-        let mut returns = Vec::new();
-        for (_, info) in tokens {
-            let name = self.fresh("AccumulatorId")?;
-            self.sink.set("AccumulatorType", name, info)?;
-            pattern.push(Name::Accumulator(name));
-            returns.push(self.node("ReturnAccumulator", info)?);
-        }
-        let mut body = Scope {
-            parameters,
-            ..self.scope()?
-        };
-        self.statement(pattern.clone(), parallel, &mut body)?;
-        let body = self.finish_region(body, &pattern, &returns)?;
-        let operation = self.operation(Code::WithAcc, &[])?;
-        self.sink.set_control(operation.0, 0_i64, body.0);
-        let policies = inputs.iter().map(|input| Some(input.policy)).collect();
-        self.sink.set_accumulator_policies(operation.0, policies);
-        for (group, input) in inputs.into_iter().enumerate() {
-            let group = group as i64;
-            self.sink.set_collective_inputs(
-                operation.0,
-                group,
-                CollectiveInput::Backing,
-                vec![input.array],
-            )?;
-            if let Some(combine) = input.combine {
-                self.sink.set_combiner(operation.0, group, combine.0);
-            }
-        }
-        self.emit(operation, ty, scope)
-    }
-
-    fn accumulate(
-        &mut self,
-        token: Value,
-        info: Value,
-        index: Value,
-        value: Value,
-        scope: &mut Scope,
-    ) -> Result<(Value, Value), OptimizeError> {
-        let index = self.node("IndexValue", index)?;
-        let indices = self.vector(vec![index]);
-        let operation = self.operation(
-            Code::Accumulate {
-                bounds: Bounds::Ignore,
-            },
-            &[Name::Accumulator(token), Name::Value(value)],
-        )?;
-        self.sink.set_formula(operation.0, Formula::Extents, indices)?;
-        let next = self.fresh("AccumulatorId")?;
-        self.sink.set("AccumulatorType", next, info)?;
-        self.statement(vec![Name::Accumulator(next)], operation, scope)?;
-        Ok((next, info))
-    }
-
-    fn project(
-        &mut self,
-        value: &Leaf,
-        index: usize,
-        ty: &Type,
-        scope: &mut Scope,
-    ) -> Result<Leaf, OptimizeError> {
-        let atom = value.name;
-        let expression = self.operation(Code::Project { index }, &[Name::Value(atom)])?;
-        Self::leaf(self.emit(expression, ty, scope)?)
-    }
-
-    fn scatter_groups(
-        &mut self,
-        destination: &Leaf,
-        contribution: &Leaf,
-        policy: Value,
-        inputs: &mut Vec<AccumulatorInput>,
-        parameters: &mut Vec<Parameter>,
-        tokens: &mut Vec<(Value, Value)>,
-        scope: &mut Scope,
-        lane: &mut Scope,
-    ) -> Result<(), OptimizeError> {
-        let Type::Constructed(TypeName::Tuple(_), fields) = strip_existentials(&contribution.ty) else {
-            return Err(output_error("scatter callback must return index/value pairs"));
-        };
-        if let [index_ty, value_ty] = fields.as_slice() {
-            if matches!(
-                strip_existentials(index_ty),
-                Type::Constructed(TypeName::Int(_) | TypeName::UInt(_), _)
-            ) {
-                let (token, info) = self.accumulator(destination, policy, None, inputs, parameters)?;
-                let index = self.project(contribution, 0, index_ty, lane)?;
-                let value = self.project(contribution, 1, value_ty, lane)?;
-                let value = value.name;
-                tokens.push(self.accumulate(token, info, index.name, value, lane)?);
-                return Ok(());
-            }
-        }
-        let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), destinations) =
-            strip_existentials(&destination.ty)
-        else {
-            return Err(output_error(
-                "scatter destination does not match callback product",
-            ));
-        };
-        if destinations.len() != fields.len() {
-            return Err(output_error("scatter product arity mismatch"));
-        }
-        for (i, (destination_ty, value_ty)) in destinations.iter().zip(fields).enumerate() {
-            let destination = self.project(destination, i, destination_ty, scope)?;
-            let value = self.project(contribution, i, value_ty, lane)?;
-            self.scatter_groups(
-                &destination,
-                &value,
-                policy,
-                inputs,
-                parameters,
-                tokens,
-                scope,
-                lane,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn scatter_destination(&mut self, destination: Leaf, scope: &mut Scope) -> Result<Leaf, OptimizeError> {
-        if destination.ty.array_variant().is_some_and(types::is_array_variant_view) {
-            return Ok(destination);
-        }
-        let copy = self.operation(Code::Copy, &[Name::Value(destination.name)])?;
-        Self::leaf(self.emit(copy, &destination.ty, scope)?)
-    }
-
-    fn scatter_ranges(
-        &mut self,
-        dest: &'source Term,
-        prepare: &'source Callback,
-        emit: &'source Callback,
-        sources: &'source [SourceArray],
-        ty: &Type,
-        scope: &mut Scope,
-    ) -> Result<Imported<'source>, OptimizeError> {
-        let [source] = sources else {
-            return Err(output_error("range scatter needs one input"));
-        };
-        let source = Self::leaf(self.array(source, scope)?)?;
-        let destination = Self::leaf(self.visit(dest, scope)?)?;
-        let destination = self.scatter_destination(destination, scope)?;
-        let (domain, axis) = self.iteration(&source, scope)?;
-        let mut lane = self.scope()?;
-        let input = self.traversal_input(source.name, axis.name)?;
-        let item = self.emit(input, &Self::row_type(&source.ty)?, &mut lane)?;
-        let prepared = Self::leaf(self.apply_callback(prepare, vec![item], &mut lane)?)?;
-        let Type::Constructed(TypeName::Tuple(2), fields) = strip_existentials(&prepared.ty) else {
-            return Err(output_error("range scatter callback must return (count, state)"));
-        };
-        let count = self.project(&prepared, 0, &types::i32(), &mut lane)?;
-        let state = self.project(&prepared, 1, &fields[1], &mut lane)?;
-        let policy = self.unit("DisjointWrites")?;
-        let mut inputs = Vec::new();
-        let mut parameters = Vec::new();
-        let (initial, info) = self.accumulator(&destination, policy, None, &mut inputs, &mut parameters)?;
-        let updated = self.write_range(initial, info, count.name, &mut lane, |this, inner, j| {
-            let pair = Self::leaf(this.apply_callback(
-                emit,
-                vec![Imported::Leaf(state), Imported::Leaf(j)],
-                inner,
-            )?)?;
-            let index = this.project(&pair, 0, &types::i32(), inner)?;
-            let value = this.project(&pair, 1, &Self::row_type(ty)?, inner)?;
-            Ok((index.name, value.name))
-        })?;
-        self.contribute(vec![(updated, info)], domain, lane, inputs, parameters, ty, scope)
-    }
-
-    fn write_range(
-        &mut self,
-        initial: Value,
-        info: Value,
-        count: Value,
-        lane: &mut Scope,
-        element: impl FnOnce(&mut Self, &mut Scope, Leaf) -> Result<(Value, Value), OptimizeError>,
-    ) -> Result<Value, OptimizeError> {
-        let mut inner = self.scope()?;
-        let carry = self.fresh("AccumulatorId")?;
-        self.sink.set("AccumulatorType", carry, info)?;
-        let consume = self.unit("Consume")?;
-        inner.parameters.push(Parameter {
-            name: Name::Accumulator(carry),
-            info,
-            diet: consume,
-        });
-        let j = self.scalar(&types::i32())?;
-        let observe = self.unit("Observe")?;
-        inner.parameters.push(Parameter {
-            name: self.binding(&j),
-            info: j.info,
-            diet: observe,
-        });
-        let (index, value) = element(self, &mut inner, j)?;
-        let (next, _) = self.accumulate(carry, info, index, value, &mut inner)?;
-        let returns = self.node("ReturnAccumulator", info)?;
-        let inner = self.finish_region(inner, &[Name::Accumulator(next)], &[returns])?;
-        let repeated = self.operation(Code::CountedLoop, &[])?;
-        self.sink.set_control(repeated.0, 0_i64, inner.0);
-        let argument = Name::Accumulator(initial).fact(&mut self.sink)?;
-        self.sink.set_argument(ArgumentSite(repeated.0, 0, 0), argument)?;
-        let extent = self.node("IndexValue", count)?;
-        let zero = self.node("IndexConstant", 0_i64)?;
-        let extent = self.node("IndexMax", (zero, extent))?;
-        self.sink.set_formula(repeated.0, Formula::LoopCount, extent)?;
-        let updated = self.fresh("AccumulatorId")?;
-        self.sink.set("AccumulatorType", updated, info)?;
-        self.statement(vec![Name::Accumulator(updated)], repeated, lane)?;
-        Ok(updated)
-    }
-
-    fn scatter(
-        &mut self,
-        dest: &'source Term,
-        callback: &'source Callback,
-        sources: &'source [SourceArray],
-        ty: &Type,
-        scope: &mut Scope,
-    ) -> Result<Imported<'source>, OptimizeError> {
-        let destination = Self::leaf(self.visit(dest, scope)?)?;
-        let destination = self.scatter_destination(destination, scope)?;
-        let sources = sources
-            .iter()
-            .map(|input| Self::leaf(self.array(input, scope)?))
-            .collect::<Result<Vec<_>, _>>()?;
-        let Some(first) = sources.first() else {
-            return Err(output_error("scatter has no input"));
-        };
-        let (domain, index) = self.iteration(first, scope)?;
-        let mut lane = self.scope()?;
-        let mut arguments = Vec::new();
-        for source in sources {
-            let expression = self.traversal_input(source.name, index.name)?;
-            arguments.push(self.emit(expression, &Self::row_type(&source.ty)?, &mut lane)?);
-        }
-        let contribution = Self::leaf(self.apply_callback(callback, arguments, &mut lane)?)?;
-        let policy = self.unit("IdenticalWrites")?;
-        let mut inputs = Vec::new();
-        let mut parameters = Vec::new();
-        let mut tokens = Vec::new();
-        self.scatter_groups(
-            &destination,
-            &contribution,
-            policy,
-            &mut inputs,
-            &mut parameters,
-            &mut tokens,
-            scope,
-            &mut lane,
-        )?;
-        self.contribute(tokens, domain, lane, inputs, parameters, ty, scope)
-    }
-
-    fn indexed_fold(
-        &mut self,
-        dest: &'source Term,
-        callback: &'source Callback,
-        neutral: &'source Term,
-        indices: &'source SourceArray,
-        values: &'source SourceArray,
-        ty: &Type,
-        scope: &mut Scope,
-    ) -> Result<Imported<'source>, OptimizeError> {
-        let destination = Self::leaf(self.visit(dest, scope)?)?;
-        let destination = if destination.ty.array_variant().is_some_and(types::is_array_variant_view) {
-            destination
-        } else {
-            let copy = self.operation(Code::Copy, &[Name::Value(destination.name)])?;
-            Self::leaf(self.emit(copy, &destination.ty, scope)?)?
-        };
-        self.visit(neutral, scope)?;
-        let indices = Self::leaf(self.array(indices, scope)?)?;
-        let values = Self::leaf(self.array(values, scope)?)?;
-        let combine = self.callback(callback, scope)?;
-        let policy = self.unit("CombineWrites")?;
-        let mut inputs = Vec::new();
-        let mut parameters = Vec::new();
-        let (token, info) =
-            self.accumulator(&destination, policy, Some(combine), &mut inputs, &mut parameters)?;
-        let (domain, index) = self.iteration(&indices, scope)?;
-        let position = index.name;
-        let mut lane = self.scope()?;
-        let expression = self.traversal_input(indices.name, position)?;
-        let index = Self::leaf(self.emit(expression, &Self::row_type(&indices.ty)?, &mut lane)?)?;
-        let expression = self.traversal_input(values.name, position)?;
-        let value = Self::leaf(self.emit(expression, &Self::row_type(&values.ty)?, &mut lane)?)?;
-        let value = value.name;
-        let token = self.accumulate(token, info, index.name, value, &mut lane)?;
-        self.contribute(vec![token], domain, lane, inputs, parameters, ty, scope)
-    }
-
-    fn callback(
-        &mut self,
-        callback: &'source Callback,
-        scope: &mut Scope,
-    ) -> Result<RegionId, OptimizeError> {
-        let checkpoint = self.bindings.checkpoint();
-        let mut captures = Vec::new();
-        for (name, _, term) in &callback.data.captures {
-            let value = self.visit(term, scope)?;
-            self.bindings.insert(*name, value.clone());
-            captures.push(value);
-        }
-        let mut parameters = Vec::new();
-        let mut arguments = Vec::new();
-        for (name, ty) in &callback.lam.params {
-            let value = self.scalar(ty)?;
-            let binding = self.binding(&value);
-            let diet = self.unit("Observe")?;
-            parameters.push(Parameter {
-                name: binding,
-                info: value.info,
-                diet,
-            });
-            self.bindings.insert(*name, Imported::Leaf(value.clone()));
-            arguments.push(Imported::Leaf(value));
-        }
-        let mut inner = Scope {
-            parameters,
-            ..self.scope()?
-        };
-        let body = &callback.lam.body;
-        let result = if matches!(body.kind, TermKind::Var(VarRef::Symbol(_))) {
-            let Imported::Callable(function, closure) = self.visit(body, &mut inner)? else {
-                return Err(output_error("callback envelope does not reference a function"));
-            };
-            arguments.extend(captures);
-            self.apply_value(function, arguments, closure, &callback.lam.ret_ty, &mut inner)?
-        } else {
-            self.visit(body, &mut inner)?
-        };
-        let body = self.finish(inner, &result)?;
-        self.bindings.restore(checkpoint);
-        Ok(body)
-    }
-
-    fn loop_expression(
-        &mut self,
-        term: &'source Term,
-        scope: &mut Scope,
-    ) -> Result<Imported<'source>, OptimizeError> {
-        let TermKind::Loop {
-            loop_var,
-            loop_var_ty,
-            init,
-            init_bindings,
-            kind,
-            body,
-            ..
-        } = &term.kind
-        else {
-            return Err(output_error("loop importer received another expression"));
-        };
-        let initial = Self::leaf(self.visit(init, scope)?)?;
-        let carried = self.scalar(loop_var_ty)?;
-        let checkpoint = self.bindings.checkpoint();
-        let mut inner = self.scope()?;
-        let mut initial_values = vec![initial.clone()];
-        let mut carried_values = vec![carried.clone()];
-        let mut induction = None;
-        let form = match kind {
-            LoopKind::ForRange { var, var_ty, bound } => {
-                let bound = self.index(bound, scope)?;
-                let index = self.scalar(&types::i32())?;
-                let atom = index.name;
-                let value = self.primitive(Payload::IndexCast, vec![atom], var_ty, true, &mut inner)?;
-                self.bindings.insert(*var, value);
-                induction = Some((index, bound));
-                Code::CountedLoop
-            }
-            LoopKind::For { var, var_ty, iter } => {
-                let array = Self::leaf(self.visit(iter, scope)?)?;
-                let length = self.operation(Code::Length { axis: 0 }, &[Name::Value(array.name)])?;
-                let count = Self::leaf(self.emit(length, &types::i32(), scope)?)?;
-                let count = self.node("IndexValue", count.name)?;
-                let index = self.scalar(&types::i32())?;
-                let atom = index.name;
-                let item = self.index_operation(array.name, atom)?;
-                let value = self.emit(item, var_ty, &mut inner)?;
-                self.bindings.insert(*var, value);
-                induction = Some((index, count));
-                Code::CountedLoop
-            }
-            LoopKind::While { cond } => {
-                self.bindings.insert(*loop_var, Imported::Leaf(initial));
-                for (symbol, _, extraction) in init_bindings {
-                    let value = self.visit(extraction, scope)?;
-                    self.bindings.insert(*symbol, value);
+            }) => {
+                let mut operands = vec![self.term(dest)?.value];
+                for input in inputs {
+                    operands.push(self.array_operand(input)?.value);
                 }
-                initial_values.push(Self::leaf(self.visit(cond, scope)?)?);
-                let parameter = self.scalar(&types::bool_type())?;
-                carried_values.push(parameter.clone());
-                Code::WhileLoop
+                let callback = self.term(&lam.lam.body)?;
+                for (_, _, capture) in &lam.data.captures {
+                    operands.push(self.term(capture)?.value);
+                }
+                let mut axes = Vec::with_capacity(input_dimensions.len());
+                for mapping in input_dimensions {
+                    let mapping =
+                        mapping.iter().map(|&axis| self.sink.base_to_value(i64::from(axis))).collect();
+                    axes.push(self.vector(mapping));
+                }
+                let axes = self.vector(axes);
+                let op = self.sink.add("BucketScatter", (callback.value, axes, i64::from(*domain_rank)))?;
+                let args = self.vector(operands);
+                return self.event(op, args, &term.ty, term.span);
+            }
+            TermKind::Soac(
+                SoacOp::FlatMap { dest, lam, inputs }
+                | SoacOp::ScatterRanges {
+                    dest, lam, inputs, ..
+                },
+            ) => {
+                let [input] = inputs.as_slice() else {
+                    return Err(OptimizeError::Output(
+                        "segmented traversal needs one input".into(),
+                    ));
+                };
+                let mut operands = vec![self.term(dest)?.value, self.array_operand(input)?.value];
+                let callback = self.term(&lam.lam.body)?.value;
+                for (_, _, capture) in &lam.data.captures {
+                    operands.push(self.term(capture)?.value);
+                }
+                let operation = if let TermKind::Soac(SoacOp::ScatterRanges { emit, .. }) = &term.kind {
+                    let writer = self.term(&emit.lam.body)?.value;
+                    for (_, _, capture) in &emit.data.captures {
+                        operands.push(self.term(capture)?.value);
+                    }
+                    self.sink.add(
+                        "ScatterRanges",
+                        (callback, writer, lam.data.captures.len() as i64),
+                    )?
+                } else {
+                    self.sink.add("SegmentedFlatMap", callback)?
+                };
+                let args = self.vector(operands);
+                return self.event(operation, args, &term.ty, term.span);
+            }
+            TermKind::Soac(SoacOp::Scatter { dest, lam, inputs }) => {
+                let dest = self.term(dest)?;
+                let callback = self.term(&lam.lam.body)?;
+                let mut operands = vec![dest.value];
+                for input in inputs {
+                    operands.push(self.array_operand(input)?.value);
+                }
+                for (_, _, capture) in &lam.data.captures {
+                    operands.push(self.term(capture)?.value);
+                }
+                let op = self.sink.add("Scatter", (callback.value, inputs.len() as i64))?;
+                let args = self.vector(operands);
+                return self.event(op, args, &term.ty, term.span);
+            }
+            TermKind::Soac(SoacOp::Reduce { op, ne, input } | SoacOp::Scan { op, ne, input }) => {
+                let head = if matches!(&term.kind, TermKind::Soac(SoacOp::Reduce { .. })) {
+                    "Reduce"
+                } else {
+                    "Scan"
+                };
+                let initial = self.term(ne)?;
+                let input = self.array_operand(input)?;
+                let callback = self.term(&op.lam.body)?;
+                let mut operands = vec![initial.value, input.value];
+                for (_, _, capture) in &op.data.captures {
+                    operands.push(self.term(capture)?.value);
+                }
+                let operation = self.sink.add(head, callback.value)?;
+                let args = self.vector(operands);
+                return self.event(operation, args, &term.ty, term.span);
+            }
+            TermKind::Soac(SoacOp::Filter { pred, input }) => {
+                let input = self.array_operand(input)?;
+                let callback = self.term(&pred.lam.body)?;
+                let mut operands = vec![input.value];
+                for (_, _, capture) in &pred.data.captures {
+                    operands.push(self.term(capture)?.value);
+                }
+                let op = self.sink.add("Filter", callback.value)?;
+                let args = self.vector(operands);
+                return self.event(op, args, &term.ty, term.span);
+            }
+            TermKind::ArrayExpr(ArrayExpr::Range { start, len, step }) => {
+                let mut args = vec![self.term(start)?, self.term(len)?];
+                if let Some(step) = step {
+                    args.push(self.term(step)?);
+                }
+                let args = self.operands(&args);
+                latest = args.latest;
+                self.sink.add("RangeValue", (ty, args.value))?
+            }
+            TermKind::ArrayExpr(ArrayExpr::Literal(items)) => {
+                let args = self.terms(items)?;
+                latest = args.latest;
+                self.sink.add("ArrayLit", (ty, args.value))?
+            }
+            TermKind::ArrayExpr(array @ ArrayExpr::Zip(_)) => return self.array_operand(array),
+            TermKind::ArrayExpr(_) => {
+                return self.pending(term);
             }
         };
-        self.bindings.insert(*loop_var, Imported::Leaf(carried));
-        for (symbol, _, extraction) in init_bindings {
-            let value = self.visit(extraction, &mut inner)?;
-            self.bindings.insert(*symbol, value);
-        }
-        let next = self.visit(body, &mut inner)?;
-        let mut next_values = vec![Self::leaf(next.clone())?];
-        if let LoopKind::While { cond } = kind {
-            self.bindings.insert(*loop_var, next);
-            for (symbol, _, extraction) in init_bindings {
-                let value = self.visit(extraction, &mut inner)?;
-                self.bindings.insert(*symbol, value);
-            }
-            next_values.push(Self::leaf(self.visit(cond, &mut inner)?)?);
-        }
-        self.bindings.restore(checkpoint);
-        let observe = self.unit("Observe")?;
-        let mut results = Vec::new();
-        let mut returns = Vec::new();
-        let mut pattern = Vec::new();
-        let output = self.scalar(&term.ty)?;
-        for (i, (carried, next)) in carried_values.iter().zip(&next_values).enumerate() {
-            inner.parameters.push(Parameter {
-                name: self.binding(carried),
-                info: carried.info,
-                diet: observe,
-            });
-            results.push(self.binding(next));
-            returns.push(self.return_info(&next.ty)?);
-            let value = if i == 0 { output.clone() } else { self.scalar(&next.ty)? };
-            pattern.push(self.binding(&value));
-        }
-        if let Some((index, _)) = &induction {
-            inner.parameters.push(Parameter {
-                name: self.binding(index),
-                info: index.info,
-                diet: observe,
-            });
-        }
-        let loop_region = self.finish_region(inner, &results, &returns)?;
-        let operation = self.operation(form, &[])?;
-        self.sink.set_control(operation.0, 0_i64, loop_region.0);
-        for (index, initial) in initial_values.iter().enumerate() {
-            let name = self.binding(initial).fact(&mut self.sink)?;
-            self.sink.set_argument(ArgumentSite(operation.0, 0, index), name)?;
-        }
-        if let Some((_, count)) = induction {
-            self.sink.set_formula(operation.0, Formula::LoopCount, count)?;
-        } else if let LoopKind::While { cond } = kind {
-            if let Some(bound) = bounded_loop::maximum(*loop_var, init_bindings, init, cond, body) {
-                let count = self.node("IndexConstant", bound)?;
-                self.sink.set_formula(operation.0, Formula::LoopCount, count)?;
+        if matches!(term.kind, TermKind::App { .. }) {
+            if let Some(span) = self.source_span(term.span)? {
+                self.sink.set("ExpressionSpan", value, span)?;
             }
         }
-        self.statement(pattern, operation, scope)?;
-        Ok(Imported::Leaf(output))
+        Ok(Operand { value, latest })
     }
 }
+
+#[cfg(test)]
+#[path = "value_import_tests.rs"]
+mod tests;

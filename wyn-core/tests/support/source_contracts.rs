@@ -1225,7 +1225,7 @@ entry branch_draw(xs: []i32, shorter: bool, screen: render_target<vec4f32>) ([]i
                 .iter()
                 .enumerate()
                 .filter_map(|(index, op)| match op {
-                    Operation::Draw { pipeline } => Some((index, *pipeline)),
+                    Operation::Draw { pipeline, .. } => Some((index, *pipeline)),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -1591,8 +1591,8 @@ entry composite_constant(index: u32) word64 =
     }
     #[test]
     fn wgsl_testfile_pc_echo_test() {
-        // Exercises push-constant-backed compute inputs — broadcast scalars
-        // and small arrays — routed through a synthesized storage-read
+        // Exercises push-constant-backed compute inputs â€” broadcast scalars
+        // and small arrays â€” routed through a synthesized storage-read
         // block (WGSL uniform alignment would reject the array stride).
         validate_testfile_wgsl("testfiles/pc_echo_test.wyn");
     }

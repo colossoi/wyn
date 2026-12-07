@@ -4,7 +4,7 @@ use super::stage::{Elaborated, Optimized};
 use super::types::{
     ConstantValue, FuncBody, InstId, InstKind, PlaceInfo, PlaceOrigin, ValueId, ValueRef, WynFunction,
 };
-use crate::builtins::{by_id, Purity};
+use crate::builtins::by_id;
 use crate::host::{Binding, BufferUsage, ModuleInterface, Pipeline, ScalarSource};
 use crate::op::{BinaryOperator, OpTag};
 use crate::types::{array_view_buffer, is_array_variant_view, is_virtual_array, Type, TypeExt, TypeName};
@@ -103,14 +103,7 @@ pub(crate) fn is_speculatable(data: &InstKind) -> bool {
         InstKind::Op {
             tag: OpTag::Intrinsic { id, overload_idx },
             ..
-        } => {
-            let builtin = by_id(*id);
-            builtin.raw.purity == Purity::Pure
-                && builtin
-                    .overloads()
-                    .get(*overload_idx)
-                    .is_some_and(|overload| overload.lowering.is_speculatable())
-        }
+        } => by_id(*id).is_speculatable(*overload_idx),
         InstKind::Op {
             tag: OpTag::BinOp(op),
             ..
@@ -312,7 +305,9 @@ fn forward_aggregate_reads(body: &mut FuncBody, stable: &LookupSet<BindingRef>) 
             }
             let data = &body.inner.insts[instruction].data;
             if let (InstKind::Load { place }, Some(result)) = (data, node.result) {
-                loaded.insert(result, *place);
+                if !node.required {
+                    loaded.insert(result, *place);
+                }
             } else if matches!(
                 data,
                 InstKind::Op {

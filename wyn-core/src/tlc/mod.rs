@@ -6,6 +6,7 @@
 pub mod anf;
 mod bindings;
 pub mod data;
+mod dataflow;
 mod dce;
 pub mod defunctionalize;
 mod from_ast;
@@ -930,8 +931,9 @@ pub enum SoacOp<C: Payload = data::Empty, S: Payload = data::Empty> {
         input: ArrayExpr<C, S>,
     },
     Scan {
-        /// Pure associative combiner `(acc, x) -> acc'`.
+        /// Pure, associative combiner for inclusive prefixes in input order.
         op: SoacBody<C, S>,
+        /// The caller supplies a two-sided identity for the combiner.
         ne: Box<Term<C, S>>,
         input: ArrayExpr<C, S>,
     },

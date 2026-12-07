@@ -31,6 +31,13 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
             .ok_or_else(|| err_spirv!("slice_view_to_composite: end must be a constant"))?
             as u32;
 
+        if end < start {
+            bail_spirv!("slice_view_to_composite: end ({end}) precedes start ({start})");
+        }
+        if end == start {
+            return Ok(*self.constructor.builder.const_null(builder::TypeId::new(result_ty)));
+        }
+
         let elem_spirv = self.constructor.storage_polytype_to_spirv(elem_ty)?;
         let elem_ptr_type =
             self.constructor.get_or_create_ptr_type(spirv::StorageClass::StorageBuffer, elem_spirv);
@@ -83,12 +90,11 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
             .constructor
             .get_const_i32_value(end_id)
             .ok_or_else(|| err_spirv!("slice_composite: end must be a constant"))? as u32;
-        if end <= start {
-            bail_spirv!(
-                "slice_composite: end ({}) must be greater than start ({})",
-                end,
-                start
-            );
+        if end < start {
+            bail_spirv!("slice_composite: end ({end}) precedes start ({start})");
+        }
+        if end == start {
+            return Ok(*self.constructor.builder.const_null(builder::TypeId::new(result_ty)));
         }
         let elem_type = self.constructor.get_array_element_type(result_ty)?;
         let mut elements = Vec::with_capacity((end - start) as usize);

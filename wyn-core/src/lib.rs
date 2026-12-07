@@ -425,8 +425,13 @@ fn adapt_host_interface_for_wgsl(
         }
 
         let mut block_binding_indices = Vec::with_capacity(blocks.len());
-        for block in &blocks {
+        for (block_index, &block) in blocks.iter().enumerate() {
             let binding_index = compute.bindings.len();
+            let canonical = blocks[..block_index]
+                .iter()
+                .copied()
+                .find(|other| other.size == block.size && other.members == block.members)
+                .unwrap_or(block);
             let name = if let [member] = block.members.as_slice() {
                 member.name.clone()
             } else {
@@ -438,9 +443,8 @@ fn adapt_host_interface_for_wgsl(
                 access: Access::ReadOnly,
                 usage: BufferUsage::Input,
                 name,
-                // Parameter blocks belong to one entry, even when two entries
-                // both have a single parameter with the same source name.
-                resource: Some(format!("{}_parameters", block.entry_point)),
+                // All phases with this layout read the same caller parameters.
+                resource: Some(format!("{}_parameters", canonical.entry_point)),
                 length: Some(BufferLen::Fixed {
                     bytes: u64::from(block.size),
                 }),
@@ -469,6 +473,13 @@ fn adapt_host_interface_for_wgsl(
                     .iter_mut()
                     .filter(|repeated| repeated.pipeline == pipeline_index)
                     .map(|repeated| repeated.control.expression_mut()),
+            )
+            .chain(
+                descriptor
+                    .dispatch_branches
+                    .iter_mut()
+                    .filter(|branch| branch.pipeline == pipeline_index)
+                    .map(|branch| &mut branch.condition),
             )
             .chain(
                 descriptor.buffer_joins.iter_mut().filter_map(|join| match &mut join.source {

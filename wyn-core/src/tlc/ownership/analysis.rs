@@ -17,9 +17,9 @@
 
 use crate::builtins;
 use crate::builtins::catalog;
-use crate::egglog::dataflow::{Action, Dataflow};
 use crate::egglog::OptimizeError;
 use crate::tlc;
+use crate::tlc::dataflow::{Action, Dataflow};
 use crate::tlc::var_term_builtin_id;
 use crate::tlc::VarRef;
 use crate::{LookupMap, LookupSet};

@@ -41,6 +41,14 @@ def main():
                     count = flatten(json.loads(count_path.read_text()))
                     assert count == [len(expected)], (target, n, pattern, count, len(expected))
                     assert actual[:len(expected)] == expected, (target, n, pattern)
+            for entry, size in [('small', 31), ('large', 8193)]:
+                sample = [i if i % 5 else -i for i in range(size)]
+                fixed_input = directory / 'fixed.bin'
+                fixed_input.write_bytes(struct.pack(f'<{size}i', *sample))
+                subprocess.run([VIZ, 'pipeline', str(shader), '--entry', entry, '--headless', '--no-config',
+                                '--input', f'xs:{fixed_input}', '--output', f'{entry}:{values_path}'],
+                               check=True, capture_output=True, timeout=60)
+                assert flatten(json.loads(values_path.read_text())) == [x for x in sample if x > 0], (target, entry)
             outputs = [directory / f'pair{i}.json' for i in range(4)]
             subprocess.run(
                 [VIZ, 'pipeline', str(shader), '--entry', 'pair', '--headless', '--no-config',
@@ -51,7 +59,7 @@ def main():
                                      (2, [x for x in values if x < 0])]:
                 assert flatten(json.loads(outputs[offset].read_text())) == [len(expected)], target
                 assert flatten(json.loads(outputs[offset + 1].read_text()))[:len(expected)] == expected, target
-            print(f'{target}: 33 compaction GPU cases passed', flush=True)
+            print(f'{target}: 35 compaction GPU cases passed', flush=True)
 
 
 if __name__ == '__main__':

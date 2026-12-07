@@ -7,7 +7,7 @@
 --! contains = [":source-name \"carried_rows\""]
 
 -- Branches and source-loop carries must share nested-value decomposition.
-def make_rows(n:i32) [][]i32 = [iota(n),iota(0)]
+def make_rows(n:i32) [][]i32 = [iota(n),iota(n)]
 entry carried_rows(n:i32,b:bool) [][]i32 =
   loop rows=make_rows(1) for i<n do
-    if b then scatter(rows,[0],[iota(i)]) else make_rows(i)
+    if b then scatter(rows,[0],[rows[1]]) else make_rows(i)

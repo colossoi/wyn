@@ -5,6 +5,6 @@
 --! path = "output.wynhost"
 --! contains = [":source-name \"nested_loop\""]
 
--- Vary row extents without merging two branch backing representations.
+-- The common width may change between iterations.
 entry nested_loop(n:i32) [][]i32 =
-  loop rows=[iota(0),iota(1)] for i<n do [iota(i),iota(i+1)]
+  loop _rows=[iota(0),iota(0)] for i<n do [iota(i),iota(i)]

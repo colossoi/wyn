@@ -150,6 +150,16 @@ impl<'a> Transformer<'a> {
         let full_ty = self.build_function_type(&entry.params, &body_ty);
         let body = self.transform_with_params(&entry.params, &entry.body);
 
+        let (_, resolved) = types::extract_function_signature(&Self::extract_monotype(&entry.data.scheme));
+        let mut outputs = entry.data.source.source.syntax.outputs.clone();
+        if let [output] = outputs.as_mut_slice() {
+            Self::resolve_output_aliases(&mut output.ty, &resolved);
+        } else if let Type::Constructed(TypeName::Tuple(_), fields) = &resolved {
+            for (output, field) in outputs.iter_mut().zip(fields) {
+                Self::resolve_output_aliases(&mut output.ty, field);
+            }
+        }
+
         Some(Def {
             data: data::PolymorphicDefinition {
                 scheme: Some(entry.data.scheme.clone()),
@@ -170,7 +180,7 @@ impl<'a> Transformer<'a> {
                     size_params: entry.size_params.clone(),
                     type_params: entry.type_params.clone(),
                     params: entry.params.iter().map(Self::lower_entry_param).collect(),
-                    outputs: entry.data.source.source.syntax.outputs.clone(),
+                    outputs,
                     param_diets: entry.data.source.source.syntax.param_diets.clone(),
                     return_diet: entry.data.source.source.syntax.return_diet.clone(),
                 }),
@@ -195,6 +205,21 @@ impl<'a> Transformer<'a> {
         }
 
         ty
+    }
+
+    fn resolve_output_aliases(declared: &mut Type<TypeName>, resolved: &Type<TypeName>) {
+        let Type::Constructed(name, args) = declared else {
+            return;
+        };
+        if matches!(name, TypeName::Named(_)) {
+            *declared = Self::lower_type(resolved.clone());
+        } else if let Type::Constructed(resolved_name, fields) = resolved {
+            if name == resolved_name && args.len() == fields.len() {
+                for (field, resolved) in args.iter_mut().zip(fields) {
+                    Self::resolve_output_aliases(field, resolved);
+                }
+            }
+        }
     }
 
     fn lower_entry_param(

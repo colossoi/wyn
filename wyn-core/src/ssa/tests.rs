@@ -94,6 +94,30 @@ fn dead_pure_elimination_removes_an_entire_unused_expression_tree() {
 }
 
 #[test]
+fn unused_scheduled_conversion_survives_ssa_cleanup() {
+    let mut builder = FuncBuilder::new(vec![crate::types::f32()], crate::types::unit());
+    let input = builder.get_param(0);
+    let def = crate::builtins::catalog().lookup_by_any_name("i32.f32").unwrap();
+    builder
+        .push_evaluation(
+            InstKind::Op {
+                tag: op::OpTag::Intrinsic {
+                    id: def.id,
+                    overload_idx: 0,
+                },
+                operands: vec![input.into()],
+            },
+            crate::types::i32(),
+            None,
+        )
+        .unwrap();
+    builder.terminate(Terminator::Return(None)).unwrap();
+    let mut body = builder.finish().unwrap();
+    eliminate_dead_pure_instructions(&mut body);
+    assert_eq!(body.num_insts(), 1);
+}
+
+#[test]
 fn dead_pure_elimination_removes_unused_intrinsic_chains() {
     use crate::types::{f32, i32};
 

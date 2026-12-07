@@ -90,7 +90,14 @@ fn loop_carry_consumers_wait_for_handle_publication() {
             .unwrap();
     let program = Program::new(interface).unwrap();
     assert_eq!(
-        program.interface.frame_graph.execution_order(&program.interface.dispatch_loops).unwrap(),
+        program
+            .interface
+            .frame_graph
+            .execution_order(
+                &program.interface.dispatch_loops,
+                &program.interface.dispatch_branches
+            )
+            .unwrap(),
         [1, 2, 3, 0]
     );
     let rebuilt = Program::new(program.interface.clone()).unwrap();

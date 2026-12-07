@@ -1,0 +1,15 @@
+(ruleset loop-fusion)
+(rule ((LoopProjectField p field)) ((union p field)) :ruleset loop-fusion)
+(rewrite (TupleProj t (Add vt a b) i) (Add t (TupleProj t a i) (TupleProj t b i))
+    :when ((LoopProjectLanes (TupleProj t (Add vt a b) i)) (= vt (TypeOf a)) (= vt (TypeOf b)) (!= vt t)) :ruleset loop-fusion)
+(rewrite (TupleProj t (Mul vt a b) i) (Mul t (TupleProj t a i) (TupleProj t b i))
+    :when ((LoopProjectLanes (TupleProj t (Mul vt a b) i)) (= vt (TypeOf a)) (= vt (TypeOf b)) (!= vt t)) :ruleset loop-fusion)
+(rewrite (TupleProj t (Sub vt a b) i) (Sub t (TupleProj t a i) (TupleProj t b i))
+    :when ((LoopProjectLanes (TupleProj t (Sub vt a b) i)) (= vt (TypeOf a)) (= vt (TypeOf b)) (!= vt t)) :ruleset loop-fusion)
+
+; Retain the consumer's output ID and destination. Subsume the two-event region so
+; launch planning sees the selected single traversal.
+(rewrite (RegionDef es ords ret)
+         (RegionDef (set-of (Eval b (Map (vec-of g f)) (vec-of input) ts)) (set-empty) ret)
+    :when ((LoopVerticalMaps (RegionDef es ords ret) b g f input ts) (= 2 (set-length es)))
+    :ruleset loop-fusion :subsume)

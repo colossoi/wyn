@@ -276,6 +276,13 @@ pub enum Operation {
         target: ResourceId,
         source: BufferSource,
     },
+    Choose {
+        pipeline: usize,
+        condition: ScalarExpr,
+        outputs: Vec<ResourceId>,
+        yes: Vec<Operation>,
+        no: Vec<Operation>,
+    },
     Loop {
         pipeline: usize,
         region: usize,
@@ -300,6 +307,7 @@ pub enum Operation {
     },
     Draw {
         pipeline: usize,
+        count: Option<Expr>,
     },
 }
 
@@ -307,12 +315,13 @@ impl Operation {
     pub(crate) fn pipeline(&self) -> Option<usize> {
         match self {
             Self::Allocate(_) | Self::Bind { .. } => None,
-            Self::Loop { pipeline, .. }
+            Self::Choose { pipeline, .. }
+            | Self::Loop { pipeline, .. }
             | Self::JoinBuffer { pipeline, .. }
             | Self::Scalar { pipeline, .. }
             | Self::Dispatch { pipeline, .. }
             | Self::DispatchIndirect { pipeline, .. }
-            | Self::Draw { pipeline } => Some(*pipeline),
+            | Self::Draw { pipeline, .. } => Some(*pipeline),
         }
     }
 }
@@ -361,6 +370,9 @@ pub(crate) fn walk_operations(operations: &[Operation]) -> impl Iterator<Item = 
         if let Operation::Loop { test, body, .. } = operation {
             pending.extend(body.iter().rev());
             pending.extend(test.iter().rev());
+        } else if let Operation::Choose { yes, no, .. } = operation {
+            pending.extend(no.iter().rev());
+            pending.extend(yes.iter().rev());
         }
         Some(operation)
     })
@@ -385,6 +397,10 @@ impl Program {
                 for binding in source.bindings() {
                     resources.insert(self.scalar_resource(*pipeline, binding)?);
                 }
+            }
+            if let Operation::Choose { yes, no, .. } = operation {
+                self.loop_resources(yes, resources)?;
+                self.loop_resources(no, resources)?;
             }
             if let Operation::Loop {
                 pipeline,
@@ -549,7 +565,10 @@ impl Program {
         let order = program
             .interface
             .frame_graph
-            .execution_order(&program.interface.dispatch_loops)
+            .execution_order(
+                &program.interface.dispatch_loops,
+                &program.interface.dispatch_branches,
+            )
             .map_err(HostError::Invalid)?;
         let mut entries = BTreeMap::<String, Entry>::new();
         let mut stage_operations = BTreeMap::new();
@@ -579,7 +598,8 @@ impl Program {
                     let Some(stage) = g.stages.first() else {
                         return Err(HostError::Invalid("graphics pipeline without stages".into()));
                     };
-                    (stage.owner.clone(), Operation::Draw { pipeline })
+                    let count = program.draw_count(pipeline, &g.invocation.draw)?;
+                    (stage.owner.clone(), Operation::Draw { pipeline, count })
                 }
             };
             let entry = entries.entry(owner.clone()).or_insert_with(|| Entry {
@@ -678,6 +698,7 @@ impl Program {
                 &stage_operations,
                 &positions,
                 &mut BTreeSet::new(),
+                &mut BTreeSet::new(),
             )?;
             program.prepare_entry(&mut entry)?;
             program.cache_readbacks(&mut entry)?;
@@ -692,9 +713,65 @@ impl Program {
         operations: &BTreeMap<(usize, usize), Vec<Operation>>,
         positions: &BTreeMap<(usize, usize), usize>,
         emitted: &mut BTreeSet<(usize, usize)>,
+        enclosing: &mut BTreeSet<usize>,
     ) -> Result<Vec<Operation>, HostError> {
         let mut result = Vec::new();
         for &key in stages {
+            if emitted.contains(&key) {
+                continue;
+            }
+            let choice = self
+                .interface
+                .dispatch_branches
+                .iter()
+                .enumerate()
+                .filter(|(i, b)| {
+                    !enclosing.contains(i)
+                        && b.pipeline == key.0
+                        && (b.yes.contains(&key.1) || b.no.contains(&key.1))
+                })
+                .max_by_key(|(_, b)| b.yes.len() + b.no.len());
+            if let Some((id, branch)) = choice {
+                enclosing.insert(id);
+                let ordered = |range: std::ops::Range<usize>| {
+                    let mut keys: Vec<_> = range.map(|stage| (key.0, stage)).collect();
+                    keys.sort_by_key(|stage| positions[stage]);
+                    keys
+                };
+                let yes = self.structured_operations(
+                    &ordered(branch.yes.clone()),
+                    operations,
+                    positions,
+                    emitted,
+                    enclosing,
+                )?;
+                let no = self.structured_operations(
+                    &ordered(branch.no.clone()),
+                    operations,
+                    positions,
+                    emitted,
+                    enclosing,
+                )?;
+                enclosing.remove(&id);
+                let mut condition = Expr::Scalar(branch.condition.clone());
+                self.resolve_size_sources(key.0, &mut condition)?;
+                let Expr::Scalar(condition) = condition else {
+                    unreachable!()
+                };
+                let outputs = branch
+                    .outputs
+                    .iter()
+                    .map(|slot| self.scalar_resource(key.0, slot))
+                    .collect::<Result<_, _>>()?;
+                result.push(Operation::Choose {
+                    pipeline: key.0,
+                    condition,
+                    outputs,
+                    yes,
+                    no,
+                });
+                continue;
+            }
             if !emitted.insert(key) {
                 continue;
             }
@@ -720,16 +797,29 @@ impl Program {
                 let mut keys = members.iter().map(|&stage| (repeated.pipeline, stage)).collect::<Vec<_>>();
                 for key in &keys {
                     if !positions.get(key).is_some_and(|&position| begin < position && position < end) {
-                        return Err(HostError::Invalid("loop member is outside its boundaries".into()));
+                        return Err(HostError::Invalid(format!(
+                            "loop stage {key:?} at {:?} is outside its boundaries at {begin} and {end}",
+                            positions.get(key)
+                        )));
                     }
                 }
                 keys.sort_by_key(|key| positions[key]);
                 Ok(keys)
             };
-            let test =
-                self.structured_operations(&ordered(&repeated.test)?, operations, positions, emitted)?;
-            let body =
-                self.structured_operations(&ordered(&repeated.body)?, operations, positions, emitted)?;
+            let test = self.structured_operations(
+                &ordered(&repeated.test)?,
+                operations,
+                positions,
+                emitted,
+                enclosing,
+            )?;
+            let body = self.structured_operations(
+                &ordered(&repeated.body)?,
+                operations,
+                positions,
+                emitted,
+                enclosing,
+            )?;
             result.extend(operations[&key].iter().cloned());
             result.push(Operation::Loop {
                 pipeline: repeated.pipeline,
@@ -766,22 +856,17 @@ impl Program {
         }
     }
 
-    /// Match the shader declaration rather than allocation-wide access. SPIR-V
-    /// qualifies compute storage per entry point; WGSL uses the pipeline union.
+    /// Both shader backends qualify compute storage per entry point.
     pub(crate) fn shader_binding(
         &self,
         pipeline: usize,
         stage: Option<usize>,
         index: usize,
-        format: ShaderFormat,
+        _format: ShaderFormat,
     ) -> Result<Cow<'_, Binding>, HostError> {
         let binding = &self.bindings(pipeline)[index];
-        if let (
-            ShaderFormat::Spirv,
-            Some(stage),
-            Pipeline::Compute(compute),
-            Binding::StorageBuffer { access, .. },
-        ) = (format, stage, &self.interface.pipelines[pipeline], binding)
+        if let (Some(stage), Pipeline::Compute(compute), Binding::StorageBuffer { access, .. }) =
+            (stage, &self.interface.pipelines[pipeline], binding)
         {
             let Some(stage_access) = compute.stages[stage].uses.access(index) else {
                 return Err(HostError::Invalid(format!(
@@ -850,13 +935,20 @@ impl Program {
                 .any(|r| r.shape.offsets().iter().any(|s| s.resource().is_ok_and(|r| r == id)))
     }
 
-    pub(crate) fn draw_count(
-        &self,
-        pipeline: usize,
-        count: &DrawCount,
-        buffer: &DrawBufferRef,
-    ) -> Result<Expr, HostError> {
-        Ok(match count {
+    fn draw_count(&self, pipeline: usize, draw: &DrawCall) -> Result<Option<Expr>, HostError> {
+        let (count, buffer) = match draw {
+            DrawCall::Indexed {
+                index_count, indices, ..
+            } => (index_count, indices),
+            DrawCall::Indirect {
+                draw_count, commands, ..
+            }
+            | DrawCall::IndexedIndirect {
+                draw_count, commands, ..
+            } => (draw_count, commands),
+            DrawCall::Direct { .. } => return Ok(None),
+        };
+        Ok(Some(match count {
             DrawCount::Fixed(n) => Expr::Integer(i64::from(*n)),
             DrawCount::BufferLength => {
                 if let Some((_, count)) = &buffer.elements {
@@ -868,7 +960,7 @@ impl Program {
                     ))
                 }
             }
-        })
+        }))
     }
 
     pub fn resource_binding(&self, id: ResourceId) -> Option<&Binding> {
@@ -1078,7 +1170,25 @@ impl Program {
             for id in required.resources {
                 Self::allocate_resource(id, operations, pending, available, initialized)?;
             }
-            if let Operation::Loop {
+            if let Operation::Choose { yes, no, .. } = &mut operation {
+                if !required.reads.is_subset(initialized) {
+                    return Err(HostError::Invalid(
+                        "conditional reads an uninitialized predicate".into(),
+                    ));
+                }
+                for arm in [yes, no] {
+                    let mut local = available.clone();
+                    let mut written = initialized.clone();
+                    let mut arm_pending = pending.clone();
+                    self.allocate_operations(arm, &mut arm_pending, &mut local, &mut written)?;
+                    if !required.writes.is_subset(&written) {
+                        let unwritten = required.writes.difference(&written).collect::<Vec<_>>();
+                        return Err(HostError::Invalid(format!(
+                            "conditional leaves outputs {unwritten:?} unwritten"
+                        )));
+                    }
+                }
+            } else if let Operation::Loop {
                 pipeline,
                 region,
                 test,
@@ -1166,6 +1276,23 @@ impl Program {
                 dependencies.extend(self.buffer_dependencies(*pipeline, source)?);
                 dependencies.writes.insert(*target);
             }
+            Operation::Choose {
+                condition,
+                outputs,
+                yes,
+                no,
+                ..
+            } => {
+                dependencies.scalar(condition, ScalarSource::resource)?;
+                dependencies.resources.extend(outputs.iter().copied());
+                dependencies.writes.extend(outputs.iter().copied());
+                for member in walk_operations(yes).chain(walk_operations(no)) {
+                    let nested = self.operation_dependencies(member)?;
+                    dependencies
+                        .loop_allocations
+                        .extend(nested.writes.difference(&dependencies.writes).copied());
+                }
+            }
             Operation::Loop {
                 pipeline,
                 region,
@@ -1211,7 +1338,7 @@ impl Program {
             }
             Operation::Dispatch { pipeline, .. }
             | Operation::DispatchIndirect { pipeline, .. }
-            | Operation::Draw { pipeline } => {
+            | Operation::Draw { pipeline, .. } => {
                 let stage = if let Operation::Dispatch { stage, groups, .. } = operation {
                     for group in groups {
                         group.dependencies(&mut dependencies)?;
@@ -1221,22 +1348,11 @@ impl Program {
                     dependencies.resources.insert(*arguments);
                     *stage
                 } else {
-                    if let Pipeline::Graphics(graphics) = &self.interface.pipelines[*pipeline] {
-                        let count = match &graphics.invocation.draw {
-                            DrawCall::Indexed {
-                                index_count, indices, ..
-                            } => Some(self.draw_count(*pipeline, index_count, indices)?),
-                            DrawCall::Indirect {
-                                draw_count, commands, ..
-                            }
-                            | DrawCall::IndexedIndirect {
-                                draw_count, commands, ..
-                            } => Some(self.draw_count(*pipeline, draw_count, commands)?),
-                            DrawCall::Direct { .. } => None,
-                        };
-                        if let Some(count) = count {
-                            count.dependencies(&mut dependencies)?;
-                        }
+                    if let Operation::Draw {
+                        count: Some(count), ..
+                    } = operation
+                    {
+                        count.dependencies(&mut dependencies)?;
                     }
                     0
                 };

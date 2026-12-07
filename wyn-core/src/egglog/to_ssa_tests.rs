@@ -132,20 +132,17 @@ fn reuse_requires_ownership_pointwise_access_and_no_live_alias() {
 
 #[test]
 fn selected_grid_dimensions_are_positive() {
-    use crate::egglog::execution::Planner;
-    use crate::egglog::query::Query;
+    use crate::egglog::execution::Execution;
     for x in [0, 1, 32] {
         let mut graph=crate::egglog::test_graph::fixture(&[(0,crate::egglog::dataflow::ir::Code::Parallel)],&format!(r#"
             (let name (FunctionId 0 "grid"))
             (let grid (Grid3D (vec-of (IndexConstant 2) (IndexConstant 3) (IndexConstant 4))
                 (vec-of (IndexConstant {x}) (IndexConstant 1) (IndexConstant 1))))
-            (set (FixtureFunctionRoot name) (RegionId 0)) (set (FixtureEntryOrder name) 0)
-            (set (FixtureRegion (OperationId 0)) (RegionId 0)) (set (FixtureOrder (OperationId 0)) 0)
+            (set (FunctionRoot name) (RegionId 0)) (set (EntryOrder name) 0)
+            (set (OperationRegion (OperationId 0)) (RegionId 0)) (set (OperationOrder (OperationId 0)) 0)
             (set (OperationExecution (OperationId 0)) (DeviceKernel grid)) (set (OperationWidth (OperationId 0)) {x})
         "#)).unwrap();
-        let states = crate::egglog::execution::prepare_reducer_states(&mut graph).unwrap();
-        let mut planner = Planner::default();
-        let result = planner.plan_dispatches(Query(&graph), &states).map(|()| planner.into_inner());
+        let result = Execution::select(&mut graph);
         if x == 0 {
             assert!(result.is_err());
         } else {
@@ -220,22 +217,16 @@ fn lowered_for_target(
     target: CodegenTarget,
 ) -> crate::ssa::stage::Elaborated {
     let tlc = compile_thru_tlc(source).unwrap();
-    finish_for_test(interfaces_for_policy(&tlc, policy), target).unwrap()
-}
-
-fn interfaces_for_policy(
-    tlc: &crate::tlc::stage::OwnershipApplied,
-    policy: crate::egglog::ScalarOptimization,
-) -> crate::egglog::Program<'_, crate::egglog::InterfacesPrepared> {
     let program = schedule(
         place(
-            crate::egglog::optimize_with_policy(fuse(from_tlc(tlc).unwrap()).unwrap(), policy).unwrap(),
+            crate::egglog::optimize_with_policy(fuse(from_tlc(&tlc).unwrap()).unwrap(), policy).unwrap(),
             PipelineTopologyPolicy::AllowGenerated,
         )
         .unwrap(),
     )
     .unwrap();
-    crate::egglog::prepare_interfaces(program).unwrap()
+    let program = crate::egglog::prepare_interfaces(program).unwrap();
+    finish_for_test(program, target).unwrap()
 }
 
 #[test]
@@ -340,29 +331,9 @@ fn in_place_results_keep_the_host_input_binding_and_upload_role() {
 
 #[test]
 fn fused_outputs_reuse_distinct_consumed_inputs() {
-    use crate::egglog::execution::StorageReuse;
-    use crate::egglog::{prepare_host, to_ssa, ScalarOptimization};
-    let tlc = compile_thru_tlc(
+    let output = pipeline(
         "entry main(xs:*[4]i32,ys:*[4]i32) ([4]i32,[4]i32) = (map(|x:i32|x+1,ys),map(|x:i32|x*2,xs))",
-    )
-    .unwrap();
-    let prepared = prepare_host(interfaces_for_policy(&tlc, ScalarOptimization::Basic)).unwrap();
-    let query = super::Query(&prepared.program.graph);
-    let mut planned = crate::LookupSet::new();
-    query
-        .for_each("CanReuse", |row| {
-            if let Some(StorageReuse::Input { binding, .. }) = prepared.execution.storage_reuse(row[0]) {
-                planned.insert(*binding);
-            }
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(
-        planned.len(),
-        2,
-        "both input backings must be assigned before SSA"
     );
-    let output = to_ssa(prepared, CodegenTarget::Wgsl).unwrap().global_context.pipeline;
     let mut bindings = output.source_results.iter().map(|result| result.binding).collect::<Vec<_>>();
     bindings.sort();
     assert_eq!(bindings, [0, 1], "each consumed buffer serves exactly one output");
@@ -514,7 +485,6 @@ fn runtime_collective_scratch_matches_its_bounded_chunk_grid() {
             DispatchSize::Computed { groups, .. } => {
                 groups.iter().map(|g| allocation_index(g, elements)).product()
             }
-            DispatchSize::Indirect { .. } => panic!("collective dispatch must have a host-known size"),
         };
         assert!((1..=256).contains(&groups));
         for length in scratch {

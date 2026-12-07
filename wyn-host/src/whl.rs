@@ -6,9 +6,9 @@ mod device_loop;
 use device_loop::{DeviceLoop, DeviceLoops};
 
 use crate::{
-    Access, Allocation, Binding, BlendMode, BufferLen, BufferSource, CullMode, DepthTest, DrawCall,
-    DrawCount, Entry, Expr, FillMode, FrameResourceKind, FrontFace, HostError, IndexFormat, Operation,
-    Pipeline, PrimitiveTopology, Program, ResourceId, ResultLayout, ResultScalar, SamplerBindingType,
+    Access, Allocation, Binding, BlendMode, BufferLen, BufferSource, CullMode, DepthTest, DrawCall, Entry,
+    Expr, FillMode, FrameResourceKind, FrontFace, HostError, IndexFormat, Operation, Pipeline,
+    PrimitiveTopology, Program, ResourceId, ResultLayout, ResultScalar, ResultShape, SamplerBindingType,
     ScalarSource, Scissor, ShaderFormat, ShaderStage, StorageImageFormat, TextureSampleType,
     TextureViewDimension, UniformMember, VertexFormat, Viewport,
 };
@@ -552,7 +552,7 @@ impl Program {
             let pipeline = match op {
                 Operation::Dispatch { pipeline, .. }
                 | Operation::DispatchIndirect { pipeline, .. }
-                | Operation::Draw { pipeline } => Some(*pipeline),
+                | Operation::Draw { pipeline, .. } => Some(*pipeline),
                 _ => None,
             };
             if let Some(pipeline) = pipeline {
@@ -578,6 +578,19 @@ impl Program {
                         *pipeline,
                         std::iter::once((&ScalarSource::Resource(*target), source)),
                     )?;
+                }
+                Operation::Choose {
+                    pipeline,
+                    condition,
+                    yes,
+                    no,
+                    ..
+                } => {
+                    writeln!(out, "    (if {} (progn", self.whl_scalar(*pipeline, condition)?)?;
+                    self.write_operations(out, entry, yes, loops, guard)?;
+                    writeln!(out, "    ) (progn")?;
+                    self.write_operations(out, entry, no, loops, guard)?;
+                    writeln!(out, "    ))")?;
                 }
                 Operation::Loop {
                     pipeline,
@@ -677,7 +690,7 @@ impl Program {
                         writeln!(out, "    (gpu-dispatch 'kernel-{p}-{s}\n      :indirect (list {} (i64 {offset}))\n      :args (list {bindings}))", resource(*arguments))?;
                     }
                 }
-                Operation::Draw { pipeline } => self.write_draw(out, *pipeline)?,
+                Operation::Draw { pipeline, count } => self.write_draw(out, *pipeline, count.as_ref())?,
             }
             if pipeline.is_some() {
                 writeln!(out, "    )")?;
@@ -729,13 +742,23 @@ impl Program {
             )?;
             if let Some(result) = source_result {
                 if !result.shape.is_static() {
-                    if let ResultLayout::Array {
-                        length: Some(length),
-                        stride,
-                        ..
-                    } = result.layout
-                    {
-                        write!(out, " :min-bytes {}", u64::from(length) * u64::from(stride))?;
+                    if let ResultLayout::Array { length, stride, .. } = result.layout {
+                        let stride = u64::from(stride);
+                        let minimum_bytes = length.map(|length| u64::from(length) * stride).or_else(|| {
+                            // A caller-sized result can still have a known live view size.
+                            let ResultShape::Rectangular(dimensions) = &result.shape else {
+                                return None;
+                            };
+                            dimensions.iter().try_fold(stride, |bytes, dimension| {
+                                let Expr::Integer(size) = dimension else {
+                                    return None;
+                                };
+                                bytes.checked_mul(u64::try_from(*size).ok()?)
+                            })
+                        });
+                        if let Some(bytes) = minimum_bytes {
+                            write!(out, " :min-bytes {bytes}")?;
+                        }
                     }
                 }
                 write!(out, " :value-layout {}", result.layout.to_whl())?;
@@ -879,7 +902,7 @@ impl Program {
             .map(|a| a.join(" "))
     }
 
-    fn write_draw(&self, out: &mut String, p: usize) -> Result<(), HostError> {
+    fn write_draw(&self, out: &mut String, p: usize, count: Option<&Expr>) -> Result<(), HostError> {
         let Pipeline::Graphics(g) = &self.interface.pipelines[p] else {
             return Err(HostError::Invalid("draw references compute".into()));
         };
@@ -936,7 +959,7 @@ impl Program {
             IndexFormat::Uint16 => ":u16",
             IndexFormat::Uint32 => ":u32",
         };
-        let count = |c: &DrawCount, buffer: &crate::DrawBufferRef| self.draw_count(p, c, buffer)?.to_whl();
+        let count = || count.ok_or_else(|| HostError::Invalid("missing draw count".into()))?.to_whl();
         match &g.invocation.draw {
             DrawCall::Direct {
                 vertex_count,
@@ -950,11 +973,11 @@ impl Program {
             DrawCall::Indexed {
                 indices,
                 index_format,
-                index_count,
                 instance_count,
                 first_index,
                 vertex_offset,
                 first_instance,
+                ..
             } => {
                 let id = self.draw_resource(p, indices)?;
                 write!(
@@ -962,28 +985,19 @@ impl Program {
                     ":indexed {} {} {} {instance_count} {first_index} {vertex_offset} {first_instance}",
                     resource(id),
                     index_name(index_format),
-                    count(index_count, indices)?
+                    count()?
                 )?;
             }
-            DrawCall::Indirect {
-                commands,
-                offset,
-                draw_count,
-            } => {
+            DrawCall::Indirect { commands, offset, .. } => {
                 let id = self.draw_resource(p, commands)?;
-                write!(
-                    out,
-                    ":indirect {} {offset} {} 16",
-                    resource(id),
-                    count(draw_count, commands)?
-                )?;
+                write!(out, ":indirect {} {offset} {} 16", resource(id), count()?)?;
             }
             DrawCall::IndexedIndirect {
                 indices,
                 index_format,
                 commands,
                 offset,
-                draw_count,
+                ..
             } => {
                 let id = self.draw_resource(p, commands)?;
                 write!(
@@ -992,7 +1006,7 @@ impl Program {
                     resource(self.draw_resource(p, indices)?),
                     index_name(index_format),
                     resource(id),
-                    count(draw_count, commands)?
+                    count()?
                 )?;
             }
         }
@@ -1035,6 +1049,9 @@ impl ResultLayout {
                 length.map(|n| n.to_string()).unwrap_or_else(|| ":dynamic".into()),
                 element.to_whl()
             ),
+            Self::BufferSlice { element, stride } => {
+                format!("(:buffer-slice :stride {stride} :element {})", element.to_whl())
+            }
             Self::Record { fields, size } | Self::Tuple { fields, size } => format!(
                 "({} :size {size} :fields ({}))",
                 if matches!(self, Self::Record { .. }) { ":record" } else { ":tuple" },

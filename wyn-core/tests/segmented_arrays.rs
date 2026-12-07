@@ -1,4 +1,4 @@
-//! Ordinary maps reject nonuniform nested results before shader lowering.
+//! Ordinary maps reject nonuniform nested results.
 #[path = "support/pipeline.rs"]
 mod pipeline;
 use wyn_core::{lower_ssa_to_spirv, lower_ssa_to_wgsl_with_program, CodegenTarget};
@@ -33,9 +33,20 @@ entry deep(xs:[]i32,n:i32,m:i32) [][][]i32=map(|x|if x>0 then [iota(n)] else [io
 entry captured_branch(xs:[]i32,b:bool) [][]i32=map(|x|if b then iota(x) else iota(3),xs)
 ";
     for source in source.lines().filter(|line| line.starts_with("entry ")) {
-        let program = pipeline::source(source);
-        let imported = wyn_core::egglog::from_tlc(&program).unwrap();
-        let error = wyn_core::egglog::fuse(imported).err().expect("irregular map must be rejected");
+        let compile = || -> Result<(), Box<dyn std::error::Error>> {
+            let program = pipeline::try_source(source)?;
+            let ssa = pipeline::try_lower_with_options(
+                &program,
+                CodegenTarget::Portable,
+                wyn_core::egglog::ScalarOptimization::Basic,
+                wyn_core::PipelineTopologyPolicy::AllowGenerated,
+            )?;
+            lower_ssa_to_wgsl_with_program(ssa)?;
+            Ok(())
+        };
+        let Err(error) = compile() else {
+            panic!("accepted nonuniform map: {source}");
+        };
         assert!(
             error.to_string().contains("map callback results must have the same array shape"),
             "{source}: {error}"

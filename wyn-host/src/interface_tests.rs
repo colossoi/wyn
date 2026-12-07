@@ -44,21 +44,24 @@ fn selected_loops_stay_contiguous_and_wait_for_outer_dependencies() {
     };
     assert_eq!(graph.topological_order().unwrap(), [0, 3, 4, 1, 2, 5]);
     assert_eq!(
-        graph.execution_order(&[]).unwrap(),
+        graph.execution_order(&[], &[]).unwrap(),
         graph.topological_order().unwrap()
     );
     assert_eq!(
-        graph.execution_order(&[repeated.clone()]).unwrap(),
+        graph.execution_order(&[repeated.clone()], &[]).unwrap(),
         [3, 4, 0, 1, 2, 5]
     );
-    assert!(graph.execution_order(&[repeated.clone(), repeated.clone()]).is_err());
+    assert!(graph.execution_order(&[repeated.clone(), repeated.clone()], &[]).is_err());
     let mut missing = repeated.clone();
     missing.body.push(6);
-    assert!(graph.execution_order(&[missing]).is_err());
+    assert!(graph.execution_order(&[missing], &[]).is_err());
     // The flat graph is acyclic, but this outer pass would have to run inside the loop.
     graph.passes[4].depends_on.push(0);
     assert!(graph.topological_order().is_ok());
-    assert!(graph.execution_order(&[repeated]).unwrap_err().contains("across dispatch loop boundaries"));
+    assert!(graph
+        .execution_order(&[repeated], &[])
+        .unwrap_err()
+        .contains("across dispatch loop boundaries"));
 }
 
 #[test]
@@ -100,11 +103,11 @@ fn nested_dispatch_loops_keep_inner_and_outer_dependencies() {
         ..inner.clone()
     };
     assert_eq!(
-        graph.execution_order(&[outer.clone(), inner.clone()]).unwrap(),
+        graph.execution_order(&[outer.clone(), inner.clone()], &[]).unwrap(),
         [6, 0, 1, 2, 3, 4, 5]
     );
     assert_eq!(
-        graph.execution_order(&[inner, outer]).unwrap(),
+        graph.execution_order(&[inner, outer], &[]).unwrap(),
         [6, 0, 1, 2, 3, 4, 5]
     );
 }
@@ -122,6 +125,7 @@ fn frame_graph_aliases_storage_texture_views_and_orders_consumers() {
     let mut descriptor = ModuleInterface {
         scalar_tasks: vec![],
         dispatch_loops: vec![],
+        dispatch_branches: vec![],
         buffer_joins: vec![],
         pipelines: vec![
             Pipeline::Compute(ComputePipeline {
@@ -231,6 +235,7 @@ fn frame_graph_fragment_target_write_orders_downstream_reader() {
     let mut descriptor = ModuleInterface {
         scalar_tasks: vec![],
         dispatch_loops: vec![],
+        dispatch_branches: vec![],
         buffer_joins: vec![],
         pipelines: vec![
             Pipeline::Graphics(GraphicsPipeline {
@@ -348,6 +353,7 @@ fn producer_consumer_descriptor(producer_first: bool) -> ModuleInterface {
     let mut descriptor = ModuleInterface {
         scalar_tasks: vec![],
         dispatch_loops: vec![],
+        dispatch_branches: vec![],
         buffer_joins: vec![],
         pipelines,
         source_results: Vec::new(),
@@ -496,6 +502,7 @@ fn frame_graph_target_write_merges_with_storage_read_view() {
     let mut descriptor = ModuleInterface {
         scalar_tasks: vec![],
         dispatch_loops: vec![],
+        dispatch_branches: vec![],
         buffer_joins: vec![],
         pipelines: vec![
             Pipeline::Graphics(GraphicsPipeline {

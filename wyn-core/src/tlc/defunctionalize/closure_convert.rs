@@ -7,10 +7,10 @@
 
 use super::{ClosureConverted, Defunctionalized};
 use crate::ast::{Span, TypeName};
-use crate::egglog::dataflow::Dataflow;
 use crate::tlc::data::{
     Empty, ExplicitCaptures, ExplicitCapturesPayload, ExplicitClosure, ExplicitClosurePayload,
 };
+use crate::tlc::dataflow::Dataflow;
 use crate::tlc::{
     self, ArrayExpr, Def, DefMeta, Lambda, LoopKind, Program, SoacBody, SoacOp, Term, TermIdSource,
     TermKind, VarRef,

@@ -1,0 +1,17 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["spirv", "wgsl"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = [":source-name \"all_set\"", ":source-name \"sum_values\""]
+--! [[shader]]
+--! entry = "all_set"
+--! targets = ["wgsl"]
+--! workgroup_array_scalar = "u32"
+--! [[shader]]
+--! entry = "sum_values"
+--! targets = ["wgsl"]
+--! workgroup_array_scalar = "i32"
+
+entry all_set(xs: []bool) bool = reduce(|a, b| a && b, true, xs)
+entry sum_values(xs: []i32) i32 = reduce((+), 0, xs)

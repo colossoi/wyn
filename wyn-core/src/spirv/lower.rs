@@ -270,7 +270,7 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
                         return Err(err_spirv_at!(
                             self.blame_span(),
                             "invalid integer literal type: {ty:?}"
-                        ))
+                        ));
                     }
                 },
 
@@ -823,8 +823,18 @@ impl<'a, 'b> LowerCtx<'a, 'b> {
                 self.constructor.const_i32(0)
             }
             InstKind::Copy { .. } => {
-                return Err(err_spirv!("array transfer was not lowered before SPIR-V"))
+                return Err(err_spirv!("array transfer was not lowered before SPIR-V"));
             }
+            InstKind::StorageBarrier => {
+                let scope = self.constructor.const_u32(spirv::Scope::Workgroup as u32);
+                let semantics = self.constructor.const_u32(
+                    (spirv::MemorySemantics::UNIFORM_MEMORY | spirv::MemorySemantics::ACQUIRE_RELEASE)
+                        .bits(),
+                );
+                self.constructor.builder.control_barrier(scope, scope, semantics)?;
+                self.constructor.const_i32(0)
+            }
+
             InstKind::ControlBarrier => {
                 // Workgroup execution + memory barrier: synchronize the
                 // workgroup and make workgroup-shared writes visible.

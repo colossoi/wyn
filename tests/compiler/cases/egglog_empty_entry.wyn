@@ -1,0 +1,13 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["spirv", "wgsl"]
+--! emit_mir = true
+--! warnings = []
+--! [[artifacts]]
+--! path = "output.ssa"
+--! contains = ["func @main() -> ()", "return ()"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = [":source-name \"main\""]
+
+entry main() () = ()

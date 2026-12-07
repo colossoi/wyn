@@ -1,0 +1,18 @@
+(ruleset loop-liveness)
+; All imported regions are execution contexts, including bodies with no emitted shader.
+; A use is a live slot across any equivalent form. It is not a dynamic invocation count.
+(datatype LoopUse (LoopOperand Expr i64) (LoopArgument EventId i64) (LoopTarget EventId i64) (LoopReturn Region))
+(relation LoopLive (Expr))
+(relation LoopLiveEvent (EventId))
+(relation LoopUsedAt (Expr LoopUse))
+(function LoopFirstUse (Expr) LoopUse :merge old)
+(relation LoopMultipleUses (Expr))
+(rule ((= r (RegionDef events orders out))) ((LoopUsedAt out (LoopReturn r))) :ruleset loop-liveness)
+(rule ((= e (Eval id op xs ts))) ((LoopLiveEvent id)) :ruleset loop-liveness)
+(rule ((LoopLiveEvent id) (LoopEventInput id i v)) ((LoopUsedAt v (LoopArgument id i))) :ruleset loop-liveness)
+(rule ((LoopLiveEvent id) (LoopCallee id i v)) ((LoopUsedAt v (LoopTarget id i))) :ruleset loop-liveness)
+(rule ((LoopLive parent) (LoopInput parent i v)) ((LoopUsedAt v (LoopOperand parent i))) :ruleset loop-liveness)
+(rule ((LoopLive parent) (LoopProjectionBase parent v))
+      ((LoopUsedAt v (LoopOperand parent 0))) :ruleset loop-liveness)
+(rule ((LoopUsedAt v site)) ((LoopLive v) (set (LoopFirstUse v) site)) :ruleset loop-liveness)
+(rule ((LoopUsedAt v site) (= first (LoopFirstUse v)) (!= first site)) ((LoopMultipleUses v)) :ruleset loop-liveness)

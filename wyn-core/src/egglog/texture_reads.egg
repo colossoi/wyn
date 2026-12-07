@@ -1,0 +1,45 @@
+; A texture fetch stays ordered when demanded. An unused fetch has no visible effect.
+(ruleset texture-read-candidates)
+(ruleset texture-read-projections)
+(ruleset texture-read-demand)
+(ruleset texture-read-elision)
+(relation HasTextureReads ())
+(function TextureReadNeeded (EventId) bool :merge (or old new))
+(relation TextureReadValue (Expr))
+(relation DemandedTextureValue (Expr))
+(relation DiscardTextureRead (EventId))
+
+(rule ((= event (Eval id (Call (Builtin ty builtin overload)) args types))
+       (TextureLoadBuiltin builtin) (= 1 (vec-length types)))
+      ((HasTextureReads) (set (TextureReadNeeded id) false)) :ruleset texture-read-candidates)
+
+; A surviving projection may need its entire base. Remove only projections
+; already equivalent to a field of a known product before checking read demand.
+(rewrite (TupleProj t (Tuple product fields) i) field
+    :when ((HasTextureReads) (>= i 0) (< i (vec-length fields))
+           (= field (vec-get fields i)) (= t (TypeOf field)))
+    :ruleset texture-read-projections :subsume)
+
+(rule ((= value (Result id 0)) (= needed (TextureReadNeeded id)))
+      ((TextureReadValue value)) :ruleset texture-read-demand)
+(rule ((TextureReadValue child) (LoopInput parent slot child))
+      ((TextureReadValue parent)) :ruleset texture-read-demand)
+(rule ((TextureReadValue base) (= value (TupleProj t base i)))
+      ((TextureReadValue value)) :ruleset texture-read-demand)
+(rule ((TextureReadValue value) (= region (RegionDef events orders value)))
+      ((DemandedTextureValue value)) :ruleset texture-read-demand)
+(rule ((TextureReadValue value) (LoopEventInput id i value))
+      ((DemandedTextureValue value)) :ruleset texture-read-demand)
+(rule ((TextureReadValue value) (LoopCallee id i value))
+      ((DemandedTextureValue value)) :ruleset texture-read-demand)
+(rule ((DemandedTextureValue parent) (LoopInput parent slot child) (TextureReadValue child))
+      ((DemandedTextureValue child)) :ruleset texture-read-demand)
+(rule ((DemandedTextureValue value) (= value (TupleProj t base i)) (TextureReadValue base))
+      ((DemandedTextureValue base)) :ruleset texture-read-demand)
+(rule ((DemandedTextureValue (Result id 0)) (= needed (TextureReadNeeded id)))
+      ((set (TextureReadNeeded id) true)) :ruleset texture-read-demand)
+(rule ((= false (TextureReadNeeded id)))
+      ((DiscardTextureRead id)) :ruleset texture-read-elision)
+
+(run-schedule texture-read-candidates texture-read-projections
+              (saturate texture-read-demand) texture-read-elision)

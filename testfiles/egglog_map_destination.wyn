@@ -1,0 +1,1 @@
+entry add_one(xs: [64]i32) [64]i32 = map(|x: i32| x + 1, xs)

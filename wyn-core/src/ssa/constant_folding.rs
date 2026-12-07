@@ -38,7 +38,7 @@ pub(super) fn fold(body: &mut FuncBody) {
         let ty = &function.values[result].ty;
         // View identity is opaque, but its offset and length are ordinary SSA
         // operands. Project those directly without folding away the backing.
-        if let OpTag::Project { index } = tag {
+        if let (false, OpTag::Project { index }) = (node.required, tag) {
             let metadata =
                 operands.first().and_then(|v| v.as_ssa()).and_then(|v| function.inst_of_value(v)).and_then(
                     |inst| match &function.insts[inst].data {
@@ -58,7 +58,8 @@ pub(super) fn fold(body: &mut FuncBody) {
                 continue;
             }
         }
-        if matches!(tag, OpTag::Intrinsic { id, overload_idx: 0 } if *id == catalog().known().select)
+        if !node.required
+            && matches!(tag, OpTag::Intrinsic { id, overload_idx: 0 } if *id == catalog().known().select)
             && select::supported_type(ty)
         {
             if let Some(choice) = select::Selection::from_operands(operands) {
@@ -82,6 +83,7 @@ pub(super) fn fold(body: &mut FuncBody) {
                 }
             }
         }
+        // A literal result from the pure evaluator proves that evaluation succeeds.
         let Some(mut value) = evaluate(function, tag, operands, ty, &constants) else {
             continue;
         };

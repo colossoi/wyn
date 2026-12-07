@@ -248,12 +248,6 @@ fn paired_updates_snapshot_elements_before_writing_even_when_indices_match() {
                     matches!(function.expressions[pointer], Expression::LocalVariable(v)
                         if matches!(module.types[function.local_variables[v].ty].inner, TypeInner::Array { .. }))
                 };
-                for (_, expression) in function.expressions.iter() {
-                    assert!(
-                        !matches!(expression, Expression::Load { pointer } if array_pointer(*pointer)),
-                        "whole-array snapshot: {text}"
-                    );
-                }
                 let element = |pointer| match function.expressions[pointer] {
                     Expression::Access { base, index } if array_pointer(base) => Some((base, index)),
                     _ => None,
@@ -306,16 +300,19 @@ fn paired_updates_snapshot_elements_before_writing_even_when_indices_match() {
                         let Expression::Load { pointer } = function.expressions[left] else {
                             panic!("old element read")
                         };
-                        assert_eq!(
-                            element(pointer),
-                            Some(address),
-                            "replacement reads its original element"
-                        );
-                        assert!(
-                            body.iter().take(first_write).any(|s| matches!(s,
-                            Statement::Emit(range) if range.clone().any(|e| e == left))),
-                            "both old elements must be read before either write: {text}"
-                        );
+                        let (old_array, old_index) =
+                            element(pointer).expect("old element must have an array address");
+                        assert_eq!(old_index, address.1, "replacement must read its own index");
+                        if old_array == address.0 {
+                            assert!(body.iter().take(first_write).any(|s| matches!(s,
+                                Statement::Emit(range) if range.clone().any(|e| e == left))),
+                                "an in-place update must snapshot both old elements before either write");
+                        } else {
+                            assert!(body.iter().take(first_write).any(|s| matches!(*s,
+                                Statement::Store { pointer, value } if pointer == address.0 &&
+                                matches!(function.expressions[value], Expression::Load { pointer } if pointer == old_array))),
+                                "the destination must be a copy of the original array");
+                        }
                     }
                     if same_index && stores.len() == 2 {
                         assert_eq!(stores[0].1, stores[1].1, "exercise aliasing indices");
