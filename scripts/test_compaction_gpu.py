@@ -73,6 +73,17 @@ def check_collective_results(directory, shader):
         check('compaction_1_kept', {'xs': xs}, {}, [[{'x': x, 'y': x*3 + 1} for x in positive]])
         check('compaction_2_kept', {'xs': xs}, {}, [[{'x': x, 'keep': True} for x in positive]])
 
+    library = ROOT / 'tests/compiler/library'
+    source = library / 'runtime_array_joins_wait_for_producers_in_branch_arms_additional.wyn'
+    subprocess.run([WYN, 'build', str(source), '-t', target, '-o', str(shader)], check=True, timeout=120)
+    for n in (3, 7, 11):
+        xs = list(range(9, 9+n))
+        expected = [] if n > 10 else [xs[0], xs[0]] if n > 5 else xs
+        check('main', {'xs': xs}, {}, [expected])
+
+    source = library / 'device_computed_trip_counts_are_published_before_the_loop.wyn'
+    subprocess.run([WYN, 'build', str(source), '-t', target, '-o', str(shader)], check=True, timeout=120)
+    check('main', {'xs': [2, 3, -1]}, {}, [[65], [26]])
 
 
 def main():
@@ -135,7 +146,7 @@ def main():
                 assert flatten(json.loads(outputs[offset].read_text())) == [len(expected)], target
                 assert flatten(json.loads(outputs[offset + 1].read_text()))[:len(expected)] == expected, target
             check_collective_results(directory, shader)
-            print(f'{target}: 66 compaction and collective GPU cases passed', flush=True)
+            print(f'{target}: 70 compaction and collective GPU cases passed', flush=True)
 
 
 if __name__ == '__main__':

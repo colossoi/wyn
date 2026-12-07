@@ -768,6 +768,7 @@
 (rule ((RepeatBody q id req actuals writes finish) (= q (PlanRegion r args out active))
        (CanPlaceGroupAt r (set-of id) id))
       ((set (AwaitedGroups q) (set-of id))) :ruleset region-group-choice)
+; Array carry slots are rebound to the source before any dispatch. A source may be empty.
 (relation InitialBindings (RegionRequest EventId i64 DispatchSteps DispatchCarries))
 (rule ((RepeatSetup q id n setup))
       ((InitialBindings q id 0 (vec-empty) (vec-empty))) :ruleset control-ready)
@@ -777,7 +778,7 @@
        (= allocation (DispatchBuffer replacement t cap)))
       ((let base (+ 11 (* 6 i)))
        (InitialBindings q id (+ i 1) (vec-append prefix before)
-        (vec-append carries (vec-of (BufferCarry (DispatchBuffer cur elem (FixedExtent 1)) source (DestinationBinding replacement))
+        (vec-append carries (vec-of (BufferCarry (DispatchBuffer cur elem (FixedExtent 0)) source (DestinationBinding replacement))
             (BufferCarry (DispatchBuffer (DispatchTemporary id base) lt descriptor-size)
                 (DestinationBinding init-len) (DestinationBinding (DispatchTemporary id (+ base 1))))))))
       :ruleset control-ready)

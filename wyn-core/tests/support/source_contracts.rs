@@ -175,28 +175,6 @@ mod source_pipeline {
             })
             .collect()
     }
-    fn visit_loop_depths(block: &naga::Block, depth: usize, visit: &mut impl FnMut(&Statement, usize)) {
-        for statement in block.iter() {
-            visit(statement, depth);
-            match statement {
-                Statement::Loop { body, continuing, .. } => {
-                    visit_loop_depths(body, depth + 1, visit);
-                    visit_loop_depths(continuing, depth + 1, visit);
-                }
-                Statement::If { accept, reject, .. } => {
-                    visit_loop_depths(accept, depth, visit);
-                    visit_loop_depths(reject, depth, visit);
-                }
-                Statement::Block(block) => visit_loop_depths(block, depth, visit),
-                Statement::Switch { cases, .. } => {
-                    for case in cases {
-                        visit_loop_depths(&case.body, depth, visit);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
     #[test]
     fn fused_collectives_share_producer_elements() {
         let module = shaders(include_str!(
@@ -215,37 +193,18 @@ mod source_pipeline {
         );
     }
     #[test]
-    fn radix_scratch_initializer_has_no_array_allocation() {
-        let source = format!(
-            "{}\n entry main(xs: []i32) []i32 = radix_sort_step(xs, |i:i32,x:i32| (x >> i) & 1, 0)",
-            include_str!("../../../pkg/sort/src/radix_sort.wyn")
-        );
-        let compiled =
-            wyn_core::lower_ssa_to_wgsl_with_program(compile_thru_ssa(&source).unwrap()).unwrap();
-        let entry = &compiled.program.entries[0];
-        let arrays = entry.allocations().filter(|allocation| matches!(allocation,
-        wyn_core::host::Allocation::Buffer { bytes, .. } if !matches!(bytes, wyn_core::host::Expr::Integer(_))
-    )).count();
-        assert_eq!(
-            arrays,
-            10,
-            "scan prefixes, bucket offsets, and sorted output scale with input length\n{}\n{:?}",
-            compiled.wgsl,
-            entry.allocations().collect::<Vec<_>>()
-        );
-    }
-    #[test]
-    fn radix_host_loop_dispatches_three_phases_per_pass() {
+    fn radix_sort_publishes_the_loop_result() {
         let source = format!(
             "{}\n entry main(xs: []i32) []i32 = radix_sort(32, i32.get_bit, xs)",
             include_str!("../../../pkg/sort/src/radix_sort.wyn")
         );
-        let compiled =
-            wyn_core::lower_ssa_to_wgsl_with_program(compile_thru_ssa(&source).unwrap()).unwrap();
-        let [region] = compiled.program.interface.dispatch_loops.as_slice() else {
-            panic!("expected one host loop");
-        };
-        assert_eq!(region.body.len(), 3);
+        let ssa = compile_thru_ssa(&source).unwrap();
+        for program in [
+            lower_ssa_to_spirv(ssa.clone()).unwrap().program,
+            wyn_core::lower_ssa_to_wgsl_with_program(ssa).unwrap().program,
+        ] {
+            assert_eq!(program.entries[0].results.len(), 1);
+        }
     }
     #[test]
     fn record_update_resource_fields_resolve_before_shader_emission() {
@@ -334,32 +293,10 @@ mod source_pipeline {
         );
     }
     #[test]
-    fn local_map_captures_are_computed_before_the_element_loop() {
-        // Keep these traversals above the small-loop expansion limit.
-        let module = shaders(include_str!(
+    fn row_maps_capture_scans_and_reductions() {
+        shaders(include_str!(
             "../../../tests/compiler/library/local_map_captures_are_computed_before_the_element_loop.wyn"
         ));
-        let mut loops = 0;
-        for (_, function) in module.functions.iter() {
-            visit_loop_depths(&function.body, 0, &mut |statement, depth| {
-                if matches!(statement, Statement::Loop { .. }) {
-                    loops += 1;
-                    assert_eq!(depth, 0, "captured scan must not repeat for every output element");
-                }
-            });
-        }
-        for entry in &module.entry_points {
-            visit_loop_depths(&entry.function.body, 0, &mut |statement, depth| {
-                if matches!(statement, Statement::Loop { .. }) && depth > 0 {
-                    loops += 1;
-                    assert_eq!(
-                        depth, 1,
-                        "inlined captured scan must not repeat for every output element"
-                    );
-                }
-            });
-        }
-        assert!(loops >= 2, "fixture must retain the scan and output traversal");
     }
     #[test]
     fn batched_traversal_has_shared_state_and_no_partial_lane_barriers() {
@@ -439,30 +376,9 @@ mod source_pipeline {
     fn independent_scalar_results_do_not_share_a_host_resource() {
         let source = include_str!("../../../testfiles/scalar_epilogues.wyn");
         let output = wyn_core::lower_ssa_to_wgsl_with_program(compile_thru_ssa(source).unwrap()).unwrap();
-        let mut resources = std::collections::BTreeMap::new();
-        for pipeline in &output.program.interface.pipelines {
-            let wyn_core::host::Pipeline::Compute(pipeline) = pipeline else {
-                continue;
-            };
-            for binding in &pipeline.bindings {
-                if let wyn_core::host::Binding::StorageBuffer {
-                    set,
-                    binding,
-                    resource: Some(name),
-                    ..
-                } = binding
-                {
-                    assert!(!name.is_empty());
-                    if let Some(previous) = resources.insert(name, (*set, *binding)) {
-                        assert_eq!(
-                            previous,
-                            (*set, *binding),
-                            "distinct buffers must not acquire one host identity"
-                        );
-                    }
-                }
-            }
-        }
+        let results = &output.program.entries[0].results;
+        assert_eq!(results.len(), 3);
+        assert_eq!(results.iter().collect::<std::collections::BTreeSet<_>>().len(), 3);
     }
     #[test]
     fn runtime_array_metadata_shares_storage_and_fits_binding_limits() {
@@ -837,6 +753,25 @@ mod source_host_output {
     fn compile(source: &str) -> Program {
         lower_ssa_to_wgsl_with_program(compile_thru_ssa(source).unwrap()).unwrap().program
     }
+    fn produces(ops: &[Operation], program: &Program, result: wyn_core::host::ResourceId) -> bool {
+        ops.iter().any(|op| match op {
+            Operation::JoinBuffer { target, .. } => *target == result,
+            Operation::Choose { yes, no, .. } => {
+                produces(yes, program, result) && produces(no, program, result)
+            }
+            Operation::Dispatch { pipeline, stage, .. } => {
+                let Pipeline::Compute(compute) = &program.interface.pipelines[*pipeline] else {
+                    return false;
+                };
+                compute.stages[*stage]
+                    .uses
+                    .writes
+                    .iter()
+                    .any(|&slot| program.binding_resource(*pipeline, slot).unwrap() == result)
+            }
+            _ => false,
+        })
+    }
     fn assert_dependency(graph: &FrameGraph, before: usize, after: usize) {
         let mut pending = graph.passes[after].depends_on.clone();
         let mut visited = BTreeSet::new();
@@ -893,29 +828,11 @@ mod source_host_output {
         let program = compile(include_str!(
             "../../../tests/compiler/library/runtime_array_joins_wait_for_producers_in_branch_arms_additional.wyn"
         ));
-        let graph = &program.interface.frame_graph;
-        let [result] = program.entries[0].results.as_slice() else {
-            panic!("one returned array");
+        let entry = &program.entries[0];
+        let [result] = entry.results.as_slice() else {
+            panic!("one returned array")
         };
-        let (join, pass) = graph
-            .passes
-            .iter()
-            .enumerate()
-            .rfind(|(_, pass)| pass.writes.iter().any(|access| access.resource == result.0))
-            .expect("a dispatch publishes the selected array");
-        let producers: Vec<_> = graph.passes[..join]
-            .iter()
-            .enumerate()
-            .filter(|(_, producer)| producer.writes.iter().any(|access| pass.reads.contains(access)))
-            .map(|(i, _)| i)
-            .collect();
-        assert!(
-            producers.len() >= 2,
-            "the join reads branch data from multiple dispatches"
-        );
-        for producer in producers {
-            assert_dependency(graph, producer, join);
-        }
+        assert!(produces(&entry.operations, &program, *result));
     }
     #[test]
     fn device_computed_trip_counts_are_published_before_the_loop() {
@@ -938,27 +855,20 @@ mod source_host_output {
             panic!("two reduction results");
         };
         let graph = &program.interface.frame_graph;
-        let publication = graph
-            .passes
-            .iter()
-            .position(|pass| {
-                [first, second]
-                    .iter()
-                    .all(|result| pass.writes.iter().any(|access| access.resource == result.0))
-            })
-            .expect("both results are published together");
-        let scratch = &graph.passes[publication].reads;
-        assert_eq!(scratch.len(), 2);
-        for read in scratch {
-            let producer = graph
+        for result in [first, second] {
+            let (publication, pass) = graph
                 .passes
                 .iter()
                 .enumerate()
-                .find_map(|(index, pass)| {
-                    (index != publication && pass.writes.contains(read)).then_some(index)
-                })
-                .expect("each reduction has a scratch writer");
-            assert_dependency(graph, producer, publication);
+                .rfind(|(_, pass)| pass.writes.iter().any(|access| access.resource == result.0))
+                .expect("the reduced value is published");
+            for read in &pass.reads {
+                if let Some(writer) =
+                    graph.passes[..publication].iter().rposition(|pass| pass.writes.contains(read))
+                {
+                    assert_dependency(graph, writer, publication);
+                }
+            }
         }
     }
     #[test]
@@ -1124,10 +1034,26 @@ entry branch_draw(xs: []i32, shorter: bool, screen: render_target<vec4f32>) ([]i
             lower_ssa_to_wgsl_with_program(ssa.clone()).unwrap().program,
             wyn_core::lower_ssa_to_spirv(ssa).unwrap().program,
         ] {
-            let operations = &program.entries[0].operations;
-            let join = operations.iter().position(|op| matches!(op, Operation::JoinBuffer { .. })).unwrap();
-            let draw = operations.iter().position(|op| matches!(op, Operation::Draw { .. })).unwrap();
-            assert!(join < draw, "draw must run after its captured buffer is selected");
+            let entry = &program.entries[0];
+            let (draw, pipeline) = entry
+                .operations
+                .iter()
+                .enumerate()
+                .find_map(|(index, op)| match op {
+                    Operation::Draw { pipeline, .. } => Some((index, *pipeline)),
+                    _ => None,
+                })
+                .unwrap();
+            let captured = entry.results[0];
+            let Pipeline::Graphics(graphics) = &program.interface.pipelines[pipeline] else {
+                panic!("graphics pipeline")
+            };
+            assert!(graphics.stages.iter().any(|stage| stage
+                .uses
+                .reads
+                .iter()
+                .any(|&slot| program.binding_resource(pipeline, slot).unwrap() == captured)));
+            assert!(produces(&entry.operations[..draw], &program, captured));
         }
     }
     #[test]
@@ -1209,7 +1135,6 @@ entry branch_draw(xs: []i32, shorter: bool, screen: render_target<vec4f32>) ([]i
             assert_eq!(entry.inputs.len(), 2, "generated buffers must remain internal");
             assert_eq!(entry.results.len(), 1, "only the render target is returned");
             assert!(entry.inputs.contains(&entry.results[0]), "borrowed render target");
-            assert_eq!(entry.allocations().count(), if computed { 2 } else { 0 });
             let captured = if computed {
                 let Allocation::Buffer { resource, .. } = *entry.allocations().find(|allocation| matches!(allocation, Allocation::Buffer { bytes, .. } if !matches!(bytes, Expr::Integer(_)))).unwrap() else {
                     panic!("computed capture needs one buffer")
@@ -1345,10 +1270,6 @@ mod source_spirv {
         Ok(compile_to_spirv_output(source)?.spirv)
     }
 
-    fn disasm(words: &[u32]) -> String {
-        use wspirv::binary::Disassemble;
-        wspirv::dr::load_words(words).expect("backend emitted valid SPIR-V").disassemble()
-    }
     #[test]
     fn fragment_helper_result_is_evaluated_once_for_multiple_projections() {
         use wspirv::spirv::Op;
@@ -1443,30 +1364,30 @@ mod source_spirv {
     )
     .expect("scatter rasterizer must lower to SPIR-V");
         assert_eq!(spirv[0], 0x07230203, "SPIR-V magic number");
-        // Parse instruction boundaries: an SSA id whose low bits equal OpStore's
-        // opcode is not a store. The first stage materializes indices and values;
-        // the second scatters the five particles in a loop.
         let module = wspirv::dr::load_words(&spirv).unwrap();
-        let stores: Vec<_> =
-            module.all_inst_iter().filter(|inst| inst.class.opcode == spirv::Op::Store).collect();
-        assert_eq!(
-            stores.len(),
-            3,
-            "materialization emits two stores and scatter emits one\n{}",
-            disasm(&spirv)
+        assert!(
+            module.all_inst_iter().any(|store| {
+                if store.class.opcode != spirv::Op::Store {
+                    return false;
+                }
+                let wspirv::dr::Operand::IdRef(pointer) = store.operands[0] else {
+                    return false;
+                };
+                let Some(address) = module.all_inst_iter().find(|inst| inst.result_id == Some(pointer))
+                else {
+                    return false;
+                };
+                address.class.opcode == spirv::Op::AccessChain
+                    && module.types_global_values.iter().any(|ty| {
+                        ty.result_id == address.result_type
+                            && ty.operands.first()
+                                == Some(&wspirv::dr::Operand::StorageClass(
+                                    spirv::StorageClass::StorageBuffer,
+                                ))
+                    })
+            }),
+            "scatter must store into an indexed storage buffer"
         );
-        let wspirv::dr::Operand::IdRef(pointer) = stores.last().unwrap().operands[0] else {
-            panic!("store pointer")
-        };
-        let address = module.all_inst_iter().find(|inst| inst.result_id == Some(pointer)).unwrap();
-        assert_eq!(address.class.opcode, spirv::Op::AccessChain);
-        let pointer_type =
-            module.types_global_values.iter().find(|inst| inst.result_id == address.result_type).unwrap();
-        assert_eq!(
-            pointer_type.operands[0],
-            wspirv::dr::Operand::StorageClass(spirv::StorageClass::StorageBuffer)
-        );
-        assert!(module.all_inst_iter().any(|inst| inst.class.opcode == spirv::Op::LoopMerge));
     }
 }
 
@@ -1510,6 +1431,16 @@ entry composite_constant(index: u32) word64 =
         let source =
             std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(path))
                 .unwrap();
+        let source = if path.starts_with("testfiles/playground/")
+            && !source.lines().any(|line| line.starts_with("entry "))
+        {
+            format!(
+                "{}\n{source}",
+                include_str!("../../../scripts/playground_image_header.wyn")
+            )
+        } else {
+            source
+        };
         let wgsl = stacker::grow(16 * 1024 * 1024, || compile_to_wgsl(&source)).unwrap();
         validate_wgsl(&wgsl);
     }

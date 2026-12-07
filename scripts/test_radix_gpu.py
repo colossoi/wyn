@@ -19,6 +19,7 @@ def main():
         source = directory / 'sort.wyn'
         source.write_text((ROOT / 'pkg/sort/src/radix_sort.wyn').read_text() + '''
 entry sorted(keys:[]u32,ids:[]i32) []i32=radix_sort(30,|bit,i|u32.get_bit(bit,keys[i]),ids)
+entry step(keys:[]u32,ids:[]i32) []i32=radix_sort_step(ids,|bit,i|u32.get_bit(bit,keys[i]),0)
 ''')
         cases = 0
         for target in ['wgsl', 'spirv']:
@@ -31,14 +32,15 @@ entry sorted(keys:[]u32,ids:[]i32) []i32=radix_sort(30,|bit,i|u32.get_bit(bit,ke
                 (directory / 'keys.bin').write_bytes(struct.pack('<' + 'I' * n, *keys))
                 (directory / 'ids.bin').write_bytes(struct.pack('<' + 'i' * n, *ids))
                 output = directory / 'output.json'
-                result = subprocess.run([VIZ, 'pipeline', str(shader), '--entry', 'sorted', '--headless', '--no-config',
-                                         '--input', f'keys:{directory / "keys.bin"}',
-                                         '--input', f'ids:{directory / "ids.bin"}',
-                                         '--output', f'sorted:{output}'],
-                                        capture_output=True, text=True, timeout=60)
-                assert result.returncode == 0, (target, n, result.stderr)
-                assert flatten(json.loads(output.read_text())) == sorted(ids, key=lambda i: keys[i]), (target, n)
-                cases += 1
+                for entry, mask in [('sorted', (1 << 30) - 1), ('step', 3)]:
+                    result = subprocess.run([VIZ, 'pipeline', str(shader), '--entry', entry, '--headless', '--no-config',
+                                             '--input', f'keys:{directory / "keys.bin"}',
+                                             '--input', f'ids:{directory / "ids.bin"}',
+                                             '--output', f'{entry}:{output}'],
+                                            capture_output=True, text=True, timeout=60)
+                    assert result.returncode == 0, (target, entry, n, result.stderr)
+                    assert flatten(json.loads(output.read_text())) == sorted(ids, key=lambda i: keys[i] & mask), (target, entry, n)
+                    cases += 1
         print(f'{cases} stable radix GPU cases passed')
 
 

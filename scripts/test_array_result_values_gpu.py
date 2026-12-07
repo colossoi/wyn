@@ -48,7 +48,13 @@ def main():
         old_a, old_b = updated[a], updated[b]
         updated[a] = [x + 1 for x in old_a]
         updated[b] = [x - 1 for x in old_b]
+    scan_rows = [list(range(32)), list(range(-16, 16))]
+    scans = [[sum(row[:i+1]) + sum(row) + 1 for i in range(32)] for row in scan_rows]
     fixtures = [
+        ("library/local_map_captures_are_computed_before_the_element_loop.wyn", [], {"main": {"main": scans}}),
+        (ROOT / "testfiles/scalar_epilogues.wyn", [], {
+            "attached": {"result_0": [9, 13, 6], "result_1": [0, 8, 16], "result_2": [8, 14]},
+        }),
         ("cases/paired_array_updates.wyn", ["-O"], {"update_pairs": {"update_pairs": updated}}),
         ("cases/segmented_collectives.wyn", [], {
             "segmented_6_main": {"segmented_6_main": [0, 0]},
@@ -77,6 +83,9 @@ def main():
             return ["--input", f"{parameter or name}:{path}"]
 
         runtime_inputs = {
+            "main": words("scan_rows", "i", [x for row in scan_rows for x in row], "xs"),
+            "attached": (words("scalars", "i", [1, 5, -2], "xs") + words("seed", "i", [5])
+                         + ["--push-constant", "n:i32=3"]),
             "update_pairs": words("input", "f", [x for row in positions for x in row])
                             + words("pairs", "i", [i for pair in pairs for i in pair]),
             "segmented_6_main": words("segmented_6_xs", "i", list(range(34))),
