@@ -1,5 +1,5 @@
 //! Import TLC as values and region-owned evaluation events.
-use super::{Imported, OptimizeError, Program, FUNDAMENTAL_TYPES};
+use super::{counted_draw_buffer, GraphicsDraws, Imported, OptimizeError, Program, FUNDAMENTAL_TYPES};
 use crate::ast::Span;
 use crate::binding_layout::{
     extract_io_decoration, extract_sampler_binding, extract_storage_binding, extract_texture_backing,
@@ -7,9 +7,7 @@ use crate::binding_layout::{
 };
 use crate::builtins::lowering::PrimOp;
 use crate::builtins::{by_id, catalog, BuiltinKind, BuiltinLowering, Purity};
-use crate::host::{
-    BlendMode, DepthTest, DrawCall, DrawCount, IndexFormat, PrimitiveTopology, RasterState, ResultKind,
-};
+use crate::host::{DrawCall, RasterState, ResultKind};
 use crate::interface::lowering::{entry_output_arity, AUTO_STORAGE_SET};
 use crate::interface::{
     Attribute, DrawBufferOperand, EntryKind, EntryParamBindingKind, GraphicsStageGroup, IoDecoration,
@@ -56,6 +54,7 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
         Ok(graph)
     })?;
     let mut types = wyn_base::Interner::new();
+    let mut draws = GraphicsDraws::default();
     timing::time("egglog / import TLC", || {
         graph.update(|sink| {
             Ok(Import {
@@ -66,7 +65,7 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
                 definition_symbol: None,
                 region: OpenRegion::default(),
             }
-            .program(source))
+            .program(source, &mut draws))
         })
     })??;
     if std::env::var_os("WYN_EGGLOG_PROFILE").is_some() {
@@ -85,6 +84,7 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
     Ok(Program {
         graph,
         types: types.into_arena(),
+        draws,
         stage: PhantomData,
     })
 }
@@ -255,7 +255,11 @@ impl Import<'_, '_, '_> {
         Ok(value)
     }
 
-    fn program(&mut self, source: &OwnershipApplied) -> Result<(), OptimizeError> {
+    fn program(
+        &mut self,
+        source: &OwnershipApplied,
+        draws: &mut GraphicsDraws,
+    ) -> Result<(), OptimizeError> {
         let mut bindings = source.global_context.auto_storage_binding_ids.clone();
         let mut entries = 0;
         let mut last_symbol = None;
@@ -408,12 +412,8 @@ impl Import<'_, '_, '_> {
             }
             let body = match (&decl.graphics_group, decl.outputs.as_slice()) {
                 (Some(group), _) => {
-                    let owner = source
-                        .symbols
-                        .get(group.root)
-                        .ok_or(OptimizeError::Unsupported("graphics owner"))?;
                     let interface =
-                        self.graphics_interface(entry, &def.body, group, owner.as_str(), source, &split)?;
+                        self.graphics_interface(entry, &def.body, group, source, draws, &split)?;
                     let kind = match decl.entry_kind {
                         EntryKind::Vertex => "VertexBody",
                         EntryKind::Fragment => "FragmentBody",
@@ -573,112 +573,47 @@ impl Import<'_, '_, '_> {
         entry: &EntryPoint<PinnedEntry>,
         body: &TlcTerm,
         group: &GraphicsStageGroup,
-        owner: &str,
         source: &OwnershipApplied,
+        draws: &mut GraphicsDraws,
         split: &LookupMap<SymbolId, Vec<StorageParameterField>>,
     ) -> Result<Value, OptimizeError> {
-        let invocation = &group.invocation;
+        let owner = source.symbols.get(group.root).ok_or(OptimizeError::Unsupported("graphics owner"))?;
+        let mut invocation = group.invocation.clone();
         if invocation.raster_state != RasterState::default() {
             return Err(OptimizeError::Unsupported("draw raster state"));
         }
-        let depth = match invocation.fragment_state.depth_test {
-            DepthTest::Disabled => "DepthDisabled",
-            DepthTest::Never => "DepthNever",
-            DepthTest::Less => "DepthLess",
-            DepthTest::LessEqual => "DepthLessEqual",
-            DepthTest::Equal => "DepthEqual",
-            DepthTest::GreaterEqual => "DepthGreaterEqual",
-            DepthTest::Greater => "DepthGreater",
-            DepthTest::Always => "DepthAlways",
-        };
-        let depth = self.sink.add(depth, RawValues(vec![]))?;
-        let blend = match invocation.fragment_state.blend {
-            BlendMode::Replace => "BlendReplace",
-            BlendMode::SourceOver => "BlendSourceOver",
-            BlendMode::Add => "BlendAdd",
-        };
-        let blend = self.sink.add(blend, RawValues(vec![]))?;
-        let topology = match invocation.topology {
-            PrimitiveTopology::TriangleList => "Triangles",
-            PrimitiveTopology::TriangleStrip => "TriangleStrip",
-            PrimitiveTopology::LineList => "Lines",
-            PrimitiveTopology::LineStrip => "LineStrip",
-            PrimitiveTopology::PointList => "Points",
-        };
-        let topology = self.sink.add(topology, RawValues(vec![]))?;
-        let fragment = self.sink.add(
-            "DrawFragment",
-            (
-                depth,
-                invocation.fragment_state.depth_write,
-                blend,
-                invocation.fragment_state.color_write,
-            ),
-        )?;
-        let draw = match &invocation.draw {
-            DrawCall::Direct {
-                vertex_count,
-                instance_count,
-                first_vertex,
-                first_instance,
-            } => self.sink.add(
-                "DirectDraw",
-                (
-                    i64::from(*vertex_count),
-                    i64::from(*instance_count),
-                    i64::from(*first_vertex),
-                    i64::from(*first_instance),
-                ),
-            )?,
-            DrawCall::Indirect {
-                commands,
-                offset,
-                draw_count,
-            } => {
-                let buffer = self.draw_buffer(commands, source)?;
-                let count = self.draw_count(*draw_count)?;
-                let offset =
-                    i64::try_from(*offset).map_err(|_| OptimizeError::Unsupported("indirect offset"))?;
-                self.sink.add("IndirectDraw", (buffer, offset, count))?
+        if let DrawCall::Indirect { offset, .. } | DrawCall::IndexedIndirect { offset, .. } =
+            &invocation.draw
+        {
+            i64::try_from(*offset).map_err(|_| OptimizeError::Unsupported("indirect offset"))?;
+        }
+        for operand in invocation.draw.indices().into_iter().chain(invocation.draw.indirect_commands()) {
+            match operand {
+                DrawBufferOperand::Input(input) if input.elements.is_some() => {
+                    return Err(OptimizeError::Unsupported(
+                        "imported draw input with computed extent",
+                    ));
+                }
+                DrawBufferOperand::Result { entry, .. } if !draws.producers.contains_key(entry) => {
+                    let producer = source
+                        .defs
+                        .iter()
+                        .find_map(|def| match &def.meta {
+                            DefMeta::EntryPoint(ep) if def.name == *entry => Some(&ep.declaration.name),
+                            _ => None,
+                        })
+                        .ok_or(OptimizeError::Unsupported("draw producer"))?;
+                    draws.producers.insert(*entry, producer.clone());
+                }
+                _ => {}
             }
-            DrawCall::Indexed {
-                indices,
-                index_format,
-                index_count,
-                instance_count,
-                first_index,
-                vertex_offset,
-                first_instance,
-            } => {
-                let indices = self.draw_indices(indices, *index_format, source)?;
-                let count = self.draw_count(*index_count)?;
-                self.sink.add(
-                    "IndexedDraw",
-                    (
-                        indices,
-                        count,
-                        i64::from(*instance_count),
-                        i64::from(*first_index),
-                        i64::from(*vertex_offset),
-                        i64::from(*first_instance),
-                    ),
-                )?
-            }
-            DrawCall::IndexedIndirect {
-                indices,
-                index_format,
-                commands,
-                offset,
-                draw_count,
-            } => {
-                let indices = self.draw_indices(indices, *index_format, source)?;
-                let commands = self.draw_buffer(commands, source)?;
-                let count = self.draw_count(*draw_count)?;
-                let offset =
-                    i64::try_from(*offset).map_err(|_| OptimizeError::Unsupported("indirect offset"))?;
-                self.sink.add("IndexedIndirectDraw", (indices, commands, offset, count))?
-            }
-        };
+        }
+        if let Some(DrawBufferOperand::Result { entry, slot }) = counted_draw_buffer(&mut invocation.draw) {
+            let producer = &draws.producers[entry];
+            self.sink.add("DrawOutputLength", (producer.as_str(), *slot as i64))?;
+        }
+        let draw = draws.invocations.len() as i64;
+        draws.invocations.push(invocation);
         let decl = &entry.declaration;
         let inputs = self.shader_inputs(entry, body, split)?;
         let mut outputs = Vec::new();
@@ -692,70 +627,10 @@ impl Import<'_, '_, '_> {
             });
         }
         let outputs = self.vector(outputs);
-        let invocation = self.sink.add("Invocation", (draw, topology, fragment))?;
         Ok(self.sink.add(
             "StageDef",
-            (owner, i64::from(group.operation), invocation, inputs, outputs),
+            (owner.as_str(), i64::from(group.operation), draw, inputs, outputs),
         )?)
-    }
-
-    fn draw_buffer(
-        &mut self,
-        operand: &DrawBufferOperand,
-        source: &OwnershipApplied,
-    ) -> Result<Value, OptimizeError> {
-        Ok(match operand {
-            DrawBufferOperand::Input(input) => {
-                if input.elements.is_some() {
-                    return Err(OptimizeError::Unsupported(
-                        "imported draw input with computed extent",
-                    ));
-                }
-                let set = i64::from(input.set);
-                let binding = i64::from(input.binding);
-                if let Some(resource) = &input.resource {
-                    self.sink.add(
-                        "NamedDrawBuffer",
-                        (input.name.as_str(), resource.as_str(), set, binding),
-                    )?
-                } else {
-                    self.sink.add("InputDrawBuffer", (input.name.as_str(), set, binding))?
-                }
-            }
-            DrawBufferOperand::Result { entry, slot } => {
-                let Some(producer) = source.defs.iter().find_map(|def| {
-                    if let DefMeta::EntryPoint(entrypoint) = &def.meta {
-                        (def.name == *entry).then_some(&entrypoint.declaration.name)
-                    } else {
-                        None
-                    }
-                }) else {
-                    return Err(OptimizeError::Unsupported("draw producer"));
-                };
-                self.sink.add("ResultDrawBuffer", (producer.as_str(), *slot as i64))?
-            }
-        })
-    }
-
-    fn draw_indices(
-        &mut self,
-        operand: &DrawBufferOperand,
-        format: IndexFormat,
-        source: &OwnershipApplied,
-    ) -> Result<Value, OptimizeError> {
-        let buffer = self.draw_buffer(operand, source)?;
-        let width: i64 = match format {
-            IndexFormat::Uint16 => 16,
-            IndexFormat::Uint32 => 32,
-        };
-        Ok(self.sink.add("DrawIndices", (buffer, width))?)
-    }
-
-    fn draw_count(&mut self, count: DrawCount) -> Result<Value, OptimizeError> {
-        Ok(match count {
-            DrawCount::Fixed(count) => self.sink.add("DrawLengthFixed", i64::from(count))?,
-            DrawCount::BufferLength => self.sink.add("DrawLengthBuffer", RawValues(vec![]))?,
-        })
     }
 
     fn shader_inputs(

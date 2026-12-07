@@ -540,16 +540,6 @@
 (rule ((OutputCapacityCandidate entry slot priority extent))
       ((set (OutputCapacityPriority entry slot) priority)) :ruleset publication-candidates)
 
-; A draw with an inferred count consumes the producer's published logical length.
-(relation DrawOutputLength (String i64))
-(rule ((= d (IndexedDraw (DrawIndices (ResultDrawBuffer name slot) width)
-                         (DrawLengthBuffer) instances first base instance)))
-      ((DrawOutputLength name slot)) :ruleset publication-candidates)
-(rule ((= d (IndirectDraw (ResultDrawBuffer name slot) offset (DrawLengthBuffer))))
-      ((DrawOutputLength name slot)) :ruleset publication-candidates)
-(rule ((= d (IndexedIndirectDraw indices (ResultDrawBuffer name slot) offset (DrawLengthBuffer))))
-      ((DrawOutputLength name slot)) :ruleset publication-candidates)
-
 (ruleset publish-capacities)
 (rule ((ReturnedValue name slot x) (= x (Result id 0)) (= axes (PhysicalShape x))
        (= false (WritesFlatResult id)) (= (Launch1D 1 1 (SerialRange)) (EntryLaunch name)))

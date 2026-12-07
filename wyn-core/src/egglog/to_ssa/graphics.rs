@@ -5,20 +5,19 @@ use crate::builtins::catalog;
 use crate::egglog::collections::collection_element;
 use crate::egglog::destinations::Representation;
 use crate::egglog::extract::{invalid, Decode};
-use crate::egglog::OptimizeError;
+use crate::egglog::{counted_draw_buffer, GraphicsDraws, OptimizeError};
 use crate::flow::ExecutionModel;
 use crate::host::{
-    Access, Binding, BlendMode, BufferLen, DepthTest, DrawBufferRef, DrawCall, DrawCount, Expr,
-    FragmentState, GraphicsInvocation, GraphicsPipeline, GraphicsStage as HostStage, IndexFormat,
-    ModuleInterface, Pipeline, PrimitiveTopology, ShaderStage,
+    Access, Binding, BufferLen, DrawBufferRef, Expr, GraphicsInvocation, GraphicsPipeline,
+    GraphicsStage as HostStage, ModuleInterface, Pipeline, ShaderStage,
 };
 use crate::interface::publish::{
     reconcile_storage_binding_access, EntryInput, EntryOutput, EntryPoint, InputHost,
     ModuleInterfacePublish, OutputHost,
 };
 use crate::interface::{
-    BindingExposure, EntryInputKind, EntryOutputDestination, EntryOutputKind, IoDecoration,
-    PushConstantSlot, StorageAccess,
+    BindingExposure, DrawBufferOperand, EntryInputKind, EntryOutputDestination, EntryOutputKind,
+    IoDecoration, PushConstantSlot, StorageAccess,
 };
 use crate::op::{OpTag, PureViewSource};
 use crate::ssa::builder::FuncBuilder;
@@ -26,7 +25,7 @@ use crate::ssa::layout::{storage_value_type, type_byte_size};
 use crate::ssa::types::{ConstantValue, EntryPoint as ShaderEntry, InstKind, Terminator, ValueRef};
 use crate::types::{self, canonical_storage_buffer_ty, Type, TypeExt, TypeName};
 use crate::{BindingRef, EntryId, LookupMap, LookupSet, ResourceAccess, SymbolId};
-use egglog_engine::{ast::Literal, Core, Read, Term, TermId};
+use egglog_engine::{Core, Read, Term, TermId};
 use spirv::BuiltIn;
 
 pub(super) struct GraphicsStage {
@@ -38,98 +37,28 @@ pub(super) struct GraphicsStage {
 
 pub(super) fn lower(
     src: &Decode<'_>,
+    draws: &GraphicsDraws,
     name: &str,
     kind: &str,
     interface: TermId,
     expr: TermId,
     id: EntryId,
 ) -> Result<GraphicsStage, OptimizeError> {
-    let ("StageDef", [owner, ordinal, invocation, inputs, outputs]) = src.app(interface)? else {
+    let ("StageDef", [owner, ordinal, draw, inputs, outputs]) = src.app(interface)? else {
         return Err(invalid("stage interface"));
     };
-    let ("Invocation", [draw, topology, fragment]) = src.app(*invocation)? else {
-        return Err(invalid("draw invocation"));
-    };
-    let draw = match src.app(*draw)? {
-        ("DirectDraw", [vertices, instances, vertex, instance]) => DrawCall::Direct {
-            vertex_count: src.u32(*vertices)?,
-            instance_count: src.u32(*instances)?,
-            first_vertex: src.u32(*vertex)?,
-            first_instance: src.u32(*instance)?,
-        },
-        ("IndirectDraw", [commands, offset, count]) => DrawCall::Indirect {
-            commands: draw_buffer(src, *commands)?,
-            offset: u64::try_from(src.number(*offset)?).map_err(|_| invalid("indirect byte offset"))?,
-            draw_count: draw_count(src, *count)?,
-        },
-        ("IndexedDraw", [indices, count, instances, first_index, vertex_offset, first_instance]) => {
-            let (indices, index_format) = draw_indices(src, *indices)?;
-            DrawCall::Indexed {
-                indices,
-                index_format,
-                index_count: draw_count(src, *count)?,
-                instance_count: src.u32(*instances)?,
-                first_index: src.u32(*first_index)?,
-                vertex_offset: i32::try_from(src.number(*vertex_offset)?)
-                    .map_err(|_| invalid("base vertex"))?,
-                first_instance: src.u32(*first_instance)?,
-            }
-        }
-        ("IndexedIndirectDraw", [indices, commands, offset, count]) => {
-            let (indices, index_format) = draw_indices(src, *indices)?;
-            DrawCall::IndexedIndirect {
-                indices,
-                index_format,
-                commands: draw_buffer(src, *commands)?,
-                offset: u64::try_from(src.number(*offset)?).map_err(|_| invalid("indirect byte offset"))?,
-                draw_count: draw_count(src, *count)?,
-            }
-        }
-        _ => return Err(invalid("graphics draw")),
-    };
-    let topology = match src.app(*topology)? {
-        ("Triangles", []) => PrimitiveTopology::TriangleList,
-        ("TriangleStrip", []) => PrimitiveTopology::TriangleStrip,
-        ("Lines", []) => PrimitiveTopology::LineList,
-        ("LineStrip", []) => PrimitiveTopology::LineStrip,
-        ("Points", []) => PrimitiveTopology::PointList,
-        _ => return Err(invalid("draw topology")),
-    };
-    let ("DrawFragment", [depth, write, blend, color]) = src.app(*fragment)? else {
-        return Err(invalid("fragment state"));
-    };
-    let depth_test = match src.app(*depth)? {
-        ("DepthDisabled", []) => DepthTest::Disabled,
-        ("DepthNever", []) => DepthTest::Never,
-        ("DepthLess", []) => DepthTest::Less,
-        ("DepthLessEqual", []) => DepthTest::LessEqual,
-        ("DepthEqual", []) => DepthTest::Equal,
-        ("DepthGreaterEqual", []) => DepthTest::GreaterEqual,
-        ("DepthGreater", []) => DepthTest::Greater,
-        ("DepthAlways", []) => DepthTest::Always,
-        _ => return Err(invalid("depth test")),
-    };
-    let blend = match src.app(*blend)? {
-        ("BlendReplace", []) => BlendMode::Replace,
-        ("BlendSourceOver", []) => BlendMode::SourceOver,
-        ("BlendAdd", []) => BlendMode::Add,
-        _ => return Err(invalid("blend mode")),
-    };
-    let (Term::Lit(Literal::Bool(write)), Term::Lit(Literal::Bool(color))) =
-        (src.dag.get(*write), src.dag.get(*color))
-    else {
-        return Err(invalid("fragment write flags"));
-    };
+    let stage = draws.invocations.get(src.usize(*draw)?).ok_or_else(|| invalid("draw invocation"))?;
     let invocation = GraphicsInvocation {
-        draw,
-        topology,
-        fragment_state: FragmentState {
-            depth_test,
-            depth_write: *write,
-            blend,
-            color_write: *color,
-        },
-        ..Default::default()
+        topology: stage.topology,
+        raster_state: stage.raster_state,
+        fragment_state: stage.fragment_state,
+        draw: stage.draw.try_map_buffers(|operand| match operand {
+            DrawBufferOperand::Input(input) => Ok(input.clone()),
+            DrawBufferOperand::Result { entry, slot } => {
+                let name = draws.producers.get(entry).ok_or_else(|| invalid("draw producer"))?;
+                draw_output(src, name, *slot)
+            }
+        })?,
     };
     let (params, body) = src.function_body(expr)?;
     let inputs = src.vector(*inputs)?.iter().map(|id| input(src, *id)).collect::<Result<Vec<_>, _>>()?;
@@ -236,77 +165,37 @@ pub(super) fn compute_output_name(entry: &str, slot: usize, multiple_outputs: bo
     }
 }
 
-fn draw_buffer(src: &Decode<'_>, id: TermId) -> Result<DrawBufferRef, OptimizeError> {
-    let (name, resource, set, binding) = match src.app(id)? {
-        ("InputDrawBuffer", [name, set, binding]) => (
-            src.text(*name)?.to_owned(),
-            None,
-            src.u32(*set)?,
-            src.u32(*binding)?,
-        ),
-        ("NamedDrawBuffer", [name, resource, set, binding]) => (
-            src.text(*name)?.to_owned(),
-            Some(src.text(*resource)?.to_owned()),
-            src.u32(*set)?,
-            src.u32(*binding)?,
-        ),
-        ("ResultDrawBuffer", [entry, slot_term]) => {
-            let entry = src.text(*entry)?;
-            let slot = src.number(*slot_term)?;
-            let (set, binding, has_later) = src.graph.read(|db| -> Result<_, OptimizeError> {
-                let Some(resource) = db.lookup("ComputeOutputBuffer", (entry, slot))? else {
-                    return Err(OptimizeError::Output(format!(
-                        "draw producer {entry} has no buffer for output {slot}"
-                    )));
-                };
-                let mut pair = None;
-                db.enodes_for_eclass("Resource", resource, |node| {
-                    pair = Some((
-                        db.value_to_base::<i64>(node.children[0]),
-                        db.value_to_base::<i64>(node.children[1]),
-                    ));
-                })?;
-                let Some((set, binding)) = pair else {
-                    return Err(invalid("draw descriptor"));
-                };
-                Ok((
-                    u32::try_from(set).map_err(|_| invalid("draw descriptor set"))?,
-                    u32::try_from(binding).map_err(|_| invalid("draw descriptor binding"))?,
-                    db.lookup("ComputeOutputBuffer", (entry, 1_i64))?.is_some(),
-                ))
-            })?;
-            let name = compute_output_name(entry, src.usize(*slot_term)?, has_later);
-            (name.clone(), Some(name), set, binding)
-        }
-        _ => return Err(invalid("draw buffer")),
-    };
+fn draw_output(src: &Decode<'_>, entry: &str, slot: usize) -> Result<DrawBufferRef, OptimizeError> {
+    let (set, binding, has_later) = src.graph.read(|db| -> Result<_, OptimizeError> {
+        let Some(resource) = db.lookup("ComputeOutputBuffer", (entry, slot as i64))? else {
+            return Err(OptimizeError::Output(format!(
+                "draw producer {entry} has no buffer for output {slot}"
+            )));
+        };
+        let mut pair = None;
+        db.enodes_for_eclass("Resource", resource, |node| {
+            pair = Some((
+                db.value_to_base::<i64>(node.children[0]),
+                db.value_to_base::<i64>(node.children[1]),
+            ));
+        })?;
+        let Some((set, binding)) = pair else {
+            return Err(invalid("draw descriptor"));
+        };
+        Ok((
+            u32::try_from(set).map_err(|_| invalid("draw descriptor set"))?,
+            u32::try_from(binding).map_err(|_| invalid("draw descriptor binding"))?,
+            db.lookup("ComputeOutputBuffer", (entry, 1_i64))?.is_some(),
+        ))
+    })?;
+    let name = compute_output_name(entry, slot, has_later);
     Ok(DrawBufferRef {
-        name,
-        resource,
+        name: name.clone(),
+        resource: Some(name),
         set,
         binding,
         elements: None,
     })
-}
-
-fn draw_indices(src: &Decode<'_>, id: TermId) -> Result<(DrawBufferRef, IndexFormat), OptimizeError> {
-    let ("DrawIndices", [buffer, width]) = src.app(id)? else {
-        return Err(invalid("draw index buffer"));
-    };
-    let format = match src.number(*width)? {
-        16 => IndexFormat::Uint16,
-        32 => IndexFormat::Uint32,
-        _ => return Err(invalid("draw index width")),
-    };
-    Ok((draw_buffer(src, *buffer)?, format))
-}
-
-fn draw_count(src: &Decode<'_>, id: TermId) -> Result<DrawCount, OptimizeError> {
-    match src.app(id)? {
-        ("DrawLengthFixed", [count]) => Ok(DrawCount::Fixed(src.u32(*count)?)),
-        ("DrawLengthBuffer", []) => Ok(DrawCount::BufferLength),
-        _ => Err(invalid("draw length")),
-    }
 }
 
 pub(super) fn bind_inputs(
@@ -515,23 +404,8 @@ pub(super) fn publish_draw_lengths(
         let Pipeline::Graphics(graphics) = pipeline else {
             continue;
         };
-        let buffer = match &mut graphics.invocation.draw {
-            DrawCall::Indexed {
-                indices,
-                index_count: DrawCount::BufferLength,
-                ..
-            } => indices,
-            DrawCall::Indirect {
-                commands,
-                draw_count: DrawCount::BufferLength,
-                ..
-            }
-            | DrawCall::IndexedIndirect {
-                commands,
-                draw_count: DrawCount::BufferLength,
-                ..
-            } => commands,
-            _ => continue,
+        let Some(buffer) = counted_draw_buffer(&mut graphics.invocation.draw) else {
+            continue;
         };
         if let Some(length) = lengths.get(&BindingRef::new(buffer.set, buffer.binding)) {
             buffer.elements = Some(length.clone());

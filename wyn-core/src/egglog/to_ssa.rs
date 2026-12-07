@@ -117,6 +117,7 @@ pub fn to_ssa(
                 }
                 graphics.push(graphics::lower(
                     &src,
+                    &program.draws,
                     name,
                     stage,
                     *interface,
