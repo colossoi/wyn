@@ -521,3 +521,14 @@
       ((set (OperandRank id) rank)) :ruleset physical-planning)
 (rule ((SizedOperand id input) (= ty (TypeOf input)) (FixedCollectionAxis ty axis n))
       ((set (FixedOperandAxis id axis) n)) :ruleset physical-planning)
+
+(relation TransposeBuiltin (i64))
+(relation FlattenBuiltin (i64))
+(relation FlattenTranspose (EventId EventId Expr))
+(relation FlatTransposeStorage (EventId))
+; Flattening a transposed matrix preserves the source row count times its width.
+(rule ((FlattenTranspose flatten transpose input) (= outer (LogicalExtent input))
+       (= inner (FixedOperandAxis transpose 1)) (= result (Result flatten 0)))
+      ((set (LogicalExtent result) (ShapeExtent (vec-of outer (FixedExtent inner))))
+       (set (CollectionCapacity result) (ShapeExtent (vec-of outer (FixedExtent inner)))))
+      :ruleset physical-planning)

@@ -436,11 +436,17 @@ impl Values<'_, '_> {
     pub(super) fn transpose_tile(
         &mut self,
         event: TermId,
+        operand: TermId,
         input: ValueRef,
         to: Destination,
     ) -> Result<Output, OptimizeError> {
         let axes = self.src.operand_extents(event)?;
         let [Some(height), Some(width), ..] = axes.as_slice() else {
+            if self.placement != super::StoragePlacement::Private
+                && self.src.event_has_plan(event, "FlatTransposeStorage")?
+            {
+                return self.transform_layout(event, operand, input, true, to);
+            }
             return Err(OptimizeError::Unsupported(
                 "nonterminal transpose with dynamic tile dimensions",
             ));

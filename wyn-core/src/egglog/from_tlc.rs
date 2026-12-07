@@ -302,6 +302,8 @@ impl Import<'_, '_, '_> {
                 }
             }
         }
+        self.sink.add("TransposeBuiltin", known.transpose.as_index() as i64)?;
+        self.sink.add("FlattenBuiltin", known.flatten.as_index() as i64)?;
         for id in [known.transpose, known.flatten] {
             self.sink.add("LayoutTransformBuiltin", id.as_index() as i64)?;
         }

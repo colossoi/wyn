@@ -1456,7 +1456,7 @@ impl Values<'_, '_> {
                     };
                     let transpose = def.id == known.transpose;
                     if transpose && !src.event_has_plan(event.id, "TerminalLayout")? {
-                        return Ok(Some(self.transpose_tile(event.id, *array, to)?));
+                        return Ok(Some(self.transpose_tile(event.id, args[0], *array, to)?));
                     }
                     return Ok(Some(
                         self.transform_layout(event.id, args[0], *array, transpose, to)?,

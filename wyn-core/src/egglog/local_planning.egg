@@ -602,3 +602,13 @@
        (RowScanWidthBand low high width) (> columns low) (<= columns high))
       ((StagedScanPrivateSeed seed-id) (set (EntryLaunch name) (Launch1D 1 width (StagedScan))))
       :ruleset parallel-maps)
+
+; Other consumers may require the nested value in invocation-local storage.
+(rule ((RegionMember region trans) (= trans (Eval transpose (Call (Builtin tt tb to)) ta tr))
+       (TransposeBuiltin tb) (RegionMember region flat)
+       (= flat (Eval flatten (Call (Builtin ft fb fo)) fa fr)) (FlattenBuiltin fb)
+       (= (Result transpose 0) (vec-get fa 0)))
+      ((FlattenTranspose flatten transpose (vec-get ta 0)) (PlanningRegionDemand region)
+       (SoleUseDemand (Result transpose 0))) :ruleset planning-candidates)
+(rule ((FlattenTranspose flatten transpose input) (SoleUse (Result transpose 0) (LoopArgument flatten 0)))
+      ((FlatTransposeStorage transpose)) :ruleset planning-legality)
