@@ -6,7 +6,9 @@
 --! contains = [":source-name \"runtime_rows\""]
 --! [[host]]
 --! entry = "runtime_rows"
---! minimum_calls = {"gpu-read-scalar"=1}
+--! inputs = {xs=[10,20,30],n=[4]}
+--! result_bytes = 60
+--! no_device_reads = true
 --! result_layouts = ["(:array :length :dynamic :stride 4 :range :caller :element :i32)"]
 
 entry runtime_rows(xs:[]i32,n:i32) [][]i32=let ys=map(|x|map(|y|x+y,iota(n+1)),xs) in loop out=ys for _i<2 do out[0..length(out)]

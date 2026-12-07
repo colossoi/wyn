@@ -20,7 +20,10 @@
        (= 0 (set-length events)) (SubgroupAddCombiner value t))
       ((SubgroupAddCombiner f t)) :ruleset native-subgroups)
 
-(rule ((RowCollectiveCandidate name id source input-type columns combine seed t scan input)
+(rule ((EligibleRowFold name id source (RowFoldPlan combine seed (Param row ty) (FixedExtent columns) output))
+       (RowMapSite name owner map id callback source input-type)
+       (= (BodyShape (set-of map) orders (Result id 0)) (FirstPlanningBody owner))
+       (RowFoldSource callback body fold used combine seed (Param row ty) (FixedExtent columns) scan)
        (SubgroupAddCombiner combine t) (SubgroupZero seed t)
        (FixedCollectionAxis input-type 0 rows)
        (> rows 0) (<= rows 65535) (> columns $row-lane-limit) (<= columns 128))

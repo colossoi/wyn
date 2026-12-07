@@ -1,15 +1,15 @@
 //! Extract an egglog-selected scalar control region for the host interpreter.
-use super::memory::{Arrays, ExtentBindings, scalar_type};
+use super::memory::{scalar_type, Arrays, ExtentBindings};
 use crate::builtins::catalog;
 use crate::egglog::region::Event;
 use crate::egglog::{
+    extract::{invalid, Decode},
     OptimizeError,
-    extract::{Decode, invalid},
 };
 use crate::host::{ScalarExpr, ScalarType};
 use crate::op::BinaryOperator;
 use crate::{LookupMap, SymbolId};
-use egglog_engine::{Term, TermId, ast::Literal};
+use egglog_engine::{ast::Literal, Term, TermId};
 
 type Scalar = (ScalarExpr, ScalarType);
 
@@ -56,6 +56,9 @@ pub(in crate::egglog) fn planned_extent_value(
     scope: &ExtentBindings,
     id: TermId,
 ) -> Result<Option<Scalar>, OptimizeError> {
+    if let Some(value) = scope.reads.get(&id) {
+        return Ok(Some(value.clone()));
+    }
     if let Some(extent) = src.scalar_extent(id) {
         return Ok(arrays
             .extent_in_scope(src, extent, scope)?
@@ -97,6 +100,7 @@ pub(in crate::egglog) fn planned_extent_value(
     };
     let result = match src.app(id)? {
         ("I32", [n]) => (ScalarExpr::I32(src.number(*n)? as i32), ScalarType::I32),
+        ("F32", [bits]) => (ScalarExpr::F32(src.u32(*bits)?), ScalarType::F32),
         ("IntLit", [ty, n]) if matches!(src.app(*ty)?, ("TyU32", [])) => (
             ScalarExpr::U32(src.text(*n)?.parse().map_err(|_| invalid("unsigned extent literal"))?),
             ScalarType::U32,
@@ -159,6 +163,20 @@ pub(in crate::egglog) fn planned_extent_value(
             let args = src.vector(*args)?;
             match (src.app(*op)?, args) {
                 (("ApplyBinary", [op]), [a, b]) => return binary(binary_operator(src, *op)?, *a, *b),
+                (("Choose", [yes, no]), [condition]) => {
+                    let Some((condition, _)) = read(*condition)? else {
+                        return Ok(None);
+                    };
+                    let mut region = Region::entry(src, arrays);
+                    region.arguments.extend(scope.scalar.iter().map(|(&symbol, value)| (symbol, value.clone())));
+                    let yes = region.clone().lower(*yes)?.0;
+                    let no = region.lower(*no)?.0;
+                    (ScalarExpr::If {
+                        condition: Box::new(condition),
+                        yes: Box::new(yes),
+                        no: Box::new(no),
+                    }, ty)
+                }
                 (("ConvertTo", [_]), [value]) => {
                     let Some(value) = read(*value)? else {
                         return Ok(None);

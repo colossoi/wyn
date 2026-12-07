@@ -8,7 +8,7 @@ use crate::host::ScalarExpr;
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::{ConstantValue, ValueRef};
 use crate::types::{Type, TypeName};
-use crate::BindingRef;
+use crate::{BindingRef, LookupSet};
 use egglog_engine::TermId;
 
 #[derive(Clone, Copy)]
@@ -17,20 +17,35 @@ pub(super) enum Step {
         event: i64,
         extent: TermId,
         width: u32,
+        data: TermId,
+        count: TermId,
     },
-    ScanChunks(u32),
-    ScanCarries(u32),
+    Prefix { carries: u32, roles: TermId, apply: TermId },
     Fold(u32),
+    FoldChunks(TermId, u32),
+    UploadValue {
+        result: TermId,
+        transfer: TermId,
+    },
     Continue {
         width: u32,
         maps: TermId,
         extents: TermId,
     },
+    Empty(TermId),
+    Fields(TermId),
+    HostFields(TermId),
     Region(TermId),
+    Choose(TermId),
+    OtherArm(TermId, usize),
+    FinishChoice(TermId, usize, usize),
     Repeat(TermId),
+    StartBody(TermId, usize),
+    FinishRepeat(TermId, usize, usize),
     CopyBuffer(TermId),
     SelectBuffer(TermId),
     PublishBuffer(TermId),
+    PublishFields(TermId),
     Body(TermId),
     Produce {
         events: TermId,
@@ -46,16 +61,27 @@ pub(super) enum Length {
     DeviceCount,
 }
 
+pub(super) fn member_ids(src: &Decode<'_>, members: TermId) -> Result<LookupSet<TermId>, OptimizeError> {
+    src.set(members)?
+        .iter()
+        .map(|&event| {
+            let ("Eval", [id, ..]) = src.app(event)? else {
+                return Err(invalid("dispatch member"));
+            };
+            Ok(*id)
+        })
+        .collect()
+}
+
 pub(super) struct Plan {
+    pub launch: TermId,
     pub steps: Vec<Step>,
     pub length: Length,
 }
 
-pub(super) fn plan(src: &Decode<'_>, name: &str) -> Result<Option<Plan>, OptimizeError> {
-    let Some(plan) = src.dispatch_plan(name) else {
-        return Ok(None);
-    };
-    let ("DispatchChain", [steps, length]) = src.app(plan)? else {
+pub(super) fn plan(src: &Decode<'_>, name: &str) -> Result<Plan, OptimizeError> {
+    let plan = src.dispatch_plan(name).ok_or_else(|| invalid("selected compute plan"))?;
+    let ("DispatchChain", [launch, steps, length]) = src.app(plan)? else {
         return Err(invalid("generated dispatch chain"));
     };
     let length = match src.app(*length)? {
@@ -64,30 +90,45 @@ pub(super) fn plan(src: &Decode<'_>, name: &str) -> Result<Option<Plan>, Optimiz
         _ => return Err(invalid("dispatch transfer length")),
     };
     let steps = src.vector(*steps)?.iter().map(|&step| decode_step(src, step)).collect::<Result<_, _>>()?;
-    Ok(Some(Plan { steps, length }))
+    Ok(Plan {
+        launch: *launch,
+        steps,
+        length,
+    })
 }
 
 pub(super) fn decode_step(src: &Decode<'_>, step: TermId) -> Result<Step, OptimizeError> {
     match src.app(step)? {
-        ("CompactDispatch", [event, extent, width]) => Ok(Step::Compact {
+        ("CompactDispatch", [event, extent, width, data, count]) => Ok(Step::Compact {
             event: src.number(*event)?,
             extent: *extent,
             width: src.u32(*width)?,
+            data: *data,
+            count: *count,
         }),
-        ("ScanChunksDispatch", [width]) => Ok(Step::ScanChunks(src.u32(*width)?)),
+        ("PrefixDispatch", [width, roles, apply]) => Ok(Step::Prefix { carries: src.u32(*width)?, roles: *roles, apply: *apply }),
         ("FoldDispatch", [width]) => Ok(Step::Fold(src.u32(*width)?)),
-        ("ScanCarriesDispatch", [width]) => Ok(Step::ScanCarries(src.u32(*width)?)),
+        ("FoldChunksDispatch", [members, width]) => Ok(Step::FoldChunks(*members, src.u32(*width)?)),
         ("ContinueDispatch", [width, maps, extents]) => Ok(Step::Continue {
             width: src.u32(*width)?,
             maps: *maps,
             extents: *extents,
         }),
+        ("EmptyDispatch", _) => Ok(Step::Empty(step)),
+        ("HostFields", _) => Ok(Step::HostFields(step)),
+        ("WriteFields", _) => Ok(Step::Fields(step)),
         ("RegionDispatch", _) => Ok(Step::Region(step)),
+        ("ChooseDispatch", _) => Ok(Step::Choose(step)),
         ("Repeat", _) => Ok(Step::Repeat(step)),
         ("CopyBuffer", _) => Ok(Step::CopyBuffer(step)),
         ("SelectBuffer", _) => Ok(Step::SelectBuffer(step)),
         ("PublishBuffer", _) => Ok(Step::PublishBuffer(step)),
+        ("PublishFields", _) => Ok(Step::PublishFields(step)),
         ("BodyDispatch", [launch]) => Ok(Step::Body(*launch)),
+        ("UploadDispatchValue", [result, transfer]) => Ok(Step::UploadValue {
+            result: *result,
+            transfer: *transfer,
+        }),
         ("ProduceDispatch", [events, exports, launch, extent]) => Ok(Step::Produce {
             events: *events,
             exports: *exports,
@@ -98,9 +139,10 @@ pub(super) fn decode_step(src: &Decode<'_>, step: TermId) -> Result<Step, Optimi
     }
 }
 
-pub(super) struct ArrayTransfer {
+pub(in crate::egglog) struct ArrayTransfer {
     data: BindingRef,
     count: Option<BindingRef>,
+    fixed: Option<u32>,
     element: Type,
 }
 
@@ -128,8 +170,27 @@ impl ArrayTransfer {
         Ok(Self {
             data,
             count,
+            fixed: None,
             element: element.clone(),
         })
+    }
+
+    pub(super) fn with_extent(
+        data: BindingRef,
+        element: &Type,
+        count: Option<BindingRef>,
+        fixed: Option<u32>,
+    ) -> Self {
+        Self {
+            data,
+            element: element.clone(),
+            count,
+            fixed,
+        }
+    }
+
+    pub fn live_count(&self) -> Result<BindingRef, OptimizeError> {
+        self.count.ok_or_else(|| invalid("dispatch count binding"))
     }
 
     pub fn binding(&self) -> BindingRef {
@@ -149,7 +210,9 @@ impl ArrayTransfer {
     }
 
     pub fn input(&self, builder: &mut FuncBuilder) -> Result<ValueRef, OptimizeError> {
-        let length = if self.count.is_some() {
+        let length = if let Some(n) = self.fixed {
+            ValueRef::Const(ConstantValue::U32(n))
+        } else if self.count.is_some() {
             let zero = ValueRef::Const(ConstantValue::U32(0));
             self.count_place(builder)?.read(builder, zero, &uint())?
         } else {

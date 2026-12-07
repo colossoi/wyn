@@ -1,16 +1,16 @@
 //! Import TLC as values and region-owned evaluation events.
-use super::{FUNDAMENTAL_TYPES, Imported, OptimizeError, Program};
+use super::{Imported, OptimizeError, Program, FUNDAMENTAL_TYPES};
 use crate::ast::Span;
 use crate::binding_layout::{
     extract_io_decoration, extract_sampler_binding, extract_storage_binding, extract_texture_backing,
     extract_texture_binding, extract_texture_resource, extract_uniform_binding,
 };
 use crate::builtins::lowering::PrimOp;
-use crate::builtins::{BuiltinKind, BuiltinLowering, Purity, by_id, catalog};
+use crate::builtins::{by_id, catalog, BuiltinKind, BuiltinLowering, Purity};
 use crate::host::{
     BlendMode, DepthTest, DrawCall, DrawCount, IndexFormat, PrimitiveTopology, RasterState, ResultKind,
 };
-use crate::interface::lowering::AUTO_STORAGE_SET;
+use crate::interface::lowering::{entry_output_arity, AUTO_STORAGE_SET};
 use crate::interface::{
     Attribute, DrawBufferOperand, EntryKind, EntryParamBindingKind, GraphicsStageGroup, IoDecoration,
 };
@@ -19,7 +19,7 @@ use crate::ssa::layout::{std430_type_layout, storage_value_type};
 use crate::tlc::data::{ExplicitCapturesPayload, ExplicitClosurePayload, PinnedEntry};
 use crate::tlc::stage::OwnershipApplied;
 use crate::tlc::{
-    self, ArrayExpr, DefMeta, EntryPoint, LoopKind, SoacOp, TermKind, VarRef, extract_lambda_params_ref,
+    self, extract_lambda_params_ref, ArrayExpr, DefMeta, EntryPoint, LoopKind, SoacOp, TermKind, VarRef,
 };
 use crate::types::{self, Type, TypeExt, TypeName};
 use crate::{BindingRef, LookupMap, SymbolId};
@@ -31,20 +31,6 @@ use std::mem;
 use wyn_base::timing;
 
 pub type TlcTerm = tlc::Term<ExplicitClosurePayload, ExplicitCapturesPayload>;
-
-fn returns_map(mut term: &TlcTerm) -> bool {
-    while let TermKind::Let { body, .. } = &term.kind {
-        term = body;
-    }
-    matches!(term.kind, TermKind::Soac(SoacOp::Map { .. }))
-}
-
-fn fixed_i32_len(ty: &Type) -> Option<i64> {
-    let Type::Constructed(TypeName::Size(n), _) = ty.array_size()? else {
-        return None;
-    };
-    (ty.elem_type()? == &types::i32()).then_some(*n as i64)
-}
 
 // Linked arrays cross the shader ABI by value, with their declared dimensions.
 fn linked_value_type(ty: &Type) -> Type {
@@ -106,6 +92,7 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
 #[derive(Clone, Copy)]
 enum Binding {
     Local(Operand),
+    ParameterProjection(Operand),
     Parameter,
 }
 
@@ -157,6 +144,9 @@ impl Import<'_, '_, '_> {
             self.sink.add("LocalArrayValueType", value)?;
         }
         let unwrapped = types::strip_existentials(ty);
+        if crate::interface::results::descriptor_rows(unwrapped).is_some() {
+            self.sink.add("DescriptorRowsType", value)?;
+        }
         if unwrapped.is_array() || types::as_soa_tuple(unwrapped).is_some() {
             self.sink.add("CollectionType", value)?;
             if let Some(extent) = super::collections::fixed_collection_size(unwrapped) {
@@ -193,6 +183,10 @@ impl Import<'_, '_, '_> {
                 array = tensor.elem;
             }
             self.sink.add("CollectionRank", (value, axis))?;
+            if axis > 1 && unwrapped.is_array() {
+                let leaf = self.ty(array)?;
+                self.sink.add("RectangularLeaf", (value, leaf))?;
+            }
         }
         if member.elem_type().is_some_and(|row| {
             let row = types::strip_existentials(row);
@@ -400,6 +394,9 @@ impl Import<'_, '_, '_> {
                 && decl.graphics_group.is_none()
                 && !decl.buffer_demand;
             let name = decl.name.as_str();
+            if decl.entry_kind == EntryKind::Compute {
+                self.sink.add("ComputeEntryRegion", (name, result_region))?;
+            }
             if let Some(grid) = &decl.compute_dispatch {
                 let grid =
                     self.sink.add("Grid", (i64::from(grid.x), i64::from(grid.y), i64::from(grid.z)))?;
@@ -443,46 +440,6 @@ impl Import<'_, '_, '_> {
                     self.buffer_output(name, BindingRef::new(AUTO_STORAGE_SET, bindings.next_id()), 1)?;
                     self.sink.add("ReturnBody", result_region)?
                 }
-                (None, [out])
-                    if compute
-                        && out.attribute.is_none()
-                        && params.len() == 1
-                        && fixed_i32_len(&out.ty).is_some()
-                        && fixed_i32_len(&params[0].1) == fixed_i32_len(&out.ty)
-                        && matches!(
-                            entry.data.param_bindings.as_slice(),
-                            [Some(p)] if matches!(p.kind, EntryParamBindingKind::Single { .. })
-                        )
-                        && returns_map(result) =>
-                {
-                    let ([(sym, ty)], [input]) = (params.as_slice(), decl.params.as_slice()) else {
-                        return Err(OptimizeError::Unsupported("fixed map entry with multiple inputs"));
-                    };
-                    let Some(len) = fixed_i32_len(ty) else {
-                        return Err(OptimizeError::Unsupported("fixed i32 map input"));
-                    };
-                    if Some(len) != fixed_i32_len(&out.ty) || !(1..=i64::from(u32::MAX)).contains(&len) {
-                        return Err(OptimizeError::Unsupported("fixed map dispatch extent"));
-                    }
-                    let [Some(p)] = entry.data.param_bindings.as_slice() else {
-                        return Err(OptimizeError::Unsupported(
-                            "fixed map input without pinned storage",
-                        ));
-                    };
-                    let EntryParamBindingKind::Single { binding, .. } = p.kind else {
-                        return Err(OptimizeError::Unsupported("split fixed map input"));
-                    };
-                    let storage = self.sink.add(
-                        "StorageInput",
-                        (i64::from(binding.set), i64::from(binding.binding)),
-                    )?;
-                    let ty = self.ty(ty)?;
-                    let param = self.sink.add("ShaderParam", (input.name.as_str(), ty, storage))?;
-                    self.buffer_output(name, BindingRef::new(AUTO_STORAGE_SET, bindings.next_id()), len)?;
-                    let sym = self.symbol(*sym)?;
-                    self.sink.add("StorageShaderParameter", sym)?;
-                    self.sink.add("BufferBody", (sym, param, result_region))?
-                }
                 (None, _) if decl.entry_kind == EntryKind::Compute => {
                     if decl.buffer_demand {
                         self.sink.add("GeneratedResultKernel", name)?;
@@ -492,10 +449,24 @@ impl Import<'_, '_, '_> {
                     let mut outputs = Vec::new();
                     let demanded_output =
                         (decl.buffer_demand && decl.outputs.is_empty()).then_some((&result.ty, None));
+                    let record_fields =
+                        match (decl.outputs.as_slice(), types::strip_existentials(&result.ty)) {
+                            ([output], Type::Constructed(TypeName::Record(_), fields))
+                                if output.attribute.is_none()
+                                    && entry_output_arity(decl, &result.ty) > 1
+                                    && fields.iter().any(|ty| types::strip_existentials(ty).is_array()) =>
+                            {
+                                Some(fields.as_slice())
+                            }
+                            _ => None,
+                        };
                     let interface_outputs = decl
                         .outputs
                         .iter()
-                        .map(|output| (&output.ty, output.attribute.as_ref()))
+                        .flat_map(|output| {
+                            let fields = record_fields.unwrap_or_else(|| std::slice::from_ref(&output.ty));
+                            fields.iter().map(move |ty| (ty, output.attribute.as_ref()))
+                        })
                         .chain(demanded_output);
                     for (i, (ty, attribute)) in interface_outputs.enumerate() {
                         if attribute.is_none() && !decl.buffer_demand {
@@ -532,7 +503,7 @@ impl Import<'_, '_, '_> {
                                 );
                             }
                         } else if !decl.buffer_demand {
-                            let (label, kind) = if decl.outputs.len() == 1 {
+                            let (label, kind) = if decl.outputs.len() == 1 && record_fields.is_none() {
                                 (name.to_owned(), "value")
                             } else if let Type::Constructed(TypeName::Record(fields), _) =
                                 types::strip_existentials(&result.ty)
@@ -846,7 +817,7 @@ impl Import<'_, '_, '_> {
                     if kind == "UniformInput" {
                         let sym = self.symbol(*sym)?;
                         self.sink.add("UniformShapeParameter", sym)?;
-                        self.sink.add("HostParameter", sym)?;
+                        self.sink.add("HostEntryParameter", sym)?;
                     }
                     let mut input =
                         self.sink.add(kind, (i64::from(binding.set), i64::from(binding.binding)))?;
@@ -872,7 +843,7 @@ impl Import<'_, '_, '_> {
                     let offset = constant_offset.div_ceil(align) * align;
                     constant_offset = offset + size;
                     let sym = self.symbol(*sym)?;
-                    self.sink.add("HostParameter", sym)?;
+                    self.sink.add("HostEntryParameter", sym)?;
                     self.sink.add("PushConstantInput", (i64::from(offset), i64::from(size)))?
                 } else {
                     return Err(OptimizeError::Output(format!(
@@ -1153,7 +1124,7 @@ impl Import<'_, '_, '_> {
 
     fn variable(&mut self, sym: SymbolId, ty: Value) -> Result<Operand, OptimizeError> {
         let head = match self.locals.get(&sym).copied() {
-            Some(Binding::Local(v)) => {
+            Some(Binding::Local(v) | Binding::ParameterProjection(v)) => {
                 self.capture(v.latest);
                 return Ok(v);
             }
@@ -1193,7 +1164,7 @@ impl Import<'_, '_, '_> {
             TermKind::Var(VarRef::Symbol(id))
             | TermKind::ArrayExpr(ArrayExpr::Var(VarRef::Symbol(id), _)) => {
                 let operand = self.variable(*id, ty)?;
-                if matches!(self.locals.get(id), Some(Binding::Local(_))) {
+                if matches!(self.locals.get(id), Some(Binding::Local(_) | Binding::ParameterProjection(_))) {
                     return Ok(operand);
                 }
                 operand.value
@@ -1253,9 +1224,12 @@ impl Import<'_, '_, '_> {
                 (TermKind::Var(VarRef::Builtin { id, overload_idx }), [arg])
                     if *id == catalog().known().length
                         && matches!(&arg.kind, TermKind::Var(VarRef::Symbol(symbol))
-                            if matches!(self.locals.get(symbol), Some(Binding::Parameter))) =>
+                            if matches!(
+                                self.locals.get(symbol),
+                                Some(Binding::Parameter | Binding::ParameterProjection(_))
+                            )) =>
                 {
-                    // The length of a bound array is a value of its descriptor.
+                    // A parameter field has its own descriptor in the bound product.
                     let args = self.terms(args)?;
                     latest = args.latest;
                     self.sink.add(
@@ -1386,7 +1360,7 @@ impl Import<'_, '_, '_> {
                     if !scope.events.is_empty() {
                         return Err(OptimizeError::Unsupported("effectful loop pattern"));
                     }
-                    self.locals.insert(*sym, Binding::Local(value));
+                    self.locals.insert(*sym, Binding::ParameterProjection(value));
                 }
                 let body = self.region(body)?;
                 let args = self.operands(&inputs);

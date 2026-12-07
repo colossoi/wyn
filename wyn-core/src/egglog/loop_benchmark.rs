@@ -1,7 +1,8 @@
 //! Opt-in measurements over the whole imported graph. Detailed snapshots run outside pass timers.
 use super::extract::Decode;
-use super::to_ssa::{Destination, lower_region};
-use super::{HostPrepared, OptimizeError, Program};
+use super::region::plan_schedules;
+use super::to_ssa::{lower_region, Destination};
+use super::OptimizeError;
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::Terminator;
 use crate::types;
@@ -63,8 +64,7 @@ pub(super) fn snapshot(graph: &EGraph, label: &str) -> Result<(), OptimizeError>
     Ok(())
 }
 
-pub(super) fn measure_extraction(program: &Program<HostPrepared>) -> Result<(), OptimizeError> {
-    let graph = &program.graph;
+pub(super) fn measure_extraction(graph: &mut EGraph) -> Result<(), OptimizeError> {
     let start = Instant::now();
     let (keys, regions, dag) = graph.function_to_dag("DefinitionBody", usize::MAX, true)?;
     let elapsed = start.elapsed();
@@ -86,20 +86,8 @@ pub(super) fn measure_extraction(program: &Program<HostPrepared>) -> Result<(), 
         "loop / extract definitions: {:.6} ms",
         elapsed.as_secs_f64() * 1000.0
     );
-    let src = Decode {
-        dag: &dag,
-        spans: &Default::default(),
-        types: &program.types,
-        graph,
-        definitions: &Default::default(),
-        callables: &Default::default(),
-        reused_partials: &Default::default(),
-        physical: &Default::default(),
-    };
     let start = Instant::now();
-    for region in regions {
-        std::hint::black_box(src.schedule(region)?);
-    }
+    std::hint::black_box(plan_schedules(graph, &dag, regions)?);
     eprintln!(
         "loop / schedule extracted definitions: {:.6} ms",
         start.elapsed().as_secs_f64() * 1000.0

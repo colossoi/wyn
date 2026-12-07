@@ -1,15 +1,22 @@
 use super::{Import, OpenRegion, TlcTerm};
 use crate::ast::{BinaryOp, Span};
+use crate::egglog::extract::{Decode, PhysicalPlan};
+use crate::egglog::region::plan_schedules;
 use crate::egglog::FUNDAMENTAL_TYPES;
-use crate::egglog::extract::Decode;
 use crate::op::BinaryOperator;
 use crate::tlc::data::{ExplicitCapturesPayload, ExplicitClosurePayload};
 use crate::tlc::{TermIdSource, TermKind, VarRef};
 use crate::types::Type;
-use crate::{LookupMap, SymbolId, types};
-use egglog_engine::{EGraph, Write};
+use crate::{types, LookupMap, SymbolId};
+use egglog_engine::{EGraph, TermDag, TermId, Write};
 use std::sync::atomic::{AtomicI32, Ordering};
 use wyn_base::Interner;
+
+fn physical(graph: &mut EGraph, dag: &TermDag, root: TermId) -> PhysicalPlan {
+    let mut plan = PhysicalPlan::default();
+    plan.schedules = plan_schedules(graph, dag, [root]).unwrap();
+    plan
+}
 
 fn node(
     ids: &mut TermIdSource,
@@ -91,6 +98,7 @@ fn required_atomic_order_survives_erasure_of_the_value_dependency() {
         .unwrap();
     let (dag, term, _) = graph.extract_value(graph.get_sort_by_name("Region").unwrap(), root).unwrap();
     let arena = types.into_arena();
+    let physical = physical(&mut graph, &dag, term);
     let src = Decode {
         dag: &dag,
         spans: &Default::default(),
@@ -99,7 +107,7 @@ fn required_atomic_order_survives_erasure_of_the_value_dependency() {
         definitions: &Default::default(),
         callables: &Default::default(),
         reused_partials: &Default::default(),
-        physical: &Default::default(),
+        physical: &physical,
     };
     let plan = src.schedule(term).unwrap();
     let [first, second] = plan.events.as_slice() else {
@@ -170,9 +178,10 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
         )
         .unwrap();
     let types = types.into_arena();
-    let sort = graph.get_sort_by_name("Region").unwrap();
+    let sort = graph.get_sort_by_name("Region").unwrap().clone();
     for (root, expected, count) in [(roots[0], [0, 0], 1), (roots[1], [0, 1], 2)] {
-        let (dag, root, _) = graph.extract_value(sort, root).unwrap();
+        let (dag, root, _) = graph.extract_value(&sort, root).unwrap();
+        let physical = physical(&mut graph, &dag, root);
         let src = Decode {
             dag: &dag,
             spans: &Default::default(),
@@ -181,12 +190,12 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
             definitions: &Default::default(),
             callables: &Default::default(),
             reused_partials: &Default::default(),
-            physical: &Default::default(),
+            physical: &physical,
         };
         let counter = AtomicI32::new(0);
         let plan = src.schedule(root).unwrap();
         let mut values = LookupMap::default();
-        for event in plan.events {
+        for event in &plan.events {
             let ("Call", [callee]) = src.app(event.op).unwrap() else {
                 panic!("unknown test operation")
             };
@@ -269,7 +278,7 @@ fn fundamental_types_round_trip_without_arena_slots() {
 
 #[test]
 fn imported_scalar_literals_keep_integer_limits_and_float_bits() {
-    use crate::egglog::to_ssa::{Destination, lower_region};
+    use crate::egglog::to_ssa::{lower_region, Destination};
     use crate::ssa::builder::FuncBuilder;
     use crate::ssa::types::{ConstantValue, ValueRef};
     use crate::types::TypeName;
@@ -321,9 +330,10 @@ fn imported_scalar_literals_keep_integer_limits_and_float_bits() {
         })
         .unwrap();
     let types = types.into_arena();
-    let region_sort = graph.get_sort_by_name("Region").unwrap();
+    let region_sort = graph.get_sort_by_name("Region").unwrap().clone();
     for (root, ty, expected) in roots {
-        let (dag, term, _) = graph.extract_value(region_sort, root).unwrap();
+        let (dag, term, _) = graph.extract_value(&region_sort, root).unwrap();
+        let physical = physical(&mut graph, &dag, term);
         let src = Decode {
             dag: &dag,
             spans: &Default::default(),
@@ -332,7 +342,7 @@ fn imported_scalar_literals_keep_integer_limits_and_float_bits() {
             definitions: &Default::default(),
             callables: &Default::default(),
             reused_partials: &Default::default(),
-            physical: &Default::default(),
+            physical: &physical,
         };
         let mut builder = FuncBuilder::new(vec![], ty);
         let value = lower_region(

@@ -1,6 +1,6 @@
 //! Extract host-visible entries and lower their bodies into destination-passing SSA.
-use super::destinations::Representation;
-use super::extract::{CallableFunction, Decode, extract_program, invalid};
+use super::destinations::{Representation, Traversal};
+use super::extract::{extract_program, invalid, CallableFunction, Decode};
 use super::{HostPrepared, OptimizeError, Program};
 use crate::ast::Span;
 use crate::flow::ExecutionModel;
@@ -9,38 +9,34 @@ use crate::host::{
     ModuleInterface, Pipeline, ResultKind, ResultShape, SourceResultBinding,
 };
 use crate::interface::results::result_layout_with_storage;
-use crate::interface::{
-    BindingExposure, EntryInput, EntryInputKind, EntryOutput, EntryOutputKind, StorageAccess,
-};
+use crate::interface::{BindingExposure, EntryOutput, EntryOutputKind};
 use crate::op::{OpTag, PureViewSource};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::context::BackendGlobal;
 use crate::ssa::stage::Elaborated;
 use crate::ssa::types::{ConstantValue, EntryPoint, Function, InstKind, Terminator, ValueRef};
-use crate::types::{self, TypeExt};
+use crate::types;
 use crate::{BindingRef, CodegenTarget, FunctionId, LookupMap, ResourceAccess};
 use egglog_engine::{CommandOutput, TermId};
 use std::num::NonZeroU32;
-use wyn_base::{IdSource, timing};
+use wyn_base::{timing, IdSource};
 
 mod compute;
 mod graphics;
 mod values;
 
-pub(super) use values::{Destination, lower_region};
+pub(super) use values::{lower_region, Destination};
 
 enum ComputeBody {
     Empty,
     Unit(TermId),
     Scalar(TermId),
-    Array {
-        symbol: TermId,
-        input: TermId,
-        region: TermId,
-    },
 }
 
-pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<Elaborated, OptimizeError> {
+pub fn to_ssa(
+    mut program: Program<HostPrepared>,
+    target: CodegenTarget,
+) -> Result<Elaborated, OptimizeError> {
     // One minimum-cost extraction over all ProgramEntry rows, sharing the term DAG.
     let mut ids = IdSource::new();
     if log::log_enabled!(target: "wyn_core::egglog::tables", log::Level::Debug) {
@@ -50,7 +46,7 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
             }
         }
     }
-    let extracted = timing::time("egglog / extract entries", || extract_program(&program.graph))?;
+    let extracted = timing::time("egglog / extract entries", || extract_program(&mut program.graph))?;
     let _lower = timing::span("egglog / lower entries to SSA");
     let src = Decode {
         dag: &extracted.dag,
@@ -90,18 +86,10 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
             return Err(invalid("entry definition"));
         };
         let name = src.text(*name)?;
-        if src.app(*body)?.0 == "BufferBody" {
-            log::trace!("extracted array entry {}", src.dag.to_string(entry));
-        }
         let result = match src.app(*body)? {
             ("EmptyBody", []) => ComputeBody::Empty,
             ("ReturnBody", [region]) => ComputeBody::Scalar(*region),
             ("UnitBody", [region]) => ComputeBody::Unit(*region),
-            ("BufferBody", [symbol, input, region]) => ComputeBody::Array {
-                symbol: *symbol,
-                input: *input,
-                region: *region,
-            },
             ("KernelBody", [owner, inputs, outputs, expr]) => {
                 log::trace!("extracted compute entry {}", src.dag.to_string(entry));
                 graphics::publish(std::mem::take(&mut graphics), &mut pipeline, &mut entries)?;
@@ -145,8 +133,7 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
 
     for (name, result) in bodies {
         let mut builder = FuncBuilder::new(vec![], types::unit());
-        let mut inputs = Vec::new();
-        let launch = src.launch(name)?;
+        let launch = compute::single_body_launch(&src, name)?;
         log::trace!(
             "launch {name}: {} groups of {}, {:?}",
             launch.groups,
@@ -171,123 +158,49 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                 Some(launch.traversal),
             )?;
         }
-        if matches!(result, ComputeBody::Scalar(_) | ComputeBody::Array { .. }) {
-            let Representation::Buffer { mut binding, length } = src.entry_output(name)? else {
-                return Err(invalid("compute output buffer"));
+        if let ComputeBody::Scalar(region) = result {
+            let Representation::Buffer { binding, length: 1 } = src.entry_output(name)? else {
+                return Err(invalid("scalar result buffer"));
             };
-            let borrowed = src.borrowed_entry_output(name, 0)?;
-            let (output_ty, shape) = match result {
-                ComputeBody::Array {
-                    symbol,
-                    input,
-                    region,
-                } => {
-                    let ("ShaderParam", [input_name, ty, storage]) = src.app(input)? else {
-                        return Err(invalid("array parameter"));
-                    };
-                    let ("StorageInput", [set, slot]) = src.app(*storage)? else {
-                        return Err(invalid("array input binding"));
-                    };
-                    let input_binding = BindingRef::new(src.u32(*set)?, src.u32(*slot)?);
-                    let input_name = src.text(*input_name)?;
-                    let sym = src.symbol(symbol)?;
-                    let (access, storage_access, resource_access) = if borrowed == Some(sym) {
-                        binding = input_binding;
-                        (
-                            Access::ReadWrite,
-                            StorageAccess::ReadWrite,
-                            ResourceAccess::ReadWrite,
-                        )
-                    } else {
-                        (Access::ReadOnly, StorageAccess::ReadOnly, ResourceAccess::Read)
-                    };
-                    let ty = src.ty(*ty)?;
-                    let Some(size) = ty.array_size() else {
-                        return Err(invalid("map input size"));
-                    };
-                    let view_ty = types::view_array_with_size(
-                        &types::i32(),
-                        size.clone(),
-                        types::buffer_tag(input_binding),
-                    );
-                    builder = FuncBuilder::new(vec![view_ty.clone()], types::unit());
-                    inputs.push(EntryInput {
-                        name: input_name.into(),
-                        ty: view_ty,
-                        host: (),
-                        kind: EntryInputKind::Storage {
-                            exposure: BindingExposure::Host(input_binding),
-                            access: storage_access,
-                        },
-                    });
-                    let source = buffer_view(&mut builder, input_binding, length)?;
-                    let params = [(sym, source)].into_iter().collect();
-                    let out = buffer_view(&mut builder, binding, length)?;
-                    lower_region(
-                        &src,
-                        region,
-                        &mut builder,
-                        params,
-                        Destination::Buffer(out),
-                        Some(launch.traversal),
-                    )?;
-                    bindings.push(buffer(
-                        input_name.into(),
-                        input_binding,
-                        length,
-                        access.clone(),
-                        BufferUsage::Input,
-                    ));
-                    uses.record(0, access);
-                    accesses.insert(input_binding, resource_access);
-                    (
-                        types::sized_array(length as usize, types::i32()),
-                        ResultShape::Rectangular(vec![Expr::Integer(i64::from(length))]),
-                    )
-                }
-                ComputeBody::Scalar(region) if length == 1 => {
-                    functions.push(scalar_result(
-                        name,
-                        &src,
-                        region,
-                        function_ids.next_id(),
-                        binding,
-                        &mut builder,
-                    )?);
-                    (types::i32(), ResultShape::default())
-                }
-                _ => return Err(invalid("compute result layout")),
-            };
+            let length = 1;
+            functions.push(scalar_result(
+                name,
+                &src,
+                region,
+                launch.traversal,
+                function_ids.next_id(),
+                binding,
+                &mut builder,
+            )?);
+            let output_ty = types::i32();
             if src.draws_use_output_length(name, 0)? {
                 draw_lengths.insert(
                     binding,
                     (pipeline.pipelines.len(), Expr::Integer(i64::from(length))),
                 );
             }
-            if borrowed.is_none() {
-                outputs.push(EntryOutput {
-                    ty: output_ty.clone(),
-                    host: (),
-                    kind: EntryOutputKind::Storage {
-                        exposure: BindingExposure::Host(binding),
-                    },
-                });
-                uses.record(bindings.len(), Access::WriteOnly);
-                bindings.push(buffer(
-                    format!("{name}_output"),
-                    binding,
-                    length,
-                    Access::WriteOnly,
-                    BufferUsage::Output,
-                ));
-                accesses.insert(binding, ResourceAccess::Write);
-            }
+            outputs.push(EntryOutput {
+                ty: output_ty.clone(),
+                host: (),
+                kind: EntryOutputKind::Storage {
+                    exposure: BindingExposure::Host(binding),
+                },
+            });
+            uses.record(bindings.len(), Access::WriteOnly);
+            bindings.push(buffer(
+                format!("{name}_output"),
+                binding,
+                length,
+                Access::WriteOnly,
+                BufferUsage::Output,
+            ));
+            accesses.insert(binding, ResourceAccess::Write);
             pipeline.source_results.push(SourceResultBinding {
                 entry: name.to_owned(),
                 name: name.to_owned(),
                 kind: ResultKind::Value,
                 layout: result_layout_with_storage(&output_ty, &output_ty),
-                shape,
+                shape: ResultShape::default(),
                 result: 0,
                 pipeline_index: pipeline.pipelines.len(),
                 set: binding.set,
@@ -297,11 +210,7 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
         builder.terminate(Terminator::Return(None))?;
         let body = builder.finish()?;
         let local_size = (launch.width, 1, 1);
-        let shader_name = if matches!(result, ComputeBody::Array { .. }) {
-            format!("{name}_compute")
-        } else {
-            name.to_owned()
-        };
+        let shader_name = name.to_owned();
         pipeline.pipelines.push(Pipeline::Compute(ComputePipeline {
             stages: vec![ComputeStage {
                 entry_point: shader_name.clone(),
@@ -324,8 +233,8 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
             name: shader_name,
             body,
             execution_model: ExecutionModel::Compute { local_size },
-            parameter_inputs: (0..inputs.len()).map(|i| vec![i]).collect(),
-            inputs,
+            parameter_inputs: vec![],
+            inputs: vec![],
             outputs,
             storage_bindings: vec![],
             stage_descriptor_storage_accesses: accesses.clone(),
@@ -338,11 +247,11 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
     connect_stage_buffers(&mut pipeline)?;
 
     drop(_lower);
-    if std::env::var_os("WYN_EGGLOG_PROFILE").is_some() {
-        super::loop_benchmark::measure_extraction(&program)?;
-    }
     if std::env::var_os("WYN_EGGLOG_SSA_READOUT").is_some() {
         super::loop_benchmark::measure_ssa(&src);
+    }
+    if std::env::var_os("WYN_EGGLOG_PROFILE").is_some() {
+        super::loop_benchmark::measure_extraction(&mut program.graph)?;
     }
     Ok(Elaborated::from_parts(
         functions,
@@ -466,8 +375,18 @@ fn connect_stage_buffers(pipeline: &mut ModuleInterface) -> Result<(), OptimizeE
             }
         }
     }
-    let mut frame_graph =
-        FrameGraph::from_selected_pipelines(&pipeline.pipelines, &[]).map_err(OptimizeError::Output)?;
+    let mut stage_edges = Vec::new();
+    for (pipeline_index, entry) in pipeline.pipelines.iter().enumerate() {
+        if let Pipeline::Compute(compute) = entry {
+            for (stage_index, stage) in compute.stages.iter().enumerate() {
+                stage_edges.extend(
+                    stage.dependencies.iter().map(|&before| (before, (pipeline_index, stage_index))),
+                );
+            }
+        }
+    }
+    let mut frame_graph = FrameGraph::from_selected_pipelines(&pipeline.pipelines, &stage_edges)
+        .map_err(OptimizeError::Output)?;
     // Concrete aliases are known here, including reads between writes to a render target.
     let mut writers = LookupMap::<(&str, usize), usize>::default();
     let mut readers = LookupMap::<(&str, usize), Vec<usize>>::default();
@@ -510,6 +429,7 @@ fn scalar_result(
     name: &str,
     src: &Decode<'_>,
     region: TermId,
+    traversal: Traversal,
     id: FunctionId,
     binding: BindingRef,
     entry: &mut FuncBuilder,
@@ -521,7 +441,7 @@ fn scalar_result(
         &mut function,
         Default::default(),
         Destination::Virtual,
-        None,
+        Some(traversal),
     )?
     else {
         return Err(invalid("i32 result"));

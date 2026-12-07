@@ -30,12 +30,14 @@
 --! workgroup_storage = true
 --! [[shader]]
 --! entry = "segmented_6_main"
---! workgroup_size = [256, 1, 1]
---! workgroup_storage = true
+--! parameter_loads = { "0" = 0 }
 --! [[shader]]
 --! entry = "segmented_7_main"
---! workgroup_size = [256, 1, 1]
---! workgroup_storage = true
+--! parameter_loads = { "0" = 0 }
+--! maximum_entry_loops = 0
+
+-- Empty reductions publish one seed per row. Empty scans publish no elements.
+-- Neither operation needs to read the source rows.
 
 
 

@@ -6,8 +6,6 @@
 (relation RepeatedPartial (EventId EventId))
 (relation PartialCandidate (EventId))
 (relation DirectOrder (EventId EventId))
-(relation NestedActivation (EventId Region))
-(relation WhileActivation (EventId Region Region))
 (relation PartialBefore (EventId EventId))
 (relation PartialAtEntry (EventId Region))
 
@@ -20,16 +18,6 @@
       ((RepeatedPartial a b) (PartialCandidate a)) :ruleset partial-reuse)
 
 (rule ((= edge (MustPrecede before after))) ((DirectOrder before after)) :ruleset partial-reuse)
-(rule ((= e (Eval owner (Choose yes no) args types)))
-      ((NestedActivation owner yes) (NestedActivation owner no)) :ruleset partial-reuse)
-(rule ((= e (Eval owner (ForRange a i body) args types)))
-      ((NestedActivation owner body)) :ruleset partial-reuse)
-(rule ((= e (Eval owner (ForEach a i body) args types)))
-      ((NestedActivation owner body)) :ruleset partial-reuse)
-(rule ((= e (Eval owner (WhileLoop a condition body) args types)))
-      ((NestedActivation owner condition) (NestedActivation owner body)
-       (WhileActivation owner condition body)) :ruleset partial-reuse)
-
 (rule ((PartialCandidate a) (DirectOrder a b))
       ((PartialBefore a b)) :ruleset partial-reuse)
 (rule ((PartialBefore a b) (DirectOrder b c))

@@ -255,6 +255,13 @@ pub enum Operation {
         target: ResourceId,
         source: BufferSource,
     },
+    Choose {
+        pipeline: usize,
+        condition: ScalarExpr,
+        outputs: Vec<ResourceId>,
+        yes: Vec<Operation>,
+        no: Vec<Operation>,
+    },
     Loop {
         pipeline: usize,
         region: usize,
@@ -281,7 +288,8 @@ impl Operation {
     pub(crate) fn pipeline(&self) -> Option<usize> {
         match self {
             Self::Allocate(_) | Self::Bind { .. } => None,
-            Self::Loop { pipeline, .. }
+            Self::Choose { pipeline, .. }
+            | Self::Loop { pipeline, .. }
             | Self::JoinBuffer { pipeline, .. }
             | Self::Scalar { pipeline, .. }
             | Self::Dispatch { pipeline, .. }
@@ -334,6 +342,9 @@ fn walk_operations(operations: &[Operation]) -> impl Iterator<Item = &Operation>
         if let Operation::Loop { test, body, .. } = operation {
             pending.extend(body.iter().rev());
             pending.extend(test.iter().rev());
+        } else if let Operation::Choose { yes, no, .. } = operation {
+            pending.extend(no.iter().rev());
+            pending.extend(yes.iter().rev());
         }
         Some(operation)
     })
@@ -439,7 +450,10 @@ impl Program {
         let order = program
             .interface
             .frame_graph
-            .execution_order(&program.interface.dispatch_loops)
+            .execution_order(
+                &program.interface.dispatch_loops,
+                &program.interface.dispatch_branches,
+            )
             .map_err(HostError::Invalid)?;
         let mut entries = BTreeMap::<String, Entry>::new();
         let mut stage_operations = BTreeMap::new();
@@ -561,6 +575,7 @@ impl Program {
                 &stage_operations,
                 &positions,
                 &mut BTreeSet::new(),
+                &mut BTreeSet::new(),
             )?;
             program.prepare_entry(&mut entry)?;
             program.cache_readbacks(&mut entry)?;
@@ -575,9 +590,65 @@ impl Program {
         operations: &BTreeMap<(usize, usize), Vec<Operation>>,
         positions: &BTreeMap<(usize, usize), usize>,
         emitted: &mut BTreeSet<(usize, usize)>,
+        enclosing: &mut BTreeSet<usize>,
     ) -> Result<Vec<Operation>, HostError> {
         let mut result = Vec::new();
         for &key in stages {
+            if emitted.contains(&key) {
+                continue;
+            }
+            let choice = self
+                .interface
+                .dispatch_branches
+                .iter()
+                .enumerate()
+                .filter(|(i, b)| {
+                    !enclosing.contains(i)
+                        && b.pipeline == key.0
+                        && (b.yes.contains(&key.1) || b.no.contains(&key.1))
+                })
+                .max_by_key(|(_, b)| b.yes.len() + b.no.len());
+            if let Some((id, branch)) = choice {
+                enclosing.insert(id);
+                let ordered = |range: std::ops::Range<usize>| {
+                    let mut keys: Vec<_> = range.map(|stage| (key.0, stage)).collect();
+                    keys.sort_by_key(|stage| positions[stage]);
+                    keys
+                };
+                let yes = self.structured_operations(
+                    &ordered(branch.yes.clone()),
+                    operations,
+                    positions,
+                    emitted,
+                    enclosing,
+                )?;
+                let no = self.structured_operations(
+                    &ordered(branch.no.clone()),
+                    operations,
+                    positions,
+                    emitted,
+                    enclosing,
+                )?;
+                enclosing.remove(&id);
+                let mut condition = Expr::Scalar(branch.condition.clone());
+                self.resolve_size_sources(key.0, &mut condition)?;
+                let Expr::Scalar(condition) = condition else {
+                    unreachable!()
+                };
+                let outputs = branch
+                    .outputs
+                    .iter()
+                    .map(|slot| self.scalar_resource(key.0, slot))
+                    .collect::<Result<_, _>>()?;
+                result.push(Operation::Choose {
+                    pipeline: key.0,
+                    condition,
+                    outputs,
+                    yes,
+                    no,
+                });
+                continue;
+            }
             if !emitted.insert(key) {
                 continue;
             }
@@ -603,16 +674,29 @@ impl Program {
                 let mut keys = members.iter().map(|&stage| (repeated.pipeline, stage)).collect::<Vec<_>>();
                 for key in &keys {
                     if !positions.get(key).is_some_and(|&position| begin < position && position < end) {
-                        return Err(HostError::Invalid("loop member is outside its boundaries".into()));
+                        return Err(HostError::Invalid(format!(
+                            "loop stage {key:?} at {:?} is outside its boundaries at {begin} and {end}",
+                            positions.get(key)
+                        )));
                     }
                 }
                 keys.sort_by_key(|key| positions[key]);
                 Ok(keys)
             };
-            let test =
-                self.structured_operations(&ordered(&repeated.test)?, operations, positions, emitted)?;
-            let body =
-                self.structured_operations(&ordered(&repeated.body)?, operations, positions, emitted)?;
+            let test = self.structured_operations(
+                &ordered(&repeated.test)?,
+                operations,
+                positions,
+                emitted,
+                enclosing,
+            )?;
+            let body = self.structured_operations(
+                &ordered(&repeated.body)?,
+                operations,
+                positions,
+                emitted,
+                enclosing,
+            )?;
             result.extend(operations[&key].iter().cloned());
             result.push(Operation::Loop {
                 pipeline: repeated.pipeline,
@@ -735,9 +819,15 @@ impl Program {
 
     fn draw_count(&self, pipeline: usize, draw: &DrawCall) -> Result<Option<Expr>, HostError> {
         let (count, buffer) = match draw {
-            DrawCall::Indexed { index_count, indices, .. } => (index_count, indices),
-            DrawCall::Indirect { draw_count, commands, .. }
-            | DrawCall::IndexedIndirect { draw_count, commands, .. } => (draw_count, commands),
+            DrawCall::Indexed {
+                index_count, indices, ..
+            } => (index_count, indices),
+            DrawCall::Indirect {
+                draw_count, commands, ..
+            }
+            | DrawCall::IndexedIndirect {
+                draw_count, commands, ..
+            } => (draw_count, commands),
             DrawCall::Direct { .. } => return Ok(None),
         };
         Ok(Some(match count {
@@ -959,7 +1049,23 @@ impl Program {
             for id in required.resources {
                 Self::allocate_resource(id, operations, pending, available, initialized)?;
             }
-            if let Operation::Loop {
+            if let Operation::Choose { yes, no, .. } = &mut operation {
+                if !required.reads.is_subset(initialized) {
+                    return Err(HostError::Invalid(
+                        "conditional reads an uninitialized predicate".into(),
+                    ));
+                }
+                for arm in [yes, no] {
+                    let mut local = available.clone();
+                    let mut written = initialized.clone();
+                    let mut arm_pending = pending.clone();
+                    self.allocate_operations(arm, &mut arm_pending, &mut local, &mut written)?;
+                    if !required.writes.is_subset(&written) {
+                        let unwritten = required.writes.difference(&written).collect::<Vec<_>>();
+                        return Err(HostError::Invalid(format!("conditional leaves outputs {unwritten:?} unwritten")));
+                    }
+                }
+            } else if let Operation::Loop {
                 pipeline,
                 region,
                 test,
@@ -1047,6 +1153,23 @@ impl Program {
                 dependencies.extend(self.buffer_dependencies(*pipeline, source)?);
                 dependencies.writes.insert(*target);
             }
+            Operation::Choose {
+                condition,
+                outputs,
+                yes,
+                no,
+                ..
+            } => {
+                dependencies.scalar(condition, ScalarSource::resource)?;
+                dependencies.resources.extend(outputs.iter().copied());
+                dependencies.writes.extend(outputs.iter().copied());
+                for member in walk_operations(yes).chain(walk_operations(no)) {
+                    let nested = self.operation_dependencies(member)?;
+                    dependencies
+                        .loop_allocations
+                        .extend(nested.writes.difference(&dependencies.writes).copied());
+                }
+            }
             Operation::Loop {
                 pipeline,
                 region,
@@ -1097,7 +1220,10 @@ impl Program {
                     }
                     *stage
                 } else {
-                    if let Operation::Draw { count: Some(count), .. } = operation {
+                    if let Operation::Draw {
+                        count: Some(count), ..
+                    } = operation
+                    {
                         count.dependencies(&mut dependencies)?;
                     }
                     0

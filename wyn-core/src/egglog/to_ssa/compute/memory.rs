@@ -1,8 +1,8 @@
 //! Resolve the capacities of shader arrays to host expressions and allocate their storage.
 use crate::builtins::catalog;
-use crate::egglog::OptimizeError;
 use crate::egglog::collections::{collection_element, fixed_collection_size};
-use crate::egglog::extract::{Decode, invalid};
+use crate::egglog::extract::{invalid, Decode};
+use crate::egglog::OptimizeError;
 use crate::host::{BufferLen, Expr, ScalarExpr, ScalarSource, ScalarType};
 use crate::interface::lowering::AUTO_STORAGE_SET;
 use crate::interface::publish::{EntryInput, StorageBindingDecl, StorageHost};
@@ -22,6 +22,7 @@ pub(in crate::egglog) enum LoopUpload {
 }
 
 pub(in crate::egglog) struct Arrays {
+    pub dispatch_bindings: LookupMap<TermId, BindingRef>,
     pub inputs: Vec<EntryInput>,
     pub parameters: LookupMap<SymbolId, usize>,
     pub outputs: LookupMap<TermId, BindingRef>,
@@ -30,8 +31,11 @@ pub(in crate::egglog) struct Arrays {
     pub scratch: Vec<StorageBindingDecl>,
     pub next: u32,
     pub prefix_results: LookupMap<TermId, Option<ValueRef>>,
+    pub transfers: LookupMap<TermId, super::producer::Transfer>,
     pub dispatch_output: Option<(TermId, ValueRef)>,
     pub prefix_scalar_reads: LookupMap<TermId, (ScalarExpr, ScalarType)>,
+    pub result_exports: Option<(TermId, Vec<TermId>)>,
+    pub result_extents: ExtentBindings,
     pub fold_input: Option<ValueRef>,
     pub partial_reduction_inputs: LookupMap<TermId, ValueRef>,
     pub reduction_map: Option<super::reduction::ReductionMap>,
@@ -45,6 +49,9 @@ pub(in crate::egglog) struct Arrays {
 
 #[derive(Default, Clone)]
 pub(in crate::egglog) struct ExtentBindings {
+    pub shader_lengths: LookupMap<SymbolId, ValueRef>,
+    pub shader_fields: LookupMap<(SymbolId, u32), ValueRef>,
+    pub reads: LookupMap<TermId, (ScalarExpr, ScalarType)>,
     pub scalar: LookupMap<SymbolId, (ScalarExpr, ScalarType)>,
     pub lengths: LookupMap<SymbolId, ScalarExpr>,
     pub capacities: LookupMap<SymbolId, ScalarExpr>,
@@ -53,6 +60,15 @@ pub(in crate::egglog) struct ExtentBindings {
 }
 
 impl ExtentBindings {
+    pub(in crate::egglog) fn bind_shader_field(&mut self, src: &Decode<'_>, expr: TermId, value: ValueRef) -> Result<(), OptimizeError> {
+        if let ("TupleProj", [_, base, field]) = src.app(expr)? {
+            if let ("Param", [symbol, _]) = src.app(*base)? {
+                self.shader_fields.insert((src.symbol(*symbol)?, src.u32(*field)?), value);
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::egglog) fn bind_fixed_collection(&mut self, symbol: SymbolId, length: u32) {
         let length = ScalarExpr::U32(length);
         self.lengths.insert(symbol, length.clone());
@@ -61,12 +77,37 @@ impl ExtentBindings {
 }
 
 #[derive(Clone)]
-pub(in crate::egglog) struct FlatLayout {
+pub(in crate::egglog) struct FlatLayout<Axes = Vec<ValueRef>> {
     pub binding: BindingRef,
     pub logical_element: Type,
-    pub extents: Vec<ValueRef>,
+    pub extents: Axes,
     pub host_extents: Vec<ScalarExpr>,
     pub count: ScalarExpr,
+}
+
+impl FlatLayout {
+    pub(in crate::egglog) fn tail(&self) -> Self {
+        let host_extents = self.host_extents[1..].to_vec();
+        Self {
+            binding: self.binding,
+            logical_element: self.logical_element.clone(),
+            extents: self.extents[1..].to_vec(),
+            count: super::super::values::extent_product(&host_extents),
+            host_extents,
+        }
+    }
+}
+
+impl<Axes> FlatLayout<Axes> {
+    pub(super) fn with_extents<Other>(&self, extents: Other) -> FlatLayout<Other> {
+        FlatLayout {
+            binding: self.binding,
+            logical_element: self.logical_element.clone(),
+            extents,
+            host_extents: self.host_extents.clone(),
+            count: self.count.clone(),
+        }
+    }
 }
 
 pub(super) fn bytes(count: ScalarExpr, element: &Type) -> Result<BufferLen, OptimizeError> {
@@ -93,6 +134,14 @@ pub(super) fn bytes(count: ScalarExpr, element: &Type) -> Result<BufferLen, Opti
     })
 }
 
+pub(super) fn bound_view_type(binding: BindingRef, element: &Type) -> Type {
+    types::view_array_with_size(
+        &storage_value_type(element),
+        Type::Constructed(TypeName::SizePlaceholder, vec![]),
+        types::buffer_tag(binding),
+    )
+}
+
 pub(in crate::egglog) fn view(
     builder: &mut FuncBuilder,
     binding: BindingRef,
@@ -105,16 +154,29 @@ pub(in crate::egglog) fn view(
                 tag: OpTag::StorageView(PureViewSource::Storage(binding)),
                 operands: vec![ValueRef::Const(ConstantValue::U32(0)), length],
             },
-            types::view_array_with_size(
-                &storage_value_type(element),
-                Type::Constructed(TypeName::SizePlaceholder, vec![]),
-                types::buffer_tag(binding),
-            ),
+            bound_view_type(binding, element),
         )?
         .into())
 }
 
 impl Arrays {
+    pub(super) fn dispatch_binding(&self, destination: TermId) -> Result<BindingRef, OptimizeError> {
+        self.dispatch_bindings
+            .get(&destination)
+            .copied()
+            .ok_or_else(|| invalid("allocated dispatch destination"))
+    }
+
+    /// SSA handles are local to a shader. Only bindings and transfer descriptors cross dispatches.
+    pub(super) fn in_shader<T>(&mut self, emit: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::take(&mut self.prefix_results);
+        let layouts = std::mem::take(&mut self.flat_layouts);
+        let result = emit(self);
+        self.flat_layouts = layouts;
+        self.prefix_results = outer;
+        result
+    }
+
     pub(in crate::egglog) fn scratch_view(
         &mut self,
         builder: &mut FuncBuilder,
@@ -141,7 +203,9 @@ impl Arrays {
                     .output_types
                     .get(&producer)
                     .and_then(|ty| collection_element(types::strip_existentials(ty)));
-                if let Some(row) = abi_row.filter(|row| row.is_array() && types::as_soa_tuple(elem).is_some()) {
+                if let Some(row) =
+                    abi_row.filter(|row| row.is_array() && types::as_soa_tuple(elem).is_some())
+                {
                     let row = crate::interface::results::output_type(&row, elem)
                         .ok_or_else(|| invalid("published row layout"))?;
                     return view(builder, binding, &row, len);
@@ -160,6 +224,25 @@ impl Arrays {
         self.extent_in_scope(src, extent, &ExtentBindings::default())
     }
 
+    pub(super) fn host_axes(
+        &self,
+        src: &Decode<'_>,
+        extent: TermId,
+        scope: &ExtentBindings,
+    ) -> Result<Vec<ScalarExpr>, OptimizeError> {
+        let axes = match src.app(extent)? {
+            ("ShapeExtent", [axes]) => src.vector(*axes)?,
+            _ => std::slice::from_ref(&extent),
+        };
+        axes.iter()
+            .map(|&axis| {
+                self.extent_in_scope(src, axis, scope)?.ok_or_else(|| {
+                    OptimizeError::Output(format!("unbound dispatch dimension {}", src.dag.to_string(axis)))
+                })
+            })
+            .collect()
+    }
+
     pub(in crate::egglog) fn extent_in_scope(
         &self,
         src: &Decode<'_>,
@@ -168,6 +251,43 @@ impl Arrays {
     ) -> Result<Option<ScalarExpr>, OptimizeError> {
         match src.app(extent)? {
             ("FixedExtent", [n]) => Ok(Some(ScalarExpr::U32(src.u32(*n)?))),
+            ("OuterExtent", [extent]) => match src.app(*extent)? {
+                ("ShapeExtent", [axes]) => self.extent_in_scope(
+                    src,
+                    *src.vector(*axes)?.first().ok_or_else(|| invalid("array rank"))?,
+                    scope,
+                ),
+                _ => self.extent_in_scope(src, *extent, scope),
+            },
+            ("ShapeExtent", [_]) => Ok(Some(super::super::values::extent_product(
+                &self.host_axes(src, extent, scope)?,
+            ))),
+            ("WithLength", [symbol, axis, body]) => {
+                let Some(length) = self.extent_in_scope(src, *axis, scope)? else {
+                    return Ok(None);
+                };
+                let mut rebound = scope.clone();
+                rebound.lengths.insert(src.symbol(*symbol)?, length);
+                self.extent_in_scope(src, *body, &rebound)
+            }
+            (head @ ("SlotExtent" | "AxisSlot"), operands) => {
+                let binding = self.dispatch_binding(operands[0])?;
+                let offset = if head == "AxisSlot" {
+                    src.u32(operands[1])?
+                        .checked_mul(4)
+                        .ok_or_else(|| invalid("shape descriptor offset"))?
+                } else {
+                    0
+                };
+                Ok(Some(ScalarExpr::Read {
+                    source: ScalarSource::Binding {
+                        set: binding.set,
+                        binding: binding.binding,
+                    },
+                    offset,
+                    ty: ScalarType::U32,
+                }))
+            }
             (head @ ("InputExtent" | "InputCapacity"), [symbol]) => {
                 let symbol = src.symbol(*symbol)?;
                 let binding = if head == "InputExtent" { &scope.lengths } else { &scope.capacities };
@@ -217,15 +337,39 @@ impl Arrays {
                 };
                 Ok(Some(super::scalar::convert((count, to), ScalarType::U32)?))
             }
+            ("RemainingExtent", [length, start]) => {
+                let (Some(len), Some(start)) = (
+                    self.extent_in_scope(src, *length, scope)?,
+                    self.extent_in_scope(src, *start, scope)?,
+                ) else {
+                    return Ok(None);
+                };
+                if let (ScalarExpr::U32(len), ScalarExpr::U32(start)) = (&len, &start) {
+                    return Ok(Some(ScalarExpr::U32(len.saturating_sub(*start))));
+                }
+                let clamped = ScalarExpr::Apply {
+                    op: "min".into(),
+                    ty: ScalarType::U32,
+                    args: vec![start, len.clone()],
+                };
+                Ok(Some(ScalarExpr::Apply {
+                    op: "sub".into(),
+                    ty: ScalarType::U32,
+                    args: vec![len, clamped],
+                }))
+            }
             ("GroupCountExtent", [domain, width, minimum, maximum]) => {
                 let Some(domain) = self.extent_in_scope(src, *domain, scope)? else {
                     return Ok(None);
                 };
                 Ok(Some(super::reduction::chunk_count(
-                    &domain, src.u32(*width)?, src.u32(*minimum)?, src.u32(*maximum)?,
+                    &domain,
+                    src.u32(*width)?,
+                    src.u32(*minimum)?,
+                    src.u32(*maximum)?,
                 )))
             }
-            ("MaximumExtent", [a, b]) => {
+            (head @ ("MaximumExtent" | "SumExtent"), [a, b]) => {
                 let (Some(a), Some(b)) = (
                     self.extent_in_scope(src, *a, scope)?,
                     self.extent_in_scope(src, *b, scope)?,
@@ -233,7 +377,7 @@ impl Arrays {
                     return Ok(None);
                 };
                 Ok(Some(ScalarExpr::Apply {
-                    op: "max".into(),
+                    op: if head == "SumExtent" { "checked-add" } else { "max" }.into(),
                     ty: ScalarType::U32,
                     args: vec![a, b],
                 }))
@@ -264,7 +408,10 @@ impl Arrays {
         plan.map_or(Ok(None), |extent| self.planned_extent(src, extent))
     }
 
-    pub(in crate::egglog) fn input_length(&self, symbol: SymbolId) -> Result<Option<ScalarExpr>, OptimizeError> {
+    pub(in crate::egglog) fn input_length(
+        &self,
+        symbol: SymbolId,
+    ) -> Result<Option<ScalarExpr>, OptimizeError> {
         let Some(input) = self.parameters.get(&symbol).map(|&i| &self.inputs[i]) else {
             return Ok(None);
         };
@@ -345,7 +492,7 @@ impl Arrays {
         Ok(binding)
     }
 
-    pub(super) fn publish_length(
+    pub(in crate::egglog) fn publish_length(
         &mut self,
         builder: &mut FuncBuilder,
         length: ValueRef,
@@ -385,7 +532,9 @@ impl Arrays {
 
 pub(super) fn input_length_expr(input: &EntryInput) -> Result<ScalarExpr, OptimizeError> {
     if let Some(n) = fixed_collection_size(&input.ty) {
-        return Ok(ScalarExpr::U32(u32::try_from(n).map_err(|_| invalid("input extent"))?));
+        return Ok(ScalarExpr::U32(
+            u32::try_from(n).map_err(|_| invalid("input extent"))?,
+        ));
     }
     let binding = input.storage_binding().ok_or_else(|| invalid("extent input binding"))?;
     let element = input.ty.elem_type().ok_or_else(|| invalid("extent input element"))?;

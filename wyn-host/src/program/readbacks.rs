@@ -133,6 +133,16 @@ impl Readbacks {
                     }
                     self.values.retain(|(resource, ..), _| *resource != allocation.resource());
                 }
+                Operation::Choose {
+                    condition, yes, no, ..
+                } => {
+                    self.scalar(condition, operations);
+                    self.values.clear();
+                    self.operations(program, yes)?;
+                    self.values.clear();
+                    self.operations(program, no)?;
+                    self.values.clear();
+                }
                 Operation::Loop { test, body, .. } => {
                     // A loop may rebind carried buffers, and its test executes after every body.
                     self.values.clear();
@@ -148,7 +158,10 @@ impl Readbacks {
                             self.expression(group, operations);
                         }
                     }
-                    if let Operation::Draw { count: Some(count), .. } = &mut operation {
+                    if let Operation::Draw {
+                        count: Some(count), ..
+                    } = &mut operation
+                    {
                         self.expression(count, operations);
                     }
                     if let Operation::Scalar { value, .. } = &mut operation {

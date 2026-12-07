@@ -127,6 +127,10 @@ fn rust_layout(layout: &ResultLayout) -> TokenStream {
             };
             quote!(ResultLayout::Array {element:Box::new(#element),stride:#stride,length:#length})
         }
+        ResultLayout::BufferSlice { element, stride } => {
+            let element = rust_layout(element);
+            quote!(ResultLayout::BufferSlice {element:Box::new(#element),stride:#stride})
+        }
         ResultLayout::Record { fields, size } | ResultLayout::Tuple { fields, size } => {
             let kind =
                 if matches!(layout, ResultLayout::Record { .. }) { quote!(Record) } else { quote!(Tuple) };

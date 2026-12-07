@@ -20,15 +20,15 @@
 ; A range already supplies elements on demand. A pure map can expose the same
 ; domain without allocating a backing buffer.
 (ruleset virtual-range-sources)
-(relation VirtualRangeSource (Region Expr Expr i64))
+(relation VirtualRangeSource (Region Expr Expr Events))
 (rule ((ActiveRegionMember region event) (ActiveEventInput event slot range)
        (= range (RangeValue t bounds)))
-      ((VirtualRangeSource region range range 1)) :ruleset virtual-range-sources)
+      ((VirtualRangeSource region range range (set-empty))) :ruleset virtual-range-sources)
 (rule ((RectangularMapEvent id mapper range ty) (= range (RangeValue rt bounds))
        (RectangularCallbackRegion mapper body) (= body (RegionDef events orders value))
        (= 0 (set-length events)) (SharedScalar (TypeOf value))
-       (ActiveRegionMember region (Eval id op args types)))
-      ((VirtualRangeSource region (Result id 0) range 2)) :ruleset virtual-range-sources)
+       (ActiveRegionMember region producer) (= producer (Eval id op args types)))
+      ((VirtualRangeSource region (Result id 0) range (set-of producer))) :ruleset virtual-range-sources)
 
 (sort FoldEvents (Set i64))
 (function FoldReadyMembers (Region Expr) ExecutionMembers :merge (set-union old new))

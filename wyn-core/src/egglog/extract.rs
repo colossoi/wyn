@@ -1,11 +1,12 @@
 //! Read typed values and binders from the minimum-cost term DAG.
-use super::{FUNDAMENTAL_TYPES, OptimizeError};
+use super::region::{plan_schedules, Schedule};
+use super::{OptimizeError, FUNDAMENTAL_TYPES};
 use crate::ast::Span;
 use crate::types::{Type, TypeExt};
 use crate::{FunctionId, LookupMap, SymbolId};
 use egglog_engine::extract::{Extractor, TreeAdditiveCostModel};
 use egglog_engine::sort::S;
-use egglog_engine::{Core, EGraph, Read, Term, TermDag, TermId, ast::Literal};
+use egglog_engine::{ast::Literal, Core, EGraph, Read, Term, TermDag, TermId};
 use wyn_module_graph::{ModuleId, TextRange};
 
 pub(super) fn invalid(expected: &str) -> OptimizeError {
@@ -14,6 +15,7 @@ pub(super) fn invalid(expected: &str) -> OptimizeError {
 
 pub(super) enum LengthPublication {
     Host(TermId),
+    AfterReadback(TermId, TermId),
     Layout,
     Device,
 }
@@ -25,11 +27,17 @@ struct CarryExtent {
 
 #[derive(Default)]
 pub(super) struct PhysicalPlan {
+    pub(super) schedules: LookupMap<TermId, Schedule>,
     dispatches: LookupMap<String, TermId>,
     outputs: LookupMap<(TermId, usize), TermId>,
     publications: LookupMap<(TermId, usize), TermId>,
     output_capacities: LookupMap<(TermId, usize), TermId>,
-    packed_buckets: LookupMap<(TermId, usize), TermId>,
+    shapes: LookupMap<TermId, TermId>,
+    inline_rows: crate::LookupSet<TermId>,
+    shared_rectangles: LookupMap<TermId, TermId>,
+    result_axes: LookupMap<TermId, TermId>,
+    packed_result_words: LookupMap<TermId, TermId>,
+    view_writers: LookupMap<TermId, TermId>,
     capacities: LookupMap<TermId, TermId>,
     logical_lengths: LookupMap<TermId, TermId>,
     event_lengths: LookupMap<TermId, TermId>,
@@ -65,7 +73,7 @@ pub(super) struct Extracted {
     pub physical: PhysicalPlan,
 }
 
-pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError> {
+pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeError> {
     let (Some(entry_sort), Some(symbol_sort), Some(region_sort)) = (
         graph.get_sort_by_name("Entry"),
         graph.get_sort_by_name("SymbolId"),
@@ -81,8 +89,8 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
     let event_sort = graph.get_sort_by_name("EventId").ok_or_else(|| invalid("event identity sort"))?;
     let size_sort = graph.get_sort_by_name("Extent").ok_or_else(|| invalid("symbolic extent sort"))?;
     let expr_sort = graph.get_sort_by_name("Expr").ok_or_else(|| invalid("expression sort"))?;
-    let Some(packed_sort) = graph.get_sort_by_name("PackedLayout") else {
-        return Err(invalid("packed layout sort"));
+    let Some(axes_sort) = graph.get_sort_by_name("ArrayAxes") else {
+        return Err(invalid("array axes sort"));
     };
     let carry_path_sort = graph.get_sort_by_name("CarryPath").ok_or_else(|| invalid("carry path sort"))?;
     let host_loop_sort =
@@ -91,8 +99,7 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
         graph.get_sort_by_name("HostScalarTransfer").ok_or_else(|| invalid("host scalar transfer sort"))?;
     let dispatch_sort =
         graph.get_sort_by_name("DispatchPlan").ok_or_else(|| invalid("dispatch plan sort"))?;
-    let row_plan_sort =
-        graph.get_sort_by_name("RowPlan").ok_or_else(|| invalid("row plan sort"))?;
+    let row_plan_sort = graph.get_sort_by_name("RowPlan").ok_or_else(|| invalid("row plan sort"))?;
     let extractor = Extractor::compute_costs_from_rootsorts(
         Some(vec![
             entry_sort.clone(),
@@ -102,7 +109,7 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
             publication_sort.clone(),
             extent_sort.clone(),
             carry_path_sort.clone(),
-            packed_sort.clone(),
+            axes_sort.clone(),
             host_loop_sort.clone(),
             host_scalar_sort.clone(),
             dispatch_sort.clone(),
@@ -125,7 +132,7 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
         order.insert(row.inputs[0], graph.value_to_base::<i64>(row.output));
     })?;
     entry_roots.sort_by_key(|e| order.get(e).copied());
-    let entries =
+    let entries: Vec<_> =
         entry_roots.into_iter().map(|root| extract(root, entry_sort.clone())).collect::<Result<_, _>>()?;
     let mut roots = Vec::with_capacity(graph.get_size("DefinitionBody"));
     graph.function_entries("DefinitionBody", |row| roots.push((row.inputs[0], row.output)))?;
@@ -165,7 +172,6 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
         ("PlannedOutput", producer_sort, &mut physical.outputs),
         ("PublishedLength", publication_sort, &mut physical.publications),
         ("PublishedCapacity", extent_sort, &mut physical.output_capacities),
-        ("PackedBucketLayout", packed_sort, &mut physical.packed_buckets),
     ] {
         let mut rows = Vec::with_capacity(graph.get_size(table));
         graph.function_entries(table, |row| {
@@ -182,6 +188,19 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
                 extract(value, sort.clone())?,
             );
         }
+    }
+    let mut inline = Vec::new();
+    graph.constructor_enodes("InlineRowElements", |row| inline.push(row.children[0]))?;
+    for value in inline {
+        physical.inline_rows.insert(extract(value, expr_sort.clone())?);
+    }
+    let mut shapes = Vec::with_capacity(graph.get_size("PhysicalShape"));
+    graph.function_entries("PhysicalShape", |row| shapes.push((row.inputs[0], row.output)))?;
+    for (value, axes) in shapes {
+        physical.shapes.insert(
+            extract(value, expr_sort.clone())?,
+            extract(axes, axes_sort.clone())?,
+        );
     }
     let mut capacities = Vec::with_capacity(graph.get_size("BufferCapacity"));
     graph.function_entries("BufferCapacity", |row| {
@@ -222,6 +241,22 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
     }
     for (table, sort, map) in [
         ("EventExtent", size_sort.clone(), &mut physical.event_lengths),
+        (
+            "SharedRectangle",
+            expr_sort.clone(),
+            &mut physical.shared_rectangles,
+        ),
+        ("ResultAxes", axes_sort.clone(), &mut physical.result_axes),
+        (
+            "PackedResultWords",
+            size_sort.clone(),
+            &mut physical.packed_result_words,
+        ),
+        (
+            "PublishedViewWriter",
+            event_sort.clone(),
+            &mut physical.view_writers,
+        ),
         ("PlannedRowFold", row_plan_sort.clone(), &mut physical.row_folds),
     ] {
         let mut rows = Vec::with_capacity(graph.get_size(table));
@@ -338,6 +373,17 @@ pub(super) fn extract_program(graph: &EGraph) -> Result<Extracted, OptimizeError
             );
         })?;
     }
+    let roots = entries
+        .iter()
+        .chain(definitions.values())
+        .chain(physical.dispatches.values())
+        .chain(physical.row_folds.values())
+        .chain(physical.extent_instructions.values())
+        .chain(physical.loop_predicates.values())
+        .copied()
+        .chain(physical.host_loop_uploads.values().flatten().map(|&(_, upload)| upload))
+        .chain(physical.host_map_uploads.values().flatten().map(|&(_, _, upload)| upload));
+    physical.schedules = plan_schedules(graph, &dag, roots)?;
     Ok(Extracted {
         entries,
         definitions,
@@ -417,23 +463,30 @@ impl Decode<'_> {
         self.graph.read(|db| Ok(db.contains("DrawOutputLength", (name, slot as i64))?))
     }
 
+    pub(super) fn row_plan(&self, event: TermId) -> Option<TermId> {
+        self.physical.row_folds.get(&event).copied()
+    }
+
     pub(super) fn row_fold(&self, event: TermId) -> Result<TermId, OptimizeError> {
-        self.physical.row_folds.get(&event).copied().ok_or_else(|| invalid("row fold plan"))
+        self.row_plan(event).ok_or_else(|| invalid("row fold plan"))
     }
 
     pub(super) fn published_length(
         &self,
         entry: TermId,
         slot: usize,
-    ) -> Result<LengthPublication, OptimizeError> {
-        let &value =
-            self.physical.publications.get(&(entry, slot)).ok_or_else(|| invalid("output length plan"))?;
-        match self.app(value)? {
-            ("HostLength", [extent]) => Ok(LengthPublication::Host(*extent)),
-            ("LayoutLength", []) => Ok(LengthPublication::Layout),
-            ("DeviceLength", []) => Ok(LengthPublication::Device),
-            _ => Err(invalid("output length publication")),
-        }
+    ) -> Result<Option<LengthPublication>, OptimizeError> {
+        let Some(&value) = self.physical.publications.get(&(entry, slot)) else {
+            return Ok(None);
+        };
+        let plan = match self.app(value)? {
+            ("HostLength", [extent]) => LengthPublication::Host(*extent),
+            ("AfterReadback", [scalar, extent]) => LengthPublication::AfterReadback(*scalar, *extent),
+            ("LayoutLength", []) => LengthPublication::Layout,
+            ("DeviceLength", []) => LengthPublication::Device,
+            _ => return Err(invalid("output length publication")),
+        };
+        Ok(Some(plan))
     }
 
     pub(super) fn published_capacity(&self, entry: TermId, slot: usize) -> Result<TermId, OptimizeError> {
@@ -448,8 +501,28 @@ impl Decode<'_> {
         self.physical.capacities.get(&event).copied()
     }
 
-    pub(super) fn packed_bucket(&self, entry: TermId, slot: usize) -> Option<TermId> {
-        self.physical.packed_buckets.get(&(entry, slot)).copied()
+    pub(super) fn packed_result_words(&self, event: TermId) -> Option<TermId> {
+        self.physical.packed_result_words.get(&event).copied()
+    }
+
+    pub(super) fn result_axes(&self, event: TermId) -> Option<TermId> {
+        self.physical.result_axes.get(&event).copied()
+    }
+
+    pub(super) fn shared_rectangle(&self, event: TermId) -> Option<TermId> {
+        self.physical.shared_rectangles.get(&event).copied()
+    }
+
+    pub(super) fn storage_writer(&self, output: TermId) -> TermId {
+        self.physical.view_writers.get(&output).copied().unwrap_or(output)
+    }
+
+    pub(super) fn inline_rows(&self, value: TermId) -> bool {
+        self.physical.inline_rows.contains(&value)
+    }
+
+    pub(super) fn physical_shape(&self, value: TermId) -> Option<TermId> {
+        self.physical.shapes.get(&value).copied()
     }
 
     pub(super) fn planned_length(&self, value: TermId) -> Option<TermId> {
@@ -496,7 +569,11 @@ impl Decode<'_> {
         self.physical.initial_lengths.get(&(event, field)).copied()
     }
 
-    pub(super) fn carry_type(&self, event: TermId, mut declared: Type) -> Result<Type, OptimizeError> {
+    pub(super) fn fixed_value_type(
+        &self,
+        event: TermId,
+        mut declared: Type,
+    ) -> Result<Type, OptimizeError> {
         if let Some(extents) = self.physical.fixed_carries.get(&event) {
             for &CarryExtent { mut path, size } in extents {
                 let mut fields = Vec::new();
@@ -574,16 +651,10 @@ impl Decode<'_> {
     }
 
     pub(super) fn app(&self, id: TermId) -> Result<(&str, &[TermId]), OptimizeError> {
-        match self.dag.get(id) {
-            Term::App(head, args) => Ok((head, args)),
-            _ => Err(invalid("constructor")),
-        }
+        app(self.dag, id)
     }
     pub(super) fn vector(&self, id: TermId) -> Result<&[TermId], OptimizeError> {
-        match self.app(id)? {
-            ("vec-of", fields) | ("vec-empty", fields @ []) => Ok(fields),
-            _ => Err(invalid("vector")),
-        }
+        vector(self.dag, id)
     }
     pub(super) fn text(&self, id: TermId) -> Result<&str, OptimizeError> {
         match self.dag.get(id) {
@@ -592,10 +663,7 @@ impl Decode<'_> {
         }
     }
     pub(super) fn number(&self, id: TermId) -> Result<i64, OptimizeError> {
-        match self.dag.get(id) {
-            Term::Lit(Literal::Int(n)) => Ok(*n),
-            _ => Err(invalid("integer")),
-        }
+        number(self.dag, id)
     }
     pub(super) fn u32(&self, id: TermId) -> Result<u32, OptimizeError> {
         self.number(id)?.try_into().map_err(|_| invalid("u32"))
@@ -629,13 +697,7 @@ impl Decode<'_> {
     }
 
     pub(super) fn event_number(&self, id: TermId) -> Result<i64, OptimizeError> {
-        let ("Ev", [number]) = self.app(id)? else {
-            return Err(invalid("event identity"));
-        };
-        match self.dag.get(*number) {
-            Term::Lit(Literal::Int(value)) => Ok(*value),
-            _ => Err(invalid("event number")),
-        }
+        event_number(self.dag, id)
     }
 
     pub(super) fn usize(&self, id: TermId) -> Result<usize, OptimizeError> {
@@ -691,4 +753,32 @@ impl Decode<'_> {
         };
         Ok(SymbolId(self.u32(*n)?))
     }
+}
+
+pub(super) fn app(dag: &TermDag, id: TermId) -> Result<(&str, &[TermId]), OptimizeError> {
+    match dag.get(id) {
+        Term::App(head, args) => Ok((head, args)),
+        _ => Err(invalid("constructor")),
+    }
+}
+
+pub(super) fn vector(dag: &TermDag, id: TermId) -> Result<&[TermId], OptimizeError> {
+    match app(dag, id)? {
+        ("vec-of", fields) | ("vec-empty", fields @ []) => Ok(fields),
+        _ => Err(invalid("vector")),
+    }
+}
+
+pub(super) fn number(dag: &TermDag, id: TermId) -> Result<i64, OptimizeError> {
+    match dag.get(id) {
+        Term::Lit(Literal::Int(n)) => Ok(*n),
+        _ => Err(invalid("integer")),
+    }
+}
+
+pub(super) fn event_number(dag: &TermDag, id: TermId) -> Result<i64, OptimizeError> {
+    let ("Ev", [n]) = app(dag, id)? else {
+        return Err(invalid("event identity"));
+    };
+    number(dag, *n)
 }

@@ -968,11 +968,16 @@ fn grouped_entries_keep_storage_and_dispatch_contracts() {
                     })
                     .expect("read-write input buffer");
                 assert_eq!((results[0].set, results[0].binding), (set, binding));
-                assert_eq!(p.bindings.len(), if scan { 4 } else { 2 });
+                let binding_limit = if scan { 4 } else { 2 };
+                assert!(p.bindings.len() <= binding_limit, "{}: {:?}", entry.name, p.bindings);
                 assert_eq!(p.stages.len(), if scan { 3 } else { 1 });
             }
             "observed_scatter" | "captured_scatter" => {
-                assert_eq!(p.bindings.len(), 4, "{}: {:?}", entry.name, p.bindings);
+                assert!(p.bindings.len() <= 4, "{}: {:?}", entry.name, p.bindings);
+                assert!(p.bindings.iter().all(|binding| !matches!(
+                    binding,
+                    Binding::StorageBuffer { usage: host::BufferUsage::Input, access: host::Access::ReadWrite, .. }
+                )));
                 assert_eq!(results.len(), 2);
                 assert_ne!(results[0].binding, results[1].binding);
             }

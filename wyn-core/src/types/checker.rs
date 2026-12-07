@@ -4174,7 +4174,7 @@ impl<'a> TypeChecker<'a> {
         // from the callee's diet: a fresh local array is consumable, an
         // observing parameter is not, though both have the same value type.
         let checkpoint = self.context.len();
-        if size::unify(&mut self.context, &arg_for_check, &param_applied).is_err() {
+        if size::unify_argument(&mut self.context, &arg_for_check, &param_applied).is_err() {
             self.context.rollback(checkpoint);
             let base = format!(
                 "Function argument type mismatch at argument {}: expected {}, got {}",

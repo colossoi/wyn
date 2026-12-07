@@ -50,9 +50,9 @@ fn dispatch_loops_share_product_carries_and_control_across_backends() {
                 matches!(loop_.control, DispatchLoopControl::Counted { .. }),
                 counted
             );
-            // The counted loop carries two array payload/descriptor pairs and a
-            // scalar. The while loop carries one pair, two scalars, and its predicate.
-            assert_eq!(loop_.carried.len(), 5, "{name}");
+            // The counted loop carries two array payload/descriptor pairs and a scalar.
+            // The while loop carries one pair and two scalars. Its test computes the predicate.
+            assert_eq!(loop_.carried.len(), if counted { 5 } else { 4 }, "{name}");
         }
         let nested = program.entries.iter().find(|entry| entry.name == "nested_runtime").unwrap();
         let Some(Operation::Loop { region, body, .. }) =
@@ -121,7 +121,11 @@ fn dispatch_loops_share_product_carries_and_control_across_backends() {
             let Pipeline::Compute(pipeline) = &program.interface.pipelines[loop_.pipeline] else {
                 panic!("compute loop");
             };
-            assert!(loop_.body.iter().any(|&stage| pipeline.stages[stage].workgroup_size.0 > 1));
+            assert!(
+                loop_.body.iter().any(|&stage| pipeline.stages[stage].workgroup_size.0 > 1),
+                "{} must issue a parallel dispatch in its loop body",
+                pipeline.stages[loop_.setup].owner
+            );
         }
         let whl = program.to_whl("loop-products", format).unwrap();
         wyn_host_interp::Program::parse(&whl).unwrap();

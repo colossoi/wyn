@@ -73,7 +73,7 @@ pub(crate) struct ParameterBlock {
     pub members: Vec<ParameterMember>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ParameterMember {
     pub name: String,
     pub push_constant_offset: u32,

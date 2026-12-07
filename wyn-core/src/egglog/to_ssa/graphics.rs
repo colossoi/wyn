@@ -238,6 +238,14 @@ pub(super) fn lower(
     })
 }
 
+pub(super) fn compute_output_name(entry: &str, slot: usize, multiple_outputs: bool) -> String {
+    if multiple_outputs {
+        format!("{entry}_compute_output_{slot}")
+    } else {
+        format!("{entry}_compute_output")
+    }
+}
+
 fn draw_buffer(src: &Decode<'_>, id: TermId) -> Result<DrawBufferRef, OptimizeError> {
     let (name, resource, set, binding) = match src.app(id)? {
         ("InputDrawBuffer", [name, set, binding]) => (
@@ -252,9 +260,9 @@ fn draw_buffer(src: &Decode<'_>, id: TermId) -> Result<DrawBufferRef, OptimizeEr
             src.u32(*set)?,
             src.u32(*binding)?,
         ),
-        ("ResultDrawBuffer", [entry, slot]) => {
+        ("ResultDrawBuffer", [entry, slot_term]) => {
             let entry = src.text(*entry)?;
-            let slot = src.number(*slot)?;
+            let slot = src.number(*slot_term)?;
             let (set, binding, has_later) = src.graph.read(|db| -> Result<_, OptimizeError> {
                 let Some(resource) = db.lookup("ComputeOutputBuffer", (entry, slot))? else {
                     return Err(OptimizeError::Output(format!(
@@ -277,11 +285,7 @@ fn draw_buffer(src: &Decode<'_>, id: TermId) -> Result<DrawBufferRef, OptimizeEr
                     db.lookup("ComputeOutputBuffer", (entry, 1_i64))?.is_some(),
                 ))
             })?;
-            let name = if has_later {
-                format!("{entry}_compute_output_{slot}")
-            } else {
-                format!("{entry}_compute_output")
-            };
+            let name = compute_output_name(entry, src.usize(*slot_term)?, has_later);
             (name.clone(), Some(name), set, binding)
         }
         _ => return Err(invalid("draw buffer")),

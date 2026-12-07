@@ -169,3 +169,27 @@
 6.225 s | Release wyn build on unchanged TinyPorto, shared virtual row sources, collective emission, and short-row selection, run 1 of 3.
 5.464 s | Release wyn build on unchanged TinyPorto, shared virtual row sources, collective emission, and short-row selection, run 2 of 3.
 5.465 s | Release wyn build on unchanged TinyPorto, shared virtual row sources, collective emission, and short-row selection, run 3 of 3.
+6.467 s | Release wyn build on unchanged TinyPorto, dense rectangular literals, selected branch axes, result field bindings and post-dispatch shape publication, run 1 of 3.
+5.512 s | Release wyn build on unchanged TinyPorto, dense rectangular literals, selected branch axes, result field bindings and post-dispatch shape publication, run 2 of 3.
+5.706 s | Release wyn build on unchanged TinyPorto, dense rectangular literals, selected branch axes, result field bindings and post-dispatch shape publication, run 3 of 3.
+6.374 s | Release wyn build on unchanged TinyPorto, common compute dispatch selection, explicit scan and fold stages, scheduled host branches and repeats, dense rectangular layout, run 1 of 3.
+5.670 s | Release wyn build on unchanged TinyPorto, common compute dispatch selection, explicit scan and fold stages, scheduled host branches and repeats, dense rectangular layout, run 2 of 3.
+5.704 s | Release wyn build on unchanged TinyPorto, common compute dispatch selection, explicit scan and fold stages, scheduled host branches and repeats, dense rectangular layout, run 3 of 3.
+6.512 s | Release wyn build on unchanged TinyPorto, recursive region scheduler with WGSL branch bindings, carried extents and fold phase repairs, run 1 of 3.
+5.566 s | Release wyn build on unchanged TinyPorto, recursive region scheduler with WGSL branch bindings, carried extents and fold phase repairs, run 2 of 3.
+5.632 s | Release wyn build on unchanged TinyPorto, recursive region scheduler with WGSL branch bindings, carried extents and fold phase repairs, run 3 of 3.
+6.119 s | Release wyn build on unchanged TinyPorto, scoped dispatch publications, stable output ABI, row launch priority and shared WGSL parameter bindings, run 1 of 3.
+5.575 s | Release wyn build on unchanged TinyPorto, scoped dispatch publications, stable output ABI, row launch priority and shared WGSL parameter bindings, run 2 of 3.
+5.622 s | Release wyn build on unchanged TinyPorto, scoped dispatch publications, stable output ABI, row launch priority and shared WGSL parameter bindings, run 3 of 3.
+6.637 s | Release wyn build on unchanged TinyPorto, completed outputs, host-visible rectangular extents and fixed carry lengths, run 1 of 3.
+5.936 s | Release wyn build on unchanged TinyPorto, completed outputs, host-visible rectangular extents and fixed carry lengths, run 2 of 3.
+5.960 s | Release wyn build on unchanged TinyPorto, completed outputs, host-visible rectangular extents and fixed carry lengths, run 3 of 3.
+6.198 s | Release wyn build on unchanged TinyPorto, explicit row carry extents, direct scalar publication and dependency-ordered predecessor groups, run 1 of 3.
+5.642 s | Release wyn build on unchanged TinyPorto, explicit row carry extents, direct scalar publication and dependency-ordered predecessor groups, run 2 of 3.
+5.613 s | Release wyn build on unchanged TinyPorto, explicit row carry extents, direct scalar publication and dependency-ordered predecessor groups, run 3 of 3.
+6.148 s | Release wyn build on unchanged TinyPorto, invariant host lengths and parallel region writers, full gate passed, run 1 of 3.
+5.650 s | Release wyn build on unchanged TinyPorto, invariant host lengths and parallel region writers, full gate passed, run 2 of 3.
+5.728 s | Release wyn build on unchanged TinyPorto, invariant host lengths and parallel region writers, full gate passed, run 3 of 3.
+6.985 s | Release wyn build on unchanged TinyPorto, common bound scan plan, active return index, shared extent bindings and filter boundary publication, run 1 of 3.
+6.065 s | Release wyn build on unchanged TinyPorto, common bound scan plan, active return index, shared extent bindings and filter boundary publication, run 2 of 3.
+6.156 s | Release wyn build on unchanged TinyPorto, common bound scan plan, active return index, shared extent bindings and filter boundary publication, run 3 of 3.

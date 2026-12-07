@@ -9,6 +9,7 @@ pub struct ModuleInterface {
     /// Scalar evaluations ordered at their consuming or replaced dispatch sites.
     pub scalar_tasks: Vec<ScalarTask>,
     pub dispatch_loops: Vec<DispatchLoop>,
+    pub dispatch_branches: Vec<DispatchBranch>,
     pub buffer_joins: Vec<BufferJoin>,
     /// Individual pipelines in this program (one per top-level entry or multi-dispatch SOAC).
     pub pipelines: Vec<Pipeline>,
@@ -94,6 +95,16 @@ pub struct DispatchLoop {
     pub control: DispatchLoopControl,
     /// Simultaneous resource rebinding at entry and after each iteration.
     pub carried: Vec<LoopCarry>,
+}
+
+/// Half-open, contiguous stage ranges in a selected host conditional.
+#[derive(Debug, Clone)]
+pub struct DispatchBranch {
+    pub pipeline: usize,
+    pub yes: std::ops::Range<usize>,
+    pub no: std::ops::Range<usize>,
+    pub condition: ScalarExpr,
+    pub outputs: Vec<ScalarSource>,
 }
 
 #[derive(Debug, Clone)]
@@ -186,10 +197,14 @@ impl FrameGraph {
 
     /// Read out selected loop bodies contiguously, keeping all dependencies.
     /// A cycle between a loop and an outer pass makes that grouping invalid.
-    pub(crate) fn execution_order(&self, loops: &[DispatchLoop]) -> Result<Vec<usize>, String> {
+    pub(crate) fn execution_order(
+        &self,
+        loops: &[DispatchLoop],
+        branches: &[DispatchBranch],
+    ) -> Result<Vec<usize>, String> {
         let mut order =
             self.topological_order().map_err(|cycle| format!("cyclic pass dependencies: {cycle:?}"))?;
-        if loops.is_empty() {
+        if loops.is_empty() && branches.is_empty() {
             return Ok(order);
         }
         let indices: BTreeMap<_, _> = self
@@ -233,10 +248,24 @@ impl FrameGraph {
                 break;
             }
         }
+        for branch in branches {
+            if branch.yes.start == branch.no.end || branch.yes.end != branch.no.start {
+                return Err("invalid conditional dispatch ranges".into());
+            }
+            let mut group = std::collections::BTreeSet::new();
+            for stage in branch.yes.clone().chain(branch.no.clone()) {
+                let index = *indices
+                    .get(&(branch.pipeline, stage))
+                    .ok_or("conditional stage has no published pass")?;
+                group.insert(index);
+            }
+            starts.push(indices[&(branch.pipeline, branch.yes.start)]);
+            members.push(group);
+        }
         for a in 0..members.len() {
             for b in 0..a {
                 if !members[a].is_disjoint(&members[b])
-                    && (members[a] == members[b]
+                    && ((a < loops.len() && b < loops.len() && members[a] == members[b])
                         || (!members[a].is_subset(&members[b]) && !members[b].is_subset(&members[a])))
                 {
                     return Err(format!(
@@ -245,7 +274,7 @@ impl FrameGraph {
                 }
             }
         }
-        let mut nesting: Vec<_> = (0..loops.len()).collect();
+        let mut nesting: Vec<_> = (0..members.len()).collect();
         nesting.sort_by_key(|&index| members[index].len());
         let mut units: Vec<_> = (0..self.passes.len()).collect();
         for region in nesting {

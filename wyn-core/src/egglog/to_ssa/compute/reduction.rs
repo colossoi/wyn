@@ -1,24 +1,24 @@
 //! Lower the two dispatches selected for a storage-backed reduction.
-use super::extent_expr;
-use super::memory::{Arrays, view};
 use super::super::graphics::bind_inputs;
 use super::super::values::{
-    ArrayPlace, callback_body, chunk_bounds, combine_reduction, guard_if, invocation_value,
-    lower_pure_value, lower_reduction_chunk, project_field, read_reduction_element, reduce_workgroup,
-    store, workgroup_geometry,
+    callback_body, chunk_bounds, combine_reduction, guard_if, invocation_value, lower_pure_value,
+    lower_reduction_chunk, project_field, read_reduction_element, reduce_workgroup, store,
+    workgroup_geometry, ArrayPlace,
 };
-use crate::{BindingRef, EntryId, LookupMap, ResourceAccess, SymbolId};
-use crate::ast::Span;
+use super::dispatch::member_ids;
+use super::extent_expr;
+use super::memory::{view, Arrays};
+use super::region::finish;
 use crate::builtins::catalog;
+use crate::egglog::extract::{invalid, Decode};
 use crate::egglog::OptimizeError;
-use crate::egglog::extract::{Decode, invalid};
-use crate::flow::ExecutionModel;
 use crate::host::{DispatchSize, Expr, ModuleInterface, ScalarExpr, ScalarSource, ScalarTask, ScalarType};
 use crate::interface::publish::EntryPoint;
 use crate::op::{BinaryOperator, OpTag};
 use crate::ssa::builder::FuncBuilder;
-use crate::ssa::types::{ConstantValue, InstKind, PlaceId, Terminator, ValueRef};
+use crate::ssa::types::{ConstantValue, InstKind, PlaceId, ValueRef};
 use crate::types::{self, Type, TypeExt, TypeName};
+use crate::{BindingRef, EntryId, ResourceAccess, SymbolId};
 use egglog_engine::TermId;
 
 pub(in crate::egglog) struct ReductionMap {
@@ -30,8 +30,27 @@ pub(in crate::egglog) struct ReductionMap {
 pub(super) struct ChunkPhase {
     pub entry: EntryPoint,
     pub dispatch: DispatchSize,
-    pub partials: Vec<BindingRef>,
+    pub partials: Vec<PartialReduction>,
     pub source_binding: BindingRef,
+}
+
+pub(super) struct PartialReduction {
+    event: TermId,
+    pub binding: BindingRef,
+    element: Type,
+}
+
+pub(super) fn bind_partials(
+    builder: &mut FuncBuilder,
+    arrays: &mut Arrays,
+    partials: &[PartialReduction],
+) -> Result<(), OptimizeError> {
+    for partial in partials {
+        let count = physical_length(builder, partial.binding)?;
+        let input = view(builder, partial.binding, &partial.element, count)?;
+        arrays.partial_reduction_inputs.insert(partial.event, input);
+    }
+    Ok(())
 }
 
 pub(super) fn chunks(
@@ -39,23 +58,24 @@ pub(super) fn chunks(
     name: &str,
     region: TermId,
     params: &[(SymbolId, Type)],
-    combine: &mut FuncBuilder,
-    locals: &LookupMap<SymbolId, ValueRef>,
     arrays: &mut Arrays,
     module: &mut ModuleInterface,
     id: EntryId,
     width: u32,
+    selected: Option<TermId>,
 ) -> Result<ChunkPhase, OptimizeError> {
     let schedule = src.schedule(region)?;
-    let map_id = src.fused_reduction_map(name)?;
+    let selected = selected.map(|events| member_ids(src, events)).transpose()?;
     let mut map = None;
     let mut reductions = Vec::with_capacity(schedule.events.len());
-    for event in schedule.events {
-        if arrays.prefix_results.contains_key(&event.id) {
+    for &event in &schedule.events {
+        if selected.as_ref().is_some_and(|ids| !ids.contains(&event.id))
+            || arrays.prefix_results.contains_key(&event.id)
+        {
             continue;
         }
         let args = src.vector(event.args)?;
-        if map_id == Some(src.event_number(event.id)?) {
+        if src.event_has_plan(event.id, "StagedFoldMap")? {
             let [domain, captures @ ..] = args else {
                 return Err(invalid("fused reduction map arguments"));
             };
@@ -94,12 +114,14 @@ pub(super) fn chunks(
         return Err(invalid("storage-backed reduction"));
     };
     let symbol = src.symbol(*symbol)?;
-    let input = *locals.get(&symbol).ok_or_else(|| invalid("reduction input parameter"))?;
-    let physical = combine.func().value_ref_type(input);
-    let source_binding =
-        types::array_view_buffer(&physical).ok_or_else(|| invalid("reduction input binding"))?;
+    let Some(input) = arrays.parameters.get(&symbol).and_then(|&index| arrays.inputs.get(index)) else {
+        return Err(invalid("reduction input parameter"));
+    };
+    let source_binding = input.storage_binding().ok_or_else(|| invalid("reduction input binding"))?;
+    let input_element = input.ty.elem_type().ok_or_else(|| invalid("reduction element"))?.clone();
     let count = arrays.input_length(symbol)?.ok_or_else(|| invalid("staged reduction extent"))?;
-    let stage_name = format!("{name}_chunks");
+    let stage_name =
+        if selected.is_some() { format!("{name}_{}_chunks", id.0) } else { format!("{name}_chunks") };
     let uint = Type::Constructed(TypeName::UInt(32), vec![]);
     let one = ValueRef::Const(ConstantValue::U32(1));
     let zero = ValueRef::Const(ConstantValue::U32(0));
@@ -112,6 +134,7 @@ pub(super) fn chunks(
         arrays.inputs.iter().map(|i| i.ty.clone()).collect(),
         types::unit(),
     );
+    builder.track_buffer_accesses();
     let (locals, mut accesses) = bind_inputs(src, &mut builder, &arrays.inputs, params, region)?;
     let length = if let ScalarExpr::U32(length) = &count {
         ValueRef::Const(ConstantValue::U32(*length))
@@ -132,7 +155,7 @@ pub(super) fn chunks(
         let extent = view(&mut builder, metadata, &uint, one)?;
         ArrayPlace::Value(extent).read(&mut builder, zero, &uint)?
     };
-    let input_element = physical.elem_type().ok_or_else(|| invalid("reduction element"))?;
+    let input_element = &input_element;
     if let Some((_, _, callback, captures)) = map {
         let (params, body) = callback_body(src, callback)?;
         if params.len() != captures.len() + 1 {
@@ -162,36 +185,33 @@ pub(super) fn chunks(
             arrays,
             width,
         )?],
-        [(a, _, first), (b, _, second)] => {
-            let mut callbacks = Vec::with_capacity(2);
-            for event in [a, b] {
+        group => {
+            let mut callbacks = Vec::with_capacity(group.len());
+            let mut seeds = Vec::with_capacity(group.len());
+            for (event, _, element) in group {
                 let ("Reduce", [callback]) = src.app(event.op)? else {
-                    return Err(invalid("paired reduction"));
+                    return Err(invalid("grouped reduction"));
                 };
                 let [neutral, _] = src.vector(event.args)? else {
-                    return Err(invalid("paired reduction seed"));
+                    return Err(invalid("grouped reduction seed"));
                 };
-                let neutral = lower_pure_value(src, &mut builder, locals.clone(), *neutral)?;
+                seeds.push(lower_pure_value(src, &mut builder, locals.clone(), *neutral)?);
                 let (params, body) = callback_body(src, *callback)?;
-                callbacks.push((params, body, neutral));
+                callbacks.push((params, body, element));
             }
-            let [(a_params, a_body, a_neutral), (b_params, b_body, b_neutral)] = callbacks.as_slice()
-            else {
-                return Err(invalid("paired reduction combiner"));
-            };
-            let combined = Type::Constructed(TypeName::Tuple(2), vec![first.clone(), second.clone()]);
-            let pair = |builder: &mut FuncBuilder, a, b| -> Result<ValueRef, OptimizeError> {
+            let combined = types::tuple(group.iter().map(|(_, _, ty)| ty.clone()).collect());
+            let tuple = |builder: &mut FuncBuilder, operands| -> Result<ValueRef, OptimizeError> {
                 Ok(builder
                     .push_inst(
                         InstKind::Op {
                             tag: OpTag::Tuple,
-                            operands: vec![a, b],
+                            operands,
                         },
                         combined.clone(),
                     )?
                     .into())
             };
-            let neutral = pair(&mut builder, *a_neutral, *b_neutral)?;
+            let neutral = tuple(&mut builder, seeds)?;
             let (start, count) = chunk_bounds(&mut builder, length, group_id, groups)?;
             let value = reduce_workgroup(
                 &mut builder,
@@ -209,24 +229,24 @@ pub(super) fn chunks(
                         input_element,
                         arrays.reduction_map.as_ref(),
                     )?;
-                    pair(builder, value, value)
+                    tuple(builder, vec![value; group.len()])
                 },
                 |builder, left, right| {
-                    let a_left = project_field(builder, left, 0, first)?;
-                    let a_right = project_field(builder, right, 0, first)?;
-                    let b_left = project_field(builder, left, 1, second)?;
-                    let b_right = project_field(builder, right, 1, second)?;
-                    let a = combine_reduction(src, builder, a_params, *a_body, &[], a_left, a_right)?;
-                    let b = combine_reduction(src, builder, b_params, *b_body, &[], b_left, b_right)?;
-                    pair(builder, a, b)
+                    let mut fields = Vec::with_capacity(group.len());
+                    for (i, (params, body, ty)) in callbacks.iter().enumerate() {
+                        let a = project_field(builder, left, i as u32, ty)?;
+                        let b = project_field(builder, right, i as u32, ty)?;
+                        fields.push(combine_reduction(src, builder, params, *body, &[], a, b)?);
+                    }
+                    tuple(builder, fields)
                 },
             )?;
-            vec![
-                project_field(&mut builder, value, 0, first)?,
-                project_field(&mut builder, value, 1, second)?,
-            ]
+            group
+                .iter()
+                .enumerate()
+                .map(|(i, (_, _, ty))| project_field(&mut builder, value, i as u32, ty))
+                .collect::<Result<_, _>>()?
         }
-        _ => return Err(invalid("one or two staged reductions")),
     };
     for (((_, _, element), &partial), value) in reductions.iter().zip(&partials).zip(values) {
         let partial_view = view(&mut builder, partial, element, groups)?;
@@ -234,26 +254,17 @@ pub(super) fn chunks(
         write_from_leader(&mut builder, place, value)?;
         accesses.insert(partial, ResourceAccess::Write);
     }
-    builder.terminate(Terminator::Return(None))?;
-    let entry = EntryPoint {
-        id,
-        name: stage_name,
-        execution_model: ExecutionModel::Compute {
-            local_size: (width, 1, 1),
-        },
-        body: builder.finish()?,
-        parameter_inputs: (0..arrays.inputs.len()).map(|i| vec![i]).collect(),
-        inputs: arrays.inputs.clone(),
-        outputs: vec![],
-        storage_bindings: arrays.scratch.clone(),
-        stage_descriptor_storage_accesses: accesses.clone(),
-        pipeline_storage_accesses: accesses,
-        span: Span::generated(),
-    };
-    for ((event, _, element), &partial) in reductions.iter().zip(&partials) {
-        let count = physical_length(combine, partial)?;
-        arrays.partial_reduction_inputs.insert(event.id, view(combine, partial, element, count)?);
-    }
+    let entry = finish(stage_name, id, width, builder, accesses, arrays)?;
+    arrays.partial_reduction_inputs.clear();
+    let partials = reductions
+        .into_iter()
+        .zip(partials)
+        .map(|((event, _, element), binding)| PartialReduction {
+            event: event.id,
+            binding,
+            element,
+        })
+        .collect();
     arrays.reduction_map = None;
     arrays.skipped_reduction_map = map.map(|(producer, ..)| producer);
     let dispatch = grid_dispatch(arrays.grid, count, group_count);

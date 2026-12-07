@@ -1,7 +1,7 @@
 //! The mid-end owns the egglog graph from TLC import through SSA extraction.
-use crate::PipelineTopologyPolicy;
 use crate::ssa::builder::BuilderError;
 use crate::types::TypeName;
+use crate::PipelineTopologyPolicy;
 use egglog_engine::EGraph;
 use std::marker::PhantomData;
 use wyn_base::timing;
@@ -16,7 +16,7 @@ mod optimization;
 mod region;
 mod to_ssa;
 
-pub use from_tlc::{TlcTerm, from_tlc};
+pub use from_tlc::{from_tlc, TlcTerm};
 pub use to_ssa::to_ssa;
 
 const FUNDAMENTAL_TYPES: &[(TypeName, &str)] = &[
@@ -81,6 +81,11 @@ pub fn fuse(mut program: Program<Imported>) -> Result<Program<Fused>, OptimizeEr
     timing::time("egglog / row shapes", || {
         program.graph.parse_and_run_program(Some("row shapes".into()), include_str!("row_shapes.egg"))
     })?;
+    if program.graph.get_size("UnequalRowExtents") != 0 {
+        return Err(OptimizeError::Output(
+            "array literal rows must have the same shape".into(),
+        ));
+    }
     if program.graph.get_size("VaryingRows") != 0 {
         return Err(OptimizeError::Output(
             "map callback results must have the same array shape".into(),
@@ -177,7 +182,7 @@ pub fn schedule_with_cost_model(
                 include_str!("subgroups.egg"),
             )?;
         }
-        program.graph.parse_and_run_program(None, "(run-schedule row-collective-launch execution-geometry)")
+        program.graph.parse_and_run_program(None, "(run-schedule row-collective-launch (saturate row-region-launch) invocation-row-launch pointwise-launch grid-stride-default execution-geometry)")
     })?;
     Ok(program.advance())
 }
@@ -222,10 +227,6 @@ pub fn prepare_host(
                 "(run-schedule (saturate storage-index-planning))",
             ),
             (
-                "egglog / dispatch scheduling",
-                "(run-schedule dispatch-scheduling)",
-            ),
-            (
                 "egglog / virtual array planning",
                 "(run-schedule stream-fold-analysis (saturate stream-fold-plans))",
             ),
@@ -246,7 +247,6 @@ pub fn prepare_host(
         if timing::enabled() {
             for table in [
                 "FilterHandoffCandidate",
-                "EntryDispatches",
                 "SliceWindowCandidate",
                 "VirtualMapCandidate",
                 "ValidSliceWindow",
@@ -267,10 +267,10 @@ pub fn prepare_host(
         }
         Ok::<(), OptimizeError>(())
     })?;
-    timing::time("egglog / packed bucket results", || {
+    timing::time("egglog / rectangular output shapes", || {
         program.graph.parse_and_run_program(
-            Some("packed bucket results".into()),
-            include_str!("bucket_plan.egg"),
+            Some("rectangular output shapes".into()),
+            include_str!("rectangular_shapes.egg"),
         )
     })?;
     timing::time("egglog / host execution", || {
@@ -282,12 +282,21 @@ pub fn prepare_host(
             include_str!("allocation_readback.egg"),
         )
     })?;
-    timing::time("egglog / host branch joins", || {
-        program.graph.parse_and_run_program(Some("host branch joins".into()), include_str!("host_branch_join.egg"))
+    timing::time("egglog / region plans", || {
+        program.graph.parse_and_run_program(
+            Some("collective groups".into()),
+            include_str!("collective_regions.egg"),
+        )?;
+        program
+            .graph
+            .parse_and_run_program(Some("region plans".into()), include_str!("region_planning.egg"))
     })?;
-    timing::time("egglog / host dispatch loops", || {
-        program.graph.parse_and_run_program(Some("host dispatch loops".into()), include_str!("host_dispatch_loop.egg"))
-    })?;
+    if timing::enabled() {
+        eprintln!(
+            "egglog planning rows / EntryDispatches: {}",
+            program.graph.get_size("EntryDispatches")
+        );
+    }
     timing::time("egglog / partial evaluation reuse", || {
         program.graph.parse_and_run_program(Some("partial reuse".into()), include_str!("partial_reuse.egg"))
     })?;

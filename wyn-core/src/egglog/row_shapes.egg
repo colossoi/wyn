@@ -53,9 +53,8 @@
       :ruleset row-shapes)
 (rule ((ShapeOperand x e) (= e (Result id 0)) (= ev (Eval id (ConvertTo ty) args types)))
       ((ShapeOperand x (vec-get args 0))) :ruleset row-shapes)
-(rule ((ShapeOperand x e) (= e (Intrinsic (TyI32) builtin ov (vec-of (Param sym t))))
-       (LengthBuiltin builtin) (RuntimeCollectionType t))
-      ((RowExtentParam x sym)) :ruleset row-shapes)
+; The length of a row drawn from a rectangular array is shared by every lane.
+; Its elements may vary, so consuming the row itself is still a data dependency.
 
 (rule ((RowCallback f n) (= f (Lambda ty ps body))) ((RowCallbackBody f ps body n)) :ruleset row-shapes)
 (rule ((RowCallback f n) (= f (Var sym ft)) (= r (DefinitionBody sym))
@@ -77,6 +76,16 @@
 (function StaticResultExtent (EventId i64) i64 :no-merge)
 (rule ((= x (ArrayLit ty fields)))
       ((StaticExtent x 0 (vec-length fields))) :ruleset row-shapes)
+; A literal has one extent per axis, shared by every row.
+(relation LiteralRowExtent (Exprs i64 i64))
+(relation UnequalRowExtents ())
+(rule ((RowLiteralIndex fields i) (StaticExtent (vec-get fields i) dim n))
+      ((LiteralRowExtent fields dim n)) :ruleset row-shapes)
+(rule ((LiteralRowExtent fields dim n) (LiteralRowExtent fields dim m) (< n m))
+      ((UnequalRowExtents)) :ruleset row-shapes)
+(rule ((= x (ArrayLit ty fields)) (> (vec-length fields) 0)
+       (StaticExtent (vec-get fields 0) dim n))
+      ((StaticExtent x (+ dim 1) n)) :ruleset row-shapes)
 (rule ((= x (RangeValue ty args)) (= (I32 n) (vec-get args 1)))
       ((StaticExtent x 0 (max n 0))) :ruleset row-shapes)
 (rule ((= ev (Eval id (Map fs) args tys)) (= x (Result id 0)) (= 1 (vec-length fs)))

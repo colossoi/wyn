@@ -12,8 +12,8 @@ use polytype::Type;
 
 pub use super::ir::BuilderError;
 use super::types::{
-    AtomicOp, BlockId, ControlHeader, FuncBody, InstId, InstKind, PlaceId, PlaceInfo,
-    PlaceOrigin, Terminator, ValueId, ValueRef,
+    AtomicOp, BlockId, ControlHeader, FuncBody, InstId, InstKind, PlaceId, PlaceInfo, PlaceOrigin,
+    Terminator, ValueId, ValueRef,
 };
 use slotmap::SlotMap;
 
@@ -178,10 +178,13 @@ impl FuncBuilder {
         kind: InstKind,
         span: Option<Span>,
     ) -> Result<InstId, BuilderError> {
-        let access = self.buffer_accesses.as_ref().and_then(|_| match &kind {
+        let access = self.buffer_accesses.as_ref().and_then(|accesses| match &kind {
             InstKind::ViewIndex { view, result, .. } => {
                 crate::types::array_view_buffer(&self.func().value_ref_type(*view))
                     .map(|binding| BufferUse::View(*result, binding))
+            }
+            InstKind::PlaceIndex { place, result, .. } => {
+                accesses.places.get(place).map(|&binding| BufferUse::View(*result, binding))
             }
             InstKind::Store { place, .. } => Some(BufferUse::PlaceAccess(*place, ResourceAccess::Write)),
             _ => None,

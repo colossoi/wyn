@@ -1,21 +1,21 @@
 //! Emit a compaction dispatch selected by egglog.
 use super::super::graphics::bind_inputs;
 use super::super::values::{
-    ArrayPlace, Destination, array_length, callback_body, cooperative_filter, lower_pure_value,
-    lower_region,
+    array_length, callback_body, cooperative_filter, lower_pure_value, lower_region, ArrayPlace,
+    Destination,
 };
 use super::dispatch::{ArrayTransfer, Length};
 use super::memory::Arrays;
+use super::producer::Transfer;
 use super::reduction::write_from_leader;
-use crate::ast::Span;
-use crate::egglog::OptimizeError;
+use super::region::finish;
 use crate::egglog::collections::collection_element;
-use crate::egglog::extract::{Decode, invalid};
-use crate::flow::ExecutionModel;
+use crate::egglog::extract::{invalid, Decode};
+use crate::egglog::OptimizeError;
 use crate::host::DispatchSize;
 use crate::interface::publish::EntryPoint;
 use crate::ssa::builder::FuncBuilder;
-use crate::ssa::types::{ConstantValue, Terminator, ValueRef};
+use crate::ssa::types::{ConstantValue, ValueRef};
 use crate::types::{self, Type, TypeName};
 use crate::{EntryId, SymbolId};
 use egglog_engine::TermId;
@@ -32,9 +32,11 @@ pub(super) fn compact(
     extent: TermId,
     width: u32,
     length: Length,
+    data: TermId,
+    count: TermId,
 ) -> Result<(EntryPoint, DispatchSize), OptimizeError> {
     let mut producer = None;
-    for member in src.schedule(region)?.events {
+    for &member in &src.schedule(region)?.events {
         if src.event_number(member.id)? == event {
             producer = Some(member);
             break;
@@ -60,22 +62,20 @@ pub(super) fn compact(
     }
 
     let uint = Type::Constructed(TypeName::UInt(32), vec![]);
-    let inputs = arrays.inputs.clone();
     let mut builder = FuncBuilder::new(
-        inputs.iter().map(|input| input.ty.clone()).collect(),
+        arrays.inputs.iter().map(|input| input.ty.clone()).collect(),
         types::unit(),
     );
     builder.track_buffer_accesses();
-    let (locals, mut accesses) = bind_inputs(src, &mut builder, &inputs, parameters, producer.args)?;
+    let (locals, accesses) = bind_inputs(src, &mut builder, &arrays.inputs, parameters, producer.args)?;
     let captured = captures
         .iter()
         .map(|&capture| lower_pure_value(src, &mut builder, locals.clone(), capture))
         .collect::<Result<Vec<_>, _>>()?;
     let input = lower_pure_value(src, &mut builder, locals, *input)?;
     let capacity = array_length(&mut builder, input)?;
-    let host_capacity = arrays
-        .planned_extent(src, extent)?
-        .ok_or_else(|| invalid("compaction input capacity"))?;
+    let host_capacity =
+        arrays.planned_extent(src, extent)?.ok_or_else(|| invalid("compaction input capacity"))?;
     let transfer = if let Some(&binding) = arrays.outputs.get(&producer.id) {
         ArrayTransfer::bind(arrays, &element, binding, length)?
     } else {
@@ -110,28 +110,13 @@ pub(super) fn compact(
     let zero = ValueRef::Const(ConstantValue::U32(0));
     let place = count_output.at(&mut builder, zero, &uint)?;
     write_from_leader(&mut builder, place, length)?;
-    builder.terminate(Terminator::Return(None))?;
-    for (binding, access) in builder.take_buffer_accesses() {
-        accesses.entry(binding).and_modify(|prior| *prior = prior.merge(access)).or_insert(access);
-    }
 
     let result = transfer.input(consumer)?;
     arrays.prefix_results.insert(producer.id, Some(result));
-    let entry = EntryPoint {
-        id,
-        name: format!("{name}_compact"),
-        execution_model: ExecutionModel::Compute {
-            local_size: (width, 1, 1),
-        },
-        body: builder.finish()?,
-        parameter_inputs: (0..inputs.len()).map(|index| vec![index]).collect(),
-        inputs,
-        outputs: vec![],
-        storage_bindings: arrays.scratch.clone(),
-        stage_descriptor_storage_accesses: accesses.clone(),
-        pipeline_storage_accesses: accesses,
-        span: Span::generated(),
-    };
+    arrays.dispatch_bindings.insert(data, transfer.binding());
+    arrays.dispatch_bindings.insert(count, transfer.live_count()?);
+    arrays.transfers.insert(producer.id, Transfer::Array(transfer));
+    let entry = finish(format!("{name}_compact"), id, width, builder, accesses, arrays)?;
     Ok((
         entry,
         DispatchSize::Fixed {

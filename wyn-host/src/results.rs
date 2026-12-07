@@ -64,6 +64,13 @@ pub enum ResultLayout {
         stride: u32,
         length: Option<u32>,
     },
+    /// An inline pair of little-endian u32 values. The first is a byte
+    /// offset from the start of the result buffer. The second is the number
+    /// of elements at that offset.
+    BufferSlice {
+        element: Box<ResultLayout>,
+        stride: u32,
+    },
     /// A source type whose complete storage layout has not been published.
     Unsupported(String),
 }
@@ -94,6 +101,7 @@ impl ResultLayout {
             Self::Scalar(scalar) => Some(scalar.bytes()),
             Self::Sequence { count, stride, .. } => count.checked_mul(*stride),
             Self::Record { size, .. } | Self::Tuple { size, .. } => Some(*size),
+            Self::BufferSlice { .. } => Some(8),
             Self::Array { .. } | Self::Unsupported(_) => None,
         }
     }

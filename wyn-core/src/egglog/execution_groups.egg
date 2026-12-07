@@ -69,6 +69,12 @@
 (function RequiredGroupInputs (Region ExecutionMembers EventId) ExecutionMembers :merge (set-union old new))
 (function ReadyGroupInputs (Region ExecutionMembers EventId) ExecutionMembers :merge (set-union old new))
 (relation CanPlaceGroupAt (Region ExecutionMembers EventId))
+(function GroupNeedsExternalValue (Region ExecutionMembers EventId) bool :merge (or old new))
+(rule ((GroupPlacement r members anchor))
+      ((set (GroupNeedsExternalValue r members anchor) false)) :ruleset execution-group-legality)
+(rule ((GroupPlacement r members anchor) (ExecutionValueEdge r before after)
+       (set-not-contains members before) (set-contains members after))
+      ((set (GroupNeedsExternalValue r members anchor) true)) :ruleset execution-group-legality)
 
 (rule ((GroupPlacement region members anchor) (GroupRegionDemand region)
        (set-contains members anchor) (ActiveRegionMember region (Eval anchor op args types)))

@@ -12,6 +12,7 @@ use crate::egglog::extract::{invalid, Decode};
 use crate::egglog::region::Event;
 use crate::egglog::OptimizeError;
 use crate::flow::ControlHeader;
+use crate::host::ScalarType;
 use crate::op::{BinaryOperator, OpTag, PureViewSource, UnaryOperator};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::layout::storage_value_type;
@@ -22,10 +23,13 @@ use egglog_engine::{ast::Literal, Term, TermId};
 
 #[path = "bucket.rs"]
 mod bucket;
+#[path = "masked.rs"]
+pub(super) mod masked;
 #[path = "indexed.rs"]
 mod indexed;
 #[path = "rectangular.rs"]
 mod rectangular;
+pub(super) use rectangular::{extent_product, pack_result, shaped_view, strides, write_array_result};
 #[path = "stream.rs"]
 mod stream;
 #[path = "subgroups.rs"]
@@ -123,7 +127,7 @@ pub(in crate::egglog) fn lower_region(
     )
 }
 
-pub(super) fn lower_region_with_arrays(
+pub(super) fn lower_bound_region(
     src: &Decode<'_>,
     body: TermId,
     builder: &mut FuncBuilder,
@@ -131,6 +135,8 @@ pub(super) fn lower_region_with_arrays(
     actual: Destination,
     traversal: Option<Traversal>,
     arrays: &mut Arrays,
+    bound: LookupMap<TermId, ValueRef>,
+    extents: ExtentBindings,
 ) -> Result<Option<ValueRef>, OptimizeError> {
     emit_region(
         src,
@@ -141,9 +147,27 @@ pub(super) fn lower_region_with_arrays(
         traversal,
         Some(arrays),
         src.storage_for(Activation::Dispatch)?,
-        LookupMap::default(),
-        ExtentBindings::default(),
+        bound,
+        extents,
     )
+}
+
+/// Evaluate all region members once before capturing any of its output fields.
+pub(super) fn lower_region_fields(
+    src: &Decode<'_>, region: TermId, builder: &mut FuncBuilder,
+    params: LookupMap<SymbolId, ValueRef>, arrays: &mut Arrays, bound: LookupMap<TermId, ValueRef>,
+    mut extents: ExtentBindings,
+    fields: &[TermId],
+) -> Result<Vec<ValueRef>, OptimizeError> {
+    let results = bind_dispatch_values(src, &bound, &mut extents)?;
+    let schedule = src.schedule(region)?;
+    let mut scope = Values {
+        calls: &mut vec![], arrays: Some(arrays), placement: src.storage_for(Activation::Dispatch)?,
+        extents, traversal: None, actual: Destination::Virtual,
+        src, builder, params, values: bound, results, reusable: LookupMap::default(),
+    };
+    if !scope.evaluate(&schedule)? { return Err(invalid("region fields before a complete evaluation")); }
+    fields.iter().map(|&field| scope.value(field)).collect()
 }
 
 fn emit_region(
@@ -156,8 +180,9 @@ fn emit_region(
     arrays: Option<&mut Arrays>,
     placement: StoragePlacement,
     values: LookupMap<TermId, ValueRef>,
-    extents: ExtentBindings,
+    mut extents: ExtentBindings,
 ) -> Result<Option<ValueRef>, OptimizeError> {
+    let results = bind_dispatch_values(src, &values, &mut extents)?;
     let output = Values {
         calls: &mut Vec::new(),
         arrays,
@@ -169,7 +194,7 @@ fn emit_region(
         builder,
         params,
         values,
-        results: LookupMap::default(),
+        results,
         reusable: LookupMap::default(),
     }
     .region(body, actual)?;
@@ -188,17 +213,41 @@ fn emit_region(
     }
 }
 
+fn bind_dispatch_values(
+    src: &Decode<'_>,
+    values: &LookupMap<TermId, ValueRef>,
+    extents: &mut ExtentBindings,
+) -> Result<EventResults, OptimizeError> {
+    let mut results = EventResults::default();
+    for (&term, &value) in values {
+        match src.app(term)? {
+            ("Result", [site, slot]) => {
+                results.insert((*site, src.usize(*slot)?), Output::Value(value));
+            }
+            _ => extents.bind_shader_field(src, term, value)?,
+        }
+    }
+    Ok(results)
+}
+
 pub(super) fn lower_pure_value(
     src: &Decode<'_>,
     builder: &mut FuncBuilder,
     params: LookupMap<SymbolId, ValueRef>,
     term: TermId,
 ) -> Result<ValueRef, OptimizeError> {
+    lower_scoped_value(src, builder, params, ExtentBindings::default(), term)
+}
+
+pub(super) fn lower_scoped_value(
+    src: &Decode<'_>, builder: &mut FuncBuilder, params: LookupMap<SymbolId, ValueRef>,
+    extents: ExtentBindings, term: TermId,
+) -> Result<ValueRef, OptimizeError> {
     Values {
         calls: &mut vec![],
         arrays: None,
         placement: StoragePlacement::Private,
-        extents: ExtentBindings::default(),
+        extents,
         src,
         traversal: None,
         actual: Destination::Virtual,
@@ -248,6 +297,19 @@ pub(super) fn lower_dispatch_members(
     exports: &[TermId],
     traversal: Traversal,
 ) -> Result<Vec<ValueRef>, OptimizeError> {
+    lower_bound_dispatch_members(src, builder, params, arrays, members, exports, traversal, LookupMap::default())
+}
+
+pub(super) fn lower_bound_dispatch_members(
+    src: &Decode<'_>,
+    builder: &mut FuncBuilder,
+    params: LookupMap<SymbolId, ValueRef>,
+    arrays: &mut Arrays,
+    members: &[Event],
+    exports: &[TermId],
+    traversal: Traversal,
+    bound: LookupMap<TermId, ValueRef>,
+) -> Result<Vec<ValueRef>, OptimizeError> {
     let mut values = Values {
         calls: &mut Vec::new(),
         arrays: Some(arrays),
@@ -258,24 +320,11 @@ pub(super) fn lower_dispatch_members(
         src,
         builder,
         params,
-        values: LookupMap::default(),
+        values: bound,
         results: EventResults::default(),
         reusable: LookupMap::default(),
     };
-    for &event in members {
-        if let Some(output) = values.event(event, Destination::Virtual, members)? {
-            values.results.insert((event.id, 0), output);
-        }
-    }
-    exports
-        .iter()
-        .map(|&event| {
-            let Some(output) = values.results.get(&(event, 0)) else {
-                return Err(invalid("dispatch export"));
-            };
-            output.value(values.builder)
-        })
-        .collect()
+    values.dispatch_members(members, exports)
 }
 
 enum LoopTest {
@@ -304,10 +353,32 @@ struct Values<'a, 'dag> {
 }
 
 impl Values<'_, '_> {
-    fn region(&mut self, id: TermId, to: Destination) -> Result<Option<Output>, OptimizeError> {
-        let schedule = self.src.schedule(id)?;
+    fn dispatch_members(&mut self, members: &[Event], exports: &[TermId]) -> Result<Vec<ValueRef>, OptimizeError> {
+        for &event in members {
+            if let Some(output) = self.event(event, Destination::Virtual, members)? {
+                self.results.insert((event.id, 0), output);
+            }
+        }
+        exports.iter().map(|&id| {
+            self.results.get(&(id, 0)).ok_or_else(|| invalid("dispatch export"))?.value(self.builder)
+        }).collect()
+    }
+
+    fn evaluate(&mut self, schedule: &crate::egglog::region::Schedule) -> Result<bool, OptimizeError> {
         if schedule.captures.iter().any(|key| !self.results.contains_key(key)) {
             return Err(invalid("event result in enclosing activation"));
+        }
+        if matches!(self.traversal, Some(Traversal::AccumulateLanes { .. })) {
+            return Ok(true);
+        }
+        if let Some(Traversal::IndexedLanes { plan, width }) = self.traversal {
+            self.indexed_lanes(plan, width)?;
+            return Ok(true);
+        }
+        if let Some(Traversal::MaskedLanes { plan, width }) = self.traversal {
+            let (id, value) = self.masked_lanes(plan, width)?;
+            self.results.insert((id, 0), value);
+            return Ok(true);
         }
         for event in &schedule.events {
             // A fused traversal delivers each member's result at the first fold.
@@ -315,7 +386,6 @@ impl Values<'_, '_> {
                 continue;
             }
             let fused_map = match self.traversal {
-                Some(Traversal::AtomicIndexed(plan)) => Some(plan.map),
                 Some(Traversal::RangeScatter { map, .. }) => Some(map),
                 _ => None,
             };
@@ -337,7 +407,7 @@ impl Values<'_, '_> {
                         self.results.insert((event.id, 0), Output::Value(output));
                         continue;
                     }
-                    return Ok(None);
+                    return Ok(false);
                 }
             }
             if self.arrays.as_ref().is_some_and(|arrays| arrays.skipped_reduction_map == Some(event.id)) {
@@ -367,6 +437,22 @@ impl Values<'_, '_> {
                 }
             }
         }
+        Ok(true)
+    }
+
+    fn region(&mut self, id: TermId, to: Destination) -> Result<Option<Output>, OptimizeError> {
+        self.region_output(id, to, |_, _| Ok(()))
+    }
+
+    fn region_output(
+        &mut self,
+        id: TermId,
+        to: Destination,
+        publish: impl FnOnce(&mut Self, TermId) -> Result<(), OptimizeError>,
+    ) -> Result<Option<Output>, OptimizeError> {
+        let schedule = self.src.schedule(id)?;
+        if !self.evaluate(schedule)? { return Ok(None); }
+        publish(self, schedule.result)?;
         let result = match self.src.app(schedule.result)? {
             ("UnitLit", []) => None,
             ("Result", [site, slot]) => {
@@ -375,10 +461,26 @@ impl Values<'_, '_> {
                 };
                 Some(output.clone().deliver(to, self.builder)?)
             }
+            ("ArrayLit", _) if self.arrays.as_ref().is_some_and(|a| a.outputs.contains_key(&schedule.result)) => {
+                Some(Output::Value(self.value(schedule.result)?).deliver(to, self.builder)?)
+            }
             _ if to == Destination::Discard => Some(Output::Delivered(to)),
             _ => Some(Output::Value(self.value(schedule.result)?).deliver(to, self.builder)?),
         };
-        for event in schedule.events {
+        let exports = self.arrays.as_deref_mut().and_then(|arrays| {
+            arrays.result_exports.take_if(|(region, _)| *region == id)
+        });
+        if let Some((_, exports)) = exports {
+            for scalar in exports {
+                let value = self.value(scalar)?;
+                let Some(arrays) = self.arrays.as_deref_mut() else {
+                    return Err(invalid("result scalar export"));
+                };
+                let read = arrays.publish_length(self.builder, value, false)?;
+                arrays.result_extents.reads.insert(scalar, (read, ScalarType::U32));
+            }
+        }
+        for event in &schedule.events {
             self.results.remove(&(event.id, 0));
         }
         Ok(result)
@@ -540,10 +642,8 @@ impl Values<'_, '_> {
         let args = src.vector(event.args)?;
         let types = src.vector(event.types)?;
         match (src.app(event.op)?, args) {
+            (("Map" | "CapturedMap", _), _) if src.event_has_plan(event.id, "ElideScratchMap")? => Ok(None),
             (("Map", [callbacks]), [input]) => {
-                if src.event_has_plan(event.id, "ElideScratchMap")? {
-                    return Ok(None);
-                }
                 if src.event_has_plan(event.id, "VirtualMap")? {
                     let [mapper] = src.vector(*callbacks)? else {
                         return Err(invalid("streamed map mapper"));
@@ -555,31 +655,6 @@ impl Values<'_, '_> {
                     return Err(invalid("map output type"));
                 };
                 let callbacks = src.vector(*callbacks)?;
-                if matches!(self.traversal, Some(Traversal::WorkgroupFilter(_))) {
-                    if let Some(producer) = src.fused_filter_map_source(event.id)? {
-                        let mut candidates = members.iter();
-                        let filter = loop {
-                            let member = candidates.next().ok_or_else(|| invalid("fused filter event"))?;
-                            if src.event_number(member.id)? == producer {
-                                break member;
-                            }
-                        };
-                        let (("Filter", [predicate]), [source], [mapper]) =
-                            (src.app(filter.op)?, src.vector(filter.args)?, callbacks)
-                        else {
-                            return Err(invalid("fused filter map operands"));
-                        };
-                        return Ok(Some(self.map(
-                            event.id,
-                            &[*predicate, *mapper],
-                            &[*source],
-                            &[],
-                            *ty,
-                            to,
-                            true,
-                        )?));
-                    }
-                }
                 Ok(Some(self.map(event.id, callbacks, &[*input], &[], *ty, to, false)?))
             }
             (("CapturedMap", [callback]), [input, captures @ ..]) => {
@@ -597,11 +672,6 @@ impl Values<'_, '_> {
                 )?))
             }
             (("Filter", [pred]), [input, captures @ ..]) => {
-                if matches!(self.traversal, Some(Traversal::WorkgroupFilter(_)))
-                    && src.event_has_plan(event.id, "FusedFilterInput")?
-                {
-                    return Ok(None);
-                }
                 let [ty] = types else {
                     return Err(invalid("filter result"));
                 };
@@ -654,9 +724,6 @@ impl Values<'_, '_> {
                 let [ty] = types else {
                     return Err(invalid("indexed reduction result type"));
                 };
-                if let Some(Traversal::AtomicIndexed(plan)) = self.traversal {
-                    return self.atomic_indexed(event.id, *callback, *dst, *items, plan).map(Some);
-                }
                 Ok(Some(self.reduce_by_index(
                     event.id,
                     *callback,
@@ -699,6 +766,7 @@ impl Values<'_, '_> {
             }
             (("Choose", [yes, no]), [cond]) => {
                 let cond = self.value(*cond)?;
+                let cond = self.group_condition(event.id, cond)?;
                 if let Some((symbol, on_true)) = src.prefix_choice(event.id)? {
                     let input =
                         *self.params.get(&symbol).ok_or_else(|| invalid("conditional prefix parameter"))?;
@@ -721,9 +789,44 @@ impl Values<'_, '_> {
                 let b = self.builder.create_block();
                 let merge = self.builder.create_block();
                 let mut shared = None;
+                let mut descriptor_target = None;
                 let mut variable_backing = None;
                 let mut target = to;
-                if let ([ty], Destination::Virtual) = (types, to) {
+                let mut forwarded_binding = None;
+                let output = if to == Destination::Virtual && src.event_has_plan(event.id, "ForwardOutputBuffer")? {
+                    self.arrays.as_deref().and_then(|arrays| arrays.outputs.get(&event.id).copied())
+                } else {
+                    None
+                };
+                if let Some(words) = src.packed_result_words(event.id) {
+                    let arrays = self.arrays.as_deref().ok_or_else(|| invalid("descriptor output allocation"))?;
+                    let binding = *arrays.outputs.get(&event.id).ok_or_else(|| invalid("descriptor output binding"))?;
+                    let declared = arrays.output_types.get(&event.id).ok_or_else(|| invalid("descriptor result type"))?;
+                    let layout = crate::interface::results::descriptor_rows(declared).ok_or_else(|| invalid("descriptor result layout"))?;
+                    let count = super::compute::emit_extent(src, arrays, self.builder, &self.params, &self.extents, words)?;
+                    let words = view(self.builder, binding, &Type::Constructed(TypeName::UInt(32), vec![]), count)?;
+                    shared = Some(Output::Value(words));
+                    descriptor_target = Some((words, layout));
+                    target = Destination::Discard;
+                } else if let (Some(shape), [ty]) = (src.shared_rectangle(event.id), types) {
+                    let Some(&binding) = self.arrays.as_ref().and_then(|a| a.outputs.get(&event.id)) else {
+                        return Err(invalid("forwarded rectangle binding"));
+                    };
+                    let result = self.planned_rectangle(src.physical_shape(shape).ok_or_else(|| invalid("selected rectangle shape"))?, &src.ty(*ty)?, binding, None)?;
+                    shared = Some(Output::Value(result));
+                    forwarded_binding = Some(binding);
+                    target = Destination::Discard;
+                } else if let Some(binding) = output {
+                    let arrays = self.arrays.as_deref().ok_or_else(|| invalid("output storage"))?;
+                    let [ty] = types else { return Err(invalid("forwarded result type")); };
+                    let element = collection_element(types::strip_existentials(&src.ty(*ty)?))
+                        .ok_or_else(|| invalid("forwarded array element"))?;
+                    let extent = src.event_length(event.id).ok_or_else(|| invalid("forwarded array extent"))?;
+                    let length = super::compute::emit_extent(src, arrays, self.builder, &self.params, &self.extents, extent)?;
+                    let output = view(self.builder, binding, &element, length)?;
+                    shared = Some(Output::Value(output));
+                    target = Destination::Buffer(output);
+                } else if let ([ty], Destination::Virtual) = (types, to) {
                     if let Some(plan) = src.conditional_backing(event.id, self.placement)? {
                         let ty = src.ty(*ty)?;
                         let array = types::strip_existentials(&ty);
@@ -801,11 +904,29 @@ impl Values<'_, '_> {
                 let dominating_reuses = self.reusable.clone();
                 for (block, arm, on_true) in [(a, *yes, true), (b, *no, false)] {
                     self.builder.switch_to_block(block)?;
+                    self.values.clone_from(&dominating);
+                    if let Some(binding) = forwarded_binding {
+                        let (_, _, result) = src.region_parts(arm)?;
+                        let writer = match src.app(result)? {
+                            ("Result", [writer, _]) => *writer,
+                            ("ArrayLit", _) => result,
+                            _ => return Err(invalid("forwarded rectangle writer")),
+                        };
+                        let Some(arrays) = self.arrays.as_deref_mut() else {
+                            return Err(invalid("rectangle storage"));
+                        };
+                        arrays.outputs.insert(writer, binding);
+                    }
                     let copy_to_buffer = matches!(target, Destination::Buffer(_))
                         && !src.branch_writes_buffer(event.id, on_true)?;
                     let arm_target = if copy_to_buffer { Destination::Virtual } else { target };
                     let actual = std::mem::replace(&mut self.actual, arm_target);
-                    let value = self.region(arm, arm_target);
+                    let value = self.region_output(arm, arm_target, |emitter, result| {
+                        if let Some((output, layout)) = &descriptor_target {
+                            emitter.write_descriptor_rows(*output, layout, result)?;
+                        }
+                        Ok(())
+                    });
                     self.actual = actual;
                     let value = value?;
                     if value.is_some() != has_result {
@@ -825,7 +946,8 @@ impl Values<'_, '_> {
                     } else if virtual_result {
                         let actual =
                             value.ok_or_else(|| invalid("conditional arm value"))?.value(self.builder)?;
-                        let ty = self.builder.func().value_ref_type(actual);
+                        let ty = src.fixed_value_type(event.id, self.builder.func().value_ref_type(actual))?;
+                        let actual = storage_cast(self.builder, actual, &ty)?;
                         if let Some(expected) = &merge_type {
                             if !same_local_representation(&ty, expected) {
                                 return Err(OptimizeError::Output(format!(
@@ -840,8 +962,7 @@ impl Values<'_, '_> {
                         vec![]
                     };
                     self.builder.terminate(Terminator::Branch { target: merge, args })?;
-                    self.values.clear();
-                    self.reusable = dominating_reuses.clone();
+                    self.reusable.clone_from(&dominating_reuses);
                 }
                 self.values = dominating;
                 self.builder.switch_to_block(merge)?;
@@ -1148,6 +1269,10 @@ impl Values<'_, '_> {
                     return Err(invalid("builtin overload"));
                 };
                 let known = catalog().known();
+                if def.id == known.slice && src.event_has_plan(event.id, "FullSliceEvent")? {
+                    let [base, _, _] = args else { return Err(invalid("slice operands")); };
+                    return Ok(Some(Output::Value(self.value(*base)?).deliver(to, self.builder)?));
+                }
                 if def.id == known.texture_load && src.event_has_plan(event.id, "DiscardTextureRead")? {
                     return Ok(None);
                 }
@@ -1386,6 +1511,7 @@ impl Values<'_, '_> {
         let (acc_sym, declared) = self.src.binder(binder)?;
         let physical = self.builder.func().value_ref_type(init);
         let storage = self.src.loop_storage(event, self.placement)?;
+        let invariant = matches!(storage, CarryStorage::Invariant);
         let keeps_view = matches!(storage, CarryStorage::View);
         let by_view = matches!(storage, CarryStorage::View | CarryStorage::Owned);
         let array = if by_view {
@@ -1411,39 +1537,50 @@ impl Values<'_, '_> {
         } else {
             None
         };
-        let mut array_field = None;
+        let mut array_fields = Vec::new();
         let init = if let Some((owned, ..)) = &array {
             *owned
-        } else if let CarryStorage::Field(index) = storage {
+        } else if let CarryStorage::Fields { indices, snapshot } = &storage {
             let arrays = self.arrays.as_deref_mut().ok_or_else(|| invalid("loop field allocator"))?;
             let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) = &physical else {
                 return Err(invalid("loop carry product layout"));
             };
-            let ty = fields.get(index as usize).ok_or_else(|| invalid("loop carry field index"))?;
-            let source = project_field(self.builder, init, index, ty)?;
-            let element = collection_element(ty)
-                .filter(|_| ty.is_array())
-                .ok_or_else(|| invalid("loop carry field element"))?;
-            let len = array_length(self.builder, source)?;
-            let extent = self
-                .src
-                .initial_capacity(event, i64::from(index))
-                .ok_or_else(|| invalid("loop field capacity plan"))?;
-            let capacity = arrays
-                .extent_in_scope(self.src, extent, &self.extents)?
-                .ok_or_else(|| invalid("loop field capacity"))?;
-            let owned = arrays.scratch_view(self.builder, &element, len, capacity.clone())?;
-            self.extents.field_capacities.insert((acc_sym, index), capacity);
-            if let Some(extent) = self.src.initial_length(event, i64::from(index)) {
-                if let Some(length) = arrays.extent_in_scope(self.src, extent, &self.extents)? {
-                    self.extents.field_lengths.insert((acc_sym, index), length);
+            let mut product = init;
+            for &index in indices {
+                let ty = fields.get(index as usize).ok_or_else(|| invalid("loop carry field index"))?;
+                let source = project_field(self.builder, init, index, ty)?;
+                let element = collection_element(ty)
+                    .filter(|_| ty.is_array())
+                    .ok_or_else(|| invalid("loop carry field element"))?;
+                let len = array_length(self.builder, source)?;
+                let extent = self
+                    .src
+                    .initial_capacity(event, i64::from(index))
+                    .ok_or_else(|| invalid("loop field capacity plan"))?;
+                let capacity = arrays
+                    .extent_in_scope(self.src, extent, &self.extents)?
+                    .ok_or_else(|| invalid("loop field capacity"))?;
+                let owned = arrays.scratch_view(self.builder, &element, len, capacity.clone())?;
+                let temporary = if *snapshot {
+                    Some(arrays.scratch_view(self.builder, &element, len, capacity.clone())?)
+                } else {
+                    None
+                };
+                self.extents.field_capacities.insert((acc_sym, index), capacity);
+                if let Some(extent) = self.src.initial_length(event, i64::from(index)) {
+                    if let Some(length) = arrays.extent_in_scope(self.src, extent, &self.extents)? {
+                        self.extents.field_lengths.insert((acc_sym, index), length);
+                    }
                 }
+                copy_array(self.builder, source, owned, &element, len)?;
+                array_fields.push((index, owned, temporary, element, len));
+                product = with_product_field(self.builder, product, index, owned)?;
             }
-            copy_array(self.builder, source, owned, &element, len)?;
-            array_field = Some((index, owned, element, len));
-            with_product_field(self.builder, init, index, owned)?
+            product
+        } else if invariant || self.src.event_has_plan(event, "InlineRowCarry")? {
+            init
         } else {
-            let planned_type = self.src.carry_type(event, declared)?;
+            let planned_type = self.src.fixed_value_type(event, declared)?;
             storage_cast(self.builder, init, &planned_type)?
         };
         let acc_ty = self.builder.func().value_ref_type(init);
@@ -1452,9 +1589,13 @@ impl Values<'_, '_> {
         let active = self.builder.create_block();
         let continuing = self.builder.create_block();
         let end = self.builder.create_block();
-        let acc = self.builder.add_block_param(header, acc_ty.clone()).into();
-        let output = self.builder.add_block_param(end, acc_ty.clone()).into();
-        let mut initial = vec![init];
+        let (acc, output, mut initial) = if invariant {
+            (init, init, Vec::new())
+        } else {
+            let acc = self.builder.add_block_param(header, acc_ty.clone()).into();
+            let output = self.builder.add_block_param(end, acc_ty.clone()).into();
+            (acc, output, vec![init])
+        };
         let index = if let LoopTest::Range { binder, bound, input } = test {
             let (sym, binder_type) = self.src.binder(binder)?;
             let ty = if input.is_some() {
@@ -1517,12 +1658,13 @@ impl Values<'_, '_> {
             }
             _ => return Err(invalid("loop induction variable")),
         };
+        let cond = self.group_condition(event, cond)?;
         self.builder.terminate(Terminator::CondBranch {
             cond,
             then_target: active,
             then_args: vec![],
             else_target: end,
-            else_args: vec![acc],
+            else_args: if invariant { vec![] } else { vec![acc] },
         })?;
         let dominating_reuses = self.reusable.clone();
         self.builder.switch_to_block(active)?;
@@ -1545,25 +1687,33 @@ impl Values<'_, '_> {
                 copy_array(self.builder, next_acc, *owned, elem, *len)?;
                 *owned
             }
-        } else if let Some((index, owned, element, len)) = &array_field {
-            let Type::Constructed(_, fields) = self.builder.func().value_ref_type(next_acc) else {
-                return Err(invalid("loop carry product"));
-            };
-            let ty = fields.get(*index as usize).ok_or_else(|| invalid("loop carry field index"))?;
-            let source = project_field(self.builder, next_acc, *index, ty)?;
-            copy_array(self.builder, source, *owned, element, *len)?;
-            with_product_field(self.builder, next_acc, *index, *owned)?
         } else {
-            next_acc
+            let mut product = next_acc;
+            for (index, owned, temporary, element, len) in &array_fields {
+                let Type::Constructed(_, fields) = self.builder.func().value_ref_type(next_acc) else {
+                    return Err(invalid("loop carry product"));
+                };
+                let ty = fields.get(*index as usize).ok_or_else(|| invalid("loop carry field index"))?;
+                let source = project_field(self.builder, next_acc, *index, ty)?;
+                copy_array(self.builder, source, temporary.unwrap_or(*owned), element, *len)?;
+                product = with_product_field(self.builder, product, *index, *owned)?;
+            }
+            // Read all the backedge sources before overwriting any possibly aliased field.
+            for (_, owned, temporary, element, len) in &array_fields {
+                if let Some(copy) = temporary {
+                    copy_array(self.builder, *copy, *owned, element, *len)?;
+                }
+            }
+            product
         };
         let next_acc = storage_cast(self.builder, next_acc, &acc_ty)?;
         self.reusable = dominating_reuses;
         self.params.remove(&acc_sym);
         self.extents.capacities.remove(&acc_sym);
         self.extents.lengths.remove(&acc_sym);
-        if let CarryStorage::Field(index) = storage {
-            self.extents.field_capacities.remove(&(acc_sym, index));
-            self.extents.field_lengths.remove(&(acc_sym, index));
+        for (index, ..) in &array_fields {
+            self.extents.field_capacities.remove(&(acc_sym, *index));
+            self.extents.field_lengths.remove(&(acc_sym, *index));
         }
         self.values = dominating;
         self.builder.terminate(Terminator::Branch {
@@ -1571,7 +1721,7 @@ impl Values<'_, '_> {
             args: vec![],
         })?;
         self.builder.switch_to_block(continuing)?;
-        let mut args = vec![next_acc];
+        let mut args = if invariant { Vec::new() } else { vec![next_acc] };
         if let Some((i, sym, ty, one, ..)) = index {
             self.params.remove(&sym);
             args.push(
@@ -1624,19 +1774,39 @@ impl Values<'_, '_> {
             _ => false,
         };
         let original = self.value(destination)?;
-        let capacity = array_length(self.builder, original)?;
         let array = types::strip_existentials(&array);
-        let element = array.elem_type().ok_or_else(|| invalid("scatter element"))?;
+        let rows = self.row_destination(event, array, to)?;
+        let source_layout = self.arrays.as_ref().and_then(|a| a.flat_layouts.get(&original)).cloned();
+        let capacity = if let Some((_, _, layout)) = &rows {
+            layout.extents[0]
+        } else {
+            array_length(self.builder, original)?
+        };
+        let element = if src.inline_rows(destination) {
+            collection_element(&self.builder.func().value_ref_type(original))
+        } else {
+            collection_element(array)
+        }.ok_or_else(|| invalid("scatter element"))?;
         let writes_view = src.event_has_plan(event, "ScatterWritesView")?;
-        let (target, result) = if writes_view {
+        let (target, result) = if let Some((output, _, layout)) = &rows {
+            // Preserve every untouched row before applying replacements.
+            let (count, strides) = rectangular::strides(self.builder, &layout.extents)?;
+            if source_layout.is_some() {
+                copy_array(self.builder, original, *output, &layout.logical_element, count)?;
+            } else {
+                rectangular::copy_axes(self.builder, original, *output, ValueRef::Const(ConstantValue::U32(0)),
+                    &layout.extents, &strides, &layout.logical_element)?;
+            }
+            (ArrayPlace::Value(*output), Output::Value(*output))
+        } else if writes_view {
             (ArrayPlace::Value(original), Output::Value(original))
         } else {
-            self.collection_destination(event, array, element, capacity, to)?
+            self.collection_destination(event, array, &element, capacity, to)?
         };
-        if !writes_view && !scratch {
+        if rows.is_none() && !writes_view && !scratch {
             serial_range(self.builder, capacity, |builder, i| {
-                let value = ArrayPlace::Value(original).read(builder, i, element)?;
-                let place = target.at(builder, i, element)?;
+                let value = ArrayPlace::Value(original).read(builder, i, &element)?;
+                let place = target.at(builder, i, &element)?;
                 store(builder, place, value)
             })?;
         }
@@ -1645,7 +1815,12 @@ impl Values<'_, '_> {
             let elements = arrays
                 .iter()
                 .zip(&params)
-                .map(|(&arr, (_, ty))| ArrayPlace::Value(arr).read(builder, lane, ty))
+                .zip(inputs)
+                .map(|((&arr, (_, ty)), &input)| {
+                    let physical = builder.func().value_ref_type(arr);
+                    let item = if src.inline_rows(input) { physical.elem_type().unwrap_or(ty) } else { ty };
+                    ArrayPlace::Value(arr).read(builder, lane, item)
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let locals = params
                 .iter()
@@ -1678,7 +1853,14 @@ impl Values<'_, '_> {
             let index = integer_cast(builder, index.into(), &uint)?;
             in_bounds(builder, index, capacity, |builder| {
                 let item = project_field(builder, pair, 1, &fields[1])?;
-                let place = target.at(builder, index, element)?;
+                if let Some((output, stride, layout)) = &rows {
+                    let row = rectangular::row_view(builder, *output, index, *stride, layout)?;
+                    let axes = &layout.extents[1..];
+                    let (_, strides) = rectangular::strides(builder, axes)?;
+                    return rectangular::copy_axes(builder, item, row, ValueRef::Const(ConstantValue::U32(0)),
+                        axes, &strides, &layout.logical_element);
+                }
+                let place = target.at(builder, index, &element)?;
                 store(builder, place, item)
             })
         })?;
@@ -1820,6 +2002,11 @@ impl Values<'_, '_> {
         to: Destination,
     ) -> Result<Output, OptimizeError> {
         let src = self.src;
+        if let (Some(Traversal::WorkgroupScan(width)), Some(plan)) = (self.traversal, src.row_plan(event)) {
+            if let ("BroadcastScan", [combine, seed, source, _]) = src.app(plan)? {
+                return self.scan_broadcast_rows(event, *combine, *seed, *source, &result_ty, to, width);
+            }
+        }
         let (params, callback) = callback_body(src, callback)?;
         if params.len() != 2 + captures.len() {
             return Err(invalid("combiner capture arity"));
@@ -1834,6 +2021,36 @@ impl Values<'_, '_> {
             };
         let length = input.length(self.builder)?;
         let neutral = self.value(neutral)?;
+        if let (Some(Traversal::UniformGroup { width, capacity }), Some(plan)) =
+            (self.traversal, src.row_plan(event))
+        {
+            let zero = ValueRef::Const(ConstantValue::U32(0));
+            let element = &params[0].1;
+            let read = |b: &mut FuncBuilder, index| input.read(b, index, element);
+            let combine = |b: &mut FuncBuilder, a, c| combine_reduction(src, b, &params, callback, &captures, a, c);
+            match src.app(plan)? {
+                ("GroupFold", []) => {
+                    let value = reduce_workgroup(self.builder, width, neutral, zero, length, element, read, combine)?;
+                    self.builder.push_void_inst(InstKind::ControlBarrier)?;
+                    return Output::Value(value).deliver(to, self.builder);
+                }
+                ("GroupScan", [n]) => {
+                    let shared = workgroup_bank(self.builder, element, capacity, 1)?;
+                    scan_tiles(self.builder, width, zero, length, read, |b, index, value| {
+                        let dest = shared.at(b, index, element)?;
+                        store(b, dest, value)
+                    }, neutral, element, combine)?;
+                    let result = CollectiveTarget::local(self.builder, src.usize(*n)?, element)?;
+                    serial_range(self.builder, length, |b, index| {
+                        let cell = shared.read(b, index, element)?;
+                        result.store(b, index, element, cell)
+                    })?;
+                    self.builder.push_void_inst(InstKind::ControlBarrier)?;
+                    return result.finish(self.builder)?.deliver(to, self.builder);
+                }
+                _ => return Err(invalid("nested row collective plan")),
+            }
+        }
         if let Some(phase) = self.arrays.as_ref().and_then(|arrays| arrays.scan_phase) {
             let combine = |builder: &mut FuncBuilder, left, right| {
                 let locals = params
@@ -1956,8 +2173,8 @@ impl Values<'_, '_> {
             )?;
             return result.deliver(to, self.builder);
         }
-        let accumulator_type = src.carry_type(event, params[0].1.clone())?;
-        let item_type = src.carry_type(event, params[1].1.clone())?;
+        let accumulator_type = src.fixed_value_type(event, params[0].1.clone())?;
+        let item_type = src.fixed_value_type(event, params[1].1.clone())?;
         let mut extents = ExtentBindings::default();
         if let Some(length) = src.fixed_carry_length(event)? {
             for (symbol, _) in &params[..2] {
@@ -2032,11 +2249,16 @@ impl Values<'_, '_> {
             };
             return self.subgroup_rows(event, *input, array_type, to, plan);
         }
+        let mut child_scope = self.traversal.filter(|t| matches!(t, Traversal::UniformGroup { .. }));
         if let Some(Traversal::RowCollectives(plan)) = self.traversal {
             let ([callback], [input]) = (callbacks, inputs) else {
                 return Err(invalid("workgroup row operands"));
             };
-            return self.row_collective(event, *callback, *input, captures, to, plan);
+            if let ("RowRegion", [capacity]) = self.src.app(self.src.row_fold(event)?)? {
+                child_scope = Some(Traversal::UniformGroup { width: plan.width, capacity: self.src.u32(*capacity)? });
+            } else {
+                return self.row_collective(event, *callback, *input, captures, to, plan);
+            }
         }
         if let Some(Traversal::RectangularMap(width)) = self.traversal {
             return self.rectangular_map(event, callbacks, inputs, captures, array_type, to, Some(width));
@@ -2093,7 +2315,27 @@ impl Values<'_, '_> {
             return Err(invalid("map input"));
         };
         let uint = Type::Constructed(TypeName::UInt(32), vec![]);
-        let length = first.length(self.builder)?;
+        let layouts = inputs.iter().map(|input| match input {
+            ArrayPlace::Value(value) => self.arrays.as_ref().and_then(|a| a.flat_layouts.get(value))
+                .filter(|layout| layout.extents.len() > 1).cloned(),
+            ArrayPlace::Local(..) => None,
+        }).collect::<Vec<_>>();
+        if callbacks.len() == 1 {
+            for ((symbol, _), layout) in steps[0].0.iter().zip(&layouts) {
+                if let Some(layout) = layout {
+                    callback_extents.shader_lengths.insert(*symbol, layout.extents[1]);
+                    callback_extents.lengths.insert(*symbol, layout.host_extents[1].clone());
+                }
+            }
+        }
+        let length = match &layouts[0] {
+            Some(layout) => layout.extents[0],
+            None => first.length(self.builder)?,
+        };
+        let row_strides = layouts.iter().map(|layout| match layout {
+            Some(layout) => Ok(Some(rectangular::strides(self.builder, &layout.extents[1..])?.0)),
+            None => Ok(None),
+        }).collect::<Result<Vec<_>, OptimizeError>>()?;
         if let Some(Traversal::WorkgroupFilter(width)) = self.traversal {
             if !filter {
                 return Err(invalid("workgroup filter selected for map"));
@@ -2138,7 +2380,14 @@ impl Values<'_, '_> {
             return Output::Value(view(self.builder, binding, output_element, len)?)
                 .deliver(to, self.builder);
         }
-        let output = if src.event_has_plan(event, "MapWritesView")? {
+        let rows = if filter { None } else { self.row_destination(event, array, to)? };
+        let output = if let Some((base, _, _)) = &rows {
+            let result = match to {
+                Destination::Buffer(_) => Output::Delivered(to),
+                _ => Output::Value(*base),
+            };
+            CollectiveTarget::Array(ArrayPlace::Value(*base), result)
+        } else if src.event_has_plan(event, "MapWritesView")? {
             let ArrayPlace::Value(view) = first else {
                 return Err(invalid("in-place map view"));
             };
@@ -2171,13 +2420,28 @@ impl Values<'_, '_> {
         } else {
             self.traversal
         };
+        let mut shared_map = None;
+        if let (Some(Traversal::UniformGroup { width, capacity }), Some(plan)) = (traversal, src.row_plan(event)) {
+            if matches!(src.app(plan)?, ("GroupMap", [])) {
+                shared_map = Some((workgroup_bank(self.builder, &types::i32(), capacity, 1)?, width));
+                child_scope = None;
+            }
+        }
         let grid = self.arrays.as_ref().and_then(|arrays| arrays.grid);
         let mut emit = |builder: &mut FuncBuilder, index| {
-            let mut operands = inputs
-                .iter()
-                .zip(&steps[0].0)
-                .map(|(&input, (_, element))| input.read(builder, index, element))
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut operands = Vec::with_capacity(inputs.len());
+            for (slot, (&input, (_, element))) in inputs.iter().zip(&steps[0].0).enumerate() {
+                let value = match (input, &layouts[slot], row_strides[slot]) {
+                    (ArrayPlace::Value(base), Some(layout), Some(stride)) => {
+                        let row = rectangular::row_view(builder, base, index, stride, layout)?;
+                        let arrays = self.arrays.as_deref_mut().ok_or_else(|| invalid("rectangular input"))?;
+                        arrays.flat_layouts.insert(row, layout.tail());
+                        row
+                    }
+                    _ => input.read(builder, index, element)?,
+                };
+                operands.push(value);
+            }
             for (params, body) in prefix {
                 let values = params
                     .iter()
@@ -2243,46 +2507,75 @@ impl Values<'_, '_> {
                 builder.switch_to_block(end)?;
             } else {
                 let target = match &output {
+                    _ if rows.is_some() => {
+                        let (base, stride, layout) = rows.as_ref().expect("selected row destination");
+                        let row = rectangular::row_view(builder, *base, index, *stride, layout)?;
+                        if layout.extents.len() > 2 {
+                            let arrays = self.arrays.as_deref_mut().ok_or_else(|| invalid("row destination"))?;
+                            arrays.flat_layouts.insert(row, layout.tail());
+                        }
+                        Destination::Buffer(row)
+                    }
+                    _ if shared_map.is_some() || matches!(traversal, Some(Traversal::RowCollectives(_))) => Destination::Virtual,
                     CollectiveTarget::Array(place, _) => {
                         Destination::Place(place.at(builder, index, output_element)?)
                     }
                     CollectiveTarget::Product(..) => Destination::Virtual,
                 };
-                let uploads = self
-                    .arrays
-                    .as_ref()
-                    .and_then(|arrays| arrays.map_uploads.get(&event))
-                    .cloned()
-                    .unwrap_or_default();
+                let mut uploads = self.arrays.as_ref()
+                    .and_then(|arrays| arrays.map_uploads.get(&event)).cloned().unwrap_or_default();
+                // RegionDispatch supplied these results to this writer's callback.
+                // Each map call's bindings belong to its own shader activation.
+                if self.arrays.as_ref().and_then(|a| a.dispatch_output.map(|(id, _)| id)) == Some(event) {
+                    for (&term, &value) in &self.values {
+                        if matches!(src.app(term)?, ("Result", _)) { uploads.insert(term, value); }
+                    }
+                }
                 let element = emit_region(
                     src,
                     last.1,
                     builder,
                     values,
                     target,
-                    None,
-                    self.arrays.as_deref_mut(),
+                    child_scope,
+                    if child_scope.is_some() { None } else { self.arrays.as_deref_mut() },
                     src.callback_storage(self.placement)?,
                     uploads,
                     std::mem::take(&mut callback_extents),
                 )?;
                 if let Destination::Virtual = target {
-                    output.store(
-                        builder,
-                        index,
-                        output_element,
-                        element.ok_or_else(|| invalid("map product element"))?,
-                    )?;
+                    let Some(value) = element else { return Err(invalid("map element")); };
+                    if let Some((bank, _)) = shared_map {
+                        let word = if *output_element == types::bool_type() {
+                            builder.push_inst(InstKind::select(ValueRef::Const(ConstantValue::I32(0)),
+                                ValueRef::Const(ConstantValue::I32(1)), value), types::i32())?.into()
+                        } else {
+                            value
+                        };
+                        let place = bank.at(builder, index, &types::i32())?;
+                        store(builder, place, word)?;
+                    } else if matches!(traversal, Some(Traversal::RowCollectives(_))) {
+                        let lane = invocation_value(builder, catalog().known().local_id, &uint)?;
+                        let zero = ValueRef::Const(ConstantValue::U32(0));
+                        let leader = scan_binary(builder, BinaryOperator::Equal, lane, zero, &types::bool_type())?;
+                        guard_if(builder, leader, |b| output.store(b, index, output_element, value))?;
+                    } else {
+                        output.store(builder, index, output_element, value)?;
+                    }
                 }
             }
             Ok(())
         };
         match traversal {
-            Some(Traversal::GridStride(width)) => grid_stride(self.builder, length, grid, width, emit)?,
+            Some(Traversal::RowCollectives(_)) => {
+                let (group, groups) = workgroup_geometry(self.builder, None)?;
+                index_range(self.builder, length, group, groups, emit)?;
+            }
             Some(Traversal::InvocationX) => {
                 let index = invocation_value(self.builder, catalog().known().thread_id, &uint)?;
-                emit(self.builder, index)?;
+                in_bounds(self.builder, index, length, |builder| emit(builder, index))?;
             }
+            Some(Traversal::GridStride(width)) => grid_stride(self.builder, length, grid, width, emit)?,
             Some(Traversal::WorkgroupFold(_)) => {
                 let lane = invocation_value(self.builder, catalog().known().local_id, &uint)?;
                 in_bounds(self.builder, lane, length, |builder| emit(builder, lane))?;
@@ -2294,15 +2587,35 @@ impl Values<'_, '_> {
                 | Traversal::WorkgroupScan(_)
                 | Traversal::StagedScan(_)
                 | Traversal::RectangularMap(_)
-                | Traversal::AtomicIndexed(_)
+                | Traversal::IndexedLanes { .. }
+                | Traversal::AccumulateLanes { .. }
                 | Traversal::RangeScatter { .. }
                 | Traversal::WorkgroupFilter(_)
-                | Traversal::SubgroupRows(_)
-                | Traversal::RowCollectives(_),
+                | Traversal::MaskedLanes { .. }
+                | Traversal::SubgroupRows(_),
             ) => {
                 return Err(invalid("workgroup collective selected for map"));
             }
-            Some(Traversal::SerialRange) | None => serial_range(self.builder, length, emit)?,
+            Some(Traversal::UniformGroup { .. } | Traversal::SerialRange) | None => {
+                if let Some((bank, width)) = shared_map {
+                    let lane = invocation_value(self.builder, catalog().known().local_id, &uint)?;
+                    index_range(self.builder, length, lane, ValueRef::Const(ConstantValue::U32(width)), emit)?;
+                    self.builder.push_void_inst(InstKind::ControlBarrier)?;
+                    serial_range(self.builder, length, |b, index| {
+                        let word = bank.read(b, index, &types::i32())?;
+                        let value = if *output_element == types::bool_type() {
+                            scan_binary(b, BinaryOperator::NotEqual, word,
+                                ValueRef::Const(ConstantValue::I32(0)), output_element)?
+                        } else {
+                            word
+                        };
+                        output.store(b, index, output_element, value)
+                    })?;
+                    self.builder.push_void_inst(InstKind::ControlBarrier)?;
+                } else {
+                    serial_range(self.builder, length, emit)?;
+                }
+            }
         }
         let result = output.finish(self.builder)?;
         if let Some(counter) = compact {
@@ -2346,21 +2659,22 @@ impl Values<'_, '_> {
     }
 
     fn emit_length(&mut self, value: ValueRef, ty: &Type) -> Result<ValueRef, OptimizeError> {
-        let layout_length = self
-            .arrays
-            .as_ref()
-            .and_then(|arrays| arrays.flat_layouts.get(&value))
-            .and_then(|layout| layout.extents.first().copied());
-        let length = match layout_length {
-            Some(length) => length,
-            None => array_length(self.builder, value)?,
-        };
+        let length = logical_length(self.builder, value, self.arrays.as_deref())?;
         integer_cast(self.builder, length, ty)
     }
 
     fn value(&mut self, id: TermId) -> Result<ValueRef, OptimizeError> {
         if let Some(value) = self.values.get(&id) {
             return Ok(*value);
+        }
+        if !self.extents.shader_lengths.is_empty() {
+            if let Some(extent) = self.src.scalar_extent(id) {
+                if let ("InputExtent", [param]) = self.src.app(extent)? {
+                    if let Some(&length) = self.extents.shader_lengths.get(&self.src.symbol(*param)?) {
+                        return integer_cast(self.builder, length, &types::i32());
+                    }
+                }
+            }
         }
         let value = self.emit_value(id)?;
         if value.as_ssa().is_some() && self.builder.recorded_length(value).is_none() {
@@ -2378,10 +2692,23 @@ impl Values<'_, '_> {
         let src = self.src;
         let (inst, ty) = match src.app(id)? {
             ("Result", [site, slot]) => {
-                let Some(output) = self.results.get(&(*site, src.usize(*slot)?)) else {
-                    return Err(invalid("scheduled event result"));
-                };
-                return output.value(self.builder);
+                let slot = src.usize(*slot)?;
+                if let Some(output) = self.results.get(&(*site, slot)) {
+                    return output.value(self.builder);
+                }
+                // A completed dispatch can supply a capture before this event's
+                // position in the source-region schedule.
+                if slot == 0 {
+                    if let Some(arrays) = self.arrays.as_deref_mut() {
+                        if let Some(Some(value)) = arrays.prefix_results.get(site) {
+                            return Ok(*value);
+                        }
+                        if let Some(transfer) = arrays.transfers.get(site) {
+                            return transfer.read(self.builder, &mut arrays.flat_layouts);
+                        }
+                    }
+                }
+                return Err(invalid("scheduled event result"));
             }
             ("Var", [sym, _]) => {
                 let Some(&definition) = src.definitions.get(sym) else {
@@ -2400,7 +2727,7 @@ impl Values<'_, '_> {
             }
             ("Param", [sym, _]) => {
                 let Some(value) = self.params.get(&src.symbol(*sym)?) else {
-                    return Err(invalid("bound parameter"));
+                    return Err(OptimizeError::Output(format!("unbound parameter {}", src.dag.to_string(id))));
                 };
                 return Ok(*value);
             }
@@ -2638,6 +2965,13 @@ impl Values<'_, '_> {
             ("ArrayLit", [ty, fields]) => {
                 let ty = src.ty(*ty)?;
                 let fields = src.vector(*fields)?;
+                if let Some(shape) = src.physical_shape(id) {
+                    if let Some(binding) = self.arrays.as_ref().and_then(|arrays| arrays.outputs.get(&id)).copied() {
+                        let value = self.planned_rectangle(shape, &ty, binding, Some(fields))?;
+                        self.values.insert(id, value);
+                        return Ok(value);
+                    }
+                }
                 let element = collection_element(&ty).ok_or_else(|| invalid("array literal element"))?;
                 let mut operands = Vec::with_capacity(fields.len());
                 for &field in fields {
@@ -2661,6 +2995,14 @@ impl Values<'_, '_> {
                     self.values.insert(id, array);
                     return Ok(array);
                 }
+                let (element, ty) = if src.inline_rows(id) {
+                    let first = operands.first().ok_or_else(|| invalid("inline array element"))?;
+                    let element = self.builder.func().value_ref_type(*first);
+                    let array = types::sized_array(operands.len(), element.clone());
+                    (element, array)
+                } else {
+                    (element, ty)
+                };
                 for operand in &mut operands {
                     *operand = storage_cast(self.builder, *operand, &element)?;
                 }
@@ -2674,6 +3016,12 @@ impl Values<'_, '_> {
             }
             ("TupleProj", [ty, tuple, index]) => {
                 let index = src.u32(*index)?;
+                // A size refinement at a use does not change the bound parameter field.
+                if let ("Param", [symbol, _]) = src.app(*tuple)? {
+                    if let Some(&value) = self.extents.shader_fields.get(&(src.symbol(*symbol)?, index)) {
+                        return Ok(value);
+                    }
+                }
                 let base = self.value(*tuple)?;
                 let physical = self.builder.func().value_ref_type(base);
                 let ty = match &physical {
@@ -2982,7 +3330,7 @@ pub(super) fn callback_body(
     }
 }
 
-fn in_bounds(
+pub(super) fn in_bounds(
     builder: &mut FuncBuilder,
     index: ValueRef,
     capacity: ValueRef,
@@ -3137,6 +3485,15 @@ fn resolve_static_extents(ty: &Type, extents: &[Option<usize>]) -> Type {
     args.extend(dimensions);
     args.push(region.clone());
     Type::Constructed(TypeName::Array, args)
+}
+
+pub(super) fn logical_length(
+    builder: &mut FuncBuilder, value: ValueRef, arrays: Option<&Arrays>,
+) -> Result<ValueRef, OptimizeError> {
+    match arrays.and_then(|arrays| arrays.flat_layouts.get(&value)) {
+        Some(layout) => layout.extents.first().copied().ok_or_else(|| invalid("rectangular value rank")),
+        None => array_length(builder, value),
+    }
 }
 
 pub(super) fn array_length(builder: &mut FuncBuilder, value: ValueRef) -> Result<ValueRef, OptimizeError> {
@@ -3408,7 +3765,7 @@ fn scan_phase(
     }
 }
 
-fn scan_tiles(
+pub(super) fn scan_tiles(
     builder: &mut FuncBuilder,
     width: u32,
     first: ValueRef,
@@ -3566,64 +3923,60 @@ pub(super) fn cooperative_filter(
     map_survivor: impl Fn(&mut FuncBuilder, ValueRef) -> Result<ValueRef, OptimizeError>,
 ) -> Result<ValueRef, OptimizeError> {
     let uint = Type::Constructed(TypeName::UInt(32), vec![]);
-    let literal = |n| ValueRef::Const(ConstantValue::U32(n));
-    let arithmetic = |b: &mut FuncBuilder, op, left, right| -> Result<ValueRef, OptimizeError> {
-        Ok(b.push_inst(
-            InstKind::Op {
-                tag: OpTag::BinOp(op),
-                operands: vec![left, right],
-            },
-            uint.clone(),
-        )?
-        .into())
-    };
-    let lane = invocation_value(builder, catalog().known().local_id, &uint)?;
-    let shared = workgroup_array(builder, &uint, width)?;
-    let own = shared.at(builder, lane, &uint)?;
-    let prefix = builder.new_place(uint.clone());
-    let total = builder.new_place(uint.clone());
-    builder.push_void_inst(InstKind::Alloca { result: prefix })?;
-    builder.push_void_inst(InstKind::Alloca { result: total })?;
-    store(builder, total, literal(0))?;
-    index_range(builder, length, literal(0), literal(width), |b, tile| {
-        let index = arithmetic(b, BinaryOperator::Add, tile, lane)?;
-        store(b, prefix, literal(0))?;
-        in_bounds(b, index, length, |b| {
-            let value = input.read(b, index, element)?;
-            let keep = predicate(b, value)?;
-            let flag = b.push_inst(InstKind::select(literal(0), literal(1), keep), uint.clone())?;
-            store(b, prefix, flag.into())
-        })?;
-        let flag = b.push_inst(InstKind::Load { place: prefix }, uint.clone())?.into();
-        let inclusive = workgroup_prefix(b, width, lane, shared, prefix, &uint, |b, left, right| {
-            arithmetic(b, BinaryOperator::Add, left, right)
-        })?;
-        store(b, own, inclusive)?;
-        b.push_void_inst(InstKind::ControlBarrier)?;
-        let previous = b.push_inst(InstKind::Load { place: total }, uint.clone())?.into();
-        let writes = b.push_inst(
-            InstKind::Op {
-                tag: OpTag::BinOp(BinaryOperator::NotEqual),
-                operands: vec![flag, literal(0)],
-            },
-            types::bool_type(),
-        )?;
-        guard_if(b, writes.into(), |b| {
-            let index_in_tile = arithmetic(b, BinaryOperator::Subtract, inclusive, literal(1))?;
-            let dest = arithmetic(b, BinaryOperator::Add, previous, index_in_tile)?;
-            let place = output.at(b, dest, element)?;
-            let item = input.read(b, index, element)?;
-            let mapped = map_survivor(b, item)?;
+    let zero = ValueRef::Const(ConstantValue::U32(0));
+    scan_survivors(builder, width, input, length, element, &uint, zero,
+        predicate, |_, _| Ok(ValueRef::Const(ConstantValue::U32(1))),
+        |b, left, right| scan_binary(b, BinaryOperator::Add, left, right, &uint),
+        |b, source, count| {
+            let index = scan_binary(b, BinaryOperator::Subtract, count,
+                ValueRef::Const(ConstantValue::U32(1)), &uint)?;
+            let place = output.at(b, index, element)?;
+            let mapped = map_survivor(b, source)?;
             store(b, place, mapped)
-        })?;
-        let tile_count = shared.read(b, literal(width - 1), &uint)?;
-        let total_count = arithmetic(b, BinaryOperator::Add, previous, tile_count)?;
-        store(b, total, total_count)?;
-        // The next tile reuses the prefix bank.
-        b.push_void_inst(InstKind::ControlBarrier)?;
-        Ok(())
-    })?;
-    Ok(builder.push_inst(InstKind::Load { place: total }, uint)?.into())
+        })
+}
+
+/// A rejected lane contributes the identity and never evaluates the mapping.
+/// All lanes participate in the cooperative scan, including rejected lanes.
+fn scan_survivors(
+    builder: &mut FuncBuilder,
+    width: u32,
+    input: ArrayPlace,
+    length: ValueRef,
+    element: &Type,
+    state: &Type,
+    identity: ValueRef,
+    predicate: impl Fn(&mut FuncBuilder, ValueRef) -> Result<ValueRef, OptimizeError>,
+    advance: impl Fn(&mut FuncBuilder, ValueRef) -> Result<ValueRef, OptimizeError>,
+    combine: impl Fn(&mut FuncBuilder, ValueRef, ValueRef) -> Result<ValueRef, OptimizeError>,
+    publish: impl Fn(&mut FuncBuilder, ValueRef, ValueRef) -> Result<(), OptimizeError>,
+) -> Result<ValueRef, OptimizeError> {
+    let value = builder.new_place(element.clone());
+    let kept = builder.new_place(types::bool_type());
+    let contribution = builder.new_place(state.clone());
+    for result in [value, kept, contribution] {
+        builder.push_void_inst(InstKind::Alloca { result })?;
+    }
+    scan_tiles(builder, width, ValueRef::Const(ConstantValue::U32(0)), length,
+        |b, i| {
+            let item = input.read(b, i, element)?;
+            let keep = predicate(b, item)?;
+            store(b, kept, keep)?;
+            store(b, value, item)?;
+            store(b, contribution, identity)?;
+            guard_if(b, keep, |b| {
+                let next = advance(b, item)?;
+                store(b, contribution, next)
+            })?;
+            Ok(b.push_inst(InstKind::Load { place: contribution }, state.clone())?.into())
+        },
+        |b, _, prefix| {
+            let keep = b.push_inst(InstKind::Load { place: kept }, types::bool_type())?.into();
+            guard_if(b, keep, |b| {
+                let item = b.push_inst(InstKind::Load { place: value }, element.clone())?.into();
+                publish(b, item, prefix)
+            })
+        }, identity, state, combine)
 }
 
 fn workgroup_array(
@@ -3848,7 +4201,7 @@ pub(super) fn reduce_workgroup(
     shared.read(builder, literal(0), ty)
 }
 
-fn clamp_range_length(builder: &mut FuncBuilder, length: ValueRef) -> Result<ValueRef, OptimizeError> {
+pub(super) fn clamp_range_length(builder: &mut FuncBuilder, length: ValueRef) -> Result<ValueRef, OptimizeError> {
     if let ValueRef::Const(ConstantValue::I32(n)) = length {
         return Ok(ValueRef::Const(ConstantValue::I32(n.max(0))));
     }
@@ -3872,7 +4225,7 @@ fn clamp_range_length(builder: &mut FuncBuilder, length: ValueRef) -> Result<Val
         .into())
 }
 
-fn integer_cast(builder: &mut FuncBuilder, value: ValueRef, ty: &Type) -> Result<ValueRef, OptimizeError> {
+pub(super) fn integer_cast(builder: &mut FuncBuilder, value: ValueRef, ty: &Type) -> Result<ValueRef, OptimizeError> {
     let actual = builder.func().value_ref_type(value);
     if &actual == ty {
         return Ok(value);
@@ -3986,7 +4339,7 @@ pub(super) fn serial_range(
     index_range(builder, length, zero, one, emit)
 }
 
-fn index_range(
+pub(super) fn index_range(
     builder: &mut FuncBuilder,
     length: ValueRef,
     first: ValueRef,

@@ -43,6 +43,10 @@ fn float_json(value: f64) -> Json {
 }
 
 fn decode(layout: &Value, bytes: &[u8], depth: usize) -> Result<Json> {
+    decode_in(layout, bytes, bytes, depth)
+}
+
+fn decode_in(layout: &Value, backing: &[u8], bytes: &[u8], depth: usize) -> Result<Json> {
     if depth > 64 {
         return Err(anyhow!("result layout is too deeply nested"));
     }
@@ -79,7 +83,7 @@ fn decode(layout: &Value, bytes: &[u8], depth: usize) -> Result<Json> {
             };
             let values = bytes
                 .chunks_exact(stride)
-                .map(|part| decode(options.get(":element")?, part, depth + 1))
+                .map(|part| decode_in(options.get(":element")?, backing, part, depth + 1))
                 .collect::<Result<Vec<_>>>()?;
             if array {
                 let mut output = json!({"backing_buffer":values,"byte_length":bytes.len()});
@@ -90,6 +94,28 @@ fn decode(layout: &Value, bytes: &[u8], depth: usize) -> Result<Json> {
             } else {
                 Ok(Json::Array(values))
             }
+        }
+        ":buffer-slice" => {
+            let options = Options::parse(options, &[":stride", ":element"])?;
+            let stride = usize::try_from(options.get(":stride")?.u64()?)?;
+            if stride == 0 {
+                return Err(anyhow!("zero result slice element stride"));
+            }
+            let [a, b, c, d, e, f, g, h] = take(bytes)?;
+            let offset = usize::try_from(u32::from_le_bytes([a, b, c, d]))?;
+            let length = usize::try_from(u32::from_le_bytes([e, f, g, h]))?;
+            let Some(end) = length.checked_mul(stride).and_then(|size| offset.checked_add(size)) else {
+                return Err(anyhow!("result slice range overflow"));
+            };
+            let Some(payload) = backing.get(offset..end) else {
+                return Err(anyhow!("result slice exceeds its backing buffer"));
+            };
+            let element = options.get(":element")?;
+            let values = payload
+                .chunks_exact(stride)
+                .map(|part| decode_in(element, backing, part, depth + 1))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Json::Array(values))
         }
         ":record" | ":tuple" => {
             let options = Options::parse(options, &[":size", ":fields"])?;
@@ -106,7 +132,7 @@ fn decode(layout: &Value, bytes: &[u8], depth: usize) -> Result<Json> {
                 let Some(bytes) = bytes.get(usize::try_from(field.get(":offset")?.u64()?)?..) else {
                     return Err(anyhow!("result field exceeds buffer"));
                 };
-                let value = decode(field.get(":layout")?, bytes, depth + 1)?;
+                let value = decode_in(field.get(":layout")?, backing, bytes, depth + 1)?;
                 if kind.text()? == ":tuple" {
                     items.push(value);
                 } else {

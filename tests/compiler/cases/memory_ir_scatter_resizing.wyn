@@ -6,6 +6,6 @@
 --! path = "output.wynhost"
 --! contains = [":source-name \"resized_rows\""]
 
--- Replacing a nested row must update payload and offsets together.
+-- Replacing a row preserves the matrix shape.
 entry resized_rows(n:i32) [][]i32 =
-  scatter([iota(0),iota(2),iota(1)],[1],[iota(n)])
+  scatter([iota(n),iota(n),iota(n)],[1],[map(|x|x+1,iota(n))])

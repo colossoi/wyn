@@ -3,23 +3,107 @@ use super::super::compute::memory::{ExtentBindings, FlatLayout};
 use super::super::compute::scalar::planned_extent_value;
 use super::rectangular::extent_product;
 use super::{
-    ArrayPlace, Destination, Output, Values, VirtualArray, callback_body, clamp_range_length,
-    combine_reduction, grid_stride, guard_if, index_range, integer_cast, invocation_value,
-    lower_pure_value, reduce_workgroup, scan_binary, scan_tiles, serial_range, store, view,
-    workgroup_geometry,
+    callback_body, clamp_range_length, combine_reduction, grid_stride, guard_if, index_range, integer_cast,
+    invocation_value, lower_pure_value, reduce_workgroup, scan_binary, scan_tiles, serial_range, store,
+    view, workgroup_bank, workgroup_geometry, ArrayPlace, Destination, Output, Values, VirtualArray,
 };
-use crate::LookupMap;
 use crate::builtins::catalog;
-use crate::egglog::OptimizeError;
-use crate::egglog::destinations::RowCollectives;
+use crate::egglog::destinations::{RowCollectives, Traversal};
 use crate::egglog::extract::invalid;
+use crate::egglog::OptimizeError;
 use crate::op::BinaryOperator;
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::{ConstantValue, InstKind, ValueRef};
 use crate::types::{self, Type, TypeName};
+use crate::LookupMap;
 use egglog_engine::TermId;
 
 impl Values<'_, '_> {
+    pub(super) fn group_condition(
+        &mut self,
+        event: TermId,
+        cond: ValueRef,
+    ) -> Result<ValueRef, OptimizeError> {
+        if !matches!(self.traversal, Some(Traversal::UniformGroup { .. }))
+            || !self.src.event_has_plan(event, "UniformGroupControl")?
+        {
+            return Ok(cond);
+        }
+        let builder = &mut *self.builder;
+        let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+        let zero = ValueRef::Const(ConstantValue::U32(0));
+        let one = ValueRef::Const(ConstantValue::U32(1));
+        let slot = workgroup_bank(builder, &uint, 1, 2)?.at(builder, zero, &uint)?;
+        let flag = builder.push_inst(InstKind::select(zero, one, cond), uint.clone())?.into();
+        let lane = invocation_value(builder, catalog().known().local_id, &uint)?;
+        let leader = scan_binary(builder, BinaryOperator::Equal, lane, zero, &types::bool_type())?;
+        guard_if(builder, leader, |b| store(b, slot, flag))?;
+        let shared = builder.push_inst(InstKind::WorkgroupUniformLoad { place: slot }, uint)?.into();
+        scan_binary(
+            builder,
+            BinaryOperator::NotEqual,
+            shared,
+            zero,
+            &types::bool_type(),
+        )
+    }
+
+    pub(super) fn scan_broadcast_rows(
+        &mut self,
+        event: TermId,
+        callback: TermId,
+        seed: TermId,
+        source: TermId,
+        ty: &Type,
+        to: Destination,
+        width: u32,
+    ) -> Result<Output, OptimizeError> {
+        let src = self.src;
+        let (params, body) = callback_body(src, callback)?;
+        let [(_, element), _] = params.as_slice() else {
+            return Err(invalid("pointwise scan combiner"));
+        };
+        let neutral = self.value(seed)?;
+        let input = VirtualArray::Array(self.array_place(source)?);
+        let Some((output, columns, _)) = self.row_destination(event, ty, to)? else {
+            return Err(invalid("rectangular scan destination"));
+        };
+        let builder = &mut *self.builder;
+        let results = &self.results;
+        let rows = input.length(src, results, builder)?;
+        let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+        let zero = ValueRef::Const(ConstantValue::U32(0));
+        let has_cells = scan_binary(
+            builder,
+            BinaryOperator::NotEqual,
+            columns,
+            zero,
+            &types::bool_type(),
+        )?;
+        guard_if(builder, has_cells, |b| {
+            scan_tiles(
+                b,
+                width,
+                zero,
+                rows,
+                |b, i| input.element_at(src, results, b, i, element),
+                |b, row, value| {
+                    let start = scan_binary(b, BinaryOperator::Multiply, row, columns, &uint)?;
+                    serial_range(b, columns, |b, column| {
+                        let index = scan_binary(b, BinaryOperator::Add, start, column, &uint)?;
+                        let place = ArrayPlace::Value(output).at(b, index, element)?;
+                        store(b, place, value)
+                    })
+                },
+                neutral,
+                element,
+                |b, a, c| combine_reduction(src, b, &params, body, &[], a, c),
+            )?;
+            Ok(())
+        })?;
+        Output::Value(output).deliver(to, builder)
+    }
+
     pub(super) fn row_collective(
         &mut self,
         event: TermId,
@@ -114,6 +198,15 @@ impl Values<'_, '_> {
             _ => return Err(invalid("row output layout")),
         };
         let output_place = ArrayPlace::Value(output);
+        if src.event_has_plan(event, "NoRowElements")? {
+            if !scan {
+                grid_stride(builder, rows, None, plan.width, |builder, index| {
+                    let place = output_place.at(builder, index, element)?;
+                    store(builder, place, neutral)
+                })?;
+            }
+            return Output::Value(output).deliver(to, builder);
+        }
         let results = &self.results;
         let one_lane = plan.rows_per_group > 1;
         let emit = |builder: &mut FuncBuilder, index| {
@@ -134,11 +227,8 @@ impl Values<'_, '_> {
             let row_base = flat_width
                 .map(|width| scan_binary(builder, BinaryOperator::Multiply, index, width, &uint))
                 .transpose()?;
-            let row_place = if row_base.is_none() {
-                Some(output_place.at(builder, index, element)?)
-            } else {
-                None
-            };
+            let row_place =
+                if row_base.is_none() { Some(output_place.at(builder, index, element)?) } else { None };
             let write = |b: &mut FuncBuilder, i, value| {
                 let place = match row_base {
                     Some(base) => {
@@ -147,7 +237,11 @@ impl Values<'_, '_> {
                     }
                     None => {
                         let row = row_place.ok_or_else(|| invalid("inline row destination"))?;
-                        if scan { ArrayPlace::Local(row, length).at(b, i, element)? } else { row }
+                        if scan {
+                            ArrayPlace::Local(row, length).at(b, i, element)?
+                        } else {
+                            row
+                        }
                     }
                 };
                 store(b, place, value)

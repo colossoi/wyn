@@ -1,0 +1,40 @@
+; These keys identify nodes of this extraction's selected term DAG. A site is
+; the Ev term, while number is its source identity. An owner is either an Eval
+; (its operation and operands) or a RegionDef (its return value).
+(sort WitnessSitesSet (Set i64))
+(function WitnessSites (i64) WitnessSitesSet :no-merge)
+(relation WitnessMember (i64 i64 i64 i64 i64))
+(relation WitnessOwner (i64 i64))
+(relation WitnessRead (i64 i64 i64))
+(relation WitnessChild (i64 i64))
+(relation WitnessCapture (i64 i64 i64))
+(relation WitnessEdge (i64 i64 i64))
+(relation WitnessBadSlot (i64 i64 i64))
+(function WitnessRank (i64 i64 i64) i64 :merge (max old new))
+(ruleset selected-region-uses)
+(ruleset selected-region-order)
+
+(rule ((= sites (WitnessSites r))) ((WitnessOwner r r)) :ruleset selected-region-uses)
+(rule ((WitnessMember r owner site arity number))
+      ((WitnessOwner r owner) (set (WitnessRank r site number) 0)) :ruleset selected-region-uses)
+(rule ((WitnessChild owner child) (WitnessCapture child site slot))
+      ((WitnessRead owner site slot)) :ruleset selected-region-uses)
+(rule ((WitnessOwner r owner) (WitnessRead owner site slot)
+       (= locals (WitnessSites r)) (set-not-contains locals site))
+      ((WitnessCapture r site slot)) :ruleset selected-region-uses)
+(rule ((WitnessMember r owner after arity number) (WitnessRead owner before slot)
+       (= locals (WitnessSites r)) (set-contains locals before))
+      ((WitnessEdge r before after)) :ruleset selected-region-uses)
+(rule ((WitnessOwner r owner) (WitnessRead owner site slot)
+       (WitnessMember r producer site arity number) (>= slot arity))
+      ((WitnessBadSlot r site slot)) :ruleset selected-region-uses)
+
+; Order lexicographically by (rank, number). A backwards edge needs a strictly
+; higher rank. A cycle includes at least one such edge, and reaches the bound
+; of n ranks; an acyclic n-member region can increase at most n-1 times.
+(rule ((WitnessEdge r p q) (= a (WitnessRank r p x)) (= b (WitnessRank r q y))
+       (< x y) (< b a))
+      ((set (WitnessRank r q y) a)) :ruleset selected-region-order)
+(rule ((WitnessEdge r p q) (= a (WitnessRank r p x)) (= b (WitnessRank r q y))
+       (>= x y) (<= b a) (= locals (WitnessSites r)) (< a (set-length locals)))
+      ((set (WitnessRank r q y) (+ a 1))) :ruleset selected-region-order)

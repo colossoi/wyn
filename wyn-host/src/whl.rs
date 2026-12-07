@@ -1,11 +1,11 @@
 use std::fmt::Write;
 
 use crate::{
-    Access, Allocation, Binding, BlendMode, BufferLen, BufferSource, CullMode, DepthTest, DrawCall,
-    Entry, Expr, FillMode, FrameResourceKind, FrontFace, HostError, IndexFormat, Operation,
-    Pipeline, PrimitiveTopology, Program, ResourceId, ResultLayout, ResultScalar, ResultShape,
-    SamplerBindingType, ScalarSource, Scissor, ShaderFormat, ShaderStage, StorageImageFormat,
-    TextureSampleType, TextureViewDimension, UniformMember, VertexFormat, Viewport,
+    Access, Allocation, Binding, BlendMode, BufferLen, BufferSource, CullMode, DepthTest, DrawCall, Entry,
+    Expr, FillMode, FrameResourceKind, FrontFace, HostError, IndexFormat, Operation, Pipeline,
+    PrimitiveTopology, Program, ResourceId, ResultLayout, ResultScalar, ResultShape, SamplerBindingType,
+    ScalarSource, Scissor, ShaderFormat, ShaderStage, StorageImageFormat, TextureSampleType,
+    TextureViewDimension, UniformMember, VertexFormat, Viewport,
 };
 
 pub(crate) fn symbol(name: &str) -> String {
@@ -530,6 +530,13 @@ impl Program {
                 Operation::JoinBuffer { pipeline, target, source } => {
                     self.write_buffer_bindings(out, entry, *pipeline, std::iter::once((&ScalarSource::Resource(*target), source)))?;
                 }
+                Operation::Choose { pipeline, condition, yes, no, .. } => {
+                    writeln!(out, "    (if {} (progn", self.whl_scalar(*pipeline, condition)?)?;
+                    self.write_operations(out, entry, yes)?;
+                    writeln!(out, "    ) (progn")?;
+                    self.write_operations(out, entry, no)?;
+                    writeln!(out, "    ))")?;
+                }
                 Operation::Loop { pipeline, region, test, body } => {
                     let repeated = &self.interface.dispatch_loops[*region];
                     self.write_buffer_bindings(out, entry, *pipeline, repeated.carried.iter().map(|carry| (&carry.binding, &carry.initial)))?;
@@ -855,12 +862,7 @@ impl Program {
             }
             DrawCall::Indirect { commands, offset, .. } => {
                 let id = self.draw_resource(p, commands)?;
-                write!(
-                    out,
-                    ":indirect {} {offset} {} 16",
-                    resource(id),
-                    count()?
-                )?;
+                write!(out, ":indirect {} {offset} {} 16", resource(id), count()?)?;
             }
             DrawCall::IndexedIndirect {
                 indices,
@@ -919,6 +921,9 @@ impl ResultLayout {
                 length.map(|n| n.to_string()).unwrap_or_else(|| ":dynamic".into()),
                 element.to_whl()
             ),
+            Self::BufferSlice { element, stride } => {
+                format!("(:buffer-slice :stride {stride} :element {})", element.to_whl())
+            }
             Self::Record { fields, size } | Self::Tuple { fields, size } => format!(
                 "({} :size {size} :fields ({}))",
                 if matches!(self, Self::Record { .. }) { ":record" } else { ":tuple" },

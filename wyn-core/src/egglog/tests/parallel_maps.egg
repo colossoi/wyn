@@ -17,6 +17,10 @@
 (ProgramEntry (EntryDef "unsafe" (KernelBody "unsafe" (vec-empty) (vec-of $slot)
     (RegionDef (set-of $unsafe) (set-empty) (Result (Ev 2) 0)))))
 
-(run-schedule (saturate map-legality) (saturate parallel-maps) execution-geometry)
+(let $fused-safe (Map (vec-of (Var (Sym 1) $t) (Var (Sym 1) $t))))
+(let $fused-unsafe (Map (vec-of (Var (Sym 1) $t) (Var (Sym 2) $t))))
+(run-schedule (saturate map-legality) (saturate parallel-maps) grid-stride-default execution-geometry)
+(check (ParallelMap $fused-safe))
+(fail (check (ParallelMap $fused-unsafe)))
 (check (= (EntryLaunch "safe") (Launch1D groups width (GridStride))))
 (check (= (EntryLaunch "unsafe") (Launch1D groups width (SerialRange))))

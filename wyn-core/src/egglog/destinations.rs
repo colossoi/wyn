@@ -2,10 +2,9 @@
 use super::extract::{invalid, Decode};
 use super::optimization;
 use super::OptimizeError;
-use crate::ssa::types::AtomicOp;
 use crate::{BindingRef, LookupSet, SymbolId};
 use egglog_engine::sort::{SetContainer, VecContainer};
-use egglog_engine::{Core, EGraph, RawValues, Read, ReadState, TermId, Value};
+use egglog_engine::{ast::Literal, Core, EGraph, RawValues, Read, ReadState, Term, TermId, Value};
 use wyn_base::timing;
 
 pub(super) fn assign(graph: &mut EGraph) -> Result<(), OptimizeError> {
@@ -55,44 +54,6 @@ pub(super) fn assign(graph: &mut EGraph) -> Result<(), OptimizeError> {
         "(run-schedule destination-roots (saturate destination-forwarding))",
     )?;
     Ok(())
-}
-
-fn atomic_indexed(
-    db: &ReadState<'_, '_>,
-    mode: Value,
-    width: u32,
-) -> Result<Option<AtomicIndexed>, OptimizeError> {
-    let mut detail = None;
-    db.enodes_for_eclass("AtomicIndexed", mode, |node| {
-        let children = node.children;
-        detail = Some((
-            db.value_to_base::<i64>(children[0]),
-            db.value_to_base::<i64>(children[1]),
-            db.value_to_base::<i64>(children[2]),
-            children[3],
-        ));
-    })?;
-    let Some((map, count, buckets, reducer)) = detail else {
-        return Ok(None);
-    };
-    for (constructor, op) in [
-        ("IndexedAdd", AtomicOp::Add),
-        ("IndexedAnd", AtomicOp::And),
-        ("IndexedOr", AtomicOp::Or),
-        ("IndexedXor", AtomicOp::Xor),
-        ("IndexedMax", AtomicOp::CompareExchange),
-    ] {
-        if db.eclass_of(constructor, RawValues(vec![]))? == Some(reducer) {
-            return Ok(Some(AtomicIndexed {
-                map,
-                count: u32::try_from(count).map_err(|_| invalid("indexed input extent"))?,
-                buckets: u32::try_from(buckets).map_err(|_| invalid("indexed bucket extent"))?,
-                width,
-                op,
-            }));
-        }
-    }
-    Err(invalid("indexed reducer"))
 }
 
 // A decoded table value lives only while emitting its consumer.
@@ -162,24 +123,39 @@ fn decode(db: &ReadState<'_, '_>, value: Value) -> Result<Representation, Optimi
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Traversal {
-    AtomicIndexed(AtomicIndexed),
+    IndexedLanes {
+        plan: TermId,
+        width: u32,
+    },
     RangeScatter {
         map: i64,
         capacity: u32,
         width: u32,
     },
-    InvocationX,
     SerialRange,
+    InvocationX,
     GridStride(u32),
     WorkgroupFold(u32),
     StagedFold(u32),
     FoldChunk(u32),
     WorkgroupScan(u32),
     StagedScan(u32),
+    AccumulateLanes {
+        plan: TermId,
+        width: u32,
+    },
     WorkgroupFilter(u32),
+    MaskedLanes {
+        plan: TermId,
+        width: u32,
+    },
     RectangularMap(u32),
     SubgroupRows(RowFold),
     RowCollectives(RowCollectives),
+    UniformGroup {
+        width: u32,
+        capacity: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,45 +166,12 @@ pub(super) struct RowCollectives {
     pub rows_per_group: u32,
 }
 
-fn row_collectives(db: &ReadState<'_, '_>, mode: Value, width: u32) -> Result<Option<RowCollectives>, OptimizeError> {
-    let mut plan = None;
-    db.enodes_for_eclass("RowCollectives", mode, |node| {
-        plan = Some((
-            node.children[0],
-            db.value_to_base::<i64>(node.children[1]),
-            db.value_to_base::<i64>(node.children[2]),
-        ));
-    })?;
-    let Some((source, limit, rows_per_group)) = plan else {
-        return Ok(None);
-    };
-    let mut symbol = None;
-    db.enodes_for_eclass("Sym", source, |node| {
-        symbol = u32::try_from(db.value_to_base::<i64>(node.children[0])).ok().map(SymbolId);
-    })?;
-    Ok(Some(RowCollectives {
-        source: symbol.ok_or_else(|| invalid("row source symbol"))?,
-        limit: u32::try_from(limit).map_err(|_| invalid("row workgroup limit"))?,
-        width,
-        rows_per_group: u32::try_from(rows_per_group).map_err(|_| invalid("rows per workgroup"))?,
-    }))
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RowFold {
     pub rows: u32,
     pub columns: u32,
     pub width: u32,
     pub scan: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct AtomicIndexed {
-    pub map: i64,
-    pub count: u32,
-    pub buckets: u32,
-    pub width: u32,
-    pub op: AtomicOp,
 }
 
 pub(super) struct Launch {
@@ -276,12 +219,15 @@ pub(super) enum CollectionStorage {
     Buffer,
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum CarryStorage {
+    Invariant,
     Value,
     View,
     Owned,
-    Field(u32),
+    Fields {
+        indices: Vec<u32>,
+        snapshot: bool,
+    },
 }
 
 pub(super) enum SharedBacking {
@@ -417,73 +363,52 @@ impl Decode<'_> {
         })
     }
 
-    pub(super) fn launch(&self, name: &str) -> Result<Launch, OptimizeError> {
-        self.graph.read(|db| {
-            let Some(plan) = db.lookup("EntryLaunch", name)? else {
-                return Err(invalid("entry launch plan"));
-            };
-            let mut parts = None;
-            db.enodes_for_eclass("Launch1D", plan, |node| {
-                parts = Some((
-                    db.value_to_base::<i64>(node.children[0]),
-                    db.value_to_base::<i64>(node.children[1]),
-                    node.children[2],
-                ));
-            })?;
-            let Some((groups, width, mode)) = parts else {
-                return Err(invalid("1D launch"));
-            };
-            let width = u32::try_from(width).map_err(|_| invalid("launch width"))?;
-            let mut range_scatter = None;
-            db.enodes_for_eclass("RangeScatter", mode, |node| {
-                range_scatter = Some((
-                    db.value_to_base::<i64>(node.children[0]),
-                    db.value_to_base::<i64>(node.children[1]),
-                ));
-            })?;
-            let traversal = if let Some((map, capacity)) = range_scatter {
-                let capacity = u32::try_from(capacity).map_err(|_| invalid("scatter capacity"))?;
-                Traversal::RangeScatter { map, capacity, width }
-            } else if db.eclass_of("InvocationX", RawValues(vec![]))? == Some(mode) {
-                Traversal::InvocationX
-            } else if db.eclass_of("SerialRange", RawValues(vec![]))? == Some(mode) {
-                Traversal::SerialRange
-            } else if db.eclass_of("GridStride", RawValues(vec![]))? == Some(mode) {
-                Traversal::GridStride(width)
-            } else if db.eclass_of("WorkgroupFold", RawValues(vec![]))? == Some(mode) {
-                Traversal::WorkgroupFold(width)
-            } else if db.eclass_of("StagedFold", RawValues(vec![]))? == Some(mode) {
-                Traversal::StagedFold(width)
-            } else if db.eclass_of("WorkgroupScan", RawValues(vec![]))? == Some(mode) {
-                Traversal::WorkgroupScan(width)
-            } else if db.eclass_of("StagedScan", RawValues(vec![]))? == Some(mode) {
-                Traversal::StagedScan(width)
-            } else if let Some(plan) = atomic_indexed(&db, mode, width)? {
-                Traversal::AtomicIndexed(plan)
-            } else if db.eclass_of("RectangularMap", RawValues(vec![]))? == Some(mode) {
-                Traversal::RectangularMap(width)
-            } else if db.eclass_of("WorkgroupFilter", RawValues(vec![]))? == Some(mode) {
-                Traversal::WorkgroupFilter(width)
-            } else if let Some(plan) = row_collectives(&db, mode, width)? {
-                Traversal::RowCollectives(plan)
-            } else {
-                let mut subgroup = None;
-                db.enodes_for_eclass("SubgroupRows", mode, |node| {
-                    subgroup = Some((
-                        db.value_to_base::<i64>(node.children[0]),
-                        db.value_to_base::<bool>(node.children[1]),
-                    ));
-                })?;
-                let Some((columns, scan)) = subgroup else {
-                    return Err(invalid("map traversal policy"));
+    pub(super) fn launch(&self, name: &str, plan: TermId) -> Result<Launch, OptimizeError> {
+        let ("Launch1D", [groups, width, mode]) = self.app(plan)? else {
+            return Err(invalid("1D launch"));
+        };
+        let groups = self.u32(*groups)?;
+        let width = self.u32(*width)?;
+        let traversal = match self.app(*mode)? {
+            ("SerialRange", []) => Traversal::SerialRange,
+            ("InvocationX", []) => Traversal::InvocationX,
+            ("GridStride", []) => Traversal::GridStride(width),
+            ("WorkgroupFold", []) => Traversal::WorkgroupFold(width),
+            ("StagedFold", []) => Traversal::StagedFold(width),
+            ("WorkgroupScan", []) => Traversal::WorkgroupScan(width),
+            ("StagedScan", []) => Traversal::StagedScan(width),
+            ("AccumulateLanes", [_, _, _]) => Traversal::AccumulateLanes { plan: *mode, width },
+            ("RectangularMap", []) => Traversal::RectangularMap(width),
+            ("WorkgroupFilter", []) => Traversal::WorkgroupFilter(width),
+            ("MaskedLanes", [_, _, _, _, _]) => Traversal::MaskedLanes { plan: *mode, width },
+            ("RangeScatter", [map, capacity]) => Traversal::RangeScatter {
+                map: self.number(*map)?,
+                capacity: self.u32(*capacity)?,
+                width,
+            },
+            ("IndexedLanes", [_, _, _, _]) => Traversal::IndexedLanes { plan: *mode, width },
+            ("SubgroupRows", [columns, scan]) => {
+                let Term::Lit(Literal::Bool(scan)) = self.dag.get(*scan) else {
+                    return Err(invalid("subgroup scan flag"));
                 };
                 Traversal::SubgroupRows(RowFold {
-                    rows: u32::try_from(groups).map_err(|_| invalid("subgroup rows"))?,
-                    columns: u32::try_from(columns).map_err(|_| invalid("subgroup columns"))?,
+                    rows: groups,
+                    columns: self.u32(*columns)?,
                     width,
-                    scan,
+                    scan: *scan,
                 })
-            };
+            }
+            ("RowCollectives", [source, limit, rows_per_group]) => {
+                Traversal::RowCollectives(RowCollectives {
+                    source: self.symbol(*source)?,
+                    limit: self.u32(*limit)?,
+                    width,
+                    rows_per_group: self.u32(*rows_per_group)?,
+                })
+            }
+            _ => return Err(invalid("compute traversal")),
+        };
+        self.graph.read(|db| {
             let grid = if let Some(value) = db.lookup("AuthoredGrid", name)? {
                 let mut dims = None;
                 db.enodes_for_eclass("Grid", value, |node| {
@@ -508,7 +433,7 @@ impl Decode<'_> {
                 None
             };
             Ok(Launch {
-                groups: u32::try_from(groups).map_err(|_| invalid("launch group count"))?,
+                groups,
                 width,
                 traversal,
                 grid,
@@ -537,9 +462,18 @@ impl Decode<'_> {
         self.graph.read(|db| {
             let storage = self
                 .scoped_plan(&db, "ScopedCarry", event, scope)?
-                .ok_or_else(|| invalid("loop storage plan"))?;
+                .ok_or_else(|| {
+                    OptimizeError::Output(format!(
+                        "missing {} plan for loop {}",
+                        scope.constructor(),
+                        self.dag.to_string(event)
+                    ))
+                })?;
             if db.eclass_of("ValueCarry", RawValues(vec![]))? == Some(storage) {
                 return Ok(CarryStorage::Value);
+            }
+            if db.eclass_of("InvariantCarry", RawValues(vec![]))? == Some(storage) {
+                return Ok(CarryStorage::Invariant);
             }
             if db.eclass_of("ExistingViewCarry", RawValues(vec![]))? == Some(storage) {
                 return Ok(CarryStorage::View);
@@ -547,36 +481,21 @@ impl Decode<'_> {
             if db.eclass_of("OwnedViewCarry", RawValues(vec![]))? == Some(storage) {
                 return Ok(CarryStorage::Owned);
             }
-            let mut field = None;
+            let mut fields = None;
             db.enodes_for_eclass("FieldViewCarry", storage, |row| {
-                field = u32::try_from(db.value_to_base::<i64>(row.children[0])).ok();
+                fields = Some((row.children[0], db.value_to_base::<bool>(row.children[1])));
             })?;
-            Ok(CarryStorage::Field(
-                field.ok_or_else(|| invalid("loop storage field"))?,
-            ))
-        })
-    }
-
-    pub(super) fn fused_reduction_map(&self, name: &str) -> Result<Option<i64>, OptimizeError> {
-        self.graph.read(|db| {
-            Ok(db.lookup("FusedReductionMap", name)?.map(|value| db.value_to_base::<i64>(value)))
-        })
-    }
-    pub(super) fn fused_scan_map(&self, name: &str) -> Result<Option<i64>, OptimizeError> {
-        self.graph
-            .read(|db| Ok(db.lookup("FusedScanMap", name)?.map(|value| db.value_to_base::<i64>(value))))
-    }
-
-    pub(super) fn fused_scan_producer(&self, name: &str) -> Result<Option<i64>, OptimizeError> {
-        self.graph
-            .read(|db| Ok(db.lookup("FusedScanProducer", name)?.map(|value| db.value_to_base::<i64>(value))))
-    }
-
-    pub(super) fn fused_filter_map_source(&self, event: TermId) -> Result<Option<i64>, OptimizeError> {
-        let number = self.event_number(event)?;
-        self.graph.read(|db| {
-            let id = db.eclass_of("Ev", number)?.ok_or_else(|| invalid("filter map event"))?;
-            Ok(db.lookup("FusedFilterMapSource", id)?.map(|source| db.value_to_base::<i64>(source)))
+            let (fields, snapshot) = fields.ok_or_else(|| invalid("loop field plan"))?;
+            let fields =
+                db.value_to_container::<SetContainer>(fields).ok_or_else(|| invalid("loop field set"))?;
+            let mut indices = fields
+                .data
+                .iter()
+                .map(|&index| u32::try_from(db.value_to_base::<i64>(index)))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| invalid("loop field index"))?;
+            indices.sort_unstable();
+            Ok(CarryStorage::Fields { indices, snapshot })
         })
     }
 
@@ -598,13 +517,18 @@ impl Decode<'_> {
             let Some(lengths) = db.lookup("KernelInputLengths", name)? else {
                 return Ok(Vec::new());
             };
-            let lengths = db.value_to_container::<SetContainer>(lengths)
+            let lengths = db
+                .value_to_container::<SetContainer>(lengths)
                 .ok_or_else(|| invalid("kernel input lengths"))?;
-            let mut symbols = lengths.data.iter().map(|&symbol| {
-                u32::try_from(db.value_to_base::<i64>(symbol))
-                    .map(SymbolId)
-                    .map_err(|_| invalid("kernel length symbol"))
-            }).collect::<Result<Vec<_>, _>>()?;
+            let mut symbols = lengths
+                .data
+                .iter()
+                .map(|&symbol| {
+                    u32::try_from(db.value_to_base::<i64>(symbol))
+                        .map(SymbolId)
+                        .map_err(|_| invalid("kernel length symbol"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             symbols.sort_unstable_by_key(|symbol| symbol.0);
             Ok(symbols)
         })
@@ -713,42 +637,6 @@ impl Decode<'_> {
                 id = u32::try_from(db.value_to_base::<i64>(node.children[0])).ok().map(SymbolId);
             })?;
             id.map(Some).ok_or_else(|| invalid("borrowed array input"))
-        })
-    }
-
-    pub(super) fn conditional_map_inputs(
-        &self,
-        event: TermId,
-    ) -> Result<Option<[SymbolId; 3]>, OptimizeError> {
-        let ("Ev", [n]) = self.app(event)? else {
-            return Err(invalid("event ID"));
-        };
-        let id = self.number(*n)?;
-        self.graph.read(|db| {
-            let Some(event) = db.eclass_of("Ev", id)? else {
-                return Err(invalid("event site"));
-            };
-            let Some(plan) = db.lookup("SharedConditionalMap", event)? else {
-                return Ok(None);
-            };
-            let mut args = None;
-            db.enodes_for_eclass("ConditionalMapArgs", plan, |node| {
-                if let [cond, yes, no] = node.children {
-                    args = Some([*cond, *yes, *no]);
-                }
-            })?;
-            let Some(args) = args else {
-                return Err(invalid("conditional map inputs"));
-            };
-            let mut inputs = [SymbolId(0); 3];
-            for (input, symbol) in inputs.iter_mut().zip(args) {
-                let mut n = None;
-                db.enodes_for_eclass("Sym", symbol, |node| {
-                    n = u32::try_from(db.value_to_base::<i64>(node.children[0])).ok();
-                })?;
-                *input = SymbolId(n.ok_or_else(|| invalid("conditional map input symbol"))?);
-            }
-            Ok(Some(inputs))
         })
     }
 

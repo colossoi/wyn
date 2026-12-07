@@ -10,10 +10,10 @@ use syn::{
 use wyn_base::timing;
 
 use crate::{
-    Allocation, Binding, BlendMode, BufferSource, BufferUsage, CullMode, DepthTest, DrawCall,
-    Entry, Expr, FillMode, FrameResourceKind, FrontFace, HostError, IndexFormat, Operation, Pipeline,
-    PrimitiveTopology, Program, ResourceId, ResultKind, ScalarSource, Scissor, ShaderFormat, ShaderStage,
-    StorageImageFormat, TextureViewDimension, VertexFormat, Viewport,
+    Allocation, Binding, BlendMode, BufferSource, BufferUsage, CullMode, DepthTest, DrawCall, Entry, Expr,
+    FillMode, FrameResourceKind, FrontFace, HostError, IndexFormat, Operation, Pipeline, PrimitiveTopology,
+    Program, ResourceId, ResultKind, ScalarSource, Scissor, ShaderFormat, ShaderStage, StorageImageFormat,
+    TextureViewDimension, VertexFormat, Viewport,
 };
 
 pub(crate) fn resource(id: ResourceId) -> Ident {
@@ -480,6 +480,10 @@ impl Program {
                     resources.insert(self.scalar_resource(*pipeline, binding)?);
                 }
             }
+            if let Operation::Choose { yes, no, .. } = operation {
+                self.loop_resources(yes, resources)?;
+                self.loop_resources(no, resources)?;
+            }
             if let Operation::Loop {
                 pipeline,
                 region,
@@ -628,6 +632,12 @@ impl Program {
                         let #target = #value;
                         let #bytes = #target.size();
                     }
+                }
+                Operation::Choose { pipeline, condition, yes, no, .. } => {
+                    let condition = self.rust_scalar(*pipeline, condition)?;
+                    let yes = self.rust_operations(yes, entry, format, context)?;
+                    let no = self.rust_operations(no, entry, format, context)?;
+                    quote!(if #condition { #yes } else { #no })
                 }
                 Operation::Loop { pipeline, region, test, body } => {
                     let repeated = &self.interface.dispatch_loops[*region];

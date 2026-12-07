@@ -4,7 +4,7 @@ mod pipeline;
 
 use std::collections::BTreeSet;
 use wyn_core::host::{self, Binding, BufferLen, BufferUsage, DispatchSize, Expr, Pipeline};
-use wyn_core::{CodegenTarget, PipelineTopologyPolicy, egglog, lower_ssa_to_wgsl_with_program};
+use wyn_core::{egglog, lower_ssa_to_wgsl_with_program, CodegenTarget, PipelineTopologyPolicy};
 
 #[test]
 fn scheduling_costs_control_collective_launches_after_placement() {
@@ -383,13 +383,11 @@ fn observing_an_intermediate_filter_length_preserves_its_cardinality() {
     );
     for result in &artifact.interface.source_results {
         assert_eq!(result.layout, host::ResultLayout::Scalar(host::ResultScalar::I32));
-        assert!(
-            artifact
-                .compute()
-                .stages
-                .iter()
-                .any(|stage| stage.writes.contains(&artifact.result(result.result)))
-        );
+        assert!(artifact
+            .compute()
+            .stages
+            .iter()
+            .any(|stage| stage.writes.contains(&artifact.result(result.result))));
     }
 }
 
@@ -723,7 +721,8 @@ fn fixed_length_row_selection_reads_only_the_selected_map_element() {
     visit(&function.body, 0, &mut |statement, guards| match statement {
         naga::Statement::Loop { .. } => panic!("row selection should not traverse an array"),
         naga::Statement::Emit(range) if guards > 0 => {
-            conditional_reads += range.clone().filter(|expr| reads.iter().any(|read| read.0 == *expr)).count();
+            conditional_reads +=
+                range.clone().filter(|expr| reads.iter().any(|read| read.0 == *expr)).count();
         }
         _ => {}
     });
@@ -840,11 +839,27 @@ fn ranked_fusion_preserves_prefix_evaluation_and_retained_rows() {
             artifact.stages(if fused { 1 } else { 2 });
         }
         if retained {
-            assert_eq!(
-                artifact.allocated(4 * 6 * 4, None),
-                2,
-                "each exported pair component retains its backing allocation"
-            );
+            let rows = artifact.result(0);
+            let stages = &artifact.compute().stages;
+            assert!(stages[0].writes.contains(&rows));
+            assert!(stages[1..].iter().any(|s| s.reads.contains(&rows)));
+            assert_eq!(artifact.allocated(4 * 6 * 4, None), 0, "the public pair backing is shared");
+            let published = artifact.interface.source_results.iter().find(|r| r.result == 0).unwrap();
+            let host::ResultLayout::Array { element, stride: 48, length: Some(4) } = &published.layout else {
+                panic!("four dense rows: {:?}", published.layout);
+            };
+            let host::ResultLayout::Sequence { element, count: 6, stride: 8 } = &**element else {
+                panic!("six interleaved key/value pairs per row");
+            };
+            let host::ResultLayout::Tuple { fields, .. } = &**element else { panic!("pair element"); };
+            let pair = fields.iter().map(|f| (f.offset, &f.layout)).collect::<Vec<_>>();
+            let i32 = host::ResultLayout::Scalar(host::ResultScalar::I32);
+            assert_eq!(pair, [(0, &i32), (4, &i32)]);
+            let result = &artifact.compute().bindings[artifact.result(1)];
+            let Binding::StorageBuffer { length: Some(length), .. } = result else {
+                panic!("missing bucket result allocation");
+            };
+            assert_eq!(capacity(length), Some(4 * 8 * 4 + 4 * 4 + 4));
         }
     }
 }

@@ -4,6 +4,8 @@
 (ruleset active-dependencies)
 (relation ActiveEventSetSlot (Events i64))
 
+(rule ((= region (RegionDef events orders result)))
+      ((ActiveRegionReturn region result)) :ruleset active-dependencies)
 (rule ((= region (RegionDef events orders result)) (> (set-length events) 0))
       ((ActiveEventSetSlot events 0)) :ruleset active-dependencies)
 (rule ((ActiveEventSetSlot events slot) (< (+ slot 1) (set-length events)))

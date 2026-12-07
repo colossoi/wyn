@@ -5,7 +5,7 @@ mod pipeline;
 mod test_backend;
 use test_backend::Trace;
 use wyn_core::{lower_ssa_to_spirv, lower_ssa_to_wgsl_with_program, CodegenTarget};
-use wyn_host::{Operation, ShaderFormat};
+use wyn_host::{BufferSource, Operation, ScalarSource, ShaderFormat};
 use wyn_host_interp::{Backend, Error, Number, Options, Program, Result, Value};
 
 fn generated(source: &str) -> Program {
@@ -349,19 +349,27 @@ fn host_loop_sizes_its_initial_storage_from_the_selected_branch_buffer() {
     );
     let ssa = pipeline::lower(&source, CodegenTarget::Wgsl);
     let compiled = lower_ssa_to_wgsl_with_program(ssa).unwrap().program;
-    let target = compiled.entries[0]
-        .operations
+    let operations = &compiled.entries[0].operations;
+    let (branch, output) = operations
         .iter()
-        .find_map(|op| match op {
-            Operation::JoinBuffer { target, .. } => Some(target.0),
+        .enumerate()
+        .find_map(|(index, op)| match op {
+            Operation::Choose { outputs, .. } if outputs.len() == 1 => Some((index, outputs[0])),
             _ => None,
         })
-        .expect("host branch selects a buffer");
-    let rust = compiled.to_rust_wgpu("branch_loop", ShaderFormat::Wgsl).unwrap();
-    let capacity = format!("let resource_{target}_bytes = resource_{target}.size();");
-    let allocation = format!("signed_size(resource_{target}_bytes)");
-    assert!(rust.contains(&capacity), "missing joined buffer capacity");
-    assert!(rust.find(&capacity).unwrap() < rust.find(&allocation).unwrap());
+        .expect("the branch publishes one shared buffer");
+    let Some(Operation::Loop { pipeline, region, .. }) =
+        operations[branch + 1..].iter().find(|op| matches!(op, Operation::Loop { .. }))
+    else {
+        panic!("the loop runs after the branch");
+    };
+    assert!(compiled.interface.dispatch_loops[*region].carried.iter().any(|carry| {
+        let BufferSource::Binding(ScalarSource::Binding { set, binding }) = &carry.initial else {
+            return false;
+        };
+        compiled.slot_resource(*pipeline, *set, *binding).unwrap() == output
+    }));
+    compiled.to_rust_wgpu("branch_loop", ShaderFormat::Wgsl).unwrap();
 }
 
 #[test]
@@ -380,33 +388,26 @@ fn a_later_dispatch_consumes_the_selected_branch_buffer() {
 fn assert_shared_branch_backing(program: &wyn_host::Program) {
     let entry = &program.entries[0];
     assert!(entry.operations.iter().all(|op| !matches!(op, Operation::JoinBuffer { .. })));
-    let dispatches = entry
-        .operations
-        .iter()
-        .filter_map(|operation| {
-            let Operation::Dispatch { pipeline, stage, .. } = operation else {
-                return None;
-            };
-            program
-                .interface
-                .frame_graph
-                .passes
-                .iter()
-                .find(|pass| pass.pipeline_index == *pipeline && pass.stage_index == *stage)
+    let (index, (backing, yes, no)) = entry.operations.iter().enumerate().find_map(|(index, op)| {
+        let Operation::Choose { outputs, yes, no, .. } = op else { return None };
+        let [backing] = outputs.as_slice() else { return None };
+        Some((index, (*backing, yes, no)))
+    }).expect("one shared branch backing");
+    let pass_for_dispatch = |operation: &Operation| {
+        let Operation::Dispatch { pipeline, stage, .. } = operation else { return None };
+        program.interface.frame_graph.passes.iter().find(|pass| {
+            pass.pipeline_index == *pipeline && pass.stage_index == *stage
         })
-        .collect::<Vec<_>>();
-    let [first, second, rest @ ..] = dispatches.as_slice() else {
-        panic!("branch producers")
     };
-    assert_eq!(first.writes, second.writes);
-    let [backing] = first.writes.as_slice() else {
-        panic!("one shared branch backing")
-    };
-    assert_eq!(
-        entry.allocations().filter(|allocation| allocation.resource().0 == backing.resource).count(),
-        1
-    );
-    assert!(rest.iter().any(|pass| pass.reads.iter().any(|read| read.resource == backing.resource)));
+    for arm in [yes, no] {
+        let writers = arm.iter().filter_map(pass_for_dispatch).collect::<Vec<_>>();
+        let [writer] = writers.as_slice() else { panic!("one producer per branch") };
+        assert_eq!(writer.writes.len(), 1);
+        assert_eq!(writer.writes[0].resource, backing.0);
+    }
+    assert_eq!(entry.allocations().filter(|allocation| allocation.resource() == backing).count(), 1);
+    assert!(entry.operations[index + 1..].iter().filter_map(pass_for_dispatch)
+        .any(|pass| pass.reads.iter().any(|read| read.resource == backing.0)));
 }
 
 #[test]

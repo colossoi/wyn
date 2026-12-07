@@ -49,3 +49,21 @@ fn dynamic_arrays_are_identified_as_backing_storage() {
     )
     .is_err());
 }
+
+#[test]
+fn decodes_runtime_array_fields_from_one_backing() {
+    let product = layout(
+        r#"(:buffer-slice :stride 16 :element
+            (:tuple :size 16 :fields (
+                ("first" :offset 0 :layout (:buffer-slice :stride 4 :element :i32))
+                ("second" :offset 8 :layout (:buffer-slice :stride 4 :element :i32)))))"#,
+    );
+    let packed = [8u32, 1, 24, 2, 32, 2, 11, 12, 21, 22];
+    let bytes: Vec<_> = packed.into_iter().flat_map(u32::to_le_bytes).collect();
+    assert_eq!(decode(&product, &bytes, 0).unwrap(), json!([[[11, 12], [21, 22]]]));
+    assert!(decode(&product, &bytes[..bytes.len() - 4], 0).is_err());
+
+    let empty = [8u32, 1, 24, 0, 24, 0];
+    let bytes: Vec<_> = empty.into_iter().flat_map(u32::to_le_bytes).collect();
+    assert_eq!(decode(&product, &bytes, 0).unwrap(), json!([[[], []]]));
+}

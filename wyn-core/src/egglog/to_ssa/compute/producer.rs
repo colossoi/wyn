@@ -3,22 +3,60 @@ use super::super::graphics::bind_inputs;
 use super::super::values::{
     guard_if, invocation_value, lower_dispatch_members, scan_binary, store, ArrayPlace,
 };
-use super::memory::{view, Arrays, FlatLayout, scalar_type};
-use super::reduction::{grid_count, grid_dispatch, write_from_leader};
-use crate::ast::Span;
+use super::dispatch::{member_ids, ArrayTransfer};
+use super::memory::{scalar_type, view, Arrays, FlatLayout};
+use super::reduction::{bind_partials, grid_count, grid_dispatch, write_from_leader, PartialReduction};
+use super::region::finish;
 use crate::builtins::catalog;
 use crate::egglog::destinations::Traversal;
 use crate::egglog::extract::{invalid, Decode};
 use crate::egglog::OptimizeError;
-use crate::flow::ExecutionModel;
 use crate::host::{DispatchSize, ScalarExpr, ScalarSource};
 use crate::interface::publish::EntryPoint;
 use crate::op::BinaryOperator;
 use crate::ssa::builder::FuncBuilder;
-use crate::ssa::types::{ConstantValue, Terminator, ValueRef};
+use crate::ssa::types::{ConstantValue, ValueRef};
 use crate::types::{self, Type, TypeName};
-use crate::{EntryId, LookupSet, SymbolId};
+use crate::{BindingRef, EntryId, SymbolId};
 use egglog_engine::TermId;
+
+/// A dispatch export contains physical resources. Its SSA handle belongs to each consuming shader.
+pub(in crate::egglog) enum Transfer {
+    Scalar(BindingRef, Type),
+    Array(ArrayTransfer),
+    Rectangle(FlatLayout<(BindingRef, u32)>),
+}
+
+impl Transfer {
+    pub(in crate::egglog) fn read(
+        &self,
+        builder: &mut FuncBuilder,
+        layouts: &mut crate::LookupMap<ValueRef, FlatLayout>,
+    ) -> Result<ValueRef, OptimizeError> {
+        match self {
+            Self::Scalar(binding, ty) => {
+                let reader = ArrayPlace::Value(view(builder, *binding, ty, literal(1))?);
+                reader.read(builder, literal(0), ty)
+            }
+            Self::Array(transfer) => transfer.input(builder),
+            Self::Rectangle(layout) => {
+                let (shape, rank) = layout.extents;
+                let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+                let reader = ArrayPlace::Value(view(builder, shape, &uint, literal(rank))?);
+                let mut length = literal(1);
+                let mut axes = Vec::with_capacity(rank as usize);
+                for axis in 0..rank {
+                    let extent = reader.read(builder, literal(axis), &uint)?;
+                    length = scan_binary(builder, BinaryOperator::Multiply, length, extent, &uint)?;
+                    axes.push(extent);
+                }
+                let value = view(builder, layout.binding, &layout.logical_element, length)?;
+                layouts.insert(value, layout.with_extents(axes));
+                Ok(value)
+            }
+        }
+    }
+}
 
 pub(super) fn prepare(
     src: &Decode<'_>,
@@ -32,6 +70,7 @@ pub(super) fn prepare(
     exports: TermId,
     launch: TermId,
     extent: TermId,
+    partials: &[PartialReduction],
 ) -> Result<(EntryPoint, DispatchSize), OptimizeError> {
     let ("Launch1D", [_, width, mode]) = src.app(launch)? else {
         return Err(invalid("producer launch"));
@@ -43,18 +82,9 @@ pub(super) fn prepare(
         ("WorkgroupFold", []) => Traversal::WorkgroupFold(width),
         _ => return Err(invalid("producer traversal")),
     };
-    let selected = src
-        .set(events)?
-        .iter()
-        .map(|&event| {
-            let ("Eval", [id, ..]) = src.app(event)? else {
-                return Err(invalid("producer dispatch member"));
-            };
-            Ok(*id)
-        })
-        .collect::<Result<LookupSet<_>, _>>()?;
-    let mut schedule = src.schedule(region)?.events;
-    schedule.retain(|event| selected.contains(&event.id));
+    let selected = member_ids(src, events)?;
+    let schedule: Vec<_> =
+        src.schedule(region)?.events.iter().copied().filter(|event| selected.contains(&event.id)).collect();
     if schedule.len() != selected.len() {
         return Err(invalid("scheduled producer dispatch members"));
     }
@@ -65,11 +95,21 @@ pub(super) fn prepare(
             ("FlatDispatchValue", [id]) => *id,
             (kind @ ("ScalarDispatchValue" | "ReadbackDispatchValue"), [id, ty]) => {
                 let ty = src.ty(*ty)?;
-                let binding = arrays.scratch_binding(&ty, ScalarExpr::U32(1))?;
+                let binding = match (kind, arrays.outputs.get(id)) {
+                    ("ScalarDispatchValue", Some(&binding)) => binding,
+                    _ => arrays.scratch_binding(&ty, ScalarExpr::U32(1))?,
+                };
                 if kind == "ReadbackDispatchValue" {
                     let ty = scalar_type(&ty)?;
-                    let source = ScalarSource::Binding { set: binding.set, binding: binding.binding };
-                    let value = ScalarExpr::Read { source, offset: 0, ty };
+                    let source = ScalarSource::Binding {
+                        set: binding.set,
+                        binding: binding.binding,
+                    };
+                    let value = ScalarExpr::Read {
+                        source,
+                        offset: 0,
+                        ty,
+                    };
                     arrays.prefix_scalar_reads.insert(*id, (value, ty));
                 }
                 scalars.insert(*id, (binding, ty));
@@ -84,17 +124,21 @@ pub(super) fn prepare(
         types::unit(),
     );
     builder.track_buffer_accesses();
-    let (locals, mut accesses) = bind_inputs(src, &mut builder, &arrays.inputs, params, region)?;
-    let layouts = std::mem::take(&mut arrays.flat_layouts);
-    let values =
-        lower_dispatch_members(src, &mut builder, locals, arrays, &schedule, &exported, traversal)?;
-    let produced_layouts = std::mem::replace(&mut arrays.flat_layouts, layouts);
+    let (locals, accesses) = bind_inputs(src, &mut builder, &arrays.inputs, params, region)?;
+    bind_partials(&mut builder, arrays, partials)?;
+    let (values, produced_layouts) = arrays.in_shader(|arrays| {
+        let values =
+            lower_dispatch_members(src, &mut builder, locals, arrays, &schedule, &exported, traversal);
+        (values, std::mem::take(&mut arrays.flat_layouts))
+    });
+    let values = values?;
+    arrays.partial_reduction_inputs.clear();
     for event in &schedule {
         arrays.prefix_results.insert(event.id, None);
     }
     let mut layout_extent = None;
     for (id, value) in exported.into_iter().zip(values) {
-        if let Some((binding, ty)) = scalars.remove(&id) {
+        let transfer = if let Some((binding, ty)) = scalars.remove(&id) {
             let writer = ArrayPlace::Value(view(&mut builder, binding, &ty, literal(1))?);
             let slot = writer.at(&mut builder, literal(0), &ty)?;
             if matches!(traversal, Traversal::WorkgroupFold(_)) {
@@ -102,17 +146,16 @@ pub(super) fn prepare(
             } else {
                 store(&mut builder, slot, value)?;
             }
-            let reader = ArrayPlace::Value(view(consumer, binding, &ty, literal(1))?);
-            let value = reader.read(consumer, literal(0), &ty)?;
-            arrays.prefix_results.insert(id, Some(value));
-            continue;
-        }
-        let Some(layout) = produced_layouts.get(&value).cloned() else {
-            return Err(invalid("producer's rectangular layout"));
+            Transfer::Scalar(binding, ty)
+        } else {
+            let layout =
+                produced_layouts.get(&value).ok_or_else(|| invalid("producer's rectangular layout"))?;
+            layout_extent = Some(layout.count.clone());
+            transfer_rectangle(&mut builder, arrays, layout)?
         };
-        layout_extent = Some(layout.count.clone());
-        let value = transfer_rectangle(&mut builder, consumer, arrays, layout)?;
+        let value = transfer.read(consumer, &mut arrays.flat_layouts)?;
         arrays.prefix_results.insert(id, Some(value));
+        arrays.transfers.insert(id, transfer);
     }
     let count = if let ("LayoutExtent", []) = src.app(extent)? {
         let Some(count) = layout_extent else {
@@ -127,34 +170,22 @@ pub(super) fn prepare(
     };
     let groups = grid_count(None, &count, width);
     let dispatch = grid_dispatch(None, count, groups);
-    builder.terminate(Terminator::Return(None))?;
-    for (binding, access) in builder.take_buffer_accesses() {
-        accesses.entry(binding).and_modify(|prior| *prior = prior.merge(access)).or_insert(access);
-    }
-    let entry = EntryPoint {
-        id: entry_id,
-        name: format!("{name}_produce"),
-        execution_model: ExecutionModel::Compute {
-            local_size: (width, 1, 1),
-        },
-        body: builder.finish()?,
-        parameter_inputs: (0..arrays.inputs.len()).map(|index| vec![index]).collect(),
-        inputs: arrays.inputs.clone(),
-        outputs: vec![],
-        storage_bindings: arrays.scratch.clone(),
-        stage_descriptor_storage_accesses: accesses.clone(),
-        pipeline_storage_accesses: accesses,
-        span: Span::generated(),
-    };
+    let entry = finish(
+        format!("{name}_{}_produce", entry_id.0),
+        entry_id,
+        width,
+        builder,
+        accesses,
+        arrays,
+    )?;
     Ok((entry, dispatch))
 }
 
 fn transfer_rectangle(
     producer: &mut FuncBuilder,
-    consumer: &mut FuncBuilder,
     arrays: &mut Arrays,
-    mut layout: FlatLayout,
-) -> Result<ValueRef, OptimizeError> {
+    layout: &FlatLayout,
+) -> Result<Transfer, OptimizeError> {
     let rank = u32::try_from(layout.extents.len()).map_err(|_| invalid("rectangle rank"))?;
     let uint = Type::Constructed(TypeName::UInt(32), vec![]);
     let shape = arrays.scratch_binding(&uint, ScalarExpr::U32(rank))?;
@@ -174,17 +205,7 @@ fn transfer_rectangle(
         }
         Ok(())
     })?;
-    let reader = ArrayPlace::Value(view(consumer, shape, &uint, literal(rank))?);
-    layout.extents.clear();
-    let mut length = literal(1);
-    for axis in 0..rank {
-        let extent = reader.read(consumer, literal(axis), &uint)?;
-        length = scan_binary(consumer, BinaryOperator::Multiply, length, extent, &uint)?;
-        layout.extents.push(extent);
-    }
-    let value = view(consumer, layout.binding, &layout.logical_element, length)?;
-    arrays.flat_layouts.insert(value, layout);
-    Ok(value)
+    Ok(Transfer::Rectangle(layout.with_extents((shape, rank))))
 }
 
 fn literal(n: u32) -> ValueRef {

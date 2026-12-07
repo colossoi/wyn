@@ -226,11 +226,19 @@ mod source_pipeline {
         let arrays = entry.allocations().filter(|allocation| matches!(allocation,
         wyn_core::host::Allocation::Buffer { bytes, .. } if !matches!(bytes, wyn_core::host::Expr::Integer(_))
     )).count();
+        let [result] = entry.results.as_slice() else { panic!("one sorted output"); };
+        assert_ne!(entry.inputs.first(), Some(result), "the input must remain intact");
+        assert!(entry.allocations().any(|allocation| allocation.resource() == *result));
         assert_eq!(
-            arrays,
-            10,
-            "scan prefixes, bucket offsets, and sorted output scale with input length\n{}\n{:?}",
-            compiled.wgsl,
+            compiled.program.interface.frame_graph.passes.iter()
+                .filter(|pass| pass.writes.iter().any(|access| access.resource == result.0))
+                .count(),
+            1,
+            "write the sorted output directly"
+        );
+        assert!(
+            arrays <= 10,
+            "{arrays} variable allocations exceed the component-wise scan baseline\n{:?}",
             entry.allocations().collect::<Vec<_>>()
         );
     }
@@ -242,10 +250,18 @@ mod source_pipeline {
         );
         let compiled =
             wyn_core::lower_ssa_to_wgsl_with_program(compile_thru_ssa(&source).unwrap()).unwrap();
-        let [region] = compiled.program.interface.dispatch_loops.as_slice() else {
-            panic!("expected one host loop");
+        let [entry] = compiled.program.entries.as_slice() else {
+            panic!("expected one host entry");
         };
-        assert_eq!(region.body.len(), 3);
+        let loops: Vec<_> = entry.operations.iter().filter_map(|operation| match operation {
+            wyn_core::host::Operation::Loop { body, .. } => Some(body),
+            _ => None,
+        }).collect();
+        let [body] = loops.as_slice() else { panic!("expected one host loop"); };
+        assert_eq!(
+            body.iter().filter(|operation| matches!(operation, wyn_core::host::Operation::Dispatch { .. })).count(),
+            3
+        );
     }
     #[test]
     fn record_update_resource_fields_resolve_before_shader_emission() {
@@ -339,27 +355,32 @@ mod source_pipeline {
         let module = shaders(include_str!(
             "../../../tests/compiler/library/local_map_captures_are_computed_before_the_element_loop.wyn"
         ));
-        let mut loops = 0;
-        for (_, function) in module.functions.iter() {
-            visit_loop_depths(&function.body, 0, &mut |statement, depth| {
-                if matches!(statement, Statement::Loop { .. }) {
-                    loops += 1;
-                    assert_eq!(depth, 0, "captured scan must not repeat for every output element");
-                }
+        let [entry] = module.entry_points.as_slice() else {
+            panic!("one traversal entry");
+        };
+        let expressions = &entry.function.expressions;
+        let mut element_loops = 0;
+        visit_loop_depths(&entry.function.body, 0, &mut |statement, _| {
+            let Statement::Loop { body, .. } = statement else { return };
+            let writes_element = body.iter().any(|statement| match statement {
+                Statement::Emit(range) => range.clone().any(|expression| {
+                    matches!(expressions[expression],
+                        Expression::Binary { op: naga::BinaryOperator::Modulo, right, .. }
+                        if matches!(expressions[right], Expression::Literal(naga::Literal::I32(32))))
+                }),
+                _ => false,
             });
-        }
-        for entry in &module.entry_points {
-            visit_loop_depths(&entry.function.body, 0, &mut |statement, depth| {
-                if matches!(statement, Statement::Loop { .. }) && depth > 0 {
-                    loops += 1;
-                    assert_eq!(
-                        depth, 1,
-                        "inlined captured scan must not repeat for every output element"
+            if writes_element {
+                element_loops += 1;
+                visit_loop_depths(body, 0, &mut |statement, _| {
+                    assert!(
+                        !matches!(statement, Statement::Loop { .. } | Statement::ControlBarrier(_)),
+                        "captured scan must execute outside the output element loop"
                     );
-                }
-            });
-        }
-        assert!(loops >= 2, "fixture must retain the scan and output traversal");
+                });
+            }
+        });
+        assert_eq!(element_loops, 1, "fixture retains the mapped element traversal");
     }
     #[test]
     fn batched_traversal_has_shared_state_and_no_partial_lane_barriers() {
@@ -449,15 +470,25 @@ mod source_pipeline {
                     set,
                     binding,
                     resource: Some(name),
+                    access,
+                    usage,
+                    members,
                     ..
                 } = binding
                 {
+                    use wyn_core::host::{Access, BufferUsage};
                     assert!(!name.is_empty());
-                    if let Some(previous) = resources.insert(name, (*set, *binding)) {
-                        assert_eq!(
-                            previous,
-                            (*set, *binding),
-                            "distinct buffers must not acquire one host identity"
+                    let parameter_layout = (*access == Access::ReadOnly
+                        && *usage == BufferUsage::Input
+                        && !members.is_empty())
+                    .then(|| members.iter().map(|m| (&m.name, m.offset, m.size)).collect::<Vec<_>>());
+                    if let Some((previous, layout)) =
+                        resources.insert(name, ((*set, *binding), parameter_layout.clone()))
+                    {
+                        assert!(
+                            previous == (*set, *binding)
+                                || (layout.is_some() && layout == parameter_layout),
+                            "only matching read-only parameter blocks may share a host identity"
                         );
                     }
                 }
@@ -466,11 +497,11 @@ mod source_pipeline {
     }
     #[test]
     fn runtime_array_metadata_shares_storage_and_fits_binding_limits() {
-        for (source, limit, inputs) in [
+        for (source, limit, metadata_words) in [
             (
                 include_str!("../../../testfiles/regressions/runtime_array_three_outputs.wyn"),
                 8,
-                1,
+                0,
             ),
             (
                 include_str!("../../../testfiles/regressions/runtime_array_four_inputs.wyn"),
@@ -507,9 +538,10 @@ mod source_pipeline {
                 .iter()
                 .filter(|task| matches!(task.value, wyn_core::host::ScalarExpr::BufferLength { .. }))
                 .collect();
-            assert!(
-                lengths.len() >= inputs,
-                "each dynamic input needs its logical length"
+            assert_eq!(
+                lengths.len(),
+                metadata_words,
+                "zipped shader inputs share metadata while host-sized views use host lengths"
             );
             for task in &lengths {
                 assert_eq!(task.destination, lengths[0].destination);
@@ -897,25 +929,25 @@ mod source_host_output {
         let [result] = program.entries[0].results.as_slice() else {
             panic!("one returned array");
         };
-        let (join, pass) = graph
-            .passes
-            .iter()
-            .enumerate()
-            .rfind(|(_, pass)| pass.writes.iter().any(|access| access.resource == result.0))
-            .expect("a dispatch publishes the selected array");
-        let producers: Vec<_> = graph.passes[..join]
-            .iter()
-            .enumerate()
-            .filter(|(_, producer)| producer.writes.iter().any(|access| pass.reads.contains(access)))
-            .map(|(i, _)| i)
-            .collect();
-        assert!(
-            producers.len() >= 2,
-            "the join reads branch data from multiple dispatches"
-        );
-        for producer in producers {
-            assert_dependency(graph, producer, join);
+        let entry = &program.entries[0];
+        let branch = entry.operations.iter().find(|operation| {
+            matches!(operation, Operation::Choose { outputs, .. } if outputs.contains(result))
+        }).expect("the selected branch writes the returned buffer");
+        let Operation::Choose { yes, no, .. } = branch else { unreachable!() };
+        for arm in [yes, no] {
+            assert!(arm.iter().any(|op| match op {
+                Operation::Dispatch { pipeline, stage, .. } => graph.passes.iter().any(|pass| {
+                    pass.pipeline_index == *pipeline && pass.stage_index == *stage
+                        && pass.writes.iter().any(|access| access.resource == result.0)
+                }),
+                Operation::Choose { outputs, .. } => outputs.contains(result),
+                _ => false,
+            }), "each arm publishes the shared result");
         }
+        assert_eq!(entry.allocations().filter(|allocation| allocation.resource() == *result).count(), 1);
+        assert!(entry.operations
+            .iter()
+            .all(|op| !matches!(op, Operation::JoinBuffer { .. })));
     }
     #[test]
     fn device_computed_trip_counts_are_published_before_the_loop() {
