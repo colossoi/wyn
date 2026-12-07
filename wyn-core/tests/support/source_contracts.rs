@@ -552,6 +552,26 @@ mod source_host {
         assert!(module.entry_points.len() >= 2);
     }
     #[test]
+    fn serial_indexed_updates_use_the_logical_update_count() {
+        for body in [
+            "scatter([11,22,33],ids,ids)",
+            "scatter_ranges([11,22,33],|i|(i,1),|i,j|(i,j),ids)",
+            "reduce_by_index([11,22,33],(+),0,ids,ids)",
+        ] {
+            let output = pipeline(&format!("entry main(ids:[]i32) [3]i32={body}"));
+            assert!(
+                output
+                    .program
+                    .interface
+                    .scalar_tasks
+                    .iter()
+                    .any(|task| matches!(task.value, host::ScalarExpr::BufferLength { stride: 4, .. })),
+                "empty ids must supply a zero update count to {body}"
+            );
+        }
+    }
+
+    #[test]
     fn runtime_input_lengths_and_output_allocations_share_the_published_bindings() {
         use host::{Binding, Pipeline};
         let output = pipeline(include_str!("../../../tests/compiler/library/filter_element_read_epilogue_lowers_in_a_separate_dispatch.wyn"));

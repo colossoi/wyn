@@ -35,6 +35,7 @@ fn map_row_shape_can_depend_on_a_capture_but_not_a_second_indexed_input() {
         "\n",
         include_str!("physical_plan.egg"),
         "\n",
+        include_str!("loop_dependencies.egg"),
         include_str!("row_shapes.egg"),
         "\n",
         include_str!("tests/map_row_shape.egg")

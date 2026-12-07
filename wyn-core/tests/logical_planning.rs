@@ -36,6 +36,41 @@ fn variable_row_collection_is_rejected_before_placement() {
 }
 
 #[test]
+fn filtered_row_shape_depends_on_predicate_arguments() {
+    for (source, varying) in [
+        (
+            "entry main(ns:[]i32) [][]i32=map(|n|filter(|x|x<n,[1,2,3]),ns)",
+            true,
+        ),
+        (
+            "entry main(ns:[][3]i32) [][]i32=map(|row|filter(|x|x>0,row),ns)",
+            true,
+        ),
+        (
+            "entry main(ns:[]i32,k:i32) [][]i32=map(|n|filter(|x|x<k,[1,2,3]),ns)",
+            false,
+        ),
+        (
+            "entry main(ns:[][3]i32) [][]i32=map(|row|filter(|_|true,row),ns)",
+            false,
+        ),
+    ] {
+        let imported = egglog::from_tlc(&pipeline::source(source)).expect("logical import");
+        match egglog::fuse(imported) {
+            Err(egglog::OptimizeError::Output(message)) if varying => {
+                assert!(
+                    message.contains("map callback results must have the same array shape"),
+                    "{source}: {message}"
+                );
+            }
+            Ok(_) if !varying => {}
+            Err(error) => panic!("{source}: {error}"),
+            Ok(_) => panic!("accepted a lane-dependent survivor count: {source}"),
+        }
+    }
+}
+
+#[test]
 fn nested_collections_preserve_product_elements() {
     plan("entry main(xs:[]i32,n:i32) [][](i32,bool)=map(|x|map(|i|(x+i,i%2==0),iota(n)),xs)");
 }

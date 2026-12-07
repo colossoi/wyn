@@ -432,7 +432,6 @@ Use Rust and Cargo with a native toolchain for your platform. Run these commands
 from the repository root:
 
 ```bash
-cargo fmt --all -- --check
 cargo build --workspace --all-targets
 python scripts/test_units_test.py
 python scripts/test_integrations_test.py

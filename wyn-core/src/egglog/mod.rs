@@ -111,7 +111,13 @@ pub enum ScalarOptimization {
 
 pub fn fuse(mut program: Program<Imported>) -> Result<Program<Fused>, OptimizeError> {
     timing::time("egglog / row shapes", || {
-        program.graph.parse_and_run_program(Some("row shapes".into()), include_str!("row_shapes.egg"))
+        program.graph.parse_and_run_program(
+            Some("row shapes".into()),
+            concat!(
+                include_str!("loop_dependencies.egg"),
+                include_str!("row_shapes.egg")
+            ),
+        )
     })?;
     if program.graph.get_size("UnequalRowExtents") != 0 {
         return Err(OptimizeError::Output(
@@ -236,7 +242,7 @@ pub fn prepare_host(
         for (label, schedule) in [
             (
                 "egglog / physical facts",
-                "(run-schedule (saturate physical-planning) carry-field-bodies \
+                "(run-schedule (saturate collection-semantics) (saturate physical-planning) carry-field-bodies \
                  (saturate planning-bodies) (saturate physical-planning))",
             ),
             (

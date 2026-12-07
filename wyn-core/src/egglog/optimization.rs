@@ -8,7 +8,6 @@ use wyn_base::timing;
 const RULES: &str = concat!(
     include_str!("loop_local.egg"),
     include_str!("loop_equivalence.egg"),
-    include_str!("loop_dependencies.egg"),
     include_str!("loop_liveness.egg"),
     include_str!("loop_candidates.egg"),
     include_str!("loop_fusion.egg"),
