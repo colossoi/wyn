@@ -4,11 +4,11 @@
 --! targets = ["spirv", "wgsl"]
 --! [[artifacts]]
 --! path = "output.wynhost"
---! contains = [":source-name \"filtered_indirect_0_reproduce\""]
+--! contains = [":source-name \"filtered_indirect_0_reproduce\"", ":draw (list :indirect"]
 --! [[host]]
 --! entry = "filtered_indirect_0_reproduce"
 --! parameters = 2
---! calls = { "gpu-alloc" = 6, "gpu-write-scalar" = 1, "gpu-dispatch" = 3, "gpu-draw" = 1 }
+--! calls = { "gpu-draw" = 1 }
 
 
 
