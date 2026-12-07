@@ -2,10 +2,10 @@
 //! the entry surface; everything else is internal.
 
 use super::*;
-use crate::StableMap;
 use crate::builtins;
 use crate::op;
 use crate::ssa;
+use crate::StableMap;
 
 /// Per-function SSA → SPIR-V lowering state. Fields are
 /// `pub(super)` so sibling-file `impl LowerCtx` blocks

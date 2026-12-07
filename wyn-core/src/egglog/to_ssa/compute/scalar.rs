@@ -168,14 +168,19 @@ pub(in crate::egglog) fn planned_extent_value(
                         return Ok(None);
                     };
                     let mut region = Region::entry(src, arrays);
-                    region.arguments.extend(scope.scalar.iter().map(|(&symbol, value)| (symbol, value.clone())));
+                    region
+                        .arguments
+                        .extend(scope.scalar.iter().map(|(&symbol, value)| (symbol, value.clone())));
                     let yes = region.clone().lower(*yes)?.0;
                     let no = region.lower(*no)?.0;
-                    (ScalarExpr::If {
-                        condition: Box::new(condition),
-                        yes: Box::new(yes),
-                        no: Box::new(no),
-                    }, ty)
+                    (
+                        ScalarExpr::If {
+                            condition: Box::new(condition),
+                            yes: Box::new(yes),
+                            no: Box::new(no),
+                        },
+                        ty,
+                    )
                 }
                 (("ConvertTo", [_]), [value]) => {
                     let Some(value) = read(*value)? else {

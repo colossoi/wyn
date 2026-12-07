@@ -140,8 +140,9 @@
 
 ; The ordinary entry ABI owns its terminal shader. Independently scheduled groups
 ; publish their results before that shader. Its unplanned events run in the shader.
-(rule ((ComputeEntryRegion name region) (= (Launch1D groups width (StagedFold)) (EntryLaunch name)))
-      ((RegionImplementation region (Launch1D groups width (StagedFold)) (vec-of (FoldDispatch width)))) :ruleset region-group-choice)
+(rule ((ComputeEntryRegion name region) (= (Launch1D groups width (StagedFold)) (EntryLaunch name))
+       (= (BodyShape events orders value) (FirstPlanningBody region)))
+      ((RegionImplementation region (Launch1D groups width (StagedFold)) (vec-of (FoldDispatch events width)))) :ruleset region-group-choice)
 (rule ((SelectedEntryPrefix name region done steps) (DeviceCountGroup region id) (set-contains done id))
       ((set (TransferPolicy name region) (TransferDeviceCount))) :ruleset region-tails)
 (rule ((SelectedEntryPrefix name region done steps) (> (set-length done) 0)
@@ -150,7 +151,7 @@
        (CompatiblePartial id fold sym) (set-contains events fold) (set-not-contains done id)
        (KernelReturnField name slot (Result id 0)) (ResidentWorkgroups limit))
       ((set (StagedWorkgroupLimit name) (min limit 65535))
-       (set (EntryTail name region done) (FoldDispatch 128))) :ruleset region-tails)
+       (set (EntryTail name region done) (FoldDispatch (set-of fold) 128))) :ruleset region-tails)
 (function OutputSites (Region) ExecutionMembers :merge (set-union old new))
 (rule ((OutputDispatchMember region (Eval id op args types) extent))
       ((set (OutputSites region) (set-of id))) :ruleset region-demand)

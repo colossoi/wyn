@@ -60,7 +60,12 @@ pub(in crate::egglog) struct ExtentBindings {
 }
 
 impl ExtentBindings {
-    pub(in crate::egglog) fn bind_shader_field(&mut self, src: &Decode<'_>, expr: TermId, value: ValueRef) -> Result<(), OptimizeError> {
+    pub(in crate::egglog) fn bind_shader_field(
+        &mut self,
+        src: &Decode<'_>,
+        expr: TermId,
+        value: ValueRef,
+    ) -> Result<(), OptimizeError> {
         if let ("TupleProj", [_, base, field]) = src.app(expr)? {
             if let ("Param", [symbol, _]) = src.app(*base)? {
                 self.shader_fields.insert((src.symbol(*symbol)?, src.u32(*field)?), value);
@@ -406,6 +411,37 @@ impl Arrays {
         plan: Option<TermId>,
     ) -> Result<Option<ScalarExpr>, OptimizeError> {
         plan.map_or(Ok(None), |extent| self.planned_extent(src, extent))
+    }
+
+    /// Resolve the storage visible in this region. Ranges generate their elements in the shader.
+    pub(super) fn array_input(
+        &self,
+        src: &Decode<'_>,
+        source: TermId,
+        inputs: &[TermId],
+    ) -> Result<Option<(BindingRef, Type)>, OptimizeError> {
+        for &input in inputs {
+            if let ("ArrayDispatchInput", [value, dest, element, _]) = src.app(input)? {
+                if *value == source {
+                    return Ok(Some((self.dispatch_binding(*dest)?, src.ty(*element)?)));
+                }
+            }
+        }
+        match src.app(source)? {
+            ("Param", [symbol, _]) => {
+                let symbol = src.symbol(*symbol)?;
+                let input = self
+                    .parameters
+                    .get(&symbol)
+                    .and_then(|&i| self.inputs.get(i))
+                    .ok_or_else(|| invalid("array input parameter"))?;
+                let binding = input.storage_binding().ok_or_else(|| invalid("array input binding"))?;
+                let element = input.ty.elem_type().ok_or_else(|| invalid("array input element"))?;
+                Ok(Some((binding, element.clone())))
+            }
+            ("RangeValue", _) => Ok(None),
+            _ => Err(invalid("array input")),
+        }
     }
 
     pub(in crate::egglog) fn input_length(

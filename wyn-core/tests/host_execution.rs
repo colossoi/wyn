@@ -363,12 +363,14 @@ fn host_loop_sizes_its_initial_storage_from_the_selected_branch_buffer() {
     else {
         panic!("the loop runs after the branch");
     };
-    assert!(compiled.interface.dispatch_loops[*region].carried.iter().any(|carry| {
-        let BufferSource::Binding(ScalarSource::Binding { set, binding }) = &carry.initial else {
-            return false;
-        };
-        compiled.slot_resource(*pipeline, *set, *binding).unwrap() == output
-    }));
+    assert!(
+        compiled.interface.dispatch_loops[*region].carried.iter().any(|carry| {
+            let BufferSource::Binding(ScalarSource::Binding { set, binding }) = &carry.initial else {
+                return false;
+            };
+            compiled.slot_resource(*pipeline, *set, *binding).unwrap() == output
+        })
+    );
     compiled.to_rust_wgpu("branch_loop", ShaderFormat::Wgsl).unwrap();
 }
 
@@ -388,25 +390,46 @@ fn a_later_dispatch_consumes_the_selected_branch_buffer() {
 fn assert_shared_branch_backing(program: &wyn_host::Program) {
     let entry = &program.entries[0];
     assert!(entry.operations.iter().all(|op| !matches!(op, Operation::JoinBuffer { .. })));
-    let (index, (backing, yes, no)) = entry.operations.iter().enumerate().find_map(|(index, op)| {
-        let Operation::Choose { outputs, yes, no, .. } = op else { return None };
-        let [backing] = outputs.as_slice() else { return None };
-        Some((index, (*backing, yes, no)))
-    }).expect("one shared branch backing");
-    let pass_for_dispatch = |operation: &Operation| {
-        let Operation::Dispatch { pipeline, stage, .. } = operation else { return None };
-        program.interface.frame_graph.passes.iter().find(|pass| {
-            pass.pipeline_index == *pipeline && pass.stage_index == *stage
+    let (index, (backing, yes, no)) = entry
+        .operations
+        .iter()
+        .enumerate()
+        .find_map(|(index, op)| {
+            let Operation::Choose { outputs, yes, no, .. } = op else {
+                return None;
+            };
+            let [backing] = outputs.as_slice() else {
+                return None;
+            };
+            Some((index, (*backing, yes, no)))
         })
+        .expect("one shared branch backing");
+    let pass_for_dispatch = |operation: &Operation| {
+        let Operation::Dispatch { pipeline, stage, .. } = operation else {
+            return None;
+        };
+        program
+            .interface
+            .frame_graph
+            .passes
+            .iter()
+            .find(|pass| pass.pipeline_index == *pipeline && pass.stage_index == *stage)
     };
     for arm in [yes, no] {
         let writers = arm.iter().filter_map(pass_for_dispatch).collect::<Vec<_>>();
-        let [writer] = writers.as_slice() else { panic!("one producer per branch") };
+        let [writer] = writers.as_slice() else {
+            panic!("one producer per branch")
+        };
         assert_eq!(writer.writes.len(), 1);
         assert_eq!(writer.writes[0].resource, backing.0);
     }
-    assert_eq!(entry.allocations().filter(|allocation| allocation.resource() == backing).count(), 1);
-    assert!(entry.operations[index + 1..].iter().filter_map(pass_for_dispatch)
+    assert_eq!(
+        entry.allocations().filter(|allocation| allocation.resource() == backing).count(),
+        1
+    );
+    assert!(entry.operations[index + 1..]
+        .iter()
+        .filter_map(pass_for_dispatch)
         .any(|pass| pass.reads.iter().any(|read| read.resource == backing.0)));
 }
 
@@ -768,12 +791,19 @@ fn generated_draw_buffers_supply_their_logical_counts() {
                     let options = Options::parse(&args[1..], &[":groups", ":args"])?;
                     let bindings = options.get(":args")?.list()?;
                     let output = bindings.last().expect("reduction output binding").handle()?;
-                    self.trace.buffers.get_mut(&output).unwrap()
+                    self.trace
+                        .buffers
+                        .get_mut(&output)
+                        .unwrap()
                         .copy_from_slice(&self.reduction_result.unwrap().to_le_bytes());
                     self.trace.call(program, name, args)
                 }
                 "gpu-alloc" if self.trace.dispatches.len() == 1 && self.reduction_result.is_some() => {
-                    assert_eq!(self.trace.device_reads.len(), 1, "read count before allocating indices");
+                    assert_eq!(
+                        self.trace.device_reads.len(),
+                        1,
+                        "read count before allocating indices"
+                    );
                     assert_eq!(args[0].u64()?, 4 * u64::from(self.reduction_result.unwrap()));
                     self.trace.call(program, name, args)
                 }
@@ -840,14 +870,7 @@ fn generated_draw_buffers_supply_their_logical_counts() {
                     })
                     .collect::<Vec<_>>();
                 program.run("main", &arguments, &mut backend).unwrap();
-                assert_eq!(
-                    backend.counts,
-                    [if parameters.is_empty() {
-                        3
-                    } else {
-                        n as u32
-                    }]
-                );
+                assert_eq!(backend.counts, [if parameters.is_empty() { 3 } else { n as u32 }]);
                 assert_eq!(backend.trace.device_reads.len(), usize::from(gpu_count));
                 if gpu_count {
                     assert_eq!(backend.trace.dispatches.len(), 2);
@@ -887,7 +910,10 @@ fn emitted_dispatch_loop_runs_setup_condition_and_iteration_writes() {
         assert_eq!(backend.buffers[&result.handle().unwrap()].len(), count * 4);
         if trips == 0 {
             // The completion still copies the initial carry when the loop body never runs.
-            assert_eq!(backend.dispatches.iter().filter(|(_, groups)| !groups.contains(&0)).count(), 1);
+            assert_eq!(
+                backend.dispatches.iter().filter(|(_, groups)| !groups.contains(&0)).count(),
+                1
+            );
             continue;
         }
         // Shape metadata also writes scalars; identify the loop counter by its second value.

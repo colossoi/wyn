@@ -226,11 +226,18 @@ mod source_pipeline {
         let arrays = entry.allocations().filter(|allocation| matches!(allocation,
         wyn_core::host::Allocation::Buffer { bytes, .. } if !matches!(bytes, wyn_core::host::Expr::Integer(_))
     )).count();
-        let [result] = entry.results.as_slice() else { panic!("one sorted output"); };
+        let [result] = entry.results.as_slice() else {
+            panic!("one sorted output");
+        };
         assert_ne!(entry.inputs.first(), Some(result), "the input must remain intact");
         assert!(entry.allocations().any(|allocation| allocation.resource() == *result));
         assert_eq!(
-            compiled.program.interface.frame_graph.passes.iter()
+            compiled
+                .program
+                .interface
+                .frame_graph
+                .passes
+                .iter()
                 .filter(|pass| pass.writes.iter().any(|access| access.resource == result.0))
                 .count(),
             1,
@@ -253,13 +260,21 @@ mod source_pipeline {
         let [entry] = compiled.program.entries.as_slice() else {
             panic!("expected one host entry");
         };
-        let loops: Vec<_> = entry.operations.iter().filter_map(|operation| match operation {
-            wyn_core::host::Operation::Loop { body, .. } => Some(body),
-            _ => None,
-        }).collect();
-        let [body] = loops.as_slice() else { panic!("expected one host loop"); };
+        let loops: Vec<_> = entry
+            .operations
+            .iter()
+            .filter_map(|operation| match operation {
+                wyn_core::host::Operation::Loop { body, .. } => Some(body),
+                _ => None,
+            })
+            .collect();
+        let [body] = loops.as_slice() else {
+            panic!("expected one host loop");
+        };
         assert_eq!(
-            body.iter().filter(|operation| matches!(operation, wyn_core::host::Operation::Dispatch { .. })).count(),
+            body.iter()
+                .filter(|operation| matches!(operation, wyn_core::host::Operation::Dispatch { .. }))
+                .count(),
             3
         );
     }
@@ -361,7 +376,9 @@ mod source_pipeline {
         let expressions = &entry.function.expressions;
         let mut element_loops = 0;
         visit_loop_depths(&entry.function.body, 0, &mut |statement, _| {
-            let Statement::Loop { body, .. } = statement else { return };
+            let Statement::Loop { body, .. } = statement else {
+                return;
+            };
             let writes_element = body.iter().any(|statement| match statement {
                 Statement::Emit(range) => range.clone().any(|expression| {
                     matches!(expressions[expression],
@@ -933,21 +950,28 @@ mod source_host_output {
         let branch = entry.operations.iter().find(|operation| {
             matches!(operation, Operation::Choose { outputs, .. } if outputs.contains(result))
         }).expect("the selected branch writes the returned buffer");
-        let Operation::Choose { yes, no, .. } = branch else { unreachable!() };
+        let Operation::Choose { yes, no, .. } = branch else {
+            unreachable!()
+        };
         for arm in [yes, no] {
-            assert!(arm.iter().any(|op| match op {
-                Operation::Dispatch { pipeline, stage, .. } => graph.passes.iter().any(|pass| {
-                    pass.pipeline_index == *pipeline && pass.stage_index == *stage
-                        && pass.writes.iter().any(|access| access.resource == result.0)
+            assert!(
+                arm.iter().any(|op| match op {
+                    Operation::Dispatch { pipeline, stage, .. } => graph.passes.iter().any(|pass| {
+                        pass.pipeline_index == *pipeline
+                            && pass.stage_index == *stage
+                            && pass.writes.iter().any(|access| access.resource == result.0)
+                    }),
+                    Operation::Choose { outputs, .. } => outputs.contains(result),
+                    _ => false,
                 }),
-                Operation::Choose { outputs, .. } => outputs.contains(result),
-                _ => false,
-            }), "each arm publishes the shared result");
+                "each arm publishes the shared result"
+            );
         }
-        assert_eq!(entry.allocations().filter(|allocation| allocation.resource() == *result).count(), 1);
-        assert!(entry.operations
-            .iter()
-            .all(|op| !matches!(op, Operation::JoinBuffer { .. })));
+        assert_eq!(
+            entry.allocations().filter(|allocation| allocation.resource() == *result).count(),
+            1
+        );
+        assert!(entry.operations.iter().all(|op| !matches!(op, Operation::JoinBuffer { .. })));
     }
     #[test]
     fn device_computed_trip_counts_are_published_before_the_loop() {
@@ -1264,7 +1288,10 @@ mod source_host_output {
             assert!(entry.inputs.contains(&entry.results[0]), "borrowed render target");
             let input = *entry.inputs.iter().find(|id| **id != entry.results[0]).unwrap();
             if !computed {
-                assert!(entry.allocations().next().is_none(), "direct capture borrows its buffer");
+                assert!(
+                    entry.allocations().next().is_none(),
+                    "direct capture borrows its buffer"
+                );
                 assert!(entry.operations.iter().all(|op| matches!(op, Operation::Draw { .. })));
             }
             let draws = entry
@@ -1295,7 +1322,11 @@ mod source_host_output {
                 let [buffer] = buffers.as_slice() else {
                     panic!("one {:?} capture, computed={computed}", stage.stage);
                 };
-                assert_eq!(*captured.get_or_insert(*buffer), *buffer, "shared graphics capture");
+                assert_eq!(
+                    *captured.get_or_insert(*buffer),
+                    *buffer,
+                    "shared graphics capture"
+                );
             }
             let captured = captured.unwrap();
             if computed {
@@ -1311,7 +1342,10 @@ mod source_host_output {
                     assert_eq!(*source, ScalarSource::Resource(input));
                     sizes_from_input = true;
                 });
-                assert!(sizes_from_input, "computed capture capacity uses the input extent");
+                assert!(
+                    sizes_from_input,
+                    "computed capture capacity uses the input extent"
+                );
                 assert!(
                     entry.operations[..*draw].iter().any(|op| {
                         let Operation::Dispatch { pipeline, stage, .. } = op else {

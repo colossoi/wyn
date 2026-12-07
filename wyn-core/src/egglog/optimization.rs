@@ -1,4 +1,4 @@
-use super::{Fused, OptimizeError, Program, loop_benchmark};
+use super::{loop_benchmark, Fused, OptimizeError, Program};
 use crate::types::{Type, TypeName};
 use egglog_engine::{EGraph, Write};
 use std::env;

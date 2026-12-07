@@ -4,7 +4,7 @@ use super::memory::{view, Arrays};
 use super::reduction::physical_length;
 use crate::egglog::extract::{invalid, Decode};
 use crate::egglog::OptimizeError;
-use crate::host::ScalarExpr;
+use crate::host::{ModuleInterface, ScalarExpr, ScalarSource, ScalarTask, ScalarType};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::{ConstantValue, ValueRef};
 use crate::types::{Type, TypeName};
@@ -20,9 +20,15 @@ pub(super) enum Step {
         data: TermId,
         count: TermId,
     },
-    Prefix { carries: u32, roles: TermId, apply: TermId },
-    Fold(u32),
-    FoldChunks(TermId, u32),
+    Prefix {
+        carries: u32,
+        roles: TermId,
+        apply: TermId,
+    },
+    Fold {
+        events: TermId,
+        width: u32,
+    },
     UploadValue {
         result: TermId,
         transfer: TermId,
@@ -53,6 +59,49 @@ pub(super) enum Step {
         launch: TermId,
         extent: TermId,
     },
+}
+
+pub(super) enum DomainLength {
+    Fixed(u32),
+    Uploaded(BindingRef),
+}
+
+impl DomainLength {
+    pub(super) fn new(
+        arrays: &mut Arrays,
+        module: &mut ModuleInterface,
+        stage: String,
+        count: ScalarExpr,
+    ) -> Result<Self, OptimizeError> {
+        if let ScalarExpr::U32(n) = count {
+            return Ok(Self::Fixed(n));
+        }
+        let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+        let binding = arrays.scratch_binding(&uint, ScalarExpr::U32(1))?;
+        module.scalar_tasks.push(ScalarTask {
+            stage,
+            destination: ScalarSource::Binding {
+                set: binding.set,
+                binding: binding.binding,
+            },
+            offset: 0,
+            ty: ScalarType::U32,
+            value: count,
+            replaces_dispatch: false,
+        });
+        Ok(Self::Uploaded(binding))
+    }
+
+    pub(super) fn read(&self, builder: &mut FuncBuilder) -> Result<ValueRef, OptimizeError> {
+        match *self {
+            Self::Fixed(n) => Ok(ValueRef::Const(ConstantValue::U32(n))),
+            Self::Uploaded(binding) => {
+                let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+                let extent = view(builder, binding, &uint, ValueRef::Const(ConstantValue::U32(1)))?;
+                ArrayPlace::Value(extent).read(builder, ValueRef::Const(ConstantValue::U32(0)), &uint)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -106,9 +155,15 @@ pub(super) fn decode_step(src: &Decode<'_>, step: TermId) -> Result<Step, Optimi
             data: *data,
             count: *count,
         }),
-        ("PrefixDispatch", [width, roles, apply]) => Ok(Step::Prefix { carries: src.u32(*width)?, roles: *roles, apply: *apply }),
-        ("FoldDispatch", [width]) => Ok(Step::Fold(src.u32(*width)?)),
-        ("FoldChunksDispatch", [members, width]) => Ok(Step::FoldChunks(*members, src.u32(*width)?)),
+        ("PrefixDispatch", [width, roles, apply]) => Ok(Step::Prefix {
+            carries: src.u32(*width)?,
+            roles: *roles,
+            apply: *apply,
+        }),
+        ("FoldDispatch", [events, width]) => Ok(Step::Fold {
+            events: *events,
+            width: src.u32(*width)?,
+        }),
         ("ContinueDispatch", [width, maps, extents]) => Ok(Step::Continue {
             width: src.u32(*width)?,
             maps: *maps,

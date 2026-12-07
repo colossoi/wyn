@@ -1,11 +1,12 @@
 //! Lower repeat plans to the host loop ABI.
-use super::region::{Bindings, finish};
-use super::memory::Arrays;
 use super::dispatch::{self, Step};
+use super::memory::Arrays;
+use super::region::{finish, Bindings};
+use crate::egglog::extract::{invalid, Decode};
 use crate::egglog::OptimizeError;
-use crate::egglog::extract::{Decode, invalid};
 use crate::host::{
-    BufferSource, DispatchLoop, DispatchLoopControl, DispatchSize, LoopCarry, ModuleInterface, ScalarExpr, ScalarSource, ScalarType,
+    BufferSource, DispatchLoop, DispatchLoopControl, DispatchSize, LoopCarry, ModuleInterface, ScalarExpr,
+    ScalarSource, ScalarType,
 };
 use crate::interface::publish::EntryPoint;
 use crate::ssa::builder::FuncBuilder;
@@ -16,14 +17,20 @@ use egglog_engine::TermId;
 // These two continuations record physical stage boundaries around ordinary decoded steps.
 // Nested controls re-enter the same dispatcher as the enclosing region.
 pub(super) fn begin(
-    src: &Decode<'_>, plan: TermId, arrays: &mut Arrays, bindings: &mut Bindings,
-    setup_stage: usize, steps: &mut Vec<Step>,
+    src: &Decode<'_>,
+    plan: TermId,
+    arrays: &mut Arrays,
+    bindings: &mut Bindings,
+    setup_stage: usize,
+    steps: &mut Vec<Step>,
 ) -> Result<(), OptimizeError> {
     let ("Repeat", [control, setup, carries, test, _, _]) = src.app(plan)? else {
         return Err(invalid("repeat dispatch plan"));
     };
     let (allocation, scope) = match src.app(*control)? {
-        ("CountedControl", [inputs, _, counter]) => (*counter, bindings.host_actuals(src, arrays, *inputs)?),
+        ("CountedControl", [inputs, _, counter]) => {
+            (*counter, bindings.host_actuals(src, arrays, *inputs)?)
+        }
         ("WhileControl", [counter]) => (*counter, Default::default()),
         _ => return Err(invalid("repeat control")),
     };
@@ -41,7 +48,11 @@ pub(super) fn begin(
 }
 
 pub(super) fn start_body(
-    src: &Decode<'_>, plan: TermId, setup: usize, body_start: usize, steps: &mut Vec<Step>,
+    src: &Decode<'_>,
+    plan: TermId,
+    setup: usize,
+    body_start: usize,
+    steps: &mut Vec<Step>,
 ) -> Result<(), OptimizeError> {
     let ("Repeat", [_, _, _, _, body, _]) = src.app(plan)? else {
         return Err(invalid("repeat dispatch plan"));
@@ -51,8 +62,15 @@ pub(super) fn start_body(
 }
 
 pub(super) fn finish_body(
-    src: &Decode<'_>, plan: TermId, setup: usize, body_start: usize, end: usize, arrays: &Arrays,
-    bindings: &Bindings, module: &mut ModuleInterface, steps: &mut Vec<Step>,
+    src: &Decode<'_>,
+    plan: TermId,
+    setup: usize,
+    body_start: usize,
+    end: usize,
+    arrays: &Arrays,
+    bindings: &Bindings,
+    module: &mut ModuleInterface,
+    steps: &mut Vec<Step>,
 ) -> Result<(), OptimizeError> {
     let ("Repeat", [control, _, carries, _, _, completion]) = src.app(plan)? else {
         return Err(invalid("repeat dispatch plan"));
@@ -66,27 +84,44 @@ pub(super) fn finish_body(
     let control = match src.app(*control)? {
         ("CountedControl", [inputs, limit, counter]) => {
             let scope = bindings.host_actuals(src, arrays, *inputs)?;
-            let count = arrays.extent_in_scope(src, *limit, &scope)?.ok_or_else(|| invalid("repeat count"))?;
-            DispatchLoopControl::Counted { count, index: binding(*counter)? }
+            let count =
+                arrays.extent_in_scope(src, *limit, &scope)?.ok_or_else(|| invalid("repeat count"))?;
+            DispatchLoopControl::Counted {
+                count,
+                index: binding(*counter)?,
+            }
         }
         ("WhileControl", [predicate]) => DispatchLoopControl::While {
-            condition: ScalarExpr::Read { source: binding(*predicate)?, offset: 0, ty: ScalarType::Bool },
+            condition: ScalarExpr::Read {
+                source: binding(*predicate)?,
+                offset: 0,
+                ty: ScalarType::Bool,
+            },
         },
         _ => return Err(invalid("repeat control")),
     };
-    let carried = src.vector(*carries)?.iter().map(|&carry| {
-        let ("BufferCarry", [current, initial, next]) = src.app(carry)? else {
-            return Err(invalid("repeat buffer carry"));
-        };
-        Ok(LoopCarry {
-            binding: binding(*current)?,
-            initial: buffer_source(src, arrays, *initial)?,
-            next: buffer_source(src, arrays, *next)?,
+    let carried = src
+        .vector(*carries)?
+        .iter()
+        .map(|&carry| {
+            let ("BufferCarry", [current, initial, next]) = src.app(carry)? else {
+                return Err(invalid("repeat buffer carry"));
+            };
+            Ok(LoopCarry {
+                binding: binding(*current)?,
+                initial: buffer_source(src, arrays, *initial)?,
+                next: buffer_source(src, arrays, *next)?,
+            })
         })
-    }).collect::<Result<_, OptimizeError>>()?;
+        .collect::<Result<_, OptimizeError>>()?;
     module.dispatch_loops.push(DispatchLoop {
-        pipeline: module.pipelines.len(), setup, test: (setup + 1..body_start).collect(),
-        body: (body_start..end).collect(), completion: end, control, carried,
+        pipeline: module.pipelines.len(),
+        setup,
+        test: (setup + 1..body_start).collect(),
+        body: (body_start..end).collect(),
+        completion: end,
+        control,
+        carried,
     });
     push_steps(src, steps, *completion)
 }
@@ -137,11 +172,7 @@ pub(super) fn emit_setup(
     ))
 }
 
-fn buffer_source(
-    src: &Decode<'_>,
-    arrays: &Arrays,
-    source: TermId,
-) -> Result<BufferSource, OptimizeError> {
+fn buffer_source(src: &Decode<'_>, arrays: &Arrays, source: TermId) -> Result<BufferSource, OptimizeError> {
     let binding = match src.app(source)? {
         ("InputBinding", [symbol]) => arrays
             .parameters

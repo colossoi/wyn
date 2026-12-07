@@ -2,15 +2,15 @@
 use super::super::graphics::bind_inputs;
 use super::super::values::masked::{apply, apply_to};
 use super::super::values::{
-    array_length, chunk_bounds, guard_if, in_bounds, index_range, integer_cast, invocation_value, lower_pure_value,
-    lower_region, project_field, Destination,
-    scan_binary, scan_tiles, store, workgroup_geometry, ArrayPlace,
+    array_length, chunk_bounds, guard_if, in_bounds, index_range, integer_cast, invocation_value,
+    lower_pure_value, lower_region, project_field, scan_binary, scan_tiles, store, workgroup_geometry,
+    ArrayPlace, Destination,
 };
-use super::dispatch::{ArrayTransfer, Length};
+use super::dispatch::{ArrayTransfer, DomainLength, Length};
 use super::memory::{view, Arrays, ExtentBindings};
 use super::reduction::{chunk_count, grid_dispatch, write_from_leader};
-use super::region::{Bindings, finish};
-use super::scan::{DomainLength, Plan};
+use super::region::{finish, Bindings};
+use super::scan::Plan;
 use crate::builtins::catalog;
 use crate::egglog::collections::collection_element;
 use crate::egglog::extract::{invalid, Decode};
@@ -69,8 +69,15 @@ struct Lane<'a> {
 }
 
 impl Lane<'_> {
-    fn eval(&mut self, src: &Decode<'_>, b: &mut FuncBuilder, expr: TermId) -> Result<ValueRef, OptimizeError> {
-        if let Some(&value) = self.cache.get(&expr) { return Ok(value); }
+    fn eval(
+        &mut self,
+        src: &Decode<'_>,
+        b: &mut FuncBuilder,
+        expr: TermId,
+    ) -> Result<ValueRef, OptimizeError> {
+        if let Some(&value) = self.cache.get(&expr) {
+            return Ok(value);
+        }
         let value = match src.app(expr)? {
             ("LaneItem", []) => self.item,
             ("LaneValue", [x]) => match self.values.get(x) {
@@ -86,7 +93,11 @@ impl Lane<'_> {
                 apply(src, b, *f, &[x])?
             }
             ("LaneCall", [_, f, inputs]) => {
-                let args = src.vector(*inputs)?.iter().map(|&x| self.eval(src, b, x)).collect::<Result<Vec<_>, _>>()?;
+                let args = src
+                    .vector(*inputs)?
+                    .iter()
+                    .map(|&x| self.eval(src, b, x))
+                    .collect::<Result<Vec<_>, _>>()?;
                 apply(src, b, *f, &args)?
             }
             _ => return Err(invalid("accumulator operand")),
@@ -125,8 +136,10 @@ impl State {
     ) -> Result<ValueRef, OptimizeError> {
         match src.app(self.algorithm)? {
             ("CombineWith", [_, seed]) => lower_pure_value(src, b, locals.clone(), *seed),
-            ("CombineFrom", [_, region, _]) => lower_region(src, *region, b, locals.clone(), Destination::Virtual, None)?
-                .ok_or_else(|| invalid("accumulator computed identity")),
+            ("CombineFrom", [_, region, _]) => {
+                lower_region(src, *region, b, locals.clone(), Destination::Virtual, None)?
+                    .ok_or_else(|| invalid("accumulator computed identity"))
+            }
             ("CountKept", []) => Ok(ValueRef::Const(ConstantValue::I32(0))),
             _ => Err(invalid("accumulator identity")),
         }
@@ -161,10 +174,14 @@ pub(super) fn prepare(
         return Err(invalid("accumulator input type"));
     };
     let (count, groups) = if let Some(c) = continuation {
-        let read = |term| arrays.extent_in_scope(src, term, c.scope)?.ok_or_else(|| invalid("accumulator grid extent"));
+        let read = |term| {
+            arrays.extent_in_scope(src, term, c.scope)?.ok_or_else(|| invalid("accumulator grid extent"))
+        };
         (read(c.length)?, read(c.groups)?)
     } else {
-        let Some(count) = arrays.input_length(symbol)? else { return Err(invalid("accumulator input length")); };
+        let Some(count) = arrays.input_length(symbol)? else {
+            return Err(invalid("accumulator input length"));
+        };
         let groups = chunk_count(&count, width, 1, src.u32(*limit)?);
         (count, groups)
     };
@@ -195,7 +212,9 @@ pub(super) fn prepare(
         let partial = ArrayTransfer::allocate(arrays, &ty, groups.clone(), Length::BufferCapacity)?;
         let prefix = matches!(src.app(*publication)?, ("EveryPrefix", []));
         let output = if let Some(slot) = slot {
-            if !prefix { published.insert(slot); }
+            if !prefix {
+                published.insert(slot);
+            }
             output_at(slot).ok_or_else(|| invalid("accumulator destination"))?
         } else {
             arrays.scratch_binding(&ty, if prefix { count.clone() } else { ScalarExpr::U32(1) })?
@@ -225,7 +244,9 @@ pub(super) fn prepare(
         b.track_buffer_accesses();
         let (mut locals, _) = bind_inputs(src, &mut b, &arrays.inputs, parameters, region)?;
         let bound = match continuation {
-            Some(c) => c.bindings.actuals(src, c.actuals, &mut b, arrays, &mut locals, &mut c.scope.clone())?,
+            Some(c) => {
+                c.bindings.actuals(src, c.actuals, &mut b, arrays, &mut locals, &mut c.scope.clone())?
+            }
             None => LookupMap::default(),
         };
         let zeros =
@@ -261,8 +282,10 @@ pub(super) fn prepare(
                 .map(ArrayPlace::Value)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let saved_outputs = saved.iter().map(|(_, _, binding, ty)|
-            view(&mut b, *binding, ty, logical).map(ArrayPlace::Value)).collect::<Result<Vec<_>, _>>()?;
+        let saved_outputs = saved
+            .iter()
+            .map(|(_, _, binding, ty)| view(&mut b, *binding, ty, logical).map(ArrayPlace::Value))
+            .collect::<Result<Vec<_>, _>>()?;
         let final_state = scan_tiles(
             &mut b,
             width,
@@ -272,7 +295,12 @@ pub(super) fn prepare(
                 let item = if chunks { Some(ArrayPlace::Value(raw).read(b, i, &element)?) } else { None };
                 let mut operands = Vec::with_capacity(states.len());
                 let mut masks = LookupMap::default();
-                let mut lane = Lane { item: item.unwrap_or(integer(0)), locals: &locals, values: &bound, cache: LookupMap::default() };
+                let mut lane = Lane {
+                    item: item.unwrap_or(integer(0)),
+                    locals: &locals,
+                    values: &bound,
+                    cache: LookupMap::default(),
+                };
                 if chunks {
                     for ((_, operand, _, ty), output) in saved.iter().zip(&saved_outputs) {
                         let value = lane.eval(src, b, *operand)?;
@@ -380,7 +408,12 @@ pub(super) fn prepare(
         let mut finals = actuals;
         let mut prefixes = Vec::new();
         for s in &states {
-            let data = ArrayPlace::Value(view(b, s.output, &s.ty, if s.prefix { length } else { integer(1) })?);
+            let data = ArrayPlace::Value(view(
+                b,
+                s.output,
+                &s.ty,
+                if s.prefix { length } else { integer(1) },
+            )?);
             if s.prefix {
                 let zero = s.neutral(src, b, &locals)?;
                 let carry = b.new_place(s.ty.clone());
@@ -398,10 +431,14 @@ pub(super) fn prepare(
                 finals.insert(s.result, data.read(b, integer(0), &s.ty)?);
             }
         }
-        let saved_inputs = saved.iter().map(|(x, _, binding, ty)|
-            Ok((*x, ty, ArrayPlace::Value(view(b, *binding, ty, length)?)))).collect::<Result<Vec<_>, OptimizeError>>()?;
+        let saved_inputs = saved
+            .iter()
+            .map(|(x, _, binding, ty)| Ok((*x, ty, ArrayPlace::Value(view(b, *binding, ty, length)?))))
+            .collect::<Result<Vec<_>, OptimizeError>>()?;
         let (writer, operands) = src.app(c.writer)?;
-        let [_, expression] = operands else { return Err(invalid("indexed output expression")); };
+        let [_, expression] = operands else {
+            return Err(invalid("indexed output expression"));
+        };
         index_range(b, n, lane_id, integer(width), |b, i| {
             let index = scan_binary(b, BinaryOperator::Add, start, i, &uint)?;
             let item = ArrayPlace::Value(source).read(b, index, &element)?;
@@ -410,44 +447,64 @@ pub(super) fn prepare(
                 let prefix = data.read(b, index, &s.ty)?;
                 values.insert(s.result, s.combine(src, b, *carry, prefix)?);
             }
-            for (x, ty, source) in &saved_inputs { values.insert(*x, source.read(b, index, ty)?); }
-            let value = Lane { item, locals: &locals, values: &values, cache: LookupMap::default() }.eval(src, b, *expression)?;
+            for (x, ty, source) in &saved_inputs {
+                values.insert(*x, source.read(b, index, ty)?);
+            }
+            let value = Lane {
+                item,
+                locals: &locals,
+                values: &values,
+                cache: LookupMap::default(),
+            }
+            .eval(src, b, *expression)?;
             match writer {
-                "PointwiseProducer" => { let place = target.at(b, index, &c.element)?; store(b, place, value) }
+                "PointwiseProducer" => {
+                    let place = target.at(b, index, &c.element)?;
+                    store(b, place, value)
+                }
                 "IndexedProducer" => {
                     let at = project_field(b, value, 0, &types::i32())?;
                     let at = integer_cast(b, at, &uint)?;
                     let written = project_field(b, value, 1, &c.element)?;
                     in_bounds(b, at, length, |b| {
                         let place = target.at(b, at, &c.element)?;
-                        b.push_inst(InstKind::Atomic { place, op: AtomicOp::Exchange, values: vec![written] }, c.element.clone())?;
+                        b.push_inst(
+                            InstKind::Atomic {
+                                place,
+                                op: AtomicOp::Exchange,
+                                values: vec![written],
+                            },
+                            c.element.clone(),
+                        )?;
                         Ok(())
                     })
                 }
                 _ => Err(invalid("accumulator output producer")),
             }
         })?;
-    } else { for s in &states {
-        let output = view(b, s.output, &s.ty, if s.prefix { length } else { integer(1) })?;
-        if s.prefix {
-            let partial = s.partial.input(b)?;
-            guard_if(b, has_carry, |b| {
-                let previous = scan_binary(b, BinaryOperator::Subtract, group, integer(1), &uint)?;
-                let carry = ArrayPlace::Value(partial).read(b, previous, &s.ty)?;
-                index_range(b, n, lane_id, integer(width), |b, i| {
-                    let i = scan_binary(b, BinaryOperator::Add, start, i, &uint)?;
-                    let value = ArrayPlace::Value(output).read(b, i, &s.ty)?;
-                    let value = s.combine(src, b, carry, value)?;
-                    let place = ArrayPlace::Value(output).at(b, i, &s.ty)?;
-                    store(b, place, value)
-                })
-            })?;
-            bound.insert(s.result, output);
-        } else {
-            let value = ArrayPlace::Value(output).read(b, integer(0), &s.ty)?;
-            bound.insert(s.result, value);
+    } else {
+        for s in &states {
+            let output = view(b, s.output, &s.ty, if s.prefix { length } else { integer(1) })?;
+            if s.prefix {
+                let partial = s.partial.input(b)?;
+                guard_if(b, has_carry, |b| {
+                    let previous = scan_binary(b, BinaryOperator::Subtract, group, integer(1), &uint)?;
+                    let carry = ArrayPlace::Value(partial).read(b, previous, &s.ty)?;
+                    index_range(b, n, lane_id, integer(width), |b, i| {
+                        let i = scan_binary(b, BinaryOperator::Add, start, i, &uint)?;
+                        let value = ArrayPlace::Value(output).read(b, i, &s.ty)?;
+                        let value = s.combine(src, b, carry, value)?;
+                        let place = ArrayPlace::Value(output).at(b, i, &s.ty)?;
+                        store(b, place, value)
+                    })
+                })?;
+                bound.insert(s.result, output);
+            } else {
+                let value = ArrayPlace::Value(output).read(b, integer(0), &s.ty)?;
+                bound.insert(s.result, value);
+            }
         }
-    } }
+    }
     Ok(Plan {
         input: None,
         accesses: LookupMap::default(),

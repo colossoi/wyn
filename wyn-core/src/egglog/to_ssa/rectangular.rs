@@ -67,7 +67,8 @@ impl Values<'_, '_> {
                 Some(rows) => (rows[index as usize], None),
                 None => (value, Some(index as usize)),
             };
-            payload = self.write_descriptor_field(output, index * words, payload, element, row, column_index)?;
+            payload =
+                self.write_descriptor_field(output, index * words, payload, element, row, column_index)?;
         }
         Ok(())
     }
@@ -108,7 +109,11 @@ impl Values<'_, '_> {
                     let ("ArrayLit", [_, rows]) = self.src.app(value)? else {
                         return Err(invalid("descriptor column source"));
                     };
-                    *self.src.vector(*rows)?.get(index).ok_or_else(|| invalid("descriptor column length"))?
+                    *self
+                        .src
+                        .vector(*rows)?
+                        .get(index)
+                        .ok_or_else(|| invalid("descriptor column length"))?
                 } else {
                     value
                 };

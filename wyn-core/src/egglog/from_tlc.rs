@@ -1164,7 +1164,10 @@ impl Import<'_, '_, '_> {
             TermKind::Var(VarRef::Symbol(id))
             | TermKind::ArrayExpr(ArrayExpr::Var(VarRef::Symbol(id), _)) => {
                 let operand = self.variable(*id, ty)?;
-                if matches!(self.locals.get(id), Some(Binding::Local(_) | Binding::ParameterProjection(_))) {
+                if matches!(
+                    self.locals.get(id),
+                    Some(Binding::Local(_) | Binding::ParameterProjection(_))
+                ) {
                     return Ok(operand);
                 }
                 operand.value
@@ -1224,10 +1227,10 @@ impl Import<'_, '_, '_> {
                 (TermKind::Var(VarRef::Builtin { id, overload_idx }), [arg])
                     if *id == catalog().known().length
                         && matches!(&arg.kind, TermKind::Var(VarRef::Symbol(symbol))
-                            if matches!(
-                                self.locals.get(symbol),
-                                Some(Binding::Parameter | Binding::ParameterProjection(_))
-                            )) =>
+                        if matches!(
+                            self.locals.get(symbol),
+                            Some(Binding::Parameter | Binding::ParameterProjection(_))
+                        )) =>
                 {
                     // A parameter field has its own descriptor in the bound product.
                     let args = self.terms(args)?;

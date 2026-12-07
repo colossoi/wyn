@@ -1,7 +1,7 @@
 #![cfg(feature = "wgpu")]
 
 use std::{env, fs, path::Path, process::Command};
-use wyn_host_interp::{Program, gpu::WgpuBackend};
+use wyn_host_interp::{gpu::WgpuBackend, Program};
 
 #[test]
 #[ignore = "requires a GPU adapter and a release Wyn compiler"]

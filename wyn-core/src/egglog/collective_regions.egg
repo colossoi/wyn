@@ -67,7 +67,7 @@
        (= exports (BatchExports r source)) (= folds (BatchFolds r source)) (ResidentWorkgroups resident))
       ((set (StagedWorkgroupLimit name) (min resident 65535))
        (set (RegionGroups request) (set-of (ScheduledGroup anchor ids (vec-of
-          (FoldChunksDispatch events width)
+          (FoldDispatch events width)
           (ProduceDispatch folds exports (Launch1D 1 width (WorkgroupFold)) (FixedExtent 1)))))))
       :ruleset collective-selection)
 ; With no residual events, the combine kernel can publish the entry return itself.
@@ -76,7 +76,7 @@
        (LegalFoldBatch r source anchor events ids width) (= (BodyShape events orders result) (FirstPlanningBody r))
        (ResidentWorkgroups resident))
       ((set (StagedWorkgroupLimit name) (min resident 65535))
-       (RegionImplementation r launch (vec-of (FoldDispatch width)))) :ruleset collective-selection)
+       (RegionImplementation r launch (vec-of (FoldDispatch events width)))) :ruleset collective-selection)
 (rule ((LegalFoldBatch r (Result map 0) anchor events ids width)) ((StagedFoldMap map)) :ruleset collective-selection)
 
 

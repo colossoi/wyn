@@ -1,24 +1,25 @@
 //! Bind the three dispatches of an egglog-selected parallel prefix.
 use super::super::graphics::bind_inputs;
 use super::super::values::{
-    ArrayPlace, callback_body, lower_bound_dispatch_members, lower_pure_value, scan_binary, workgroup_geometry,
+    callback_body, lower_bound_dispatch_members, lower_pure_value, scan_binary, workgroup_geometry,
+    ArrayPlace,
 };
 use super::accumulators::{self, Continuation};
-use super::dispatch::{ArrayTransfer, Length};
-use super::memory::{Arrays, view};
+use super::dispatch::{ArrayTransfer, DomainLength, Length};
+use super::memory::{view, Arrays};
 use super::producer::Transfer;
-use super::region::{Bindings, finish};
-use super::reduction::{ReductionMap, grid_dispatch};
-use crate::egglog::OptimizeError;
+use super::reduction::{grid_dispatch, ReductionMap};
+use super::region::{finish, Bindings};
 use crate::egglog::collections::collection_element;
 use crate::egglog::destinations::Traversal;
-use crate::egglog::extract::{Decode, invalid};
-use crate::host::{DispatchSize, ModuleInterface, ScalarExpr, ScalarSource, ScalarTask, ScalarType};
+use crate::egglog::extract::{invalid, Decode};
+use crate::egglog::OptimizeError;
+use crate::host::{DispatchSize, ModuleInterface};
 use crate::interface::publish::EntryPoint;
 use crate::op::BinaryOperator;
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::{ConstantValue, ValueRef};
-use crate::types::{self, Type, TypeExt, TypeName};
+use crate::types::{self, Type, TypeName};
 use crate::{BindingRef, EntryId, LookupMap, LookupSet, ResourceAccess, SymbolId};
 use egglog_engine::TermId;
 use wyn_base::IdSource;
@@ -56,43 +57,6 @@ pub(super) struct Plan {
     pub dispatch: DispatchSize,
 }
 
-pub(super) enum DomainLength {
-    Fixed(u32),
-    Uploaded(BindingRef),
-}
-
-impl DomainLength {
-    pub(super) fn new(
-        arrays: &mut Arrays, module: &mut ModuleInterface, stage: String, count: ScalarExpr,
-    ) -> Result<Self, OptimizeError> {
-        if let ScalarExpr::U32(n) = count {
-            return Ok(Self::Fixed(n));
-        }
-        let uint = Type::Constructed(TypeName::UInt(32), vec![]);
-        let binding = arrays.scratch_binding(&uint, ScalarExpr::U32(1))?;
-        module.scalar_tasks.push(ScalarTask {
-            stage,
-            destination: ScalarSource::Binding { set: binding.set, binding: binding.binding },
-            offset: 0,
-            ty: ScalarType::U32,
-            value: count,
-            replaces_dispatch: false,
-        });
-        Ok(Self::Uploaded(binding))
-    }
-
-    pub(super) fn read(&self, builder: &mut FuncBuilder) -> Result<ValueRef, OptimizeError> {
-        match *self {
-            Self::Fixed(n) => Ok(literal(n)),
-            Self::Uploaded(binding) => {
-                let uint = Type::Constructed(TypeName::UInt(32), vec![]);
-                let extent = view(builder, binding, &uint, literal(1))?;
-                ArrayPlace::Value(extent).read(builder, literal(0), &uint)
-            }
-        }
-    }
-}
-
 pub(super) fn prepare(
     src: &Decode<'_>,
     name: &str,
@@ -103,13 +67,16 @@ pub(super) fn prepare(
     module: &mut ModuleInterface,
     ids: &mut IdSource<EntryId>,
     width: u32,
-    carry_width: u32, roles: TermId,
+    carry_width: u32,
+    roles: TermId,
     length_source: Length,
     bindings: &Bindings,
     destination: Option<BindingRef>,
 ) -> Result<Plan, OptimizeError> {
     let schedule = src.schedule(region)?;
-    let ("BoundScan", [roles, inputs, extent, grid]) = src.app(roles)? else { return Err(invalid("bound scan")); };
+    let ("BoundScan", [roles, inputs, extent, grid]) = src.app(roles)? else {
+        return Err(invalid("bound scan"));
+    };
     let scope = bindings.host_actuals(src, arrays, *inputs)?;
     let ("ScanValues", [scan_id, producers, maps, totals, writer]) = src.app(*roles)? else {
         return Err(invalid("scan roles"));
@@ -182,35 +149,15 @@ pub(super) fn prepare(
     } else {
         *source
     };
-    let mut actual_source = None;
-    for &input in src.vector(*inputs)? {
-        if let ("ArrayDispatchInput", [value, dest, elem, _]) = src.app(input)? {
-            if *value == domain {
-                actual_source = Some((arrays.dispatch_binding(*dest)?, src.ty(*elem)?));
-                break;
-            }
-        }
-    }
-    let input = match (actual_source, src.app(domain)?) {
-        (Some(source), _) => Some(source),
-        (None, ("Param", [symbol, _])) => {
-            let symbol = src.symbol(*symbol)?;
-            let entry = arrays.parameters.get(&symbol).and_then(|&index| arrays.inputs.get(index))
-                .ok_or_else(|| invalid("scan input parameter"))?;
-            let binding = entry.storage_binding().ok_or_else(|| invalid("scan input binding"))?;
-            let element = entry.ty.elem_type().ok_or_else(|| invalid("scan element"))?;
-            Some((binding, element.clone()))
-        }
-        (None, ("RangeValue", _)) => None,
-        _ => return Err(invalid("staged scan input")),
-    };
+    let input = arrays.array_input(src, domain, src.vector(*inputs)?)?;
     let [scan_type] = src.vector(event.types)? else {
         return Err(invalid("scan type"));
     };
     let scan_element = collection_element(types::strip_existentials(&src.ty(*scan_type)?))
         .ok_or_else(|| invalid("scan output element"))?;
     let scan_element = &scan_element;
-    let read = |term| arrays.extent_in_scope(src, term, &scope)?.ok_or_else(|| invalid("planned scan extent"));
+    let read =
+        |term| arrays.extent_in_scope(src, term, &scope)?.ok_or_else(|| invalid("planned scan extent"));
     let (count, groups) = (read(*extent)?, read(*grid)?);
     let transfer = ArrayTransfer::allocate(arrays, scan_element, groups.clone(), length_source)?;
     let carries = transfer.binding();
@@ -218,12 +165,18 @@ pub(super) fn prepare(
     let uint = Type::Constructed(TypeName::UInt(32), vec![]);
     let chunk_name = format!("{name}_chunks");
     let length_plan = DomainLength::new(arrays, module, chunk_name.clone(), count)?;
-    let metadata = match length_plan { DomainLength::Uploaded(binding) => Some(binding), DomainLength::Fixed(_) => None };
+    let metadata = match length_plan {
+        DomainLength::Uploaded(binding) => Some(binding),
+        DomainLength::Fixed(_) => None,
+    };
     let length = |builder: &mut FuncBuilder| length_plan.read(builder);
     arrays.scan_map = epilogue;
     arrays.skipped_reduction_map = producer.map(|(event, ..)| event);
     let mut stages = Vec::with_capacity(2);
-    for (chunks, stage_name, width) in [(true, chunk_name.clone(), width), (false, format!("{name}_carries"), carry_width)] {
+    for (chunks, stage_name, width) in [
+        (true, chunk_name.clone(), width),
+        (false, format!("{name}_carries"), carry_width),
+    ] {
         let mut builder = FuncBuilder::new(
             arrays.inputs.iter().map(|i| i.ty.clone()).collect(),
             types::unit(),
@@ -231,7 +184,14 @@ pub(super) fn prepare(
         builder.track_buffer_accesses();
         let (mut locals, mut accesses) = bind_inputs(src, &mut builder, &arrays.inputs, params, region)?;
         let phase_dispatch = arrays.in_shader(|arrays| {
-            let bound = bindings.actuals(src, *inputs, &mut builder, arrays, &mut locals, &mut scope.clone())?;
+            let bound = bindings.actuals(
+                src,
+                *inputs,
+                &mut builder,
+                arrays,
+                &mut locals,
+                &mut scope.clone(),
+            )?;
             let scratch = if chunks {
                 let scratch_count = workgroup_geometry(&mut builder, arrays.grid)?.1;
                 transfer.output(&mut builder, scratch_count)?
@@ -291,7 +251,16 @@ pub(super) fn prepare(
                     explicit: true,
                 }
             };
-            lower_bound_dispatch_members(src, &mut builder, locals, arrays, &phase_members, &[], Traversal::SerialRange, bound)?;
+            lower_bound_dispatch_members(
+                src,
+                &mut builder,
+                locals,
+                arrays,
+                &phase_members,
+                &[],
+                Traversal::SerialRange,
+                bound,
+            )?;
             Ok::<_, OptimizeError>(phase_dispatch)
         })?;
         let entry = finish(stage_name, ids.next_id(), width, builder, accesses, arrays)?;
@@ -300,7 +269,10 @@ pub(super) fn prepare(
     let len = length(apply)?;
     let result = view(apply, output, scan_element, len)?;
     if destination.is_some() {
-        let fixed = match length_plan { DomainLength::Fixed(n) => Some(n), DomainLength::Uploaded(_) => None };
+        let fixed = match length_plan {
+            DomainLength::Fixed(n) => Some(n),
+            DomainLength::Uploaded(_) => None,
+        };
         let published = ArrayTransfer::with_extent(output, scan_element, metadata, fixed);
         arrays.transfers.insert(writer, Transfer::Array(published));
     }
@@ -331,7 +303,9 @@ pub(super) fn prepare(
     let mut accesses = LookupMap::default();
     accesses.insert(output, ResourceAccess::ReadWrite);
     if let Some(binding) = mapped {
-        accesses.entry(binding).and_modify(|a| *a = a.merge(ResourceAccess::Write))
+        accesses
+            .entry(binding)
+            .and_modify(|a| *a = a.merge(ResourceAccess::Write))
             .or_insert(ResourceAccess::Write);
     }
     accesses.insert(carries, ResourceAccess::Read);
@@ -347,48 +321,137 @@ pub(super) fn prepare(
 }
 
 pub(super) fn region(
-    src: &Decode<'_>, step: TermId, name: &str, params: &[(SymbolId, Type)], arrays: &mut Arrays,
-    bindings: &mut Bindings, module: &mut ModuleInterface, ids: &mut IdSource<EntryId>, carry_width: u32, roles: TermId,
-    prefix: &mut Vec<(EntryPoint, DispatchSize)>, consumer: &mut FuncBuilder,
+    src: &Decode<'_>,
+    step: TermId,
+    name: &str,
+    params: &[(SymbolId, Type)],
+    arrays: &mut Arrays,
+    bindings: &mut Bindings,
+    module: &mut ModuleInterface,
+    ids: &mut IdSource<EntryId>,
+    carry_width: u32,
+    roles: TermId,
+    prefix: &mut Vec<(EntryPoint, DispatchSize)>,
+    consumer: &mut FuncBuilder,
     output: impl FnOnce(usize) -> Option<BindingRef>,
 ) -> Result<(), OptimizeError> {
-    let ("RegionDispatch", [region, writer, inputs, allocation, extent, launch, groups]) = src.app(step)? else {
+    let ("RegionDispatch", [region, writer, inputs, allocation, extent, launch, groups]) = src.app(step)?
+    else {
         return Err(invalid("scheduled scan region"));
     };
-    let ("Launch1D", [_, width_term, traversal]) = src.app(*launch)? else { return Err(invalid("scan launch")); };
+    let ("Launch1D", [_, width_term, traversal]) = src.app(*launch)? else {
+        return Err(invalid("scan launch"));
+    };
     let scope = bindings.host_actuals(src, arrays, *inputs)?;
     if matches!(src.app(*traversal)?, ("AccumulateLanes", _)) {
         let (_, target, element, _) = bindings.allocate(src, arrays, *allocation, &scope, output)?;
-        let c = Continuation { bindings, scope: &scope, actuals: *inputs, length: *extent, groups: *groups,
-                               writer: *writer, output: target, element };
+        let c = Continuation {
+            bindings,
+            scope: &scope,
+            actuals: *inputs,
+            length: *extent,
+            groups: *groups,
+            writer: *writer,
+            output: target,
+            element,
+        };
         let width = src.u32(*width_term)?;
-        let (_, [id, _]) = src.app(*writer)? else { return Err(invalid("accumulator writer")); };
+        let (_, [id, _]) = src.app(*writer)? else {
+            return Err(invalid("accumulator writer"));
+        };
         let name = format!("{name}_stream_{}", src.event_number(*id)?);
-        let mut b = FuncBuilder::new(arrays.inputs.iter().map(|i| i.ty.clone()).collect(), types::unit());
+        let mut b = FuncBuilder::new(
+            arrays.inputs.iter().map(|i| i.ty.clone()).collect(),
+            types::unit(),
+        );
         b.track_buffer_accesses();
-        let plan = arrays.in_shader(|a| accumulators::prepare(src, &name, *region, params, *traversal, width,
-            carry_width, &mut b, a, module, ids, |_| None, &mut LookupMap::default(), &mut LookupSet::default(), Some(&c)))?;
+        let plan = arrays.in_shader(|a| {
+            accumulators::prepare(
+                src,
+                &name,
+                *region,
+                params,
+                *traversal,
+                width,
+                carry_width,
+                &mut b,
+                a,
+                module,
+                ids,
+                |_| None,
+                &mut LookupMap::default(),
+                &mut LookupSet::default(),
+                Some(&c),
+            )
+        })?;
         prefix.extend(plan.stages);
-        prefix.push((finish(format!("{name}_apply"), ids.next_id(), width, b, LookupMap::default(), arrays)?, plan.dispatch));
+        prefix.push((
+            finish(
+                format!("{name}_apply"),
+                ids.next_id(),
+                width,
+                b,
+                LookupMap::default(),
+                arrays,
+            )?,
+            plan.dispatch,
+        ));
         return Ok(());
     }
-    let (("EventProducer", [writer]), ("Launch1D", [_, width, traversal])) = (src.app(*writer)?, src.app(*launch)?) else {
+    let (("EventProducer", [writer]), ("Launch1D", [_, width, traversal])) =
+        (src.app(*writer)?, src.app(*launch)?)
+    else {
         return Err(invalid("scan destination producer"));
     };
-    if !matches!(src.app(*traversal)?, ("StagedScan", [])) { return Err(invalid("scan traversal")); }
+    if !matches!(src.app(*traversal)?, ("StagedScan", [])) {
+        return Err(invalid("scan traversal"));
+    }
     let width = src.u32(*width)?;
     let (_, output, _, _) = bindings.allocate(src, arrays, *allocation, &scope, output)?;
     let name = format!("{name}_scan_{}", src.event_number(*writer)?);
-    let mut builder = FuncBuilder::new(arrays.inputs.iter().map(|i| i.ty.clone()).collect(), types::unit());
+    let mut builder = FuncBuilder::new(
+        arrays.inputs.iter().map(|i| i.ty.clone()).collect(),
+        types::unit(),
+    );
     builder.track_buffer_accesses();
     let (mut locals, mut accesses) = bind_inputs(src, &mut builder, &arrays.inputs, params, *region)?;
     let entry_grid = arrays.grid.take();
     let schedule = src.schedule(*region)?;
     let plan = arrays.in_shader(|arrays| {
-        let bound = bindings.actuals(src, *inputs, &mut builder, arrays, &mut locals, &mut scope.clone())?;
-        let plan = prepare(src, &name, *region, params, &mut builder, arrays, module, ids, width,
-            carry_width, roles, Length::BufferCapacity, bindings, Some(output))?;
-        lower_bound_dispatch_members(src, &mut builder, locals, arrays, &schedule.events, &[], Traversal::SerialRange, bound)?;
+        let bound = bindings.actuals(
+            src,
+            *inputs,
+            &mut builder,
+            arrays,
+            &mut locals,
+            &mut scope.clone(),
+        )?;
+        let plan = prepare(
+            src,
+            &name,
+            *region,
+            params,
+            &mut builder,
+            arrays,
+            module,
+            ids,
+            width,
+            carry_width,
+            roles,
+            Length::BufferCapacity,
+            bindings,
+            Some(output),
+        )?;
+        lower_bound_dispatch_members(
+            src,
+            &mut builder,
+            locals,
+            arrays,
+            &schedule.events,
+            &[],
+            Traversal::SerialRange,
+            bound,
+        )?;
         Ok::<_, OptimizeError>(plan)
     });
     arrays.grid = entry_grid;
@@ -396,12 +459,23 @@ pub(super) fn region(
     arrays.fold_input = None;
     arrays.scan_phase = None;
     arrays.skipped_reduction_map = None;
-    if let Some(input) = plan.input { accesses.remove(&input); }
+    if let Some(input) = plan.input {
+        accesses.remove(&input);
+    }
     accesses.extend(plan.accesses);
     prefix.extend(plan.stages);
-    let entry = finish(format!("{name}_apply"), ids.next_id(), width, builder, accesses, arrays)?;
+    let entry = finish(
+        format!("{name}_apply"),
+        ids.next_id(),
+        width,
+        builder,
+        accesses,
+        arrays,
+    )?;
     prefix.push((entry, plan.dispatch));
-    for e in &schedule.events { arrays.prefix_results.insert(e.id, None); }
+    for e in &schedule.events {
+        arrays.prefix_results.insert(e.id, None);
+    }
     let export = arrays.transfers.get(writer).ok_or_else(|| invalid("completed scan export"))?;
     let view = export.read(consumer, &mut arrays.flat_layouts)?;
     arrays.prefix_results.insert(*writer, Some(view));

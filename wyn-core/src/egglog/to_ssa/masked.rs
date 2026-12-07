@@ -18,8 +18,7 @@ pub(in crate::egglog) fn apply(
     f: TermId,
     args: &[ValueRef],
 ) -> Result<ValueRef, OptimizeError> {
-    apply_to(src, builder, f, args, Destination::Virtual)?
-        .ok_or_else(|| invalid("masked lane result"))
+    apply_to(src, builder, f, args, Destination::Virtual)?.ok_or_else(|| invalid("masked lane result"))
 }
 
 pub(in crate::egglog) fn apply_to(

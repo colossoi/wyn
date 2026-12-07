@@ -137,7 +137,6 @@ pub(super) enum Traversal {
     GridStride(u32),
     WorkgroupFold(u32),
     StagedFold(u32),
-    FoldChunk(u32),
     WorkgroupScan(u32),
     StagedScan(u32),
     AccumulateLanes {
@@ -460,15 +459,13 @@ impl Decode<'_> {
         scope: StoragePlacement,
     ) -> Result<CarryStorage, OptimizeError> {
         self.graph.read(|db| {
-            let storage = self
-                .scoped_plan(&db, "ScopedCarry", event, scope)?
-                .ok_or_else(|| {
-                    OptimizeError::Output(format!(
-                        "missing {} plan for loop {}",
-                        scope.constructor(),
-                        self.dag.to_string(event)
-                    ))
-                })?;
+            let storage = self.scoped_plan(&db, "ScopedCarry", event, scope)?.ok_or_else(|| {
+                OptimizeError::Output(format!(
+                    "missing {} plan for loop {}",
+                    scope.constructor(),
+                    self.dag.to_string(event)
+                ))
+            })?;
             if db.eclass_of("ValueCarry", RawValues(vec![]))? == Some(storage) {
                 return Ok(CarryStorage::Value);
             }

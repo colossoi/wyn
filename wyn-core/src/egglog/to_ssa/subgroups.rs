@@ -1,12 +1,12 @@
 //! Workgroup-wide additive row folds using native subgroup prefixes.
 use super::{
-    ArrayPlace, Destination, Output, Values, collection_element, guard_if, in_bounds, invocation_value,
-    scan_binary, serial_range, store, view, workgroup_bank,
+    collection_element, guard_if, in_bounds, invocation_value, scan_binary, serial_range, store, view,
+    workgroup_bank, ArrayPlace, Destination, Output, Values,
 };
-use crate::builtins::{BuiltinId, catalog};
-use crate::egglog::OptimizeError;
+use crate::builtins::{catalog, BuiltinId};
 use crate::egglog::destinations::RowFold;
 use crate::egglog::extract::invalid;
+use crate::egglog::OptimizeError;
 use crate::op::{BinaryOperator, OpTag};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::{ConstantValue, InstKind, ValueRef};

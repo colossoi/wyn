@@ -1062,7 +1062,9 @@ impl Program {
                     self.allocate_operations(arm, &mut arm_pending, &mut local, &mut written)?;
                     if !required.writes.is_subset(&written) {
                         let unwritten = required.writes.difference(&written).collect::<Vec<_>>();
-                        return Err(HostError::Invalid(format!("conditional leaves outputs {unwritten:?} unwritten")));
+                        return Err(HostError::Invalid(format!(
+                            "conditional leaves outputs {unwritten:?} unwritten"
+                        )));
                     }
                 }
             } else if let Operation::Loop {

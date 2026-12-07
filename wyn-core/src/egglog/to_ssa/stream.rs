@@ -1,11 +1,11 @@
 //! Lower the selected virtual array and its consumers without materializing elements.
 use super::{
-    ArrayPlace, Destination, Event, EventResults, Output, Values, callback_body, combine_reduction,
-    integer_cast, lower_pure_value, lower_region, scan_binary, serial_range, store,
+    callback_body, combine_reduction, integer_cast, lower_pure_value, lower_region, scan_binary,
+    serial_range, store, ArrayPlace, Destination, Event, EventResults, Output, Values,
 };
-use crate::egglog::OptimizeError;
 use crate::egglog::collections::collection_element;
-use crate::egglog::extract::{Decode, invalid};
+use crate::egglog::extract::{invalid, Decode};
+use crate::egglog::OptimizeError;
 use crate::flow::ControlHeader;
 use crate::op::BinaryOperator;
 use crate::ssa::builder::FuncBuilder;

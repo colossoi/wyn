@@ -1,9 +1,9 @@
 //! Emit region dispatches and bind their planned inputs and destinations.
 use super::super::graphics::bind_inputs;
 use super::super::values::{
-    clamp_range_length, grid_stride, integer_cast, logical_length, lower_bound_region,
-    lower_region_fields, lower_scoped_value, project_field, scan_binary, shaped_view, store, strides,
-    write_array_result, ArrayPlace, Destination,
+    clamp_range_length, grid_stride, integer_cast, logical_length, lower_bound_region, lower_region_fields,
+    lower_scoped_value, project_field, scan_binary, shaped_view, store, strides, write_array_result,
+    ArrayPlace, Destination,
 };
 use super::memory::{bound_view_type, scalar_type, view, Arrays, ExtentBindings};
 use super::reduction::{grid_dispatch, physical_length};
@@ -94,14 +94,20 @@ impl Bindings {
                     let (symbol, field) = match src.app(*value)? {
                         ("Param", [symbol, _]) => (src.symbol(*symbol)?, None),
                         ("TupleProj", [_, parent, field]) => {
-                            let ("Param", [symbol, _]) = src.app(*parent)? else { continue };
+                            let ("Param", [symbol, _]) = src.app(*parent)? else {
+                                continue;
+                            };
                             (src.symbol(*symbol)?, Some(src.u32(*field)?))
                         }
                         _ => continue,
                     };
-                    let length = arrays.host_axes(src, *extent, &scope)?.into_iter().next()
+                    let length = arrays
+                        .host_axes(src, *extent, &scope)?
+                        .into_iter()
+                        .next()
                         .ok_or_else(|| invalid("region input rank"))?;
-                    let capacity = arrays.extent_in_scope(src, *extent, &scope)?
+                    let capacity = arrays
+                        .extent_in_scope(src, *extent, &scope)?
                         .ok_or_else(|| invalid("region input capacity"))?;
                     if let Some(field) = field {
                         scope.field_lengths.insert((symbol, field), length);
@@ -169,7 +175,16 @@ impl Bindings {
                     self.allocate(src, arrays, args[1], &extents, &output)?;
                 self.capacities.insert(binding, capacity);
                 if let [_, _, extent] = args {
-                    let (target, length) = array_view(src, arrays, &mut builder, &locals, &extents, binding, &elem, *extent)?;
+                    let (target, length) = array_view(
+                        src,
+                        arrays,
+                        &mut builder,
+                        &locals,
+                        &extents,
+                        binding,
+                        &elem,
+                        *extent,
+                    )?;
                     write_array_result(&mut builder, arrays, value, target, length, &elem, None)?;
                 } else {
                     let scalar = view(
@@ -285,7 +300,17 @@ impl Bindings {
                     let binding = arrays.dispatch_binding(*destination)?;
                     (
                         *expr,
-                        array_view(src, arrays, builder, locals, scope, binding, &src.ty(*element)?, *extent)?.0,
+                        array_view(
+                            src,
+                            arrays,
+                            builder,
+                            locals,
+                            scope,
+                            binding,
+                            &src.ty(*element)?,
+                            *extent,
+                        )?
+                        .0,
                     )
                 }
                 ("ScalarDispatchInput", [expr, destination, element]) => {
@@ -332,7 +357,8 @@ impl Bindings {
         };
         let scope = self.host_actuals(src, arrays, *inputs)?;
         let (width, traversal, dispatch) = grid_launch(src, arrays, *domain, *launch, *groups, &scope)?;
-        let (destination, binding, element, capacity) = self.allocate(src, arrays, *allocation, &scope, output)?;
+        let (destination, binding, element, capacity) =
+            self.allocate(src, arrays, *allocation, &scope, output)?;
         self.capacities.insert(binding, capacity);
         let entry = emit_region(
             src,
@@ -444,7 +470,16 @@ impl Bindings {
             return Err(invalid("publish dispatch buffer"));
         };
         let binding = arrays.dispatch_binding(*destination)?;
-        let (value, _) = array_view(src, arrays, builder, locals, &ExtentBindings::default(), binding, &src.ty(*element)?, *extent)?;
+        let (value, _) = array_view(
+            src,
+            arrays,
+            builder,
+            locals,
+            &ExtentBindings::default(),
+            binding,
+            &src.ty(*element)?,
+            *extent,
+        )?;
         match src.app(*result)? {
             ("Result", [event, slot]) if src.number(*slot)? == 0 => {
                 arrays.prefix_results.insert(*event, Some(value));
@@ -484,8 +519,8 @@ impl Bindings {
         };
         let cases = vec![(0, get(yes)?), (1, get(no)?)];
         let scope = ExtentBindings::default();
-        let tag = planned_extent_value(src, arrays, &scope, *tag)?
-            .ok_or_else(|| invalid("buffer join tag"))?;
+        let tag =
+            planned_extent_value(src, arrays, &scope, *tag)?.ok_or_else(|| invalid("buffer join tag"))?;
         let (_, binding, element, _) = self.allocate(src, arrays, *allocation, &scope, output)?;
         let len = emit_extent(src, arrays, builder, locals, &scope, *extent)?;
         arrays.prefix_results.insert(*event, Some(view(builder, binding, &element, len)?));
@@ -666,7 +701,8 @@ fn array_view(
         let length = emit_extent(src, arrays, builder, locals, scope, extent)?;
         return Ok((view(builder, binding, element, length)?, length));
     };
-    let (value, length, layout, _) = shaped_view(src, arrays, builder, locals, scope, *axes, element, binding)?;
+    let (value, length, layout, _) =
+        shaped_view(src, arrays, builder, locals, scope, *axes, element, binding)?;
     arrays.flat_layouts.insert(value, layout);
     Ok((value, length))
 }
@@ -698,7 +734,16 @@ fn emit_region(
     builder.record_buffer_access(binding, ResourceAccess::Write);
     arrays.in_shader(|arrays| {
         let bound = bindings.actuals(src, inputs, &mut builder, arrays, &mut locals, &mut scope)?;
-        let (dest, length) = array_view(src, arrays, &mut builder, &locals, &scope, binding, element, extent)?;
+        let (dest, length) = array_view(
+            src,
+            arrays,
+            &mut builder,
+            &locals,
+            &scope,
+            binding,
+            element,
+            extent,
+        )?;
         let (actual, writer) = match src.app(writer)? {
             ("EventProducer", [event]) => (Destination::Buffer(dest), Some((*event, dest))),
             ("ExpressionProducer", [_]) => (Destination::Virtual, None),
