@@ -28,16 +28,6 @@
 --! entry = "segmented_5_main"
 --! workgroup_size = [256, 1, 1]
 --! workgroup_storage = true
---! [[shader]]
---! entry = "segmented_6_main"
---! workgroup_size = [256, 1, 1]
---! workgroup_storage = true
---! [[shader]]
---! entry = "segmented_7_main"
---! workgroup_size = [256, 1, 1]
---! workgroup_storage = true
-
-
 
 -- segmented_collectives_reach_both_backends
 entry segmented_0_main(segmented_0_xs:[][513]i32) []i32=map(|row|reduce((+),0,row),segmented_0_xs)

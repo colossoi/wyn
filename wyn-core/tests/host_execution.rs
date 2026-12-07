@@ -702,6 +702,17 @@ fn emitted_dispatch_loop_runs_setup_condition_and_iteration_writes() {
 }
 
 #[test]
+fn empty_row_scans_preserve_the_outer_length() {
+    let program = generated("entry main(xs:[][17]i32) [][0]i32=map(|row|scan((+),0,row[0..0]),xs)");
+    for rows in [0, 2] {
+        let mut backend = Trace::default();
+        let input = backend.input(vec![0; rows * 17 * 4]);
+        let result = program.run("main", &[input], &mut backend).unwrap();
+        assert_eq!(backend.buffers[&result.handle().unwrap()].len(), rows * 4);
+    }
+}
+
+#[test]
 fn bounded_device_array_returns_its_live_range() {
     let program = generated(include_str!(
         "../../testfiles/regressions/narrowing_loop_capacity.wyn"

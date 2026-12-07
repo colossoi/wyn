@@ -50,6 +50,10 @@ def main():
         updated[b] = [x - 1 for x in old_b]
     fixtures = [
         ("cases/paired_array_updates.wyn", ["-O"], {"update_pairs": {"update_pairs": updated}}),
+        ("cases/segmented_collectives.wyn", [], {
+            "segmented_6_main": {"segmented_6_main": [0, 0]},
+            "segmented_7_main": {"segmented_7_main": [[], []]},
+        }),
         ("cases/segmented_flatmap.wyn", [], {
             "packed": {"packed": [1, 12, 13, 14]},
             "overflow": {"overflow": [0, -1, 2]},
@@ -75,6 +79,8 @@ def main():
         runtime_inputs = {
             "update_pairs": words("input", "f", [x for row in positions for x in row])
                             + words("pairs", "i", [i for pair in pairs for i in pair]),
+            "segmented_6_main": words("segmented_6_xs", "i", list(range(34))),
+            "segmented_7_main": words("segmented_7_xs", "i", list(range(34))),
             "packed": words("packed_arena", "i", [0]*8, "arena") + words("row", "i", [10, 20, 30]),
             "overflow": words("overflow_arena", "i", [0], "arena"),
             "ranges": words("dest", "i", [-7]*6) + ["--push-constant", "bias:i32=10"],

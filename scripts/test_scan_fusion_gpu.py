@@ -20,14 +20,14 @@ def main():
         source.write_text((ROOT / 'tests/compiler/cases/repeated_read_fusion.wyn').read_text()
                           .replace('[8193]', '[]') + '\n' +
                           (ROOT / 'tests/compiler/cases/scan_scatter_completed_inputs.wyn').read_text()
-                          .replace('[8193]', '[]').replace('[17]', '[]')
+                          .replace('[8193]', '[]').replace('[16]', '[]')
                           .replace('replicate(8193,-1)', 'replicate(length(ids),-1)'))
         cases = 0
         for target in ['wgsl', 'spirv']:
             shader = directory / ('scan.wgsl' if target == 'wgsl' else 'scan.spv')
             subprocess.run([WYN, 'build', str(source), '--subgroups', '-O', '-t', target, '-o', str(shader)],
                            check=True, timeout=120)
-            for n in [0, 1, 31, 32, 33, 255, 256, 257, 8193]:
+            for n in [0, 1, 17, 31, 32, 33, 255, 256, 257, 8193]:
                 keys = [i % 11 - 5 for i in range(n + 1)]
                 ids = list(reversed(range(n)))
                 for name, values in [('keys', keys), ('ids', ids)]:
@@ -81,6 +81,25 @@ def main():
                                check=True, capture_output=True, timeout=60)
                 assert flatten(json.loads(output.read_text())) == prefix, (target, entry)
                 assert flatten(json.loads(scalar.read_text())) == [sum(keys[i+shift]*2+1 for i in ids)], (target, entry)
+                cases += 1
+            fixed = ROOT / 'tests/compiler/cases/scan_scatter_completed_inputs.wyn'
+            subprocess.run([WYN, 'build', str(fixed), '--subgroups', '-t', target, '-o', str(shader)],
+                           check=True, timeout=120)
+            for entry in ['small', 'routed', 'initialized', 'retained']:
+                size = 16 if entry == 'small' else 8193
+                ids = list(reversed(range(size)))
+                keys_path, ids_path = directory / 'keys.bin', directory / 'ids.bin'
+                keys_path.write_bytes(struct.pack(f'<{size}i', *([1] * size)))
+                ids_path.write_bytes(struct.pack(f'<{size}i', *ids))
+                outputs = (['--output', f'result_0:{prefix_output}', '--output', f'result_1:{output}']
+                           if entry == 'retained' else ['--output', f'{entry}:{output}'])
+                run = subprocess.run([VIZ, 'pipeline', str(shader), '--entry', entry, '--headless',
+                                      '--no-config', '--input', f'keys:{keys_path}', '--input', f'ids:{ids_path}',
+                                      *outputs], capture_output=True, text=True, timeout=60)
+                assert run.returncode == 0, (target, entry, run.stderr)
+                assert flatten(json.loads(output.read_text())) == ids, (target, entry)
+                if entry == 'retained':
+                    assert flatten(json.loads(prefix_output.read_text())) == list(range(1, size + 1)), (target, entry)
                 cases += 1
         print(f'{cases} scan fusion GPU cases passed')
 

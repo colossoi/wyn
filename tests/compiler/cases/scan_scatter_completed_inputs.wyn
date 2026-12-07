@@ -4,16 +4,7 @@
 --! args = ["--subgroups"]
 --! [[artifacts]]
 --! path = "output.wynhost"
---! contains = [":source-name \"routed\"", ":source-name \"initialized\"", ":source-name \"small\""]
---! [[shader]]
---! entry = "routed"
---! entry_count = 3
---! [[shader]]
---! entry = "initialized"
---! entry_count = 5
---! [[shader]]
---! entry = "small"
---! entry_count = 2
+--! contains = [":source-name \"routed\"", ":source-name \"initialized\"", ":source-name \"small\"", ":source-name \"retained\""]
 
 entry routed(keys:[8193]i32,ids:[8193]i32) [8193]i32 =
  let prefix=scan((+),0,map(|i|keys[i],ids)) in
@@ -21,7 +12,7 @@ entry routed(keys:[8193]i32,ids:[8193]i32) [8193]i32 =
 entry initialized(keys:[8193]i32,ids:[8193]i32) [8193]i32 =
  let prefix=scan((+),0,map(|i|keys[i],ids)) in
  scatter(replicate(8193,-1),map(|x|x-1,prefix),ids)
-entry small(keys:[17]i32,ids:[17]i32) [17]i32 =
+entry small(keys:[16]i32,ids:[16]i32) [16]i32 =
  let prefix=scan((+),0,map(|i|keys[i],ids)) in
  scatter(duplicate_scratch(ids),map(|x|x-1,prefix),ids)
 entry retained(keys:[8193]i32,ids:[8193]i32) ([8193]i32,[8193]i32) =

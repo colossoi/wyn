@@ -735,11 +735,11 @@ pub(super) fn lower(
             types::strip_existentials(&ty).elem_type()
         });
         let flat_layout = arrays.flat_layouts.get(&value).cloned();
-        let inline_rows = flat_layout.is_some()
-            && types::strip_existentials(&ty)
-                .elem_type()
-                .and_then(|row| storage_elem_stride(&storage_value_type(row)))
-                .is_some();
+        let inline_rows = flat_layout.as_ref().and_then(|layout| {
+            let row = types::strip_existentials(&ty).elem_type()?;
+            storage_elem_stride(&storage_value_type(row))?;
+            Some((layout, row))
+        });
         let (count, length, shape) = if let Some(element) = element {
             let source = if borrowed { Some(binding) } else { types::array_view_buffer(&physical) };
             let extent = match bindings.capacity(binding) {
@@ -791,8 +791,13 @@ pub(super) fn lower(
             }
             // A parallel result can be bound by a downstream stage even when its live length is zero.
             // Reserve one physical element, while publishing the actual domain separately.
+            // Inline rows use their ABI stride even when a row has no logical cells.
+            let (capacity, storage_element) = match inline_rows {
+                Some((layout, row)) => (layout.host_extents[0].clone(), row),
+                None => (count, element),
+            };
             let capacity = if parallel && !borrowed {
-                match count {
+                match capacity {
                     ScalarExpr::U32(n) => ScalarExpr::U32(n.max(1)),
                     count => ScalarExpr::Apply {
                         op: "max".into(),
@@ -801,9 +806,9 @@ pub(super) fn lower(
                     },
                 }
             } else {
-                count
+                capacity
             };
-            let length = bytes(capacity, element)?;
+            let length = bytes(capacity, storage_element)?;
             let Some(publication) = src.published_length(entry, i)? else {
                 return Err(invalid("output length plan"));
             };
@@ -823,7 +828,7 @@ pub(super) fn lower(
                 LengthPublication::Device => arrays.publish_length(&mut builder, len, launch.width > 1)?,
             };
             let shape = ResultShape::Rectangular(match &flat_layout {
-                Some(layout) if inline_rows => vec![extent_expr(layout.host_extents[0].clone())],
+                Some(layout) if inline_rows.is_some() => vec![extent_expr(layout.host_extents[0].clone())],
                 Some(layout) => layout.host_extents.iter().cloned().map(extent_expr).collect(),
                 None => vec![extent_expr(live.clone())],
             });
@@ -887,7 +892,7 @@ pub(super) fn lower(
                 types::buffer_tag(binding),
             );
             (ty, storage)
-        } else if let Some(layout) = flat_layout {
+        } else if let Some(layout) = &flat_layout {
             let size = Type::Constructed(TypeName::SizePlaceholder, vec![]);
             let region = types::buffer_tag(binding);
             (
@@ -938,7 +943,7 @@ pub(super) fn lower(
         let layout = if producer.and_then(|id| src.packed_result_words(id)).is_some() {
             crate::interface::results::descriptor_rows(&ty)
                 .ok_or_else(|| invalid("packed source result type"))?
-        } else if inline_rows {
+        } else if inline_rows.is_some() {
             result_layout(&ty)
         } else {
             result_layout_with_storage(&layout_ty, &storage_ty)
