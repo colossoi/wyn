@@ -39,12 +39,24 @@ impl Values<'_, '_> {
         let lanes = array_length(self.builder, source)?;
         let elements = collection_element(&fields[0]).ok_or_else(|| invalid("segmented arena element"))?;
         let record = collection_element(&fields[1]).ok_or_else(|| invalid("segmented descriptor row"))?;
-        let data = self.segmented_target(&fields[0], arena, capacity)?;
-        let records = self.segmented_target(&fields[1], input, lanes)?;
-        serial_range(self.builder, capacity, |b, i| {
-            let old = ArrayPlace::Value(original).read(b, i, &elements)?;
-            data.store(b, i, &elements, old)
-        })?;
+        let scratch = match src.app(arena)? {
+            ("Result", [site, field]) => match self.results.get(&(*site, src.usize(*field)?)) {
+                Some(Output::Scratch(place)) => Some(*place),
+                _ => None,
+            },
+            _ => None,
+        };
+        let data = if let Some(place) = scratch {
+            CollectiveTarget::Array(place, Output::Scratch(place))
+        } else {
+            let target = self.component_target(&fields[0], src.collection_capacity(arena), capacity)?;
+            serial_range(self.builder, capacity, |b, i| {
+                let old = ArrayPlace::Value(original).read(b, i, &elements)?;
+                target.store(b, i, &elements, old)
+            })?;
+            target
+        };
+        let records = self.component_target(&fields[1], src.collection_capacity(input), lanes)?;
         let uint = Type::Constructed(TypeName::UInt(32), vec![]);
         let zero = ValueRef::Const(ConstantValue::U32(0));
         let cursor = self.builder.new_place(uint.clone());
@@ -113,16 +125,16 @@ impl Values<'_, '_> {
         Output::Value(tuple(self.builder, data, records)?).deliver(to, self.builder)
     }
 
-    fn segmented_target(
+    pub(super) fn component_target(
         &mut self,
         ty: &Type,
-        source: TermId,
+        extent: Option<TermId>,
         length: ValueRef,
     ) -> Result<CollectiveTarget, OptimizeError> {
         if let Some(fields) = types::as_soa_tuple(ty) {
             let children = fields
                 .iter()
-                .map(|field| self.segmented_target(field, source, length))
+                .map(|field| self.component_target(field, extent, length))
                 .collect::<Result<_, _>>()?;
             return Ok(CollectiveTarget::Product(children, None));
         }
@@ -136,8 +148,7 @@ impl Values<'_, '_> {
         let capacity = if let Some(n) = fixed {
             ScalarExpr::U32(u32::try_from(n).map_err(|_| invalid("segmented capacity"))?)
         } else {
-            let extent =
-                self.src.collection_capacity(source).ok_or_else(|| invalid("segmented source capacity"))?;
+            let extent = extent.ok_or_else(|| invalid("collection component capacity"))?;
             arrays
                 .extent_in_scope(self.src, extent, &self.extents)?
                 .ok_or_else(|| invalid("segmented host capacity"))?

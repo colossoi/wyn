@@ -220,6 +220,11 @@
        (= capacity (CollectionCapacity input)))
       ((RangeCapacityBound id capacity) (set (BufferCapacityPriority id) 2))
       :ruleset collection-candidates)
+; Reserve slots for each possible survivor without reading a device count back.
+(rule ((= (RangeExtent (Mul (TyI32) count (I32 stride))) (AllocationExtent id))
+       (> stride 0) (LengthOfBoundedCollection count input) (= capacity (CollectionCapacity input)))
+      ((RangeCapacityBound id (ShapeExtent (vec-of capacity (FixedExtent stride))))
+       (set (BufferCapacityPriority id) 2)) :ruleset collection-candidates)
 (rule ((CollectionEvent id ty) (FixedCollectionExtent ty n))
       ((set (FixedEventCapacity id) n)) :ruleset collection-candidates)
 (rule ((CollectionEvent id ty) (StaticExtent (Result id 0) 0 n))
@@ -258,6 +263,10 @@
        (= 1 (vec-length types)) (= ev (Eval id op args types))
        (= scope (ScratchStorage)))
       ((set (CollectionStoragePriority id scope) 2)) :ruleset collection-candidates)
+; Large product temporaries in a serial dispatch belong in device scratch.
+(rule ((CollectionEvent id ty) (FixedProductCollection ty n) (> n 4096)
+       (= scope (ScratchStorage)))
+      ((set (CollectionStoragePriority id scope) 3)) :ruleset collection-candidates)
 (rule ((CollectionEvent id ty) (= scope (ScratchStorage)))
       ((set (CollectionStoragePriority id scope) 0)) :ruleset collection-candidates)
 (rule ((CollectionEvent id ty) (= scope (PrivateFixedStorage)))

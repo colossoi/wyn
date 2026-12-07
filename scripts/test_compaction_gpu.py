@@ -15,9 +15,12 @@ VIZ = os.environ.get('VIZ', str(ROOT / f'extra/viz/target/release/viz{EXE}'))
 
 
 def main():
-    source = ROOT / 'tests/compiler/cases/parallel_compaction.wyn'
+    fixtures = ROOT / 'tests/compiler/cases'
     with tempfile.TemporaryDirectory(prefix='wyn_compaction_') as temporary:
         directory = Path(temporary)
+        source = directory / 'compaction.wyn'
+        source.write_text((fixtures / 'parallel_compaction.wyn').read_text() + '\n'
+                          + (fixtures / 'collective_backend_contracts.wyn').read_text())
         for target in ['wgsl', 'spirv']:
             shader = directory / ('filter.wgsl' if target == 'wgsl' else 'filter.spv')
             subprocess.run([WYN, 'build', str(source), '-t', target, '-o', str(shader)],
@@ -49,6 +52,17 @@ def main():
                                 '--input', f'xs:{fixed_input}', '--output', f'{entry}:{values_path}'],
                                check=True, capture_output=True, timeout=60)
                 assert flatten(json.loads(values_path.read_text())) == [x for x in sample if x > 0], (target, entry)
+            values_for_scan = [i % 5 for i in range(8193)]
+            fixed_input.write_bytes(struct.pack('<8193i', *values_for_scan))
+            prefix, total = [], 0
+            for value in values_for_scan:
+                total += value
+                prefix.append(total)
+            for entry, expected in [('prefix_scan', prefix), ('compact_filter', [x for x in values_for_scan if x % 3 == 1])]:
+                subprocess.run([VIZ, 'pipeline', str(shader), '--entry', entry, '--headless', '--no-config',
+                                '--input', f'xs:{fixed_input}', '--output', f'{entry}:{values_path}'],
+                               check=True, capture_output=True, timeout=60)
+                assert flatten(json.loads(values_path.read_text())) == expected, (target, entry)
             outputs = [directory / f'pair{i}.json' for i in range(4)]
             subprocess.run(
                 [VIZ, 'pipeline', str(shader), '--entry', 'pair', '--headless', '--no-config',
@@ -59,7 +73,7 @@ def main():
                                      (2, [x for x in values if x < 0])]:
                 assert flatten(json.loads(outputs[offset].read_text())) == [len(expected)], target
                 assert flatten(json.loads(outputs[offset + 1].read_text()))[:len(expected)] == expected, target
-            print(f'{target}: 35 compaction GPU cases passed', flush=True)
+            print(f'{target}: 37 compaction GPU cases passed', flush=True)
 
 
 if __name__ == '__main__':

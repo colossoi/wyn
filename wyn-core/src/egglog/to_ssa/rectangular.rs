@@ -7,7 +7,7 @@ use super::super::compute::{
 use super::{
     array_length, callback_body, clamp_range_length, collection_element, grid_stride, index_range,
     integer_cast, invocation_value, lower_pure_value, lower_region, scan_binary, serial_range, store, view,
-    workgroup_geometry, ArrayPlace, Destination, Output, Values,
+    workgroup_geometry, ArrayPlace, CollectiveTarget, Destination, Output, Values,
 };
 use crate::builtins::catalog;
 use crate::egglog::extract::{invalid, Decode};
@@ -431,6 +431,39 @@ impl Values<'_, '_> {
         Ok(Some(result))
     }
 
+    /// Nested consumers index the result as rows. Materialize a fixed tile in
+    /// invocation-local storage so each callback produces its own transposed value.
+    pub(super) fn transpose_tile(
+        &mut self,
+        event: TermId,
+        input: ValueRef,
+        to: Destination,
+    ) -> Result<Output, OptimizeError> {
+        let axes = self.src.operand_extents(event)?;
+        let [Some(height), Some(width), ..] = axes.as_slice() else {
+            return Err(OptimizeError::Unsupported(
+                "nonterminal transpose with dynamic tile dimensions",
+            ));
+        };
+        let b = &mut *self.builder;
+        let row_ty =
+            collection_element(&b.func().value_ref_type(input)).ok_or_else(|| invalid("tile row"))?;
+        let element = collection_element(&row_ty).ok_or_else(|| invalid("tile element"))?;
+        let result_row = types::sized_array(*height as usize, element.clone());
+        let target = CollectiveTarget::local(b, *width as usize, &result_row)?;
+        serial_range(b, literal(*width), |b, column| {
+            let row = CollectiveTarget::local(b, *height as usize, &element)?;
+            serial_range(b, literal(*height), |b, index| {
+                let source = ArrayPlace::Value(input).read(b, index, &row_ty)?;
+                let value = ArrayPlace::Value(source).read(b, column, &element)?;
+                row.store(b, index, &element, value)
+            })?;
+            let result = row.finish(b)?.value(b)?;
+            target.store(b, column, &result_row, result)
+        })?;
+        target.finish(b)?.deliver(to, b)
+    }
+
     pub(super) fn transform_layout(
         &mut self,
         event: TermId,
@@ -746,7 +779,11 @@ pub(in crate::egglog) fn strides(
     let mut strides = Vec::with_capacity(extents.len());
     for &extent in extents.iter().rev() {
         strides.push(total);
-        total = scan_binary(builder, BinaryOperator::Multiply, total, extent, &uint)?;
+        total = if extent == literal(0) || total == literal(0) {
+            literal(0)
+        } else {
+            scan_binary(builder, BinaryOperator::Multiply, total, extent, &uint)?
+        };
     }
     strides.reverse();
     Ok((total, strides))

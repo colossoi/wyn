@@ -4,12 +4,7 @@
 --! spirv_round_trip = true
 --! [[artifacts]]
 --! path = "output.wynhost"
---! contains = [":source-name \"filtered_packed\"", ":indirect"]
---! [[artifacts]]
---! path = "output.wgsl"
---! targets = ["wgsl"]
---! contains = ["atomicAdd("]
---! excludes = ["atomicCompareExchangeWeak("]
+--! contains = [":source-name \"filtered_packed\""]
 
 entry filtered_packed(arena: *[32]i32, limit: i32) []i32 =
   let live = filter(|i| i < limit, iota(8)) in

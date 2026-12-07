@@ -1,4 +1,5 @@
 """Check product scans and coupled-reducer fallback across dispatch boundaries."""
+from itertools import accumulate
 import json
 import os
 from pathlib import Path
@@ -49,6 +50,20 @@ entry distinct(xs:[]i32) []i32=let t=reduce((+),0,xs) in map(|(a,b)|a+b+t,scan(|
                         wanted = [value // 3 * factor + sum(values) for value in expected]
                     assert flatten(json.loads(output.read_text())) == wanted, (target, entry, n)
                     cases += 1
+            fixed = ROOT / 'tests/compiler/cases/shared_fold_components.wyn'
+            subprocess.run([WYN, 'build', str(fixed), '--subgroups', '-O', '-t', target,
+                            '-o', str(shader)], check=True, timeout=120)
+            fixed_values = [i % 11 - 5 for i in range(8193)]
+            input_path.write_bytes(struct.pack('<8193i', *fixed_values))
+            sums = list(accumulate(fixed_values))
+            for entry, factor in [('shared', 1), ('distinct', 2)]:
+                scalar = directory / 'total.json'
+                subprocess.run([VIZ, 'pipeline', str(shader), '--entry', entry, '--headless', '--no-config',
+                                '--input', f'xs:{input_path}', '--output', f'result_0:{output}',
+                                '--output', f'result_1:{scalar}'], check=True, capture_output=True, timeout=60)
+                assert flatten(json.loads(output.read_text())) == [word for x in sums for word in (x, factor*x)], (target, entry)
+                assert flatten(json.loads(scalar.read_text())) == [sum(fixed_values)], (target, entry)
+                cases += 1
         print(f'{cases} product scan GPU cases passed')
 
 

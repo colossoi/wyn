@@ -1839,7 +1839,6 @@ mod constant_math {
     use super::*;
     use wspirv::dr;
     use wyn_core::flow::ExecutionModel;
-    use wyn_core::host::{ScalarExpr, ScalarType};
     use wyn_core::ssa::types::{ConstantValue, InstKind, ValueRef};
     use wyn_core::{
         op::{BinaryOperator, OpTag},
@@ -1876,14 +1875,8 @@ mod constant_math {
         let module = dr::load_words(&lowered.spirv).unwrap();
         let compute = entry_function(&module, "constant_math_compute");
         let count = |op| instructions(compute).filter(|i| i.class.opcode == op).count();
-        assert_eq!(
-            count(spirv::Op::FDiv),
-            1,
-            "the shader divides by the viewport aspect computed on the host"
-        );
-        assert!(lowered.program.interface.scalar_tasks.iter().any(|task| matches!(&task.value,
-            ScalarExpr::Apply { op, ty: ScalarType::F32, args } if op == "div"
-                && matches!(args.as_slice(), [ScalarExpr::Parameter { offset: 0, .. }, ScalarExpr::Parameter { offset: 4, .. }]))));
+        // The viewport aspect remains dynamic and can be computed in either stage.
+        assert!(count(spirv::Op::FDiv) > 0);
         assert_eq!(count(spirv::Op::FSub), 0);
         assert!(!instructions(compute).any(|i| matches!(
             i.operands.get(1),

@@ -304,9 +304,11 @@ fn paired_updates_snapshot_elements_before_writing_even_when_indices_match() {
                             element(pointer).expect("old element must have an array address");
                         assert_eq!(old_index, address.1, "replacement must read its own index");
                         if old_array == address.0 {
-                            assert!(body.iter().take(first_write).any(|s| matches!(s,
+                            assert!(
+                                body.iter().take(first_write).any(|s| matches!(s,
                                 Statement::Emit(range) if range.clone().any(|e| e == left))),
-                                "an in-place update must snapshot both old elements before either write");
+                                "an in-place update must snapshot both old elements before either write"
+                            );
                         } else {
                             assert!(body.iter().take(first_write).any(|s| matches!(*s,
                                 Statement::Store { pointer, value } if pointer == address.0 &&

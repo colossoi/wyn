@@ -63,6 +63,25 @@ def main():
                     if entry == 'retained':
                         assert flatten(json.loads(prefix_output.read_text())) == list(range(1, n + 1)), (target, entry, n)
                     cases += 1
+            fixed = ROOT / 'tests/compiler/cases/repeated_read_fusion.wyn'
+            subprocess.run([WYN, 'build', str(fixed), '--subgroups', '-O', '-t', target,
+                            '-o', str(shader)], check=True, timeout=120)
+            keys = [i % 9 - 4 for i in range(8193)]
+            ids = [i % 8192 for i in reversed(range(8193))]
+            for name, values in [('keys', keys), ('ids', ids)]:
+                (directory / f'{name}.bin').write_bytes(struct.pack('<8193i', *values))
+            total, prefix = 0, []
+            for i in ids:
+                total += keys[i] * 2 + 1
+                prefix.append(total)
+            for entry, shift in [('same', 0), ('different', 1)]:
+                subprocess.run([VIZ, 'pipeline', str(shader), '--entry', entry, '--headless', '--no-config',
+                                '--input', f'keys:{directory / "keys.bin"}', '--input', f'ids:{directory / "ids.bin"}',
+                                '--output', f'result_0:{output}', '--output', f'result_1:{scalar}'],
+                               check=True, capture_output=True, timeout=60)
+                assert flatten(json.loads(output.read_text())) == prefix, (target, entry)
+                assert flatten(json.loads(scalar.read_text())) == [sum(keys[i+shift]*2+1 for i in ids)], (target, entry)
+                cases += 1
         print(f'{cases} scan fusion GPU cases passed')
 
 

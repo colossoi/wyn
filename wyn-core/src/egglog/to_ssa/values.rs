@@ -1406,7 +1406,6 @@ impl Values<'_, '_> {
                     };
                     let array = src.ty(*array)?;
                     let array = types::strip_existentials(&array);
-                    let element = array.elem_type().ok_or_else(|| invalid("scratch element"))?;
                     let length = if def.id == known.scratch_annotation {
                         let extent = src.event_length(event.id).map(|id| src.app(id)).transpose()?;
                         if let Some(("FixedExtent", [size])) = extent {
@@ -1420,8 +1419,23 @@ impl Values<'_, '_> {
                         let uint = Type::Constructed(TypeName::UInt(32), vec![]);
                         integer_cast(self.builder, value, &uint)?
                     };
+                    if types::as_soa_tuple(array).is_some() {
+                        let target =
+                            self.component_target(array, src.allocation_extent(event.id), length)?;
+                        let backing = target.finish(self.builder)?.value(self.builder)?;
+                        if let Some(arrays) = &mut self.arrays {
+                            arrays.mark_uninitialized(&self.builder.func().value_ref_type(backing));
+                        }
+                        return Ok(Some(
+                            Output::Scratch(ArrayPlace::Value(backing)).deliver(to, self.builder)?,
+                        ));
+                    }
+                    let element = array.elem_type().ok_or_else(|| invalid("scratch element"))?;
                     let (place, result) =
                         self.collection_destination(event.id, array, element, length, to)?;
+                    if let Some(arrays) = &mut self.arrays {
+                        arrays.mark_uninitialized(&place.ty(self.builder));
+                    }
                     return Ok(Some(if matches!(result, Output::Delivered(_)) {
                         result
                     } else {
@@ -1442,7 +1456,7 @@ impl Values<'_, '_> {
                     };
                     let transpose = def.id == known.transpose;
                     if transpose && !src.event_has_plan(event.id, "TerminalLayout")? {
-                        return Err(OptimizeError::Unsupported("nonterminal transpose consumers"));
+                        return Ok(Some(self.transpose_tile(event.id, *array, to)?));
                     }
                     return Ok(Some(
                         self.transform_layout(event.id, args[0], *array, transpose, to)?,
@@ -1506,21 +1520,45 @@ impl Values<'_, '_> {
                         {
                             return Ok(Some(Output::Value(slice).deliver(to, self.builder)?));
                         }
-                        if src.event_has_plan(event.id, "MaterializedSlice")? {
-                            let ty = if let Some(ty) = src.slice_output_type(event.id)? {
-                                ty
-                            } else {
-                                src.ty(*result_ty)?
+                        let ty = self.builder.func().value_ref_type(*array);
+                        let fixed_capacity = match ty.array_size() {
+                            Some(Type::Constructed(TypeName::Size(n), _))
+                                if matches!(
+                                    ty.array_variant(),
+                                    Some(Type::Constructed(TypeName::ArrayVariantComposite, _))
+                                ) && !matches!(
+                                    (*start, *end),
+                                    (ValueRef::Const(_), ValueRef::Const(_))
+                                ) =>
+                            {
+                                Some(*n)
+                            }
+                            _ => None,
+                        };
+                        let materialized = src.event_has_plan(event.id, "MaterializedSlice")?;
+                        if materialized || fixed_capacity.is_some() {
+                            let result_ty = match src.slice_output_type(event.id)? {
+                                Some(ty) => ty,
+                                None => src.ty(*result_ty)?,
                             };
-                            let ty = types::strip_existentials(&ty);
-                            let element = collection_element(ty).ok_or_else(|| invalid("slice element"))?;
+                            let result_ty = types::strip_existentials(&result_ty);
+                            let element =
+                                collection_element(result_ty).ok_or_else(|| invalid("slice element"))?;
                             let uint = Type::Constructed(TypeName::UInt(32), vec![]);
                             let start = integer_cast(self.builder, *start, &uint)?;
                             let end = integer_cast(self.builder, *end, &uint)?;
                             let len =
                                 scan_binary(self.builder, BinaryOperator::Subtract, end, start, &uint)?;
-                            let (target, result) =
-                                self.collection_destination(event.id, ty, &element, len, to)?;
+                            let (target, result) = if let Some(capacity) =
+                                fixed_capacity.filter(|_| !materialized)
+                            {
+                                let place =
+                                    self.builder.new_place(types::sized_array(capacity, element.clone()));
+                                self.builder.push_void_inst(InstKind::Alloca { result: place })?;
+                                (ArrayPlace::Local(place, len), Output::PrivateArray(place, len))
+                            } else {
+                                self.collection_destination(event.id, result_ty, &element, len, to)?
+                            };
                             let source = ArrayPlace::Value(*array);
                             serial_range(self.builder, len, |builder, index| {
                                 let offset =
@@ -1531,7 +1569,6 @@ impl Values<'_, '_> {
                             })?;
                             return Ok(Some(result.deliver(to, self.builder)?));
                         }
-                        let ty = self.builder.func().value_ref_type(*array);
                         if ty.array_variant().is_some_and(types::is_array_variant_view) {
                             let binding =
                                 types::array_view_buffer(&ty).ok_or_else(|| invalid("slice buffer"))?;
@@ -1560,6 +1597,17 @@ impl Values<'_, '_> {
                             )?;
                             return Ok(Some(Output::Value(result.into()).deliver(to, self.builder)?));
                         }
+                        let slice_ty = match (*start, *end) {
+                            (
+                                ValueRef::Const(ConstantValue::I32(start)),
+                                ValueRef::Const(ConstantValue::I32(end)),
+                            ) if start >= 0 && end >= start => {
+                                let element =
+                                    collection_element(&ty).ok_or_else(|| invalid("slice element"))?;
+                                types::sized_array((end - start) as usize, element)
+                            }
+                            _ => src.ty(*result_ty)?,
+                        };
                         let result = self.builder.push_evaluation(
                             InstKind::Op {
                                 tag: OpTag::Intrinsic {
@@ -1568,7 +1616,7 @@ impl Values<'_, '_> {
                                 },
                                 operands,
                             },
-                            src.ty(*result_ty)?,
+                            slice_ty,
                             span,
                         )?;
                         return Ok(Some(Output::Value(result.into()).deliver(to, self.builder)?));
@@ -1901,7 +1949,13 @@ impl Values<'_, '_> {
         }
         .ok_or_else(|| invalid("scatter element"))?;
         let writes_view = src.event_has_plan(event, "ScatterWritesView")?;
-        let (target, result) = if let Some((output, _, layout)) = &rows {
+        let product = types::as_soa_tuple(array).is_some();
+        let reuse = if product {
+            (scratch || writes_view) && all_storage_views(&self.builder.func().value_ref_type(original))
+        } else {
+            writes_view
+        };
+        let target = if let Some((output, _, layout)) = &rows {
             // Preserve every untouched row before applying replacements.
             let (count, strides) = rectangular::strides(self.builder, &layout.extents)?;
             if source_layout.is_some() {
@@ -1917,17 +1971,22 @@ impl Values<'_, '_> {
                     &layout.logical_element,
                 )?;
             }
-            (ArrayPlace::Value(*output), Output::Value(*output))
+            CollectiveTarget::Array(ArrayPlace::Value(*output), Output::Value(*output))
+        } else if product {
+            if reuse {
+                CollectiveTarget::views(self.builder, original)?
+            } else {
+                self.component_target(array, src.collection_capacity(destination), capacity)?
+            }
         } else if writes_view {
-            (ArrayPlace::Value(original), Output::Value(original))
+            CollectiveTarget::Array(ArrayPlace::Value(original), Output::Value(original))
         } else {
-            self.collection_destination(event, array, &element, capacity, to)?
+            self.collective_target(event, array, &element, capacity, to)?
         };
-        if rows.is_none() && !writes_view && !scratch {
+        if rows.is_none() && !reuse && !scratch {
             serial_range(self.builder, capacity, |builder, i| {
                 let value = ArrayPlace::Value(original).read(builder, i, &element)?;
-                let place = target.at(builder, i, &element)?;
-                store(builder, place, value)
+                target.store(builder, i, &element, value)
             })?;
         }
         let uint = Type::Constructed(TypeName::UInt(32), vec![]);
@@ -1989,8 +2048,7 @@ impl Values<'_, '_> {
                             &layout.logical_element,
                         );
                     }
-                    let place = target.at(builder, index, &element)?;
-                    store(builder, place, item)
+                    target.store(builder, index, &element, item)
                 })
             };
             let Some((writer_params, writer_body, writer_captures)) = &writer else {
@@ -2026,7 +2084,7 @@ impl Values<'_, '_> {
                 store_pair(builder, pair)
             })
         })?;
-        result.deliver(to, self.builder)
+        target.finish(self.builder)?.deliver(to, self.builder)
     }
 
     fn reduce_by_index(
@@ -3284,7 +3342,27 @@ enum CollectiveTarget {
     Product(Vec<CollectiveTarget>, Option<PlaceId>),
 }
 
+fn all_storage_views(ty: &Type) -> bool {
+    match types::as_soa_tuple(ty) {
+        Some(fields) => fields.iter().all(all_storage_views),
+        None => types::array_view_buffer(ty).is_some(),
+    }
+}
+
 impl CollectiveTarget {
+    fn views(builder: &mut FuncBuilder, value: ValueRef) -> Result<Self, OptimizeError> {
+        let ty = builder.func().value_ref_type(value);
+        if let Some(fields) = types::as_soa_tuple(&ty) {
+            let mut columns = Vec::with_capacity(fields.len());
+            for (i, field) in fields.iter().enumerate() {
+                let component = project_field(builder, value, i as u32, field)?;
+                columns.push(Self::views(builder, component)?);
+            }
+            return Ok(Self::Product(columns, None));
+        }
+        Ok(Self::Array(ArrayPlace::Value(value), Output::Value(value)))
+    }
+
     fn fixed(builder: &mut FuncBuilder, array: &Type, size: usize) -> Result<Self, OptimizeError> {
         if let Some(fields) = types::as_soa_tuple(array) {
             return Ok(Self::Product(
@@ -3614,6 +3692,21 @@ pub(super) fn project_field(
     index: u32,
     ty: &Type,
 ) -> Result<ValueRef, OptimizeError> {
+    // Keep layout metadata attached to the original field of a constructed product.
+    let func = builder.func();
+    if let Some(def) = value.as_ssa().and_then(|v| func.inst_of_value(v)) {
+        if let InstKind::Op {
+            tag: OpTag::Tuple,
+            operands,
+        } = &func.insts[def].data
+        {
+            if let Some(&field) = operands.get(index as usize) {
+                if &func.value_ref_type(field) == ty {
+                    return Ok(field);
+                }
+            }
+        }
+    }
     Ok(builder
         .push_inst(
             InstKind::Op {
@@ -3787,7 +3880,10 @@ pub(super) fn array_length(builder: &mut FuncBuilder, value: ValueRef) -> Result
             )?
             .into());
     }
-    if ty.array_variant().is_some_and(types::is_array_variant_composite) {
+    if matches!(
+        ty.array_variant(),
+        Some(Type::Constructed(TypeName::ArrayVariantComposite, _))
+    ) {
         let len = builder.push_inst(
             InstKind::Op {
                 tag: OpTag::Intrinsic {

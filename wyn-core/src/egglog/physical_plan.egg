@@ -463,6 +463,11 @@
 (rule ((= 2 (CarryPriority id))) ((set (PlannedCarry id) (ExistingViewCarry))) :ruleset choose-carry)
 (rule ((= 6 (CarryPriority id))) ((set (PlannedCarry id) (InvariantCarry))) :ruleset choose-carry)
 
+; A fixed-size field retains its declared extent when its tuple comes from a loop.
+(rule ((= value (TupleProj ty (Result id 0) field)) (LoopStep id sym body)
+       (FixedCollectionExtent ty n))
+      ((set (LogicalExtent value) (FixedExtent n))
+       (set (CollectionCapacity value) (FixedExtent n))) :ruleset physical-planning)
 (rule ((= value (TupleProj ty (Param sym product) field)) (FixedCollectionExtent ty n))
       ((set (LogicalExtent value) (FixedExtent n))
        (set (CollectionCapacity value) (FixedExtent n))) :ruleset physical-planning)

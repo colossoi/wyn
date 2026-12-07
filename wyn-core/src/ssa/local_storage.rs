@@ -409,7 +409,8 @@ fn analyze(body: &FuncBody) -> Result<Analysis> {
                         let modeled = matches!(&node.data, InstKind::Op { tag: OpTag::Tuple, .. })
                             || matches!(&node.data,
                             InstKind::Op { tag: OpTag::Index | OpTag::DynamicExtract | OpTag::Materialize, .. } if i == 0)
-                            || (i == 0 && (update(&node.data).is_some() || slices::source(&node.data).is_some()))
+                            || (i == 0 && (update(&node.data).is_some() || (slices::source(&node.data).is_some()
+                                && node.result.is_some_and(|result| indices.contains_key(&result)))))
                             || matches!(&node.data, InstKind::Op { tag: OpTag::Intrinsic { id, .. }, .. }
                                 if *id == catalog().known().length || *id == catalog().known().storage_len);
                         if !modeled { sink.add("Escape", (v as i64,))?; }
@@ -620,7 +621,10 @@ fn rewrite(
         let old = std::mem::take(&mut body.inner.blocks[block].insts);
         for inst in old {
             let node = body.inner.insts[inst].clone();
-            if let (Some(result), Some((source, start))) = (node.result, slices::source(&node.data)) {
+            if let (Some(result), Some((source, start))) = (
+                node.result.filter(|v| roots.contains_key(v)),
+                slices::source(&node.data),
+            ) {
                 if !layouts.contains_key(&roots[&result]) {
                     let source_place = source.as_ssa().and_then(|v| promoted.get(&v).copied());
                     let destination = promoted.get(&result).copied();

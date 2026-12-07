@@ -41,7 +41,21 @@ def main():
         "result_0": [2, 4, 3, 1, 12, 14, 13, 11],
         "result_1": [7, 27],
     }
+    pairs = [(0, 0), (1, 2), (0, 2), (31, 31)]
+    positions = [[float(4*i+j) for j in range(4)] for i in range(32)]
+    updated = [row.copy() for row in positions]
+    for a, b in pairs:
+        old_a, old_b = updated[a], updated[b]
+        updated[a] = [x + 1 for x in old_a]
+        updated[b] = [x - 1 for x in old_b]
     fixtures = [
+        ("cases/paired_array_updates.wyn", ["-O"], {"update_pairs": {"update_pairs": updated}}),
+        ("cases/segmented_flatmap.wyn", [], {
+            "packed": {"packed": [1, 12, 13, 14]},
+            "overflow": {"overflow": [0, -1, 2]},
+            "ranges": {"ranges": [20, -7, 30, 31, 40, 41]},
+        }),
+        ("cases/filtered_segmented_flatmap.wyn", [], {"filtered_packed": {"filtered_packed": [0, 0, 0, 3, 0]}}),
         ("library/handwritten_gathers.wyn", [], {name: {name: values} for name, values in gathers.items()}),
         ("cases/tuple_array_operations_projected_tuple_7.wyn",
          ["--graphics"], {tuple_entry: {tuple_entry: expected_tuple}}),
@@ -49,10 +63,23 @@ def main():
     ]
     with tempfile.TemporaryDirectory(prefix="wyn-array-values-") as temporary:
         directory = Path(temporary)
-        data = directory / "input.bin"
+        data = directory / "tuple-input.bin"
         data.write_bytes(struct.pack(f"<{len(inputs)}i", *inputs))
         rows = directory / "rows.bin"
         rows.write_bytes(struct.pack("<8i", 1, 2, 3, 4, 11, 12, 13, 14))
+        def words(name, code, values, parameter=None):
+            path = directory / (name + ".bin")
+            path.write_bytes(struct.pack(f"<{len(values)}{code}", *values))
+            return ["--input", f"{parameter or name}:{path}"]
+
+        runtime_inputs = {
+            "update_pairs": words("input", "f", [x for row in positions for x in row])
+                            + words("pairs", "i", [i for pair in pairs for i in pair]),
+            "packed": words("packed_arena", "i", [0]*8, "arena") + words("row", "i", [10, 20, 30]),
+            "overflow": words("overflow_arena", "i", [0], "arena"),
+            "ranges": words("dest", "i", [-7]*6) + ["--push-constant", "bias:i32=10"],
+            "filtered_packed": words("filtered_arena", "i", [0]*32, "arena") + ["--push-constant", "limit:i32=5"],
+        }
         for target, suffix in (("spirv", "spv"), ("wgsl", "wgsl")):
             for fixture, flags, cases in fixtures:
                 shader = directory / f"array-values.{suffix}"
@@ -70,6 +97,7 @@ def main():
                         output = directory / f"{name}.json"
                         output.unlink(missing_ok=True)
                         command += ["--output", f"{name}:{output}"]
+                    command += runtime_inputs.get(entry, [])
                     if entry == tuple_entry:
                         command += ["--input", f"projected_tuple_7_xs:{data}"]
                     if entry == scratch_entry:

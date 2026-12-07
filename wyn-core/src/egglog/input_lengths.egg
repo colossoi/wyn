@@ -39,4 +39,17 @@
        (StorageShaderParameter (Sym symbol)) (StorageArrayType ty) (RuntimeCollectionType ty))
       ((set (KernelInputLengths name) (set-of symbol))) :ruleset kernel-lengths)
 
+; A serial traversal still runs once for an empty input. Its loop bound must
+; use the logical length because GPU storage bindings have a positive minimum size.
+(relation SerialDomain (EventId Expr))
+(rule ((PreservesExtent id input)) ((SerialDomain id input)) :ruleset kernel-lengths)
+(rule ((BoundsExtent id input)) ((SerialDomain id input)) :ruleset kernel-lengths)
+(rule ((= event (Eval id (Reduce combine) args types)))
+      ((SerialDomain id (vec-get args 1))) :ruleset kernel-lengths)
+(rule ((GeneratedStages) (ComputeEntryRegion name region) (ActiveRegionMember region (Eval id op args types))
+       (= (Launch1D groups width (SerialRange)) (EntryLaunch name))
+       (SerialDomain id (Param (Sym symbol) ty)) (StorageShaderParameter (Sym symbol))
+       (StorageArrayType ty) (RuntimeCollectionType ty))
+      ((set (KernelInputLengths name) (set-of symbol))) :ruleset kernel-lengths)
+
 (run-schedule (saturate kernel-lengths))

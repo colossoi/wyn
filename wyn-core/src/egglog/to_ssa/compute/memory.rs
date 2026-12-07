@@ -388,11 +388,17 @@ impl Arrays {
                 }))
             }
             ("SelectedExtent", [cond, yes, no]) => {
-                let (Some(cond), Some(yes), Some(no)) = (
-                    super::scalar::planned_extent_value(src, self, scope, *cond)?,
+                let (Some(yes), Some(no)) = (
                     self.extent_in_scope(src, *yes, scope)?,
                     self.extent_in_scope(src, *no, scope)?,
                 ) else {
+                    return Ok(None);
+                };
+                // Equal shapes do not depend on the shader's choice of branch.
+                if yes == no {
+                    return Ok(Some(yes));
+                }
+                let Some(cond) = super::scalar::planned_extent_value(src, self, scope, *cond)? else {
                     return Ok(None);
                 };
                 Ok(Some(ScalarExpr::If {
@@ -507,6 +513,19 @@ impl Arrays {
         }
         let ty = scalar_type(ty).ok()?;
         Some((ScalarExpr::Parameter { source, offset, ty }, ty))
+    }
+
+    /// Only explicitly allocated scratch has unspecified initial contents.
+    pub(in crate::egglog) fn mark_uninitialized(&mut self, ty: &Type) {
+        if let Some(fields) = types::as_soa_tuple(ty) {
+            for field in fields {
+                self.mark_uninitialized(field);
+            }
+        } else if let Some(binding) = types::array_view_buffer(ty) {
+            if let Some(decl) = self.scratch.iter_mut().find(|decl| decl.binding == binding) {
+                decl.host.initial_contents = crate::host::InitialContents::Uninitialized;
+            }
+        }
     }
 
     pub(in crate::egglog) fn scratch_binding(
