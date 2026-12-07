@@ -204,6 +204,8 @@ fn branch_selects_the_buffer_and_length_from_the_same_arm() {
                 .collect::<Vec<_>>();
             let result = program.run("choose", &inputs, &mut backend).unwrap();
             assert_eq!(backend.buffers[&result.handle().unwrap()].len(), expected * 4);
+            let freed: std::collections::BTreeSet<_> = backend.freed.iter().collect();
+            assert_eq!(freed.len(), backend.freed.len(), "release each owned handle once");
             assert!(backend.device_reads.is_empty());
         }
     }

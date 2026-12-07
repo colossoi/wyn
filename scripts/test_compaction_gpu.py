@@ -35,9 +35,15 @@ def check_collective_results(directory, shader):
             path.unlink(missing_ok=True)
             command.extend(['--output', f'{name}:{path}'])
             paths.append(path)
-        subprocess.run(command, check=True, capture_output=True, timeout=60)
+        run = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        assert run.returncode == 0, (target, entry, buffers, scalars, run.stderr)
         for path, expected in zip(paths, outputs):
-            assert flatten(json.loads(path.read_text())) == expected, (target, entry, buffers, scalars)
+            actual = json.loads(path.read_text())
+            if isinstance(actual, dict) and 'backing_buffer' in actual:
+                actual = actual['backing_buffer']
+            if not isinstance(actual, list):
+                actual = [actual]
+            assert actual == expected, (target, entry, buffers, scalars, actual, expected)
 
     for xs in ([], [0, -2], [0, 4, -2, 1, 3, 2, 7]):
         live = [x for x in xs if x > 0]
@@ -58,6 +64,15 @@ def check_collective_results(directory, shader):
     for i in (0, 1):
         xs = list(range(17, 154))
         check('selected', {'xs': xs}, {'i': i}, [[xs[0] + i + 1]])
+    filter_source = ROOT / 'tests/compiler/cases/filter_helpers.wyn'
+    subprocess.run([WYN, 'build', str(filter_source), '--graphics', '-t', target, '-o', str(shader)],
+                   check=True, timeout=120)
+    for xs in ([], [-2, 3, 0, 1]):
+        positive = [x for x in xs if x > 0]
+        check('compaction_0_kept', {'xs': xs}, {}, [[x*x + 17 for x in xs]])
+        check('compaction_1_kept', {'xs': xs}, {}, [[{'x': x, 'y': x*3 + 1} for x in positive]])
+        check('compaction_2_kept', {'xs': xs}, {}, [[{'x': x, 'keep': True} for x in positive]])
+
 
 
 def main():
@@ -120,7 +135,7 @@ def main():
                 assert flatten(json.loads(outputs[offset].read_text())) == [len(expected)], target
                 assert flatten(json.loads(outputs[offset + 1].read_text()))[:len(expected)] == expected, target
             check_collective_results(directory, shader)
-            print(f'{target}: 60 compaction and collective GPU cases passed', flush=True)
+            print(f'{target}: 66 compaction and collective GPU cases passed', flush=True)
 
 
 if __name__ == '__main__':

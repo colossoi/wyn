@@ -355,11 +355,14 @@ impl Entry {
     }
 
     pub(crate) fn owned_resources(&self) -> impl Iterator<Item = ResourceId> + '_ {
-        walk_operations(&self.operations).filter_map(|op| match op {
-            Operation::Allocate(allocation) => Some(allocation.resource()),
-            Operation::JoinBuffer { target, .. } => Some(*target),
-            _ => None,
-        })
+        let mut seen = BTreeSet::new();
+        walk_operations(&self.operations)
+            .filter_map(|op| match op {
+                Operation::Allocate(allocation) => Some(allocation.resource()),
+                Operation::JoinBuffer { target, .. } => Some(*target),
+                _ => None,
+            })
+            .filter(move |id| seen.insert(*id))
     }
 }
 
