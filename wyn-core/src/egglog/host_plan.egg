@@ -174,7 +174,7 @@
 ; body are supported on the host and its finite iterations have no events.
 (relation DeviceCapture (Region Expr))
 (rule ((KernelRegion name r) (AutomaticGrid name) (GeneratedStages) (ImplicitKernelOutput name 0)
-       (ActiveRegionMember r consumer) (= consumer (Eval id (CapturedMap f) args ts))
+       (ActiveRegionMember r consumer) (= consumer (Eval id (Map 1 captures callbacks) args ts))
        (ActiveEventInput consumer slot value) (> slot 0))
       ((DeviceCapture r value)) :ruleset host-planning)
 
@@ -228,8 +228,9 @@
 
 (rule ((KernelRegion name r) (AutomaticGrid name) (GeneratedStages)
        (= (Launch1D groups width (GridStride)) (EntryLaunch name))
-       (ActiveRegionMember r map) (= map (Eval id (CapturedMap f) args types))
-       (= f (Var sym ft)) (= definition (DefinitionBody sym)))
+       (ActiveRegionMember r map) (= map (Eval id (Map 1 captures callbacks) args types))
+       (> captures 0) (= 1 (vec-length callbacks)) (= (Var sym ft) (vec-get callbacks 0))
+       (= definition (DefinitionBody sym)))
       ((HostMapLayer r map definition 0)) :ruleset host-planning)
 (rule ((HostMapLayer r map layer base)
        (= layer (RegionDef events orders (Lambda ft binders body))) (= 0 (set-length events)))
@@ -329,8 +330,9 @@
 
 ; Rebind a row's extent to the capture operands of its map. The host scalar
 ; evaluator already handles literals, scalar parameters and integer arithmetic.
-(rule ((MapRowShape owner map value row) (= map (Eval id (CapturedMap callback) args types))
-       (= callback (Var sym t)) (= definition (DefinitionBody sym)))
+(rule ((MapRowShape owner map value row) (= map (Eval id (Map 1 captures callbacks) args types))
+       (> captures 0) (= 1 (vec-length callbacks)) (= (Var sym t) (vec-get callbacks 0))
+       (= definition (DefinitionBody sym)))
       ((HostMapLayer owner map definition 0)) :ruleset host-planning)
 (rule ((MapRowShape owner map value row) (= extent (PhysicalAxis row i)) (= extent (FixedExtent n)))
       ((set (PhysicalAxis value (+ i 1)) extent)) :ruleset host-planning)

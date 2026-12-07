@@ -664,38 +664,26 @@ impl Values<'_, '_> {
         let args = src.vector(event.args)?;
         let types = src.vector(event.types)?;
         match (src.app(event.op)?, args) {
-            (("Map" | "CapturedMap", _), _) if src.event_has_plan(event.id, "ElideScratchMap")? => Ok(None),
-            (("Map", [callbacks]), [input]) => {
+            (("Map", _), _) => {
+                let map = src.map_operands(event.op, event.args)?;
+                if src.event_has_plan(event.id, "ElideScratchMap")? {
+                    return Ok(None);
+                }
                 if src.event_has_plan(event.id, "VirtualMap")? {
-                    let [mapper] = src.vector(*callbacks)? else {
-                        return Err(invalid("streamed map mapper"));
+                    let (input, mapper, []) = map.single_input_callback()? else {
+                        return Err(invalid("capture-free virtual map"));
                     };
-                    let array = self.virtual_map(*input, *mapper)?;
+                    let array = self.virtual_map(input, mapper)?;
                     return Ok(Some(Output::VirtualArray(array).deliver(to, self.builder)?));
                 }
-                let [ty] = types else {
-                    return Err(invalid("map output type"));
-                };
-                let callbacks = src.vector(*callbacks)?;
-                Ok(Some(self.map(
-                    event.id,
-                    callbacks,
-                    &[*input],
-                    &[],
-                    *ty,
-                    to,
-                    false,
-                )?))
-            }
-            (("CapturedMap", [callback]), [input, captures @ ..]) => {
                 let [ty] = types else {
                     return Err(invalid("map result"));
                 };
                 Ok(Some(self.map(
                     event.id,
-                    &[*callback],
-                    &[*input],
-                    captures,
+                    map.callbacks,
+                    map.indexed,
+                    map.captures,
                     *ty,
                     to,
                     false,
@@ -713,23 +701,6 @@ impl Values<'_, '_> {
                     *ty,
                     to,
                     true,
-                )?))
-            }
-            (("MultiInputMap", [callback, count]), operands) => {
-                let [ty] = types else {
-                    return Err(invalid("multi-input map result"));
-                };
-                let Some((inputs, captures)) = operands.split_at_checked(src.usize(*count)?) else {
-                    return Err(invalid("multi-input map operands"));
-                };
-                Ok(Some(self.map(
-                    event.id,
-                    &[*callback],
-                    inputs,
-                    captures,
-                    *ty,
-                    to,
-                    false,
                 )?))
             }
             ((head @ ("Reduce" | "Scan"), [callback]), [neutral, input, captures @ ..]) => {

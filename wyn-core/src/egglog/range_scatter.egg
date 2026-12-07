@@ -6,7 +6,7 @@
        (= 3 (vec-length scatter-args)) (= dest (vec-get scatter-args 0))
        (= range (vec-get scatter-args 1)) (= (Result map-id 0) (vec-get scatter-args 2))
        (= output (vec-get scatter-types 0))
-       (= mapper (Eval map-id (Map callbacks) map-args map-types))
+       (= mapper (Eval map-id (Map 1 0 callbacks) map-args map-types))
        (= 1 (vec-length callbacks)) (= callback (vec-get callbacks 0))
        (= map-args (vec-of range)) (= items (vec-get map-types 0))
        (ActiveRegionMember region scatter) (ActiveRegionMember region mapper)

@@ -27,7 +27,7 @@
 ; Closed, event-free callbacks can be interleaved across elements. Both maps must be the
 ; entire region, and the producer result can only feed the consumer's input.
 (relation LoopPureMap (Event EventId Expr Expr ResultTypes))
-(rule ((= e (Eval id (Map fs) xs ts)) (= 1 (vec-length xs)) (= 1 (vec-length fs)) (= 1 (vec-length ts))
+(rule ((= e (Eval id (Map 1 0 fs) xs ts)) (= 1 (vec-length xs)) (= 1 (vec-length fs)) (= 1 (vec-length ts))
        (= f (vec-get fs 0)) (= f (Lambda ft ps (RegionDef es ords body)))
        (= 1 (vec-length ps)) (= 0 (set-length es)) (= 0 (set-length ords)))
       ((LoopPureMap e id f (vec-get xs 0) ts)) :ruleset loop-candidates)

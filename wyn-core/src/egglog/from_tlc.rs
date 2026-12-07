@@ -1400,13 +1400,10 @@ impl Import<'_, '_, '_> {
                     operands.push(self.term(capture)?.value);
                 }
                 let callbacks = self.vector(vec![callback.value]);
-                let op = if inputs.len() != 1 {
-                    self.sink.add("MultiInputMap", (callback.value, inputs.len() as i64))?
-                } else if operands.len() == 1 {
-                    self.sink.add("Map", callbacks)?
-                } else {
-                    self.sink.add("CapturedMap", callback.value)?
-                };
+                let op = self.sink.add(
+                    "Map",
+                    (inputs.len() as i64, lam.data.captures.len() as i64, callbacks),
+                )?;
                 let args = self.vector(operands);
                 return self.event(op, args, &term.ty, term.span);
             }

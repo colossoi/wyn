@@ -204,20 +204,8 @@ impl VirtualArray {
             .iter()
             .find(|event| event.id == *id)
             .ok_or_else(|| invalid("virtual map producer"))?;
-        let mapper = match src.app(map.op)? {
-            ("CapturedMap", [mapper]) => *mapper,
-            ("Map", [callbacks]) => {
-                let [mapper] = src.vector(*callbacks)? else {
-                    return Err(invalid("virtual map callback"));
-                };
-                *mapper
-            }
-            _ => return Err(invalid("planned virtual map")),
-        };
-        let [base, captures @ ..] = src.vector(map.args)? else {
-            return Err(invalid("virtual map operands"));
-        };
-        let base = lower_pure_value(src, builder, locals.clone(), *base)?;
+        let (base, mapper, captures) = src.map_operands(map.op, map.args)?.single_input_callback()?;
+        let base = lower_pure_value(src, builder, locals.clone(), base)?;
         let captures = captures
             .iter()
             .map(|capture| lower_pure_value(src, builder, locals.clone(), *capture))

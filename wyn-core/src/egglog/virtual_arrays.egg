@@ -46,7 +46,7 @@
 
 (rule ((SliceWindowCandidate region slice start end n)
        (ActiveEventInput ev 0 (Result slice 0))
-       (= ev (Eval map (Map callbacks) inputs types))
+       (= ev (Eval map (Map 1 0 callbacks) inputs types))
        (= 1 (vec-length inputs)) (= 1 (vec-length callbacks))
        (CollectionRank (vec-get types 0) 1) (ActiveRegionMember region ev))
       ((VirtualMapCandidate region slice map (vec-get callbacks 0))
@@ -140,7 +140,7 @@
        (< position (vec-length fields)) (= value (vec-get fields position))
        (= value (Result id 0)) (SoleUse value (LoopOperand base position))
        (ActiveRegionMember region (Eval id op args types))
-       (= op (Map callbacks)) (= 1 (vec-length args))
+       (= op (Map 1 0 callbacks)) (= 1 (vec-length args))
        (= (Param sym input) (vec-get args 0)) (StorageShaderParameter sym)
        (FixedScalarArrayLength input length) (FixedScalarArrayLength (vec-get types 0) length)
        (TotalDispatchMap op))

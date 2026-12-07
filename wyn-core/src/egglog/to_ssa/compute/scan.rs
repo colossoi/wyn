@@ -93,21 +93,10 @@ pub(super) fn prepare(
             continue;
         }
         if maps.contains(&event.id) || producers.contains(&event.id) {
-            let callback = match src.app(event.op)? {
-                ("CapturedMap", [callback]) => *callback,
-                ("Map", [callbacks]) => {
-                    let [callback] = src.vector(*callbacks)? else {
-                        return Err(invalid("scan map callback"));
-                    };
-                    *callback
-                }
-                _ => return Err(invalid("scan map operation")),
-            };
-            let [domain, captures @ ..] = src.vector(event.args)? else {
-                return Err(invalid("scan map arguments"));
-            };
+            let (domain, callback, captures) =
+                src.map_operands(event.op, event.args)?.single_input_callback()?;
             if producers.contains(&event.id) {
-                producer = Some((event.id, *domain, callback, captures));
+                producer = Some((event.id, domain, callback, captures));
                 continue;
             }
             let [ty] = src.vector(event.types)? else {

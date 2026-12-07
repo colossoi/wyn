@@ -18,13 +18,11 @@ use egglog_engine::TermId;
 
 impl Values<'_, '_> {
     pub(super) fn bind_index_mapper(&mut self, event: &Event) -> Result<(), OptimizeError> {
-        let ("Map", [callbacks]) = self.src.app(event.op)? else {
-            return Err(invalid("planned index map"));
+        let (_, callback, []) = self.src.map_operands(event.op, event.args)?.single_input_callback()?
+        else {
+            return Err(invalid("capture-free index map"));
         };
-        let [callback] = self.src.vector(*callbacks)? else {
-            return Err(invalid("planned index callback"));
-        };
-        let (params, body) = callback_body(self.src, *callback)?;
+        let (params, body) = callback_body(self.src, callback)?;
         let Some(arrays) = self.arrays.as_deref_mut() else {
             return Err(invalid("indexed map outside compute"));
         };

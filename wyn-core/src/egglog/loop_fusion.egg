@@ -10,6 +10,6 @@
 ; Retain the consumer's output ID and destination. Subsume the two-event region so
 ; launch planning sees the selected single traversal.
 (rewrite (RegionDef es ords ret)
-         (RegionDef (set-of (Eval b (Map (vec-of g f)) (vec-of input) ts)) (set-empty) ret)
+         (RegionDef (set-of (Eval b (Map 1 0 (vec-of g f)) (vec-of input) ts)) (set-empty) ret)
     :when ((LoopVerticalMaps (RegionDef es ords ret) b g f input ts) (= 2 (set-length es)))
     :ruleset loop-fusion :subsume)

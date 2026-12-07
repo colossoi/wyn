@@ -247,7 +247,7 @@
 (rule ((ReusableMappedScatter name region slot scatter id map-id sym) (ScatterWritesView id)
        (ActiveEventInput scatter pos (Result operand 0)) (> pos 0)
        (SoleUse (Result operand 0) (LoopArgument id pos))
-       (ActiveRegionMember region (Eval operand (Map callbacks) inputs types))
+       (ActiveRegionMember region (Eval operand (Map 1 0 callbacks) inputs types))
        (CollectionEvent operand ty) (CollectionRank ty 1)
        (= n (FixedEventCapacity operand)) (StridedArrayElementBytes ty stride)
        (<= (* n stride) 64) (= scope (ScratchStorage)))
@@ -344,9 +344,7 @@
 ; Only terminal writers can receive a branch's buffer directly. Other arms
 ; produce a value that is copied to the destination after the region returns.
 (relation BranchBufferWriter (Operation))
-(rule ((= op (Map callbacks))) ((BranchBufferWriter op)) :ruleset plan-conditional-results)
-(rule ((= op (CapturedMap callback))) ((BranchBufferWriter op)) :ruleset plan-conditional-results)
-(rule ((= op (MultiInputMap callback count))) ((BranchBufferWriter op)) :ruleset plan-conditional-results)
+(rule ((= op (Map indexed captures callbacks))) ((BranchBufferWriter op)) :ruleset plan-conditional-results)
 (rule ((= op (Scan callback))) ((BranchBufferWriter op)) :ruleset plan-conditional-results)
 (rule ((= op (Scatter callback count))) ((BranchBufferWriter op)) :ruleset plan-conditional-results)
 (rule ((= op (ReduceByIndex callback))) ((BranchBufferWriter op)) :ruleset plan-conditional-results)
@@ -475,7 +473,7 @@
 (rule ((= allocation (Eval scratch (Call (Builtin bt builtin overload)) (vec-of value) results))
        (ScratchAnnotationBuiltin builtin) (= value (Result id 0))
        (LoopUsedAt value (LoopArgument scratch 0))
-       (= map (Eval id (Map callbacks) inputs types))
+       (= map (Eval id (Map 1 0 callbacks) inputs types))
        (= 1 (vec-length callbacks)) (= f (vec-get callbacks 0))
        (= 1 (vec-length inputs)) (= (Param sym t) (vec-get inputs 0))
        (RegionMember r allocation) (RegionMember r map)

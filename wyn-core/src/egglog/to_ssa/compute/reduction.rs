@@ -83,20 +83,9 @@ pub(super) fn chunks(
         }
         let args = src.vector(event.args)?;
         if src.event_has_plan(event.id, "StagedFoldMap")? {
-            let [domain, captures @ ..] = args else {
-                return Err(invalid("fused reduction map arguments"));
-            };
-            let callback = match src.app(event.op)? {
-                ("Map", [callbacks]) => {
-                    let [callback] = src.vector(*callbacks)? else {
-                        return Err(invalid("fused reduction map callback"));
-                    };
-                    *callback
-                }
-                ("CapturedMap", [callback]) => *callback,
-                _ => return Err(invalid("fused reduction map")),
-            };
-            map = Some((event.id, *domain, callback, captures));
+            let (domain, callback, captures) =
+                src.map_operands(event.op, event.args)?.single_input_callback()?;
+            map = Some((event.id, domain, callback, captures));
             continue;
         }
         let (("Reduce", [callback]), [seed, input], [result]) =

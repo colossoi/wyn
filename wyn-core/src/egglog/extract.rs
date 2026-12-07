@@ -13,6 +13,21 @@ pub(super) fn invalid(expected: &str) -> OptimizeError {
     OptimizeError::Output(format!("expected {expected} in extracted egglog term"))
 }
 
+pub(super) struct MapOperands<'a> {
+    pub indexed: &'a [TermId],
+    pub captures: &'a [TermId],
+    pub callbacks: &'a [TermId],
+}
+
+impl<'a> MapOperands<'a> {
+    pub(super) fn single_input_callback(&self) -> Result<(TermId, TermId, &'a [TermId]), OptimizeError> {
+        let ([input], [callback]) = (self.indexed, self.callbacks) else {
+            return Err(invalid("single-input map with one callback"));
+        };
+        Ok((*input, *callback, self.captures))
+    }
+}
+
 pub(super) enum LengthPublication {
     Host(TermId),
     AfterReadback(TermId, TermId),
@@ -656,6 +671,26 @@ impl Decode<'_> {
     pub(super) fn vector(&self, id: TermId) -> Result<&[TermId], OptimizeError> {
         vector(self.dag, id)
     }
+
+    pub(super) fn map_operands(&self, op: TermId, args: TermId) -> Result<MapOperands<'_>, OptimizeError> {
+        let ("Map", [indexed, captures, callbacks]) = self.app(op)? else {
+            return Err(invalid("map operation"));
+        };
+        let Some((indexed, actual_captures)) = self.vector(args)?.split_at_checked(self.usize(*indexed)?)
+        else {
+            return Err(invalid("map indexed operands"));
+        };
+        let callbacks = self.vector(*callbacks)?;
+        if indexed.is_empty() || actual_captures.len() != self.usize(*captures)? || callbacks.is_empty() {
+            return Err(invalid("map arity"));
+        }
+        Ok(MapOperands {
+            indexed,
+            captures: actual_captures,
+            callbacks,
+        })
+    }
+
     pub(super) fn text(&self, id: TermId) -> Result<&str, OptimizeError> {
         match self.dag.get(id) {
             Term::Lit(Literal::String(s)) => Ok(s),

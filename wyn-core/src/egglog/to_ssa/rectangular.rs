@@ -835,23 +835,12 @@ fn axes(
         let ("Eval", [_, op, arguments, result]) = src.app(*event)? else {
             return Err(invalid("rectangular map event"));
         };
-        let [input, rest @ ..] = src.vector(*arguments)? else {
-            return Err(invalid("rectangular row domain"));
-        };
         let [ty] = src.vector(*result)? else {
             return Err(invalid("rectangular row type"));
         };
-        callback = match src.app(*op)? {
-            ("CapturedMap", [f]) => *f,
-            ("Map", [f]) => {
-                let [f] = src.vector(*f)? else {
-                    return Err(invalid("rectangular row callback"));
-                };
-                *f
-            }
-            _ => return Err(invalid("rectangular row map")),
-        };
-        domain = *input;
+        let (input, mapper, rest) = src.map_operands(*op, *arguments)?.single_input_callback()?;
+        domain = input;
+        callback = mapper;
         result_type = *ty;
         captures = rest.to_vec();
     }
