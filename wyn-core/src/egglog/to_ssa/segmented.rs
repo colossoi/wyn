@@ -142,7 +142,8 @@ impl Values<'_, '_> {
         let fixed = fixed_collection_size(ty);
         if self.placement != StoragePlacement::Scratch {
             let size = fixed.ok_or_else(|| invalid("private segmented array capacity"))?;
-            return CollectiveTarget::local(self.builder, size, &element);
+            let capacity = u32::try_from(size).map_err(|_| invalid("segmented capacity"))?;
+            return CollectiveTarget::local(self.builder, capacity, length, &element);
         }
         let arrays = self.arrays.as_deref_mut().ok_or_else(|| invalid("segmented storage bindings"))?;
         let capacity = if let Some(n) = fixed {

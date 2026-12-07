@@ -456,9 +456,9 @@ impl Values<'_, '_> {
             collection_element(&b.func().value_ref_type(input)).ok_or_else(|| invalid("tile row"))?;
         let element = collection_element(&row_ty).ok_or_else(|| invalid("tile element"))?;
         let result_row = types::sized_array(*height as usize, element.clone());
-        let target = CollectiveTarget::local(b, *width as usize, &result_row)?;
+        let target = CollectiveTarget::local(b, *width, literal(*width), &result_row)?;
         serial_range(b, literal(*width), |b, column| {
-            let row = CollectiveTarget::local(b, *height as usize, &element)?;
+            let row = CollectiveTarget::local(b, *height, literal(*height), &element)?;
             serial_range(b, literal(*height), |b, index| {
                 let source = ArrayPlace::Value(input).read(b, index, &row_ty)?;
                 let value = ArrayPlace::Value(source).read(b, column, &element)?;

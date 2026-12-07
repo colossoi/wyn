@@ -5,7 +5,7 @@ use super::rectangular::extent_product;
 use super::{
     callback_body, clamp_range_length, combine_reduction, grid_stride, guard_if, index_range, integer_cast,
     invocation_value, lower_pure_value, reduce_workgroup, scan_binary, scan_tiles, serial_range, store,
-    view, workgroup_bank, workgroup_geometry, ArrayPlace, Destination, Output, Values, VirtualArray,
+    view, workgroup_bank, workgroup_geometry, ArrayPlace, Destination, IndexedArray, Output, Values,
 };
 use crate::builtins::catalog;
 use crate::egglog::destinations::{RowCollectives, Traversal};
@@ -64,13 +64,12 @@ impl Values<'_, '_> {
             return Err(invalid("pointwise scan combiner"));
         };
         let neutral = self.value(seed)?;
-        let input = VirtualArray::Array(self.array_place(source)?);
+        let input = self.indexed_array(source)?;
         let Some((output, columns, _)) = self.row_destination(event, ty, to)? else {
             return Err(invalid("rectangular scan destination"));
         };
         let builder = &mut *self.builder;
-        let results = &self.results;
-        let rows = input.length(src, results, builder)?;
+        let rows = input.length(builder)?;
         let uint = Type::Constructed(TypeName::UInt(32), vec![]);
         let zero = ValueRef::Const(ConstantValue::U32(0));
         let has_cells = scan_binary(
@@ -86,7 +85,7 @@ impl Values<'_, '_> {
                 width,
                 zero,
                 rows,
-                |b, i| input.element_at(src, results, b, i, element),
+                |b, i| input.element_at(src, b, i, element),
                 |b, row, value| {
                     let start = scan_binary(b, BinaryOperator::Multiply, row, columns, &uint)?;
                     serial_range(b, columns, |b, column| {
@@ -207,21 +206,20 @@ impl Values<'_, '_> {
             }
             return Output::Value(output).deliver(to, builder);
         }
-        let results = &self.results;
         let one_lane = plan.rows_per_group > 1;
         let emit = |builder: &mut FuncBuilder, index| {
             let source = if let Some(columns) = columns {
                 let row = input.at(builder, index, row_type)?;
-                VirtualArray::Array(ArrayPlace::Local(
+                IndexedArray::Stored(ArrayPlace::Local(
                     row,
                     ValueRef::Const(ConstantValue::U32(columns)),
                 ))
             } else {
                 locals.insert(*row, input.read(builder, index, row_type)?);
-                VirtualArray::from_expr(src, builder, &locals, body, *source)?
+                IndexedArray::from_expr(src, builder, &locals, body, *source)?
             };
-            let length = source.length(src, results, builder)?;
-            let read = |b: &mut FuncBuilder, i| source.element_at(src, results, b, i, input_element);
+            let length = source.length(builder)?;
+            let read = |b: &mut FuncBuilder, i| source.element_at(src, b, i, input_element);
             let combine =
                 |b: &mut FuncBuilder, a, c| combine_reduction(src, b, &params, combine, &[], a, c);
             let row_base = flat_width
@@ -247,19 +245,21 @@ impl Values<'_, '_> {
                 store(b, place, value)
             };
             if one_lane {
-                let accumulator = builder.new_place(element.clone());
-                builder.push_void_inst(InstKind::Alloca { result: accumulator })?;
-                store(builder, accumulator, neutral)?;
-                serial_range(builder, length, |b, i| {
-                    let prev = b.push_inst(InstKind::Load { place: accumulator }, element.clone())?;
-                    let item = read(b, i)?;
-                    let next = combine(b, prev.into(), item)?;
-                    store(b, accumulator, next)?;
-                    if scan {
-                        write(b, i, next)?;
-                    }
-                    Ok(())
-                })?;
+                let accumulator = source.fold(
+                    src,
+                    builder,
+                    length,
+                    input_element,
+                    element,
+                    neutral,
+                    |b, i, prev, item| {
+                        let next = combine(b, prev, item)?;
+                        if scan {
+                            write(b, i, next)?;
+                        }
+                        Ok(next)
+                    },
+                )?;
                 if !scan {
                     let value =
                         builder.push_inst(InstKind::Load { place: accumulator }, element.clone())?;

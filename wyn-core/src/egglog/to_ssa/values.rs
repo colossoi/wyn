@@ -38,7 +38,7 @@ mod stream;
 mod subgroups;
 #[path = "workgroup_rows.rs"]
 mod workgroup_rows;
-use stream::VirtualArray;
+use stream::IndexedArray;
 
 /// Actual output of one invocation in this SSA function.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,7 +52,7 @@ pub(in crate::egglog) enum Destination {
 #[derive(Clone)]
 enum Output {
     Value(ValueRef),
-    VirtualArray(VirtualArray),
+    VirtualArray(IndexedArray),
     PrivateArray(PlaceId, ValueRef),
     Scratch(ArrayPlace),
     IndexedAddress(PlaceId, TermId),
@@ -673,7 +673,11 @@ impl Values<'_, '_> {
                     let (input, mapper, []) = map.single_input_callback()? else {
                         return Err(invalid("capture-free virtual map"));
                     };
-                    let array = self.virtual_map(input, mapper)?;
+                    let array = IndexedArray::Map {
+                        input: self.indexed_array(input)?.into(),
+                        mapper,
+                        captures: vec![],
+                    };
                     return Ok(Some(Output::VirtualArray(array).deliver(to, self.builder)?));
                 }
                 let [ty] = types else {
@@ -704,14 +708,12 @@ impl Values<'_, '_> {
                 )?))
             }
             ((head @ ("Reduce" | "Scan"), [callback]), [neutral, input, captures @ ..]) => {
-                if let ("Reduce", Some(array)) = (head, VirtualArray::lookup(src, &self.results, *input)?) {
-                    return Ok(Some(self.fold_stream(event, array.clone(), members, to)?));
-                }
                 let [ty] = types else {
                     return Err(invalid("collective result type"));
                 };
                 Ok(Some(self.fold_array(
                     event.id,
+                    members,
                     *callback,
                     *neutral,
                     *input,
@@ -1059,19 +1061,20 @@ impl Values<'_, '_> {
                     let ("ArrayLit", [_, rows]) = src.app(*base)? else {
                         return Err(invalid("virtual row alternatives"));
                     };
-                    let array = VirtualArray::Rows {
-                        rows: *rows,
+                    let rows = src
+                        .vector(*rows)?
+                        .iter()
+                        .map(|&row| self.indexed_array(row))
+                        .collect::<Result<_, _>>()?;
+                    let array = IndexedArray::Rows {
+                        rows,
                         index: self.value(*index)?,
-                        row_type: *element,
                     };
                     return Ok(Some(Output::VirtualArray(array).deliver(to, self.builder)?));
                 }
-                if let Some(array) = VirtualArray::lookup(src, &self.results, *base)?.cloned() {
+                if let Some(array) = IndexedArray::lookup(src, &self.results, *base)?.cloned() {
                     let index = self.value(*index)?;
-                    let [ty] = types else {
-                        return Err(invalid("virtual array element type"));
-                    };
-                    let value = array.element_at(src, &self.results, self.builder, index, &src.ty(*ty)?)?;
+                    let value = array.element_at(src, self.builder, index, &src.ty(*element)?)?;
                     return Ok(Some(Output::Value(value).deliver(to, self.builder)?));
                 }
                 if let Some(load) = src.storage_index_load(event.id)? {
@@ -1413,14 +1416,17 @@ impl Values<'_, '_> {
                         Output::Scratch(place)
                     }));
                 }
-                let operands: Vec<_> = args.iter().map(|id| self.value(*id)).collect::<Result<_, _>>()?;
                 if def.id == known.slice && src.event_has_plan(event.id, "VirtualSlice")? {
-                    let ([base, start, end], [array_type]) = (operands.as_slice(), types) else {
+                    let ([base, start, end], [_]) = (args, types) else {
                         return Err(invalid("local slice operands"));
                     };
-                    let slice = VirtualArray::slice(self.builder, *base, *start, *end, *array_type)?;
+                    let base = self.indexed_array(*base)?;
+                    let start = self.value(*start)?;
+                    let end = self.value(*end)?;
+                    let slice = IndexedArray::slice(self.builder, base, start, end)?;
                     return Ok(Some(Output::VirtualArray(slice).deliver(to, self.builder)?));
                 }
+                let operands: Vec<_> = args.iter().map(|id| self.value(*id)).collect::<Result<_, _>>()?;
                 if def.id == known.transpose || def.id == known.flatten {
                     let [array] = operands.as_slice() else {
                         return Err(invalid("array layout operand"));
@@ -2160,9 +2166,9 @@ impl Values<'_, '_> {
         }
         match self.src.collection_storage(event, self.placement)? {
             CollectionStorage::Components(size) => {
-                CollectiveTarget::fixed(self.builder, array, size as usize)
+                CollectiveTarget::fixed(self.builder, array, size, length)
             }
-            CollectionStorage::Array(size) => CollectiveTarget::local(self.builder, size as usize, element),
+            CollectionStorage::Array(size) => CollectiveTarget::local(self.builder, size, length, element),
             CollectionStorage::Buffer => {
                 let arrays =
                     self.arrays.as_deref_mut().ok_or_else(|| invalid("planned collection buffer"))?;
@@ -2184,6 +2190,7 @@ impl Values<'_, '_> {
     fn fold_array(
         &mut self,
         event: TermId,
+        members: &[Event],
         callback: TermId,
         neutral: TermId,
         input: TermId,
@@ -2204,22 +2211,29 @@ impl Values<'_, '_> {
         }
         let captures = captures.iter().map(|term| self.value(*term)).collect::<Result<Vec<_>, _>>()?;
         let input =
-            match self.arrays.as_ref().and_then(|arrays| {
+            if let Some(array) = IndexedArray::lookup(src, &self.results, input)? {
+                array.clone()
+            } else if let Some(place) = self.arrays.as_ref().and_then(|arrays| {
                 arrays.partial_reduction_inputs.get(&event).copied().or(arrays.fold_input)
             }) {
-                Some(input) => ArrayPlace::Value(input),
-                None => self.array_place(input)?,
+                IndexedArray::Stored(ArrayPlace::Value(place))
+            } else {
+                IndexedArray::Stored(self.array_place(input)?)
             };
+        let stored = match &input {
+            IndexedArray::Stored(place) => Some(*place),
+            _ => None,
+        };
         let length = input.length(self.builder)?;
         let neutral = self.value(neutral)?;
-        if let (Some(Traversal::UniformGroup { width, capacity }), Some(plan)) =
-            (self.traversal, src.row_plan(event))
+        let combine =
+            |b: &mut FuncBuilder, a, c| combine_reduction(src, b, &params, callback, &captures, a, c);
+        if let (Some(input), Some(Traversal::UniformGroup { width, capacity }), Some(plan)) =
+            (stored, self.traversal, src.row_plan(event))
         {
             let zero = ValueRef::Const(ConstantValue::U32(0));
             let element = &params[0].1;
             let read = |b: &mut FuncBuilder, index| input.read(b, index, element);
-            let combine =
-                |b: &mut FuncBuilder, a, c| combine_reduction(src, b, &params, callback, &captures, a, c);
             match src.app(plan)? {
                 ("GroupFold", []) => {
                     let value = reduce_workgroup(
@@ -2251,7 +2265,7 @@ impl Values<'_, '_> {
                         element,
                         combine,
                     )?;
-                    let result = CollectiveTarget::local(self.builder, src.usize(*n)?, element)?;
+                    let result = CollectiveTarget::local(self.builder, src.u32(*n)?, length, element)?;
                     serial_range(self.builder, length, |b, index| {
                         let cell = shared.read(b, index, element)?;
                         result.store(b, index, element, cell)
@@ -2262,16 +2276,9 @@ impl Values<'_, '_> {
                 _ => return Err(invalid("nested row collective plan")),
             }
         }
-        if let Some(phase) = self.arrays.as_ref().and_then(|arrays| arrays.scan_phase) {
-            let combine = |builder: &mut FuncBuilder, left, right| {
-                let locals = params
-                    .iter()
-                    .map(|(sym, _)| *sym)
-                    .zip([left, right].into_iter().chain(captures.iter().copied()))
-                    .collect();
-                lower_region(src, callback, builder, locals, Destination::Virtual, None)?
-                    .ok_or_else(|| invalid("workgroup scan combiner result"))
-            };
+        if let (Some(input), Some(phase)) =
+            (stored, self.arrays.as_ref().and_then(|arrays| arrays.scan_phase))
+        {
             let map = if let Some(plan) = self.arrays.as_ref().and_then(|arrays| arrays.scan_map.as_ref()) {
                 if let Some(output) = plan.output {
                     let (params, callback) = callback_body(src, plan.callback)?;
@@ -2326,7 +2333,7 @@ impl Values<'_, '_> {
             )?;
             return Output::Value(result).deliver(to, self.builder);
         }
-        if let Some(Traversal::WorkgroupFold(width)) = self.traversal {
+        if let (Some(input), Some(Traversal::WorkgroupFold(width))) = (stored, self.traversal) {
             if scan {
                 return Err(invalid("workgroup fold selected for scan"));
             }
@@ -2350,7 +2357,7 @@ impl Values<'_, '_> {
             }
             return Output::Value(result).deliver(to, self.builder);
         }
-        if let Some(Traversal::WorkgroupScan(width)) = self.traversal {
+        if let (Some(input), Some(Traversal::WorkgroupScan(width))) = (stored, self.traversal) {
             if !scan {
                 return Err(invalid("workgroup scan selected for reduction"));
             }
@@ -2365,15 +2372,7 @@ impl Values<'_, '_> {
                 neutral,
                 length,
                 &element,
-                |builder, left, right| {
-                    let locals = params
-                        .iter()
-                        .map(|(sym, _)| *sym)
-                        .zip([left, right].into_iter().chain(captures.iter().copied()))
-                        .collect();
-                    lower_region(src, callback, builder, locals, Destination::Virtual, None)?
-                        .ok_or_else(|| invalid("workgroup scan combiner result"))
-                },
+                combine,
             )?;
             return result.deliver(to, self.builder);
         }
@@ -2385,10 +2384,6 @@ impl Values<'_, '_> {
                 extents.bind_fixed_collection(*symbol, length);
             }
         }
-        let accumulator = self.builder.new_place(accumulator_type.clone());
-        self.builder.push_void_inst(InstKind::Alloca { result: accumulator })?;
-        store(self.builder, accumulator, neutral)?;
-
         // The serial traversal is a legal execution for this ordered combine.
         // The dispatch planner must opt into a parallel algorithm explicitly.
         let destination = if scan {
@@ -2402,40 +2397,58 @@ impl Values<'_, '_> {
         } else {
             None
         };
-        serial_range(self.builder, length, |builder, index| {
-            let acc =
-                builder.push_inst(InstKind::Load { place: accumulator }, accumulator_type.clone())?.into();
-            let item = input.read(builder, index, &item_type)?;
-            let values = params
-                .iter()
-                .map(|(symbol, _)| *symbol)
-                .zip([acc, item].into_iter().chain(captures.iter().copied()))
-                .collect();
-            let next = emit_region(
-                src,
-                callback,
-                builder,
-                values,
-                Destination::Virtual,
-                None,
-                self.arrays.as_deref_mut(),
-                src.callback_storage(self.placement)?,
-                LookupMap::default(),
-                extents,
-            )?
-            .ok_or_else(|| invalid("combiner result"))?;
-            store(builder, accumulator, next)?;
-            if let Some(output) = &destination {
-                output.store(builder, index, &accumulator_type, next)?;
-            }
-            Ok(())
-        })?;
-        if let Some(result) = destination {
-            return result.finish(self.builder)?.deliver(to, self.builder);
+        let peers = if stored.is_none() { self.fold_peers(event, members)? } else { vec![] };
+        let accumulator = input.fold(
+            src,
+            self.builder,
+            length,
+            &item_type,
+            &accumulator_type,
+            neutral,
+            |builder, index, acc, item| {
+                let values = params
+                    .iter()
+                    .map(|(symbol, _)| *symbol)
+                    .zip([acc, item].into_iter().chain(captures.iter().copied()))
+                    .collect();
+                let next = emit_region(
+                    src,
+                    callback,
+                    builder,
+                    values,
+                    Destination::Virtual,
+                    None,
+                    self.arrays.as_deref_mut(),
+                    src.callback_storage(self.placement)?,
+                    LookupMap::default(),
+                    extents,
+                )?
+                .ok_or_else(|| invalid("combiner result"))?;
+                for (_, peer) in &peers {
+                    peer.advance(src, builder, item)?;
+                }
+                if let Some(output) = &destination {
+                    output.store(builder, index, &accumulator_type, next)?;
+                }
+                Ok(next)
+            },
+        )?;
+        let result = if let Some(output) = destination {
+            output.finish(self.builder)?
+        } else {
+            Output::Value(
+                self.builder.push_inst(InstKind::Load { place: accumulator }, accumulator_type)?.into(),
+            )
         }
-        let result =
-            self.builder.push_inst(InstKind::Load { place: accumulator }, accumulator_type)?.into();
-        Output::Value(result).deliver(to, self.builder)
+        .deliver(to, self.builder)?;
+        for (member, peer) in peers {
+            let target = self.event_destination(member)?;
+            let output = Output::Value(peer.load(self.builder)?).deliver(target, self.builder)?;
+            if self.results.insert((member.id, 0), output).is_some() {
+                return Err(invalid("distinct streamed reduction"));
+            }
+        }
+        Ok(result)
     }
 
     fn map(
@@ -3334,23 +3347,33 @@ impl CollectiveTarget {
         Ok(Self::Array(ArrayPlace::Value(value), Output::Value(value)))
     }
 
-    fn fixed(builder: &mut FuncBuilder, array: &Type, size: usize) -> Result<Self, OptimizeError> {
+    fn fixed(
+        builder: &mut FuncBuilder,
+        array: &Type,
+        capacity: u32,
+        length: ValueRef,
+    ) -> Result<Self, OptimizeError> {
         if let Some(fields) = types::as_soa_tuple(array) {
             return Ok(Self::Product(
-                fields.iter().map(|field| Self::fixed(builder, field, size)).collect::<Result<_, _>>()?,
+                fields
+                    .iter()
+                    .map(|field| Self::fixed(builder, field, capacity, length))
+                    .collect::<Result<_, _>>()?,
                 None,
             ));
         }
         let element = array.elem_type().ok_or_else(|| invalid("private collection element"))?;
-        Self::local(builder, size, element)
+        Self::local(builder, capacity, length, element)
     }
 
-    fn local(builder: &mut FuncBuilder, size: usize, element: &Type) -> Result<Self, OptimizeError> {
-        let place = builder.new_place(types::sized_array(size, element.clone()));
+    fn local(
+        builder: &mut FuncBuilder,
+        capacity: u32,
+        length: ValueRef,
+        element: &Type,
+    ) -> Result<Self, OptimizeError> {
+        let place = builder.new_place(types::sized_array(capacity as usize, element.clone()));
         builder.push_void_inst(InstKind::Alloca { result: place })?;
-        let length = ValueRef::Const(ConstantValue::U32(
-            u32::try_from(size).map_err(|_| invalid("local array extent"))?,
-        ));
         Ok(Self::Array(
             ArrayPlace::Local(place, length),
             Output::PrivateArray(place, length),
