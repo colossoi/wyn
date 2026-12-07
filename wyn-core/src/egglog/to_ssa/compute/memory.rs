@@ -21,7 +21,28 @@ pub(in crate::egglog) enum LoopUpload {
     Result(ValueRef),
 }
 
+pub(super) struct InputLengths {
+    pub(super) binding: BindingRef,
+    pub(super) inputs: Vec<(SymbolId, ScalarExpr)>,
+}
+
+impl InputLengths {
+    fn read(&self, builder: &mut FuncBuilder, word: usize) -> Result<ValueRef, OptimizeError> {
+        let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+        let count = u32::try_from(self.inputs.len()).map_err(|_| invalid("input length count"))?;
+        let metadata = view(
+            builder,
+            self.binding,
+            &uint,
+            ValueRef::Const(ConstantValue::U32(count)),
+        )?;
+        let index = ValueRef::Const(ConstantValue::U32(word as u32));
+        super::ArrayPlace::Value(metadata).read(builder, index, &uint)
+    }
+}
+
 pub(in crate::egglog) struct Arrays {
+    pub(super) input_lengths: Option<InputLengths>,
     pub dispatch_bindings: LookupMap<TermId, BindingRef>,
     pub inputs: Vec<EntryInput>,
     pub parameters: LookupMap<SymbolId, usize>,
@@ -165,6 +186,39 @@ pub(in crate::egglog) fn view(
 }
 
 impl Arrays {
+    pub(super) fn shader_input_length(
+        &self,
+        builder: &mut FuncBuilder,
+        symbol: SymbolId,
+    ) -> Result<Option<ValueRef>, OptimizeError> {
+        let Some(table) = &self.input_lengths else {
+            return Ok(None);
+        };
+        let Some(word) = table.inputs.iter().position(|(s, _)| *s == symbol) else {
+            return Ok(None);
+        };
+        table.read(builder, word).map(Some)
+    }
+
+    pub(super) fn bind_logical_lengths(
+        &self,
+        builder: &mut FuncBuilder,
+        locals: &mut LookupMap<SymbolId, ValueRef>,
+    ) -> Result<(), OptimizeError> {
+        if let Some(table) = &self.input_lengths {
+            for (word, (symbol, _)) in table.inputs.iter().enumerate() {
+                if let Some(slot) = locals.get_mut(symbol) {
+                    let input = &self.inputs[self.parameters[symbol]];
+                    let binding = input.storage_binding().ok_or_else(|| invalid("input length binding"))?;
+                    let element = input.ty.elem_type().ok_or_else(|| invalid("input length element"))?;
+                    let len = table.read(builder, word)?;
+                    *slot = view(builder, binding, element, len)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn dispatch_binding(&self, destination: TermId) -> Result<BindingRef, OptimizeError> {
         self.dispatch_bindings
             .get(&destination)

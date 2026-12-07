@@ -149,6 +149,7 @@ impl Bindings {
         );
         builder.track_buffer_accesses();
         let (mut locals, accesses) = bind_inputs(src, &mut builder, &arrays.inputs, params, step)?;
+        arrays.bind_logical_lengths(&mut builder, &mut locals)?;
         let fields = src.vector(*fields)?;
         let expressions = fields
             .iter()
@@ -625,6 +626,9 @@ pub(in crate::egglog) fn emit_extent(
             if let Some(&length) = scope.shader_lengths.get(&symbol) {
                 return Ok(length);
             }
+            if let Some(length) = arrays.shader_input_length(builder, symbol)? {
+                return Ok(length);
+            }
             if let Some(&value) = locals.get(&symbol) {
                 return logical_length(builder, value, Some(arrays));
             }
@@ -730,6 +734,7 @@ fn emit_region(
     );
     builder.track_buffer_accesses();
     let (mut locals, accesses) = bind_inputs(src, &mut builder, &arrays.inputs, params, region)?;
+    arrays.bind_logical_lengths(&mut builder, &mut locals)?;
     // The plan publishes this destination even when its logical extent is empty.
     builder.record_buffer_access(binding, ResourceAccess::Write);
     arrays.in_shader(|arrays| {

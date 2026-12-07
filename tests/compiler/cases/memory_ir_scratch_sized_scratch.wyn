@@ -6,6 +6,6 @@
 --! contains = [":source-name \"sized_scratch\""]
 --! [[host]]
 --! entry = "sized_scratch"
---! minimum_calls = { "gpu-alloc-uninitialized" = 1 }
+--! uninitialized_scratch = true
 
 entry sized_scratch(xs:[]i32) []i32 = scatter(scratch(length(xs)),iota(length(xs)),xs)

@@ -14,6 +14,52 @@ WYN = os.environ.get('WYN', str(ROOT / f'target/release/wyn{EXE}'))
 VIZ = os.environ.get('VIZ', str(ROOT / f'extra/viz/target/release/viz{EXE}'))
 
 
+def check_collective_results(directory, shader):
+    source = ROOT / 'tests/compiler/cases/collective_result_values.wyn'
+    target = 'wgsl' if shader.suffix == '.wgsl' else 'spirv'
+    subprocess.run([WYN, 'build', str(source), '-t', target, '-o', str(shader)],
+                   check=True, timeout=120)
+
+    def check(entry, buffers, scalars, outputs):
+        command = [VIZ, 'pipeline', str(shader), '--entry', entry, '--headless', '--no-config']
+        for name, values in buffers.items():
+            path = directory / f'{name}.bin'
+            path.write_bytes(struct.pack(f'<{len(values)}i', *values))
+            command.extend(['--input', f'{name}:{path}'])
+        for name, value in scalars.items():
+            command.extend(['--push-constant', f'{name}:i32={value}'])
+        paths = []
+        for index in range(len(outputs)):
+            name = entry if len(outputs) == 1 else f'result_{index}'
+            path = directory / f'{name}.json'
+            path.unlink(missing_ok=True)
+            command.extend(['--output', f'{name}:{path}'])
+            paths.append(path)
+        subprocess.run(command, check=True, capture_output=True, timeout=60)
+        for path, expected in zip(paths, outputs):
+            assert flatten(json.loads(path.read_text())) == expected, (target, entry, buffers, scalars)
+
+    for xs in ([], [0, -2], [0, 4, -2, 1, 3, 2, 7]):
+        live = [x for x in xs if x > 0]
+        check('postmap', {'xs': xs}, {}, [[x + 3 for x in live]])
+        check('guarded', {'xs': xs}, {'zero': 0},
+              [[sum(100 // x for x in xs if x > bound)] for bound in range(4)])
+        check('epilogue', {'xs': xs}, {}, [[sum(xs) + 1]])
+        check('packed_count', {'xs': xs}, {}, [live, [2 * len(live)]])
+        ys = [8, -1, 9]
+        expected = [x + 4 for x in xs] if len(xs) > 2 else [2*y + 3 for y in ys]
+        check('consume', {'xs': xs, 'ys': ys}, {}, [expected])
+        a = [x + 1 for x in xs] if len(xs) > 2 else [2*y for y in ys]
+        for n in (0, 2):
+            result = a.copy()
+            for k in range(n):
+                result = [x + 1 for x in result] + [k]
+            check('branch_loop', {'xs': xs, 'ys': ys}, {'n': n}, [result])
+    for i in (0, 1):
+        xs = list(range(17, 154))
+        check('selected', {'xs': xs}, {'i': i}, [[xs[0] + i + 1]])
+
+
 def main():
     fixtures = ROOT / 'tests/compiler/cases'
     with tempfile.TemporaryDirectory(prefix='wyn_compaction_') as temporary:
@@ -73,7 +119,8 @@ def main():
                                      (2, [x for x in values if x < 0])]:
                 assert flatten(json.loads(outputs[offset].read_text())) == [len(expected)], target
                 assert flatten(json.loads(outputs[offset + 1].read_text()))[:len(expected)] == expected, target
-            print(f'{target}: 37 compaction GPU cases passed', flush=True)
+            check_collective_results(directory, shader)
+            print(f'{target}: 60 compaction and collective GPU cases passed', flush=True)
 
 
 if __name__ == '__main__':

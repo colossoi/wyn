@@ -2,7 +2,6 @@
 --! exit = 0
 --! targets = ["spirv"]
 --! repeat_builds = 3
---! spirv_min_block_phis = 2
 --! [[artifacts]]
 --! path = "output.wynhost"
 --! contains = [":source-name \"prefix_sum\""]

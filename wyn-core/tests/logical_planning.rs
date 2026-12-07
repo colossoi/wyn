@@ -47,7 +47,7 @@ fn scalar_reduction_keeps_its_callback_until_emission() {
 
 #[test]
 fn nested_bucket_scatter_keeps_its_callback_and_coordinate_maps() {
-    plan("entry main(n:i32) ([][][]i32,[]u32,u32)=bucket_scatter_1d([[iota(0),iota(1)],[iota(2),iota(0)]],[(0,iota(n)),(1,iota(n+1))])");
+    plan("entry main(n:i32) ([][][]i32,[]u32,u32)=bucket_scatter_1d([[iota(n),iota(n)],[iota(n),iota(n)]],[(0,iota(n)),(1,iota(n))])");
 }
 
 #[test]

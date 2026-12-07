@@ -1,0 +1,31 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["spirv", "wgsl"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = [":source-name \"guarded\"", ":source-name \"selected\"", ":source-name \"postmap\"", ":source-name \"epilogue\"", ":source-name \"packed_count\"", ":source-name \"consume\""]
+
+entry postmap(xs: []i32) []i32 = map(|x| x + 3, filter(|x| x > 0, xs))
+
+entry guarded(xs: []i32, zero: i32) (i32, i32, i32, i32) =
+    (reduce((+), zero, map(|x| 100 / x, filter(|x| x > 0, xs))),
+     reduce((+), zero, map(|x| 100 / x, filter(|x| x > 1, xs))),
+     reduce((+), zero, map(|x| 100 / x, filter(|x| x > 2, xs))),
+     reduce((+), zero, map(|x| 100 / x, filter(|x| x > 3, xs))))
+
+entry epilogue(xs: []i32) i32 = reduce((+), 0, xs) + 1
+
+entry packed_count(xs: []i32) ([]i32, i32) =
+    let ys = filter(|x| x > 0, xs) in (ys, length(ys) * 2)
+
+entry selected(xs: [137]i32, i: i32) i32 =
+    [map(|x| x + 1, xs), map(|x| x + 2, xs)][i][0]
+
+entry consume(xs: []i32, ys: []i32) []i32 =
+    let chosen = if length(xs) > 2 then map(|x| x + 1, xs) else map(|y| y * 2, ys) in
+    map(|value| value + 3, chosen)
+
+entry branch_loop(xs: []i32, ys: []i32, n: i32) []i32 =
+    let a = if length(xs) > 2 then map(|x| x+1,xs) else map(|y| y*2,ys) in
+    loop a = a for k < n do
+        map(|i| if i < length(a) then a[i]+1 else k, iota(length(a)+1))

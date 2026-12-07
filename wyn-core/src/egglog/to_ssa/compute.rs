@@ -160,6 +160,7 @@ pub(super) fn lower(
     builder.track_buffer_accesses();
     let (mut locals, mut accesses) = bind_inputs(src, &mut builder, &inputs, &params, body)?;
     let mut arrays = Arrays {
+        input_lengths: None,
         dispatch_bindings: LookupMap::default(),
         inputs,
         parameters: params.iter().enumerate().map(|(index, (symbol, _))| (*symbol, index)).collect(),
@@ -184,6 +185,42 @@ pub(super) fn lower(
         scan_map: None,
         flat_layouts: LookupMap::default(),
     };
+    let mut symbols = src.kernel_input_lengths(name)?;
+    // Region shaders may size loop carries or branch results from an entry
+    // input, even when their expression tree has no direct parameter read.
+    if plan.steps.iter().any(|step| matches!(step, dispatch::Step::Repeat(_) | dispatch::Step::Choose(_))) {
+        for ((symbol, _), input) in params.iter().zip(&arrays.inputs) {
+            if input.storage_binding().is_some()
+                && input.ty.is_runtime_sized_array()
+                && !symbols.contains(symbol)
+            {
+                symbols.push(*symbol);
+            }
+        }
+    }
+    if !symbols.is_empty() {
+        let count = u32::try_from(symbols.len()).map_err(|_| invalid("kernel length count"))?;
+        let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+        let binding = arrays.scratch_binding(&uint, ScalarExpr::U32(count))?;
+        let launch_input = src.kernel_length_input(name)?;
+        let mut inputs = Vec::with_capacity(symbols.len());
+        for symbol in symbols {
+            let input = &arrays.inputs[arrays.parameters[&symbol]];
+            let value = memory::input_length_expr(input)?;
+            if launch_input == Some(symbol)
+                && matches!(
+                    traversal,
+                    Traversal::WorkgroupFilter(_) | Traversal::MaskedLanes { .. }
+                )
+            {
+                dispatch =
+                    reduction::grid_dispatch(arrays.grid, value.clone(), ScalarExpr::U32(launch.groups));
+            }
+            inputs.push((symbol, value));
+        }
+        arrays.input_lengths = Some(memory::InputLengths { binding, inputs });
+        arrays.bind_logical_lengths(&mut builder, &mut locals)?;
+    }
     if let Traversal::RangeScatter { map, .. } = traversal {
         let schedule = src.schedule(body)?;
         let mut extent = None;
@@ -492,7 +529,9 @@ pub(super) fn lower(
                         types::unit(),
                     );
                     copy.track_buffer_accesses();
-                    let (inputs, accesses) = bind_inputs(src, &mut copy, &arrays.inputs, &params, body)?;
+                    let (mut inputs, accesses) =
+                        bind_inputs(src, &mut copy, &arrays.inputs, &params, body)?;
+                    arrays.bind_logical_lengths(&mut copy, &mut inputs)?;
                     let (width, launch) =
                         bindings.copy(src, plan, &inputs, &mut copy, &mut arrays, output)?;
                     let entry = region::finish(
@@ -622,53 +661,6 @@ pub(super) fn lower(
                 _ => return Err(invalid("compute dispatch step")),
             };
             prefix.push(phase);
-        }
-    }
-    let lengths = src.kernel_input_lengths(name)?;
-    if !lengths.is_empty() {
-        let uint = Type::Constructed(TypeName::UInt(32), vec![]);
-        let count = u32::try_from(lengths.len()).map_err(|_| invalid("kernel length count"))?;
-        let binding = arrays.scratch_binding(&uint, ScalarExpr::U32(count))?;
-        let metadata = view(
-            &mut builder,
-            binding,
-            &uint,
-            ValueRef::Const(ConstantValue::U32(count)),
-        )?;
-        let launch_input = src.kernel_length_input(name)?;
-        for (word, symbol) in (0u32..).zip(lengths) {
-            let Some(input) = arrays.parameters.get(&symbol).and_then(|&index| arrays.inputs.get(index))
-            else {
-                return Err(invalid("kernel length parameter"));
-            };
-            let value = memory::input_length_expr(input)?;
-            if launch_input == Some(symbol)
-                && matches!(
-                    traversal,
-                    Traversal::WorkgroupFilter(_) | Traversal::MaskedLanes { .. }
-                )
-            {
-                // Filter tiles share one workgroup and publish the survivor count independently.
-                dispatch =
-                    reduction::grid_dispatch(arrays.grid, value.clone(), ScalarExpr::U32(launch.groups));
-            }
-            let input_binding = input.storage_binding().ok_or_else(|| invalid("kernel length binding"))?;
-            let element = input.ty.elem_type().cloned().ok_or_else(|| invalid("kernel length element"))?;
-            let index = ValueRef::Const(ConstantValue::U32(word));
-            let length = ArrayPlace::Value(metadata).read(&mut builder, index, &uint)?;
-            let bounded = view(&mut builder, input_binding, &element, length)?;
-            locals.insert(symbol, bounded);
-            module.scalar_tasks.push(ScalarTask {
-                stage: shader_name.clone(),
-                destination: ScalarSource::Binding {
-                    set: binding.set,
-                    binding: binding.binding,
-                },
-                offset: word.checked_mul(4).ok_or_else(|| invalid("kernel length offset"))?,
-                ty: ScalarType::U32,
-                value,
-                replaces_dispatch: false,
-            });
         }
     }
     for &(event, upload) in src.host_loop_uploads(body) {
@@ -984,6 +976,29 @@ pub(super) fn lower(
     // must allow the loads, even when the source declaration only exposes an output.
     for (binding, access) in builder.take_buffer_accesses() {
         accesses.entry(binding).and_modify(|old| *old = old.merge(access)).or_insert(access);
+    }
+    if let Some(table) = &arrays.input_lengths {
+        for (stage, access) in prefix
+            .iter()
+            .map(|(phase, _)| (&phase.name, &phase.stage_descriptor_storage_accesses))
+            .chain(std::iter::once((&shader_name, &accesses)))
+        {
+            if access.contains_key(&table.binding) {
+                for (word, (_, value)) in table.inputs.iter().enumerate() {
+                    module.scalar_tasks.push(ScalarTask {
+                        stage: stage.clone(),
+                        destination: ScalarSource::Binding {
+                            set: table.binding.set,
+                            binding: table.binding.binding,
+                        },
+                        offset: u32::try_from(word * 4).map_err(|_| invalid("kernel length offset"))?,
+                        ty: ScalarType::U32,
+                        value: value.clone(),
+                        replaces_dispatch: false,
+                    });
+                }
+            }
+        }
     }
     *next = arrays.next;
     let entry = EntryPoint {

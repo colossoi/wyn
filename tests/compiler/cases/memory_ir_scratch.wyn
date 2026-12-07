@@ -6,7 +6,7 @@
 --! contains = [":source-name \"fresh_scratch\""]
 --! [[host]]
 --! entry = "fresh_scratch"
---! minimum_calls = { "gpu-alloc-uninitialized" = 1 }
+--! uninitialized_scratch = true
 
 entry fresh_scratch(xs:[]i32) ([]i32,[]i32) =
   (xs,scatter(duplicate_scratch(xs),iota(length(xs)),map(|x|x+1,xs)))

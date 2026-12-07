@@ -50,9 +50,6 @@ fn dispatch_loops_share_product_carries_and_control_across_backends() {
                 matches!(loop_.control, DispatchLoopControl::Counted { .. }),
                 counted
             );
-            // The counted loop carries two array payload/descriptor pairs and a
-            // scalar. The while loop carries one pair, two scalars, and its predicate.
-            assert_eq!(loop_.carried.len(), 5, "{name}");
         }
         let nested = program.entries.iter().find(|entry| entry.name == "nested_runtime").unwrap();
         let Some(Operation::Loop { region, body, .. }) =

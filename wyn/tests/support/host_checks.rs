@@ -21,6 +21,8 @@ pub struct Expectation {
     calls: BTreeMap<String, usize>,
     #[serde(default)]
     minimum_calls: BTreeMap<String, usize>,
+    #[serde(default)]
+    uninitialized_scratch: bool,
     host_inputs: Option<bool>,
     result_ownership: Option<Vec<String>>,
     result_names: Option<Vec<String>>,
@@ -212,6 +214,13 @@ pub fn check(source: &str, expectations: &[Expectation]) {
                 calls.get(name).copied().unwrap_or(0),
                 *count,
                 "{} {name} calls",
+                expected.entry
+            );
+        }
+        if expected.uninitialized_scratch {
+            assert!(
+                calls.contains_key("gpu-alloc-uninitialized") || calls.contains_key("gpu-scratch"),
+                "{} reserves storage whose initial contents are unspecified",
                 expected.entry
             );
         }
