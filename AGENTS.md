@@ -1,5 +1,10 @@
 Please treat git submodule directories like wyn-web/wyn as read-only.
 
+Keep Git work, testing, and merges local. Before departing from this workflow,
+ask the user for permission and wait for explicit approval of the specific
+action. This includes pushing to a remote, opening or updating a pull request,
+and triggering remote CI. Approval of a plan does not grant that permission.
+
 Create Git worktrees under `tmp/worktrees/<name>` in the main checkout.
 Preserve registered worktrees during `tmp/` cleanup. Keep `target/` and
 `extra/target/` available for disposable build output.
