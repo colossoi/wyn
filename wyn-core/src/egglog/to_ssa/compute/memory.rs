@@ -1,4 +1,3 @@
-use super::super::values::{element_place, read_element, store};
 use super::{allocation_count, Dimension, Shape};
 use crate::egglog::extract::invalid;
 use crate::egglog::OptimizeError;
@@ -7,11 +6,10 @@ use crate::host::{InitialContents, ScalarTask};
 use crate::interface::lowering::AUTO_STORAGE_SET;
 use crate::interface::publish::{StorageBindingDecl, StorageHost};
 use crate::interface::StorageRole;
-use crate::op::{OpTag, PureViewSource};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::layout::{storage_elem_stride, storage_value_type};
-use crate::ssa::types::{ConstantValue, InstKind, ValueRef};
-use crate::types::{self, Type, TypeName};
+use crate::ssa::types::ValueRef;
+use crate::types::{self, Type};
 use crate::BindingRef;
 
 pub(super) fn bytes(count: ScalarExpr, element: &Type) -> Result<BufferLen, OptimizeError> {
@@ -36,32 +34,6 @@ pub(super) fn bytes(count: ScalarExpr, element: &Type) -> Result<BufferLen, Opti
             Box::new(Expr::Integer(i64::from(stride))),
         ),
     })
-}
-
-pub(in crate::egglog) fn view(
-    builder: &mut FuncBuilder,
-    binding: BindingRef,
-    element: &Type,
-    length: ValueRef,
-) -> Result<ValueRef, OptimizeError> {
-    Ok(builder
-        .push_inst(
-            InstKind::Op {
-                tag: OpTag::StorageView(PureViewSource::Storage(binding)),
-                operands: vec![ValueRef::Const(ConstantValue::U32(0)), length],
-            },
-            types::view_array_with_size(
-                &storage_value_type(element),
-                match length {
-                    ValueRef::Const(ConstantValue::U32(n)) => {
-                        Type::Constructed(TypeName::Size(n as usize), vec![])
-                    }
-                    _ => Type::Constructed(TypeName::SizePlaceholder, vec![]),
-                },
-                types::buffer_tag(binding),
-            ),
-        )?
-        .into())
 }
 
 /// Assigns private storage slots for a compute stage and records their host ABI.
@@ -120,9 +92,9 @@ impl<'a> BindingAllocator<'a> {
         b: &mut FuncBuilder,
         purpose: &str,
     ) -> Result<(ScalarSource, ValueRef), OptimizeError> {
-        let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+        let uint = types::u32();
         let binding = self.allocate(purpose, &uint, bytes(ScalarExpr::U32(1), &uint)?)?;
-        let table = view(b, binding, &uint, ValueRef::Const(ConstantValue::U32(1)))?;
+        let table = b.storage_view(binding, &uint, ValueRef::u32(1))?;
         Ok((
             ScalarSource::Binding {
                 set: binding.set,
@@ -141,12 +113,7 @@ impl<'a> BindingAllocator<'a> {
             return Ok(Dimension::fixed(n));
         }
         let (destination, table) = self.scalar_slot(b, "width")?;
-        let device = read_element(
-            b,
-            table,
-            ValueRef::Const(ConstantValue::U32(0)),
-            &Type::Constructed(TypeName::UInt(32), vec![]),
-        )?;
+        let device = b.read_element(table, ValueRef::u32(0), &types::u32())?;
         self.tasks.push(ScalarTask {
             stage: self.stage.into(),
             destination,
@@ -164,8 +131,8 @@ impl<'a> BindingAllocator<'a> {
         count: ValueRef,
     ) -> Result<ScalarExpr, OptimizeError> {
         let (source, table) = self.scalar_slot(b, "count")?;
-        let place = element_place(b, table, ValueRef::Const(ConstantValue::U32(0)))?;
-        store(b, place, count)?;
+        let place = b.element_place(table, ValueRef::u32(0))?;
+        b.store(place, count)?;
         Ok(ScalarExpr::Read {
             source,
             offset: 0,

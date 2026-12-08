@@ -1,7 +1,6 @@
 //! SSA function builder.
 //!
-//! Thin wrapper around the generic SSA builder that adds Wyn return-type and
-//! place metadata and exposes exactly the surface the egglog elaborator needs.
+//! Builds typed Wyn values, places, and structured control flow on top of the generic SSA builder.
 
 use crate::ast::{Span, TypeName};
 use crate::op::OpTag;
@@ -9,6 +8,10 @@ use crate::ssa;
 use crate::ssa::ir::ValueDef;
 use crate::{BindingRef, LookupMap, ResourceAccess};
 use polytype::Type;
+
+mod control;
+mod memory;
+mod values;
 
 pub use super::ir::BuilderError;
 use super::types::{

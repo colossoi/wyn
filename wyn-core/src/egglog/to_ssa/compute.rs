@@ -1,30 +1,26 @@
 //! Emit unfused compute traversals in region order and publish their storage and logical shapes.
-use super::graphics::{bind_inputs, compute_output_name, input};
-use super::values::{read_element, ScalarScope};
+use super::inputs::{bind_inputs, input};
+use super::values::ScalarScope;
 use crate::ast::Span;
-use crate::egglog::collections::rectangular_axes;
 use crate::egglog::extract::{event_number, invalid, Decode};
 use crate::egglog::OptimizeError;
 use crate::flow::ExecutionModel;
 use crate::host::{
-    Access, ComputePipeline, ComputeStage, DispatchSize, Expr, ModuleInterface, Pipeline, ResultKind,
-    ResultShape, ScalarExpr, ScalarSource, ScalarType, SourceResultBinding,
+    ComputeStage, DispatchSize, Expr, ResultKind, ResultShape, ScalarExpr, ScalarSource, ScalarType,
 };
 use crate::interface::publish::{
-    reconcile_storage_binding_access, EntryInput, EntryOutput, EntryPoint, ModuleInterfacePublish,
-    OutputHost,
+    EntryInput, EntryOutput, EntryPoint, ModulePublisher, OutputHost, OutputResult,
 };
 use crate::interface::results::result_layout_with_storage;
 use crate::interface::{BindingExposure, EntryOutputKind};
-use crate::op::{OpTag, PureViewSource};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::layout::storage_value_type;
-use crate::ssa::types::{ConstantValue, EntryPoint as ShaderEntry, InstKind, Terminator, ValueRef};
+use crate::ssa::types::{ConstantValue, Terminator, ValueRef};
+use crate::types::rectangular_axes;
 use crate::types::{self, Type, TypeExt, TypeName};
 use crate::{BindingRef, EntryId, LookupMap, ResourceAccess};
 use egglog_engine::{Read, TermId};
-use memory::{bytes, view, BindingAllocator};
-use std::num::NonZeroU32;
+use memory::{bytes, BindingAllocator};
 
 mod array_loop;
 mod array_view;
@@ -33,7 +29,7 @@ pub(super) use array_view::Dimension;
 pub(super) use array_view::Shape;
 mod extent;
 mod iteration;
-pub(super) use iteration::{build_private, local as emit_private};
+pub(super) use iteration::local as emit_private;
 mod memory;
 use iteration::TraversalLowering;
 
@@ -97,13 +93,13 @@ impl Target<'_> {
         let binding = match self.destination {
             Destination::Row(row) => return Ok(shape.view(row.data)),
             Destination::Workgroup { id, words } => {
-                return Ok(shape.view(fixed_scratch(b, element, id, words)?))
+                return Ok(shape.view(b.fixed_scratch(element, id, words)?))
             }
             Destination::Buffer(binding) => binding,
             Destination::Scratch => bindings.intermediate(&shape, element)?,
         };
         let length = shape.cells(b)?;
-        Ok(shape.view(view(b, binding, element, length)?))
+        Ok(shape.view(b.storage_view(binding, element, length)?))
     }
 
     fn storage_element(&self) -> &Type {
@@ -116,33 +112,13 @@ impl Target<'_> {
     }
 }
 
-fn fixed_scratch(b: &mut FuncBuilder, ty: &Type, id: u32, n: u32) -> Result<ValueRef, OptimizeError> {
-    let stored = storage_value_type(ty);
-    let view_ty = types::view_array_with_size(
-        &stored,
-        Type::Constructed(TypeName::Size(n as usize), vec![]),
-        types::no_buffer(),
-    );
-    Ok(b.push_inst(
-        InstKind::Op {
-            tag: OpTag::StorageView(PureViewSource::Workgroup { id, count: n }),
-            operands: vec![
-                ValueRef::Const(ConstantValue::U32(0)),
-                ValueRef::Const(ConstantValue::U32(n)),
-            ],
-        },
-        view_ty,
-    )?
-    .into())
-}
 fn serial_stage(
-    module: &mut ModuleInterface,
     name: &str,
     owner: &str,
     local_size: (u32, u32, u32),
     grid: (u32, u32, u32),
-) {
-    let stage = ComputeStage {
+) -> ComputeStage {
+    ComputeStage {
         entry_point: name.into(),
         owner: owner.into(),
         workgroup_size: local_size,
@@ -154,24 +130,19 @@ fn serial_stage(
         },
         dependencies: vec![],
         uses: Default::default(),
-    };
-    module.pipelines.push(Pipeline::Compute(ComputePipeline {
-        stages: vec![stage],
-        bindings: vec![],
-        default_total_threads: NonZeroU32::new(local_size.0 * local_size.1 * local_size.2),
-    }));
+    }
 }
 pub(super) fn empty(
     src: &Decode,
     name: &str,
     id: EntryId,
-    module: &mut ModuleInterface,
-) -> Result<ShaderEntry, OptimizeError> {
+    module: &mut ModulePublisher,
+) -> Result<(), OptimizeError> {
     let mut builder = FuncBuilder::new(vec![], types::unit());
     builder.terminate(Terminator::Return(None))?;
     let &(local_size, grid) = src.physical.geometry.get(name).ok_or_else(|| invalid("compute geometry"))?;
-    serial_stage(module, name, name, local_size, grid);
-    Ok(ShaderEntry {
+    let stage = serial_stage(name, name, local_size, grid);
+    let entry = EntryPoint {
         id,
         name: name.into(),
         body: builder.finish()?,
@@ -183,7 +154,8 @@ pub(super) fn empty(
         stage_descriptor_storage_accesses: Default::default(),
         pipeline_storage_accesses: Default::default(),
         span: Span::generated(),
-    })
+    };
+    Ok(module.add_compute(stage, entry, vec![])?)
 }
 pub(super) fn lower(
     src: &Decode<'_>,
@@ -193,10 +165,9 @@ pub(super) fn lower(
     outputs: TermId,
     expr: TermId,
     id: EntryId,
-    module: &mut ModuleInterface,
+    module: &mut ModulePublisher,
     next: &mut u32,
-    lengths: &mut LookupMap<BindingRef, (usize, Expr)>,
-) -> Result<ShaderEntry, OptimizeError> {
+) -> Result<(), OptimizeError> {
     if !src.graph.read(|db| db.contains("AutomaticGrid", name))? {
         return Err(OptimizeError::Unsupported("authored traversal grid"));
     }
@@ -219,7 +190,6 @@ pub(super) fn lower(
             aliases: Some(*aliases),
         });
     }
-    let index = module.pipelines.len();
     let shader_name = format!("{name}_compute");
     let mut builder = FuncBuilder::new(
         inputs.iter().map(|input| input.ty.clone()).collect(),
@@ -230,7 +200,8 @@ pub(super) fn lower(
     let schedule = src.schedule(region)?;
     let mut scalars = ScalarScope::new(locals);
     let mut published = None;
-    let mut bindings = BindingAllocator::new(&shader_name, next, &mut module.scalar_tasks);
+    let mut tasks = Vec::new();
+    let mut bindings = BindingAllocator::new(&shader_name, next, &mut tasks);
     for ((sym, _), axes) in params.iter().zip(input_axes) {
         if axes.is_empty() {
             continue;
@@ -323,11 +294,11 @@ pub(super) fn lower(
                 scalars.arrays.insert(array, view);
                 array
             } else {
-                read_element(&mut builder, array, ValueRef::Const(ConstantValue::U32(0)), elem)?
+                builder.read_element(array, ValueRef::u32(0), elem)?
             };
             values.push(value);
         }
-        let value = super::values::pack(&mut builder, values)?;
+        let value = builder.pack(values)?;
         scalars.results.insert(site, value);
     }
     let published = if let Some(views) = published {
@@ -388,26 +359,6 @@ pub(super) fn lower(
             ResultShape::default()
         };
         let storage_ty = storage_value_type(element);
-        let output = EntryOutput {
-            ty: if logical.is_array() {
-                types::make_array1(
-                    storage_ty.clone(),
-                    types::array_variant_composite(),
-                    Type::Constructed(TypeName::SizePlaceholder, vec![]),
-                    types::no_buffer(),
-                )
-            } else {
-                storage_ty.clone()
-            },
-            kind: EntryOutputKind::Storage {
-                exposure: BindingExposure::Host(binding),
-            },
-            host: OutputHost {
-                length: Some(bytes(capacity, element)?),
-                elements: Some((index, live.clone())),
-                target: Some(compute_output_name(name, slot, targets.len() > 1)),
-            },
-        };
         let mut layout = result_layout_with_storage(element, &storage_ty);
         let mut element_axes = 0;
         if logical.is_array() {
@@ -436,10 +387,10 @@ pub(super) fn lower(
                 stride,
             };
         }
-        lengths.insert(binding, (index, live));
         let Some(aliases) = target.aliases else {
             return Err(invalid("entry result aliases"));
         };
+        let mut fields = Vec::new();
         for &alias in src.vector(aliases)? {
             let ("SourceField", [ordinal, label, kind]) = src.app(alias)? else {
                 return Err(invalid("source result"));
@@ -450,21 +401,34 @@ pub(super) fn lower(
                 "value" => ResultKind::Value,
                 _ => return Err(invalid("source result kind")),
             };
-            module.source_results.push(SourceResultBinding {
-                entry: owner.into(),
-                name: src.text(*label)?.into(),
-                kind,
-                layout: layout.clone(),
-                element_axes,
-                shape: shape.clone(),
-                result: src.usize(*ordinal)?,
-                pipeline_index: index,
-                set: binding.set,
-                binding: binding.binding,
-            });
+            fields.push((src.usize(*ordinal)?, src.text(*label)?.into(), kind));
         }
-
-        outputs.push(output);
+        outputs.push(EntryOutput {
+            ty: if logical.is_array() {
+                types::make_array1(
+                    storage_ty.clone(),
+                    types::array_variant_composite(),
+                    Type::Constructed(TypeName::SizePlaceholder, vec![]),
+                    types::no_buffer(),
+                )
+            } else {
+                storage_ty.clone()
+            },
+            kind: EntryOutputKind::Storage {
+                exposure: BindingExposure::Host(binding),
+            },
+            host: OutputHost {
+                length: Some(bytes(capacity, element)?),
+                elements: Some(live),
+                result: Some(OutputResult {
+                    layout,
+                    element_axes,
+                    shape,
+                    aliases: fields,
+                }),
+                target: None,
+            },
+        });
     }
     let storage_bindings = bindings.into_declarations();
     builder.terminate(Terminator::Return(None))?;
@@ -475,7 +439,7 @@ pub(super) fn lower(
         accesses.entry(target.binding()?).or_insert(ResourceAccess::Write);
     }
     let &(local_size, grid) = src.physical.geometry.get(name).ok_or_else(|| invalid("compute geometry"))?;
-    serial_stage(module, &shader_name, owner, local_size, grid);
+    let stage = serial_stage(&shader_name, owner, local_size, grid);
     let entry = EntryPoint {
         id,
         name: shader_name.clone(),
@@ -485,37 +449,11 @@ pub(super) fn lower(
         inputs,
         outputs,
         storage_bindings,
-        stage_descriptor_storage_accesses: accesses.clone(),
-        pipeline_storage_accesses: accesses,
+        stage_descriptor_storage_accesses: accesses,
+        pipeline_storage_accesses: Default::default(),
         span: Span::generated(),
     };
-    let mut associations = vec![vec![]; index];
-    associations.push(vec![entry.id]);
-    module
-        .publish_implicit_bindings(&[&entry], &associations, |_| owner)
-        .map_err(|e| OptimizeError::Output(e.to_string()))?;
-    let Pipeline::Compute(pipeline) = &mut module.pipelines[index] else {
-        return Err(invalid("compute pipeline"));
-    };
-    let stage = &mut pipeline.stages[0];
-    for (i, b) in pipeline.bindings.iter().enumerate() {
-        if let Some((set, slot)) = b.slot() {
-            if let Some(access) = entry.stage_descriptor_storage_accesses.get(&BindingRef::new(set, slot)) {
-                stage.uses.record(
-                    i,
-                    match access {
-                        ResourceAccess::Read => Access::ReadOnly,
-                        ResourceAccess::Write => Access::WriteOnly,
-                        ResourceAccess::ReadWrite => Access::ReadWrite,
-                    },
-                );
-            }
-        } else {
-            stage.uses.record(i, Access::ReadOnly);
-        }
-    }
-    reconcile_storage_binding_access(&mut pipeline.bindings, pipeline.stages.iter().map(|s| &s.uses));
-    Ok(entry.into_shader())
+    Ok(module.add_compute(stage, entry, tasks)?)
 }
 
 #[cfg(test)]

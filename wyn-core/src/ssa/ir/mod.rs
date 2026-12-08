@@ -58,6 +58,10 @@ pub enum ValueRef {
 }
 
 impl ValueRef {
+    pub(crate) const fn u32(value: u32) -> Self {
+        Self::Const(ConstantValue::U32(value))
+    }
+
     pub fn as_ssa(self) -> Option<ValueId> {
         match self {
             Self::Ssa(id) => Some(id),
@@ -294,6 +298,7 @@ impl<I, T> Function<I, T> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BuilderError {
+    InvalidOperand(String),
     NoCurrentBlock,
     BlockAlreadyTerminated(BlockId),
     UnterminatedBlock(BlockId),
@@ -302,6 +307,7 @@ pub enum BuilderError {
 impl std::fmt::Display for BuilderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            BuilderError::InvalidOperand(reason) => f.write_str(reason),
             BuilderError::NoCurrentBlock => write!(f, "No current block selected"),
             BuilderError::BlockAlreadyTerminated(id) => {
                 write!(f, "Block {:?} already terminated", id)

@@ -1,10 +1,18 @@
-//! Collection shape queries shared by TLC import and SSA lowering.
-use crate::types::{self, Type, TypeExt, TypeName};
+//! Collection shape queries over tensor and structure-of-arrays types.
+use super::{self as types, Type, TypeExt, TypeName};
 
-/// Tensor dimensions can be grouped in one type node or nested across several.
-pub(super) use crate::interface::array_layout::rectangular_axes;
+/// Tensor dimensions may be grouped in one type node or nested across several.
+pub(crate) fn rectangular_axes(ty: &Type) -> (Vec<&Type>, &Type) {
+    let mut axes = Vec::new();
+    let mut ty = types::strip_existentials(ty);
+    while let Some(tensor) = ty.as_tensor().filter(|_| ty.is_array()) {
+        axes.extend(tensor.dims);
+        ty = tensor.elem;
+    }
+    (axes, ty)
+}
 
-pub(super) fn fixed_collection_size(ty: &Type) -> Option<usize> {
+pub(crate) fn fixed_collection_size(ty: &Type) -> Option<usize> {
     if let Some(fields) = types::as_soa_tuple(ty) {
         let size = fixed_collection_size(&fields[0])?;
         return fields
@@ -19,7 +27,7 @@ pub(super) fn fixed_collection_size(ty: &Type) -> Option<usize> {
     None
 }
 
-pub(super) fn collection_element(ty: &Type) -> Option<Type> {
+pub(crate) fn collection_element(ty: &Type) -> Option<Type> {
     if let Some(tensor) = ty.as_tensor() {
         let mut element = tensor.elem.clone();
         if ty.is_array() {

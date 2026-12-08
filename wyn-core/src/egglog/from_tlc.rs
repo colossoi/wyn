@@ -1,5 +1,5 @@
 //! Import TLC as values and region-owned evaluation events.
-use super::{counted_draw_buffer, GraphicsDraws, Imported, OptimizeError, Program, FUNDAMENTAL_TYPES};
+use super::{GraphicsDraws, Imported, OptimizeError, Program, FUNDAMENTAL_TYPES};
 use crate::ast::Span;
 use crate::binding_layout::{
     extract_io_decoration, extract_sampler_binding, extract_storage_binding, extract_texture_backing,
@@ -162,7 +162,7 @@ impl Import<'_, '_, '_> {
         let member = types::as_soa_tuple(unwrapped).and_then(|fields| fields.first()).unwrap_or(unwrapped);
         if member.is_array() {
             let mut axis = 0_i64;
-            let (dimensions, array) = super::collections::rectangular_axes(member);
+            let (dimensions, array) = crate::types::rectangular_axes(member);
             for dim in dimensions {
                 if let Type::Constructed(TypeName::Size(size), _) = dim {
                     let size =
@@ -177,7 +177,7 @@ impl Import<'_, '_, '_> {
             if unwrapped.is_array() {
                 let leaf = self.ty(array)?;
                 self.sink.add("RectangularLeaf", (value, leaf))?;
-                if super::collections::collection_element(unwrapped).as_ref() == Some(array) {
+                if crate::types::collection_element(unwrapped).as_ref() == Some(array) {
                     self.sink.add("LeafLane", value)?;
                 }
             }
@@ -525,7 +525,7 @@ impl Import<'_, '_, '_> {
                 _ => {}
             }
         }
-        if let Some(DrawBufferOperand::Result { entry, slot }) = counted_draw_buffer(&mut invocation.draw) {
+        if let Some(DrawBufferOperand::Result { entry, slot }) = invocation.draw.counted_buffer_mut() {
             let producer = &draws.producers[entry];
             self.sink.add("DrawOutputLength", (producer.as_str(), *slot as i64))?;
         }
@@ -675,7 +675,7 @@ impl Import<'_, '_, '_> {
         ty: &Type,
     ) -> Result<Value, OptimizeError> {
         let storage = storage_value_type(&types::canonical_storage_buffer_ty(ty));
-        let (axes, leaf) = super::collections::rectangular_axes(&storage);
+        let (axes, leaf) = crate::types::rectangular_axes(&storage);
         if axes.is_empty() {
             return Ok(storage_input);
         }

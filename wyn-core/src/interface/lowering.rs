@@ -145,7 +145,7 @@ pub(crate) fn build_entry_outputs(
                 host: OutputHost {
                     length,
                     target: None,
-                    elements: None,
+                    ..Default::default()
                 },
             }])
         } else {
@@ -173,7 +173,7 @@ pub(crate) fn build_entry_outputs(
                     host: OutputHost {
                         length,
                         target: target_of(attribute).map(str::to_owned),
-                        elements: None,
+                        ..Default::default()
                     },
                 })
             })
@@ -194,7 +194,7 @@ pub(crate) fn build_entry_outputs(
             host: OutputHost {
                 length,
                 target: target_of(first_attr).map(str::to_owned),
-                elements: None,
+                ..Default::default()
             },
         }])
     }

@@ -1,14 +1,13 @@
 //! A contiguous logical array. SSA storage views already carry the base offset.
 //! Dimensions are in elements; the storage ABI alone determines the leaf byte stride.
 use super::super::values::ScalarScope;
-use super::super::values::{binary, element_place, integer_cast, read_item, serial_range, store};
 use super::{invalid, FuncBuilder, OptimizeError};
-use crate::egglog::collections::collection_element;
 use crate::egglog::extract::Decode;
 use crate::host::{ScalarExpr, ScalarType};
-use crate::op::{BinaryOperator, OpTag, PureViewSource};
-use crate::ssa::types::{ConstantValue, InstKind, ValueRef};
-use crate::types::{self, Type, TypeExt, TypeName};
+use crate::op::BinaryOperator;
+use crate::ssa::types::ValueRef;
+use crate::types::collection_element;
+use crate::types::{self, TypeExt};
 use egglog_engine::TermId;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,7 +24,7 @@ impl Dimension {
     }
 
     pub(in crate::egglog::to_ssa) fn fixed(n: u32) -> Self {
-        Self::exact(ScalarExpr::U32(n), ValueRef::Const(ConstantValue::U32(n)))
+        Self::exact(ScalarExpr::U32(n), ValueRef::u32(n))
     }
 }
 
@@ -61,13 +60,7 @@ pub(super) fn product(outer: ScalarExpr, tail: impl Iterator<Item = ScalarExpr>)
 }
 fn cells(b: &mut FuncBuilder, mut n: ValueRef, tail: &[Dimension]) -> Result<ValueRef, OptimizeError> {
     for axis in tail {
-        n = binary(
-            b,
-            BinaryOperator::Multiply,
-            n,
-            axis.device,
-            &Type::Constructed(TypeName::UInt(32), vec![]),
-        )?;
+        n = b.binary(BinaryOperator::Multiply, n, axis.device, &types::u32())?;
     }
     Ok(n)
 }
@@ -97,7 +90,7 @@ impl Shape {
         };
         Self::bind_axes(src, scope, b, (term, sources), value, |b, source, _| {
             let n = scope.value(src, source, b)?;
-            let device = super::super::values::extent_u32(b, n)?;
+            let device = b.extent_u32(n)?;
             Ok(Dimension {
                 device,
                 capacity: None,
@@ -204,27 +197,7 @@ impl ArrayView {
     fn subview(&self, b: &mut FuncBuilder, start: ValueRef, shape: Shape) -> Result<Self, OptimizeError> {
         let offset = cells(b, start, self.shape.inner())?;
         let length = shape.cells(b)?;
-        let ty = b.func().value_ref_type(self.data);
-        let Some(leaf) = ty.elem_type() else {
-            return Err(invalid("view leaf type"));
-        };
-        let Some(backing) = ty.array_buffer() else {
-            return Err(invalid("view buffer"));
-        };
-        let ty = types::view_array_with_size(
-            leaf,
-            Type::Constructed(TypeName::SizePlaceholder, vec![]),
-            backing.clone(),
-        );
-        let data = b
-            .push_inst(
-                InstKind::Op {
-                    tag: OpTag::StorageView(PureViewSource::Inherited),
-                    operands: vec![offset, length, self.data],
-                },
-                ty,
-            )?
-            .into();
+        let data = b.subview(self.data, offset, length)?;
         Ok(shape.view(data))
     }
     pub(in crate::egglog::to_ssa) fn row(
@@ -238,9 +211,9 @@ impl ArrayView {
         let ty = b.func().value_ref_type(self.data);
         if !ty.array_variant().is_some_and(types::is_array_variant_view) {
             let elem = collection_element(&ty).ok_or_else(|| invalid("private array element"))?;
-            return Ok(Some(shape.view(read_item(b, self.data, i, &elem)?)));
+            return Ok(Some(shape.view(b.read_item(self.data, i, &elem)?)));
         }
-        let start = integer_cast(b, i, &Type::Constructed(TypeName::UInt(32), vec![]))?;
+        let start = b.integer_cast(i, &types::u32())?;
         self.subview(b, start, shape).map(Some)
     }
     pub(in crate::egglog::to_ssa) fn slice(
@@ -250,18 +223,17 @@ impl ArrayView {
         width: Dimension,
     ) -> Result<Self, OptimizeError> {
         let shape = Shape::new(width, self.shape.inner().to_vec());
-        let start = integer_cast(b, start, &Type::Constructed(TypeName::UInt(32), vec![]))?;
+        let start = b.integer_cast(start, &types::u32())?;
         let ty = b.func().value_ref_type(self.data);
         if !ty.array_variant().is_some_and(types::is_array_variant_view) {
             let elem = collection_element(&ty).ok_or_else(|| invalid("private slice element"))?;
             let Some(ScalarExpr::U32(cap)) = shape.outer().capacity else {
                 return Err(invalid("private slice capacity"));
             };
-            let value =
-                super::build_private(b, cap as usize, &elem, shape.outer().device, true, |b, i| {
-                    let at = binary(b, BinaryOperator::Add, start, i, &b.func().value_ref_type(start))?;
-                    read_item(b, self.data, at, &elem)
-                })?;
+            let value = b.build_private(cap as usize, &elem, shape.outer().device, true, |b, i| {
+                let at = b.binary(BinaryOperator::Add, start, i, &b.func().value_ref_type(start))?;
+                b.read_item(self.data, at, &elem)
+            })?;
             return Ok(shape.view(value));
         }
         self.subview(b, start, shape)
@@ -276,8 +248,8 @@ impl ArrayView {
         if let Some(row) = self.row(b, i)? {
             return row.copy_from(b, value, source);
         }
-        let p = element_place(b, self.data, i)?;
-        store(b, p, value)
+        let p = b.element_place(self.data, i)?;
+        Ok(b.store(p, value)?)
     }
     pub(super) fn copy_from(
         &self,
@@ -305,29 +277,29 @@ impl ArrayView {
             let Some(leaf) = b.func().value_ref_type(self.data).elem_type().cloned() else {
                 return Err(invalid("view leaf"));
             };
-            return serial_range(b, length, |b, i| {
-                let v = read_item(b, value, i, &leaf)?;
-                let p = element_place(b, self.data, i)?;
-                store(b, p, v)
+            return b.serial_range(length, |b, i| {
+                let v = b.read_item(value, i, &leaf)?;
+                let p = b.element_place(self.data, i)?;
+                Ok(b.store(p, v)?)
             });
         }
         let Some(elem) = collection_element(&b.func().value_ref_type(value)) else {
             return Err(invalid("array row type"));
         };
-        serial_range(b, self.width(), |b, i| {
+        b.serial_range(self.width(), |b, i| {
             let sub = match source {
                 Some(view) => view.shape.clone().view(value).row(b, i)?,
                 None => None,
             };
             let v = match &sub {
                 Some(inner) => inner.data,
-                None => read_item(b, value, i, &elem)?,
+                None => b.read_item(value, i, &elem)?,
             };
             if let Some(field) = field {
                 if let Some(row) = self.row(b, i)? {
                     return row.copy_field(b, v, sub.as_ref(), Some(field));
                 }
-                let item = super::iteration::field(b, v, field)?;
+                let item = b.field(v, field)?;
                 self.write(b, i, item, None)
             } else {
                 self.write(b, i, v, sub.as_ref())

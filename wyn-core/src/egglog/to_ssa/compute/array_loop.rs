@@ -1,10 +1,9 @@
 //! A loop-carried array must remain readable until the entire next value is available.
-use super::super::values::{binary, guard_if, integer_cast, serial_range};
 use super::array_view::Shape;
 use super::*;
-use crate::egglog::collections::rectangular_axes;
 use crate::egglog::region::Event;
 use crate::op::BinaryOperator;
+use crate::types::rectangular_axes;
 
 pub(super) fn lower(
     lowering: &TraversalLowering<'_, '_>,
@@ -44,7 +43,7 @@ pub(super) fn lower(
             return Err(invalid("loop capacity source"));
         }
         let binding = bindings.intermediate(&shape, element)?;
-        let buffer = shape.clone().view(view(b, binding, element, length)?);
+        let buffer = shape.clone().view(b.storage_view(binding, element, length)?);
         match mode {
             "InitializedFrom" => buffer.copy_from(b, init, scalars.arrays.get(&init))?,
             "ScratchLike" => {}
@@ -54,21 +53,20 @@ pub(super) fn lower(
     };
     let carry = allocate(*carry)?;
     let scratch = allocate(*scratch)?;
-    let positive = binary(
-        b,
+    let positive = b.binary(
         BinaryOperator::Greater,
         bound,
         ValueRef::Const(ConstantValue::I32(0)),
         &types::bool_type(),
     )?;
-    let uint = Type::Constructed(TypeName::UInt(32), vec![]);
-    guard_if(b, positive, |b| {
-        let rounds = integer_cast(b, bound, &uint)?;
-        serial_range(b, rounds, |b, i| {
+    let uint = types::u32();
+    b.guard_if(positive, |b| {
+        let rounds = b.integer_cast(bound, &uint)?;
+        b.serial_range(rounds, |b, i| {
             let mut scope = scalars.clone();
             scope.locals.insert(acc, carry.data);
             scope.arrays.insert(carry.data, carry.clone());
-            scope.locals.insert(index, integer_cast(b, i, &it)?);
+            scope.locals.insert(index, b.integer_cast(i, &it)?);
             lowering.fill_region(*body, &mut scope, b, &scratch, bindings)?;
             carry.copy_from(b, scratch.data, Some(&scratch))
         })

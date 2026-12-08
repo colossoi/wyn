@@ -1,5 +1,5 @@
 //! The mid-end owns the egglog graph from TLC import through SSA extraction.
-use crate::host::{DrawCall, DrawCount, GraphicsInvocation};
+use crate::host::GraphicsInvocation;
 use crate::interface::DrawBufferOperand;
 use crate::ssa::builder::BuilderError;
 use crate::types::TypeName;
@@ -8,7 +8,6 @@ use egglog_engine::EGraph;
 use std::marker::PhantomData;
 use wyn_base::timing;
 
-mod collections;
 pub mod cost;
 mod extract;
 mod from_tlc;
@@ -48,32 +47,16 @@ pub enum OptimizeError {
     Output(String),
 }
 
+impl From<crate::interface::publish::DescriptorError> for OptimizeError {
+    fn from(error: crate::interface::publish::DescriptorError) -> Self {
+        Self::Output(error.to_string())
+    }
+}
+
 #[derive(Default)]
 struct GraphicsDraws {
     invocations: Vec<GraphicsInvocation<DrawBufferOperand>>,
     producers: LookupMap<SymbolId, String>,
-}
-
-/// The counted buffer is the command buffer for both kinds of indirect draw.
-fn counted_draw_buffer<B>(draw: &mut DrawCall<B>) -> Option<&mut B> {
-    match draw {
-        DrawCall::Indexed {
-            indices,
-            index_count: DrawCount::BufferLength,
-            ..
-        } => Some(indices),
-        DrawCall::Indirect {
-            commands,
-            draw_count: DrawCount::BufferLength,
-            ..
-        }
-        | DrawCall::IndexedIndirect {
-            commands,
-            draw_count: DrawCount::BufferLength,
-            ..
-        } => Some(commands),
-        _ => None,
-    }
 }
 
 pub struct Program<Stage> {

@@ -908,6 +908,28 @@ impl DrawBufferRef {
 }
 
 impl<B> DrawCall<B> {
+    /// Buffer supplying the element count for a counted draw.
+    pub fn counted_buffer_mut(&mut self) -> Option<&mut B> {
+        match self {
+            DrawCall::Indexed {
+                indices,
+                index_count: DrawCount::BufferLength,
+                ..
+            } => Some(indices),
+            DrawCall::Indirect {
+                commands,
+                draw_count: DrawCount::BufferLength,
+                ..
+            }
+            | DrawCall::IndexedIndirect {
+                commands,
+                draw_count: DrawCount::BufferLength,
+                ..
+            } => Some(commands),
+            _ => None,
+        }
+    }
+
     /// Resolve logical operands once their storage has been selected.
     pub fn try_map_buffers<C, E>(
         &self,

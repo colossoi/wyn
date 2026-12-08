@@ -36,7 +36,7 @@ pub(super) fn count(
         let sym = src.symbol(*sym)?;
         let i = params.iter().position(|(s, _)| *s == sym).ok_or_else(|| invalid("array parameter"))?;
         let binding = inputs[i].storage_binding().ok_or_else(|| invalid("array input binding"))?;
-        return super::super::graphics::input_axis(src, term, binding);
+        return super::super::inputs::input_axis(src, term, binding);
     }
     let (value, ty) = value(src, params, inputs, term)?;
     match ty {

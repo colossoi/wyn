@@ -1,13 +1,8 @@
 //! Bind indexed elements, advance per-lane state, and publish each result in source order.
-use super::super::values::{
-    array_length, binary, guard_if, integer_cast, pack, project_field, read_item, serial_range,
-    storage_cast, tuple, ScalarScope,
-};
-use super::super::values::{element_place, store};
+use super::super::values::ScalarScope;
 use super::array_view::Shape;
 use super::memory::BindingAllocator;
 use super::{ArrayView, Destination, Dimension, Target};
-use crate::egglog::collections::{collection_element, fixed_collection_size};
 use crate::egglog::extract::event_number;
 use crate::egglog::extract::Publication as PlannedPublication;
 use crate::egglog::extract::{invalid, Decode, WriteRoles};
@@ -20,34 +15,10 @@ use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::{ConstantValue, ValueRef};
 use crate::ssa::types::{InstKind, PlaceId};
 use crate::types::{self, Type, TypeExt, TypeName};
+use crate::types::{collection_element, fixed_collection_size};
 use crate::{LookupMap, SymbolId};
 use egglog_engine::TermId;
 use std::borrow::Cow;
-
-fn uint() -> Type {
-    Type::Constructed(TypeName::UInt(32), vec![])
-}
-fn number(n: u32) -> ValueRef {
-    ValueRef::Const(ConstantValue::U32(n))
-}
-fn variable(b: &mut FuncBuilder, value: ValueRef) -> Result<PlaceId, OptimizeError> {
-    let place = b.new_place(b.func().value_ref_type(value));
-    b.push_void_inst(InstKind::Alloca { result: place })?;
-    store(b, place, value)?;
-    Ok(place)
-}
-fn load(b: &mut FuncBuilder, place: PlaceId) -> Result<ValueRef, OptimizeError> {
-    Ok(b.push_inst(InstKind::Load { place }, b.place_elem_ty(place).clone())?.into())
-}
-pub(super) fn field(b: &mut FuncBuilder, value: ValueRef, i: usize) -> Result<ValueRef, OptimizeError> {
-    let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) =
-        b.func().value_ref_type(value)
-    else {
-        return Err(invalid("product field"));
-    };
-    let ty = fields.get(i).ok_or_else(|| invalid("product field index"))?;
-    project_field(b, value, i as u32, ty)
-}
 
 #[derive(Clone, Copy)]
 struct Scope<'a, 'db> {
@@ -119,7 +90,7 @@ impl Scope<'_, '_> {
             let operator =
                 BinaryOperator::try_from(src.text(*op)?).map_err(|_| invalid("combiner operator"))?;
             return Ok((
-                binary(b, operator, *a, *c, &b.func().value_ref_type(*a))?,
+                b.binary(operator, *a, *c, &b.func().value_ref_type(*a))?,
                 Vec::new(),
             ));
         }
@@ -152,13 +123,13 @@ impl Lane<'_, '_, '_> {
             }
             ("StepValue", [n]) => match self.steps.get(src.usize(*n)?) {
                 Some(StepResult::Value(value)) => Ok(*value),
-                Some(StepResult::Guarded(place)) => load(b, *place),
+                Some(StepResult::Guarded(place)) => Ok(b.load(*place)?),
                 None => Err(invalid("lane step result")),
             },
             ("BoundValue", [term]) => self.scope.bound(*term),
             ("RowField", [base, i]) => {
                 let v = self.value(b, *base)?;
-                field(b, v, src.usize(*i)?)
+                Ok(b.field(v, src.usize(*i)?)?)
             }
             ("RepeatIndex", []) => self.repeat.ok_or_else(|| invalid("repeat index")),
             _ => Err(invalid("lane value")),
@@ -172,10 +143,9 @@ impl Lane<'_, '_, '_> {
     ) -> Result<ValueRef, OptimizeError> {
         match self.scope.src.app(source)? {
             ("FromLane", [item]) => self.value(b, *item),
-            ("InclusiveState", [i]) => load(
-                b,
+            ("InclusiveState", [i]) => Ok(b.load(
                 carries.get(self.scope.src.usize(*i)?).ok_or_else(|| invalid("state index"))?.place,
-            ),
+            )?),
             ("ApplySeries", [callback, source]) => {
                 let value = self.published(b, *source, carries)?;
                 self.scope.invoke(b, *callback, vec![value])
@@ -209,7 +179,7 @@ impl Lane<'_, '_, '_> {
     ) -> Result<(), OptimizeError> {
         if let Some((&test, rest)) = tests.split_first() {
             let condition = self.value(b, test)?;
-            guard_if(b, condition, |b| self.predicates(b, rest, body))
+            b.guard_if(condition, |b| self.predicates(b, rest, body))
         } else {
             body(b)
         }
@@ -248,8 +218,7 @@ impl Lane<'_, '_, '_> {
                     _ => return Err(invalid("guarded callback type")),
                 };
                 let (_, result_ty) = types::extract_function_signature(&src.ty(*ty)?);
-                let place = b.new_place(result_ty);
-                b.push_void_inst(InstKind::Alloca { result: place })?;
+                let place = b.alloca(result_ty)?;
                 self.gated(b, *gate, |b| {
                     let value = invoke(b)?;
                     store_private(b, place, value, self.scope.scalars.arrays.get(&value))
@@ -285,7 +254,7 @@ fn init_carries(
         let captures =
             src.vector(*captures)?.iter().map(|t| scope.bound(*t)).collect::<Result<Vec<_>, _>>()?;
         carries.push(Carry {
-            place: variable(b, value)?,
+            place: b.variable(value)?,
             seed: *seed,
             gate: *gate,
             callback: *f,
@@ -306,10 +275,10 @@ fn advance(lane: &Lane<'_, '_, '_>, b: &mut FuncBuilder, carries: &[Carry]) -> R
     } in carries
     {
         lane.gated(b, *gate, |b| {
-            let mut args = vec![load(b, *place)?, lane.value(b, *item)?];
+            let mut args = vec![b.load(*place)?, lane.value(b, *item)?];
             args.extend(captures);
             let value = lane.scope.invoke(b, *f, args)?;
-            store(b, *place, value)
+            Ok(b.store(*place, value)?)
         })?;
     }
     Ok(())
@@ -497,20 +466,20 @@ pub(in crate::egglog::to_ssa) fn local(
         let layout = PrivateLayout::for_field(src, op, site, 0)?;
         let (cap, bounded_dest) = layout.outer()?;
         let actual = b.func().value_ref_type(initial);
-        let (_, leaf) = crate::egglog::collections::rectangular_axes(&actual);
+        let (_, leaf) = crate::types::rectangular_axes(&actual);
         let initial_ty = layout.ty(0, leaf);
         let initial = match scalars.arrays.get(&initial) {
             Some(view) => private_array(b, view, &initial_ty)?,
-            None => storage_cast(b, initial, &initial_ty)?,
+            None => b.storage_cast(initial, &initial_ty)?,
         };
         let elem = collection_element(&initial_ty).ok_or_else(|| invalid("local destination element"))?;
         let backing = types::sized_array(cap, elem.clone());
         let data = if bounded_dest {
-            project_field(b, initial, 0, &backing)?
+            b.project_field(initial, 0, &backing)?
         } else {
-            storage_cast(b, initial, &backing)?
+            b.storage_cast(initial, &backing)?
         };
-        let n = array_length(b, initial)?;
+        let n = b.array_length(initial)?;
         let mut side = Vec::new();
         let fields = match types::strip_existentials(ty) {
             Type::Constructed(TypeName::Tuple(_), fs) => {
@@ -520,21 +489,21 @@ pub(in crate::egglog::to_ssa) fn local(
         };
         let aux = Aux::allocate(b, roles, fields.len(), n, |b, i| {
             let ty = &fields[i];
-            let len = side_extent(src, action, i + 1, &width, &n, number(1))?;
+            let len = side_extent(src, action, i + 1, &width, &n, ValueRef::u32(1))?;
             let (count, bounded, elem) = if let Some(elem) = collection_element(ty) {
                 let (size, bounded) = PrivateLayout::for_field(src, op, site, i + 1)?.outer()?;
                 (size, bounded, elem)
             } else {
                 (1, false, ty.clone())
             };
-            let place = allocate_local(b, count, &elem)?;
+            let place = b.allocate_local(count, &elem)?;
             let data = SideArray::Local(place);
-            let result = if ty.is_array() { place } else { data.element(b, number(0))? };
+            let result = if ty.is_array() { place } else { data.element(b, ValueRef::u32(0))? };
             side.push((result, bounded.then_some(len)));
             Ok(data)
         })?;
         Some((
-            variable(b, data)?,
+            b.variable(data)?,
             n,
             elem,
             action,
@@ -559,14 +528,14 @@ pub(in crate::egglog::to_ssa) fn local(
         publications.push(traversal.publication(src, b, output, None, &[], |b| {
             let layout = PrivateLayout::for_field(src, op, site, i)?;
             let (capacity, bounded) = layout.outer()?;
-            let (axes, leaf) = crate::egglog::collections::rectangular_axes(ty);
+            let (axes, leaf) = crate::types::rectangular_axes(ty);
             let tail = result_tail(&scope, b, site, i, ty, None)?;
             let element = if axes.is_empty() {
                 collection_element(ty).ok_or_else(|| invalid("local result element"))?
             } else {
                 layout.ty(1, leaf)
             };
-            let place = allocate_local(b, capacity, &element)?;
+            let place = b.allocate_local(capacity, &element)?;
             Ok(Items::Local {
                 place,
                 bounded,
@@ -591,13 +560,13 @@ pub(in crate::egglog::to_ssa) fn local(
     )?;
     let mut values = Vec::new();
     if let Some((dest, width, _, _, _, side, bounded_dest, shape)) = write {
-        let value = local_value(b, dest, bounded_dest.then_some(width))?;
+        let value = b.local_value(dest, bounded_dest.then_some(width))?;
         if let Some(shape) = shape {
             scalars.arrays.insert(value, shape.view(value));
         }
         values.push(value);
         for (place, length) in side {
-            values.push(local_value(b, place, length)?);
+            values.push(b.local_value(place, length)?);
         }
     }
     for output in publications {
@@ -615,21 +584,21 @@ pub(in crate::egglog::to_ssa) fn local(
                 ..
             } => {
                 let len = match cursor {
-                    Some(p) => Some(load(b, p)?),
+                    Some(p) => Some(b.load(p)?),
                     None => bounded.then_some(width),
                 };
-                let value = local_value(b, place, len)?;
+                let value = b.local_value(place, len)?;
                 if let Some(n) = len {
                     outer.device = n;
                 }
                 scalars.arrays.insert(value, Shape::new(outer, tail).view(value));
                 value
             }
-            Publication::LocalFinal(p) => load(b, p)?,
+            Publication::LocalFinal(p) => b.load(p)?,
             _ => return Err(invalid("private publication")),
         });
     }
-    pack(b, values)
+    Ok(b.pack(values)?)
 }
 fn result_tail(
     scope: &Scope<'_, '_>,
@@ -639,7 +608,7 @@ fn result_tail(
     storage: &Type,
     mut bindings: Option<&mut BindingAllocator<'_>>,
 ) -> Result<Vec<Dimension>, OptimizeError> {
-    let rank = crate::egglog::collections::rectangular_axes(storage).0.len().max(1);
+    let rank = crate::types::rectangular_axes(storage).0.len().max(1);
     let tail = *scope.src.physical.allocation_tails.get(&(site, field, rank)).ok_or_else(|| {
         OptimizeError::Output(format!("missing allocation tail for site {site} field {field}"))
     })?;
@@ -788,7 +757,7 @@ impl TraversalLowering<'_, '_> {
             };
             let cond = scope.value(b, *c)?;
             use crate::ssa::types::Terminator;
-            let (a, z, merge) = super::super::values::selection(b, cond)?;
+            let (a, z, merge) = b.selection(cond)?;
             for (block, region) in [(a, *yes), (z, *no)] {
                 b.switch_to_block(block)?;
                 self.fill_region(region, &mut scalars.clone(), b, &v, bindings)?;
@@ -904,14 +873,14 @@ impl TraversalLowering<'_, '_> {
                     cursor,
                     ..
                 } => {
-                    let kept = cursor.map(|p| load(b, p)).transpose()?;
+                    let kept = cursor.map(|p| b.load(p)).transpose()?;
                     for view in views {
                         let output = if let Some(n) = kept {
                             let dim = Dimension {
                                 device: n,
                                 capacity: view.shape.outer().capacity.clone(),
                             };
-                            view.slice(b, number(0), dim)?
+                            view.slice(b, ValueRef::u32(0), dim)?
                         } else {
                             view
                         };
@@ -922,7 +891,7 @@ impl TraversalLowering<'_, '_> {
                     return Err(invalid("storage publication"))
                 }
                 Publication::Final { place, targets, seed } => {
-                    let value = load(b, place)?;
+                    let value = b.load(place)?;
                     results.extend(self.publish_value(scalars, seed, b, value, targets, bindings)?);
                 }
             }
@@ -940,12 +909,8 @@ enum WriteTarget<'a> {
 impl WriteTarget<'_> {
     fn element(self, b: &mut FuncBuilder, index: ValueRef, ty: &Type) -> Result<PlaceId, OptimizeError> {
         match self {
-            Self::Storage(view) => element_place(b, view.data, index),
-            Self::Local(place) => {
-                let result = b.new_place(ty.clone());
-                b.push_void_inst(InstKind::PlaceIndex { place, index, result })?;
-                Ok(result)
-            }
+            Self::Storage(view) => Ok(b.element_place(view.data, index)?),
+            Self::Local(place) => Ok(b.place_index(place, index, ty)?),
         }
     }
 }
@@ -965,9 +930,9 @@ impl Lane<'_, '_, '_> {
         match src.app(action)? {
             ("ReplaceAt", [key, item]) | ("AccumulateAt", [key, item, ..]) => {
                 let key = self.value(b, *key)?;
-                let key = integer_cast(b, key, &uint())?;
-                let valid = binary(b, BinaryOperator::Less, key, length, &types::bool_type())?;
-                guard_if(b, valid, |b| {
+                let key = b.integer_cast(key, &types::u32())?;
+                let valid = b.binary(BinaryOperator::Less, key, length, &types::bool_type())?;
+                b.guard_if(valid, |b| {
                     let mut value = self.value(b, *item)?;
                     if let WriteTarget::Storage(target) = dest {
                         if let Some(row) = target.row(b, key)? {
@@ -987,25 +952,25 @@ impl Lane<'_, '_, '_> {
                     }
                     let place = dest.element(b, key, element)?;
                     if let ("AccumulateAt", [_, _, _, f, captures]) = src.app(action)? {
-                        let old = load(b, place)?;
-                        let mut args = vec![storage_cast(b, old, element)?, value];
+                        let old = b.load(place)?;
+                        let mut args = vec![b.storage_cast(old, element)?, value];
                         for &t in src.vector(*captures)? {
                             args.push(self.scope.bound(t)?);
                         }
                         value = self.scope.invoke(b, *f, args)?;
                     }
-                    store(b, place, value)
+                    Ok(b.store(place, value)?)
                 })
             }
             ("RepeatEmissions", [count, steps, child]) => {
                 let n = self.value(b, *count)?;
-                let count = super::super::values::extent_u32(b, n)?;
-                serial_range(b, count, |b, j| {
+                let count = b.extent_u32(n)?;
+                b.serial_range(count, |b, j| {
                     let mut inner = Lane {
                         scope: self.scope,
                         items: self.items.clone(),
                         steps: self.steps.clone(),
-                        repeat: Some(integer_cast(b, j, &types::i32())?),
+                        repeat: Some(b.integer_cast(j, &types::i32())?),
                     };
                     inner.run(b, *steps)?;
                     inner.write(b, *child, dest, length, element, aux, index)
@@ -1023,23 +988,23 @@ impl Lane<'_, '_, '_> {
                 let src_row = self.scope.scalars.arrays.get(&row);
                 let n = match src_row {
                     Some(view) => view.width(),
-                    None => array_length(b, row)?,
+                    None => b.array_length(row)?,
                 };
-                let start = load(b, *cursor)?;
-                let remaining = binary(b, BinaryOperator::Subtract, length, start, &uint())?;
-                let fits = binary(b, BinaryOperator::LessEqual, n, remaining, &types::bool_type())?;
-                guard_if(b, fits, |b| {
-                    let end = binary(b, BinaryOperator::Add, start, n, &uint())?;
-                    store(b, *cursor, end)?;
-                    serial_range(b, n, |b, j| {
-                        let at = binary(b, BinaryOperator::Add, start, j, &uint())?;
+                let start = b.load(*cursor)?;
+                let remaining = b.binary(BinaryOperator::Subtract, length, start, &types::u32())?;
+                let fits = b.binary(BinaryOperator::LessEqual, n, remaining, &types::bool_type())?;
+                b.guard_if(fits, |b| {
+                    let end = b.binary(BinaryOperator::Add, start, n, &types::u32())?;
+                    b.store(*cursor, end)?;
+                    b.serial_range(n, |b, j| {
+                        let at = b.binary(BinaryOperator::Add, start, j, &types::u32())?;
                         let sub = match src_row {
                             Some(view) => view.row(b, j)?,
                             None => None,
                         };
                         let value = match &sub {
                             Some(view) => view.data,
-                            None => read_item(b, row, j, element)?,
+                            None => b.read_item(row, j, element)?,
                         };
                         match dest {
                             WriteTarget::Storage(view) => view.write(b, at, value, sub.as_ref()),
@@ -1050,31 +1015,31 @@ impl Lane<'_, '_, '_> {
                         }
                     })
                 })?;
-                let start = integer_cast(b, start, &types::i32())?;
+                let start = b.integer_cast(start, &types::i32())?;
                 let start = b
                     .push_inst(
                         InstKind::select(ValueRef::Const(ConstantValue::I32(-1)), start, fits),
                         types::i32(),
                     )?
                     .into();
-                let used = b.push_inst(InstKind::select(number(0), n, fits), uint())?.into();
-                let used = integer_cast(b, used, &types::i32())?;
-                let handle = pack(b, vec![start, used])?;
-                let record = pack(b, vec![handle, side])?;
+                let used = b.push_inst(InstKind::select(ValueRef::u32(0), n, fits), types::u32())?.into();
+                let used = b.integer_cast(used, &types::i32())?;
+                let handle = b.pack(vec![start, used])?;
+                let record = b.pack(vec![handle, side])?;
                 let p = records.element(b, index)?;
-                store(b, p, record)
+                Ok(b.store(p, record)?)
             }
             ("AppendAtKey", [key, item]) => {
                 let Aux::Buckets { counts, flag } = aux else {
                     return Err(invalid("bucket publication"));
                 };
                 let key = self.value(b, *key)?;
-                let key = integer_cast(b, key, &uint())?;
+                let key = b.integer_cast(key, &types::u32())?;
                 bounded(b, key, length, *flag, |b| {
                     let place = counts.element(b, key)?;
-                    let offset = load(b, place)?;
-                    let next = binary(b, BinaryOperator::Add, offset, number(1), &uint())?;
-                    store(b, place, next)?;
+                    let offset = b.load(place)?;
+                    let next = b.binary(BinaryOperator::Add, offset, ValueRef::u32(1), &types::u32())?;
+                    b.store(place, next)?;
                     match dest {
                         WriteTarget::Storage(view) => {
                             let row = view.row(b, key)?.ok_or_else(|| invalid("bucket row shape"))?;
@@ -1085,8 +1050,8 @@ impl Lane<'_, '_, '_> {
                         }
                         WriteTarget::Local(_) => {
                             let row = dest.element(b, key, element)?;
-                            let data = load(b, row)?;
-                            let width = array_length(b, data)?;
+                            let data = b.load(row)?;
+                            let width = b.array_length(data)?;
                             let elem =
                                 collection_element(element).ok_or_else(|| invalid("bucket element"))?;
                             bounded(b, offset, width, *flag, |b| {
@@ -1096,8 +1061,8 @@ impl Lane<'_, '_, '_> {
                                     let cap = fixed_collection_size(element)
                                         .ok_or_else(|| invalid("bucket row capacity"))?;
                                     let backing =
-                                        project_field(b, data, 0, &types::sized_array(cap, elem.clone()))?;
-                                    variable(b, backing)?
+                                        b.project_field(data, 0, &types::sized_array(cap, elem.clone()))?;
+                                    b.variable(backing)?
                                 } else {
                                     row
                                 };
@@ -1105,8 +1070,8 @@ impl Lane<'_, '_, '_> {
                                 let v = self.value(b, *item)?;
                                 store_private(b, p, v, self.scope.scalars.arrays.get(&v))?;
                                 if is_bounded {
-                                    let result = local_value(b, target, Some(width))?;
-                                    store(b, row, result)?;
+                                    let result = b.local_value(target, Some(width))?;
+                                    b.store(row, result)?;
                                 }
                                 Ok(())
                             })
@@ -1128,7 +1093,7 @@ enum SideArray {
 impl SideArray {
     fn element(self, b: &mut FuncBuilder, i: ValueRef) -> Result<PlaceId, OptimizeError> {
         match self {
-            Self::View(v) => element_place(b, v, i),
+            Self::View(v) => Ok(b.element_place(v, i)?),
             Self::Local(p) => {
                 let elem = collection_element(b.place_elem_ty(p))
                     .ok_or_else(|| invalid("local output element"))?;
@@ -1138,9 +1103,9 @@ impl SideArray {
     }
 
     fn clear(self, b: &mut FuncBuilder, length: ValueRef) -> Result<(), OptimizeError> {
-        serial_range(b, length, |b, i| {
+        b.serial_range(length, |b, i| {
             let p = self.element(b, i)?;
-            store(b, p, number(0))
+            Ok(b.store(p, ValueRef::u32(0))?)
         })
     }
 }
@@ -1152,13 +1117,13 @@ fn store_private(
     view: Option<&ArrayView>,
 ) -> Result<(), OptimizeError> {
     if b.place_elem_ty(place) == &b.func().value_ref_type(value) {
-        return store(b, place, value);
+        return Ok(b.store(place, value)?);
     }
     let value = match view {
         Some(view) => private_array(b, view, &b.place_elem_ty(place).clone())?,
         None => value,
     };
-    store(b, place, value)
+    Ok(b.store(place, value)?)
 }
 
 fn private_array(b: &mut FuncBuilder, view: &ArrayView, ty: &Type) -> Result<ValueRef, OptimizeError> {
@@ -1173,52 +1138,12 @@ fn private_array(b: &mut FuncBuilder, view: &ArrayView, ty: &Type) -> Result<Val
         fixed_collection_size(ty).ok_or(OptimizeError::Unsupported("unbounded private array"))?;
     let elem = collection_element(ty).ok_or_else(|| invalid("private array element"))?;
     let bounded = ty.array_variant().is_some_and(types::is_array_variant_bounded);
-    build_private(b, capacity, &elem, view.width(), bounded, |b, i| {
+    b.build_private(capacity, &elem, view.width(), bounded, |b, i| {
         match view.row(b, i)? {
             Some(row) => private_array(b, &row, &elem),
-            None => read_item(b, view.data, i, &elem),
+            None => Ok(b.read_item(view.data, i, &elem)?),
         }
     })
-}
-
-pub(in crate::egglog::to_ssa) fn build_private(
-    b: &mut FuncBuilder,
-    capacity: usize,
-    elem: &Type,
-    width: ValueRef,
-    bounded: bool,
-    item: impl FnOnce(&mut FuncBuilder, ValueRef) -> Result<ValueRef, OptimizeError>,
-) -> Result<ValueRef, OptimizeError> {
-    let place = allocate_local(b, capacity, elem)?;
-    serial_range(b, width, |b, i| {
-        let value = item(b, i)?;
-        let dest = WriteTarget::Local(place).element(b, i, elem)?;
-        store(b, dest, value)
-    })?;
-    local_value(b, place, bounded.then_some(width))
-}
-
-fn allocate_local(b: &mut FuncBuilder, n: usize, elem: &Type) -> Result<PlaceId, OptimizeError> {
-    let place = b.new_place(types::sized_array(n, elem.clone()));
-    b.push_void_inst(InstKind::Alloca { result: place })?;
-    Ok(place)
-}
-
-fn local_value(
-    b: &mut FuncBuilder,
-    place: PlaceId,
-    length: Option<ValueRef>,
-) -> Result<ValueRef, OptimizeError> {
-    let data = load(b, place)?;
-    let Some(length) = length else {
-        return Ok(data);
-    };
-    let ty = b.place_elem_ty(place);
-    let size = ty.array_size().ok_or_else(|| invalid("private allocation size"))?.clone();
-    let elem = collection_element(ty).ok_or_else(|| invalid("private allocation element"))?;
-    let bounded = types::make_array1(elem, types::array_variant_bounded(), size, types::no_buffer());
-    let length = integer_cast(b, length, &types::i32())?;
-    tuple(b, vec![data, length], bounded)
 }
 
 enum Aux {
@@ -1239,19 +1164,19 @@ impl Aux {
         roles: WriteRoles,
         fields: usize,
         length: ValueRef,
-        mut field: impl FnMut(&mut FuncBuilder, usize) -> Result<SideArray, OptimizeError>,
+        mut side_array: impl FnMut(&mut FuncBuilder, usize) -> Result<SideArray, OptimizeError>,
     ) -> Result<Self, OptimizeError> {
         match (roles, fields) {
             (WriteRoles::Destination, 0) => Ok(Self::None),
             (WriteRoles::Rows, 1) => Ok(Self::Rows {
-                records: field(b, 0)?,
-                cursor: variable(b, number(0))?,
+                records: side_array(b, 0)?,
+                cursor: b.variable(ValueRef::u32(0))?,
             }),
             (WriteRoles::Buckets, 2) => {
-                let counts = field(b, 0)?;
+                let counts = side_array(b, 0)?;
                 counts.clear(b, length)?;
-                let flag = field(b, 1)?.element(b, number(0))?;
-                store(b, flag, number(0))?;
+                let flag = side_array(b, 1)?.element(b, ValueRef::u32(0))?;
+                b.store(flag, ValueRef::u32(0))?;
                 Ok(Self::Buckets { counts, flag })
             }
             _ => Err(invalid("indexed output arity")),
@@ -1266,10 +1191,10 @@ fn bounded(
     flag: PlaceId,
     body: impl FnOnce(&mut FuncBuilder) -> Result<(), OptimizeError>,
 ) -> Result<(), OptimizeError> {
-    let invalid = binary(b, BinaryOperator::GreaterEqual, i, n, &types::bool_type())?;
-    guard_if(b, invalid, |b| store(b, flag, number(1)))?;
-    let valid = binary(b, BinaryOperator::Less, i, n, &types::bool_type())?;
-    guard_if(b, valid, body)
+    let invalid = b.binary(BinaryOperator::GreaterEqual, i, n, &types::bool_type())?;
+    b.guard_if(invalid, |b| b.store(flag, ValueRef::u32(1)))?;
+    let valid = b.binary(BinaryOperator::Less, i, n, &types::bool_type())?;
+    b.guard_if(valid, body)
 }
 fn coordinates(
     b: &mut FuncBuilder,
@@ -1281,10 +1206,10 @@ fn coordinates(
     if let Some(fields) = types::as_soa_tuple(&b.func().value_ref_type(xs)) {
         let mut items = Vec::with_capacity(fields.len());
         for (i, ty) in fields.iter().enumerate() {
-            let component = project_field(b, xs, i as u32, ty)?;
+            let component = b.project_field(xs, i as u32, ty)?;
             items.push(coordinates(b, values, component, axes, coords)?);
         }
-        return pack(b, items);
+        return Ok(b.pack(items)?);
     }
     for &axis in axes {
         let i = *coords.get(axis).ok_or_else(|| invalid("input axis"))?;
@@ -1297,7 +1222,7 @@ fn coordinates(
         }
         let elem = collection_element(&b.func().value_ref_type(xs))
             .ok_or_else(|| invalid("indexed element type"))?;
-        xs = read_item(b, xs, i, &elem)?;
+        xs = b.read_item(xs, i, &elem)?;
     }
     Ok(xs)
 }
@@ -1326,7 +1251,7 @@ impl Traversal<'_> {
                     } else {
                         let value = scope.value(b, *n)?;
                         Dimension {
-                            device: super::super::values::extent_u32(b, value)?,
+                            device: b.extent_u32(value)?,
                             capacity: None,
                         }
                     }
@@ -1360,7 +1285,7 @@ impl Traversal<'_> {
                 source: *source,
                 direct_step,
                 items: allocate(b)?,
-                cursor: compact.then(|| variable(b, number(0))).transpose()?,
+                cursor: compact.then(|| b.variable(ValueRef::u32(0))).transpose()?,
             }),
             PlannedPublication::Final(i) => {
                 let c = self.carries.get(*i).ok_or_else(|| invalid("final state"))?;
@@ -1439,7 +1364,7 @@ impl Traversal<'_> {
                 };
                 lane.gated(b, *gate, |b| {
                     let value = lane.published(b, *source, carries)?;
-                    let position = if let Some(p) = cursor { load(b, *p)? } else { index };
+                    let position = if let Some(p) = cursor { b.load(*p)? } else { index };
                     match items {
                         Items::Local { place, element, .. } => {
                             let target = WriteTarget::Local(*place).element(b, position, element)?;
@@ -1458,15 +1383,16 @@ impl Traversal<'_> {
                                         Some(i),
                                     )?;
                                 } else {
-                                    let item = if views.len() == 1 { value } else { field(b, value, i)? };
+                                    let item = if views.len() == 1 { value } else { b.field(value, i)? };
                                     view.write(b, position, item, lane.scope.scalars.arrays.get(&item))?;
                                 }
                             }
                         }
                     }
                     if let Some(p) = cursor {
-                        let next = binary(b, BinaryOperator::Add, position, number(1), &uint())?;
-                        store(b, *p, next)?;
+                        let next =
+                            b.binary(BinaryOperator::Add, position, ValueRef::u32(1), &types::u32())?;
+                        b.store(*p, next)?;
                     }
                     Ok(())
                 })?;
@@ -1485,7 +1411,7 @@ impl Traversal<'_> {
                 &mut visit,
             )?;
         } else {
-            serial_range(b, width, |b, i| {
+            b.serial_range(width, |b, i| {
                 let mut values = Cow::Borrowed(scope.scalars);
                 let items = arrays
                     .iter()
@@ -1515,9 +1441,9 @@ fn ranked(
             .zip(axes)
             .map(|(&xs, mapping)| coordinates(b, &mut values, xs, mapping, coords))
             .collect::<Result<_, _>>()?;
-        return visit(b, number(0), items, &values);
+        return visit(b, ValueRef::u32(0), items, &values);
     }
-    serial_range(b, bounds[axis], |b, i| {
+    b.serial_range(bounds[axis], |b, i| {
         coords.push(i);
         let result = ranked(b, scalars, arrays, axes, bounds, coords, visit);
         coords.pop();
@@ -1555,7 +1481,7 @@ impl TraversalLowering<'_, '_> {
         let src = self.src;
         let mut results = Vec::new();
         for (i, target) in targets.iter().enumerate() {
-            let value = if targets.len() == 1 { value } else { field(b, value, i)? };
+            let value = if targets.len() == 1 { value } else { b.field(value, i)? };
             let is_array = types::strip_existentials(&target.ty).is_array();
             let shape = if !is_array {
                 Shape::fixed(1)
@@ -1568,8 +1494,8 @@ impl TraversalLowering<'_, '_> {
             if is_array {
                 dest.copy_from(b, value, Some(&source))?;
             } else {
-                let p = element_place(b, dest.data, number(0))?;
-                store(b, p, value)?;
+                let p = b.element_place(dest.data, ValueRef::u32(0))?;
+                b.store(p, value)?;
             }
             results.push(dest);
         }

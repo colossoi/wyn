@@ -559,6 +559,25 @@ pub(super) struct Decode<'a> {
 }
 
 impl Decode<'_> {
+    pub(super) fn callback_body(
+        &self,
+        callback: TermId,
+    ) -> Result<(Vec<(SymbolId, Type)>, TermId), OptimizeError> {
+        match self.app(callback)? {
+            ("Var", [sym, _]) => {
+                let Some(&definition) = self.definitions.get(sym) else {
+                    return Err(invalid("callback definition"));
+                };
+                self.function_body(definition)
+            }
+            ("Lambda", [_, binders, body]) => Ok((
+                self.vector(*binders)?.iter().map(|b| self.binder(*b)).collect::<Result<Vec<_>, _>>()?,
+                *body,
+            )),
+            _ => Err(invalid("collection callback")),
+        }
+    }
+
     pub(super) fn function_body(
         &self,
         mut region: TermId,

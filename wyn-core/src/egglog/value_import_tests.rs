@@ -275,7 +275,7 @@ fn fundamental_types_round_trip_without_arena_slots() {
 
 #[test]
 fn imported_scalar_literals_keep_integer_limits_and_float_bits() {
-    use crate::egglog::to_ssa::lower_region;
+    use crate::egglog::to_ssa::ScalarScope;
     use crate::ssa::builder::FuncBuilder;
     use crate::ssa::types::{ConstantValue, ValueRef};
     use crate::types::TypeName;
@@ -341,7 +341,7 @@ fn imported_scalar_literals_keep_integer_limits_and_float_bits() {
             physical: &physical,
         };
         let mut builder = FuncBuilder::new(vec![], ty);
-        let value = lower_region(&src, term, &mut builder, &Default::default()).unwrap();
+        let value = ScalarScope::default().region(&src, term, &mut builder).unwrap();
         assert_eq!(value, ValueRef::Const(expected));
     }
 }

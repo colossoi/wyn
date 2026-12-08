@@ -6,6 +6,8 @@
 //! - The type checker (`checker` submodule)
 
 pub mod checker;
+mod collections;
+pub(crate) use collections::{collection_element, fixed_collection_size, rectangular_axes};
 pub mod patterns;
 pub mod run;
 pub(crate) mod size;
@@ -840,6 +842,10 @@ impl TypeExt for Type {
 // =============================================================================
 // Type helper functions
 // =============================================================================
+
+pub(crate) fn u32() -> Type {
+    Type::Constructed(TypeName::UInt(32), vec![])
+}
 
 pub fn i32() -> Type {
     Type::Constructed(TypeName::Int(32), vec![])
