@@ -26,6 +26,8 @@ use egglog_engine::{Read, TermId};
 use memory::{bytes, view};
 use std::num::NonZeroU32;
 
+mod array_loop;
+mod extent;
 mod iteration;
 mod memory;
 use iteration::{emit, publish_value};
@@ -75,6 +77,9 @@ fn device_width(
 }
 
 fn allocation_count(count: ScalarExpr) -> ScalarExpr {
+    if let ScalarExpr::U32(n) = count {
+        return ScalarExpr::U32(n.max(1));
+    }
     ScalarExpr::Apply {
         op: "max".into(),
         ty: ScalarType::U32,
@@ -138,6 +143,23 @@ pub(super) fn lower(
     let mut storage_bindings = Vec::new();
     for (ordinal, &event) in schedule.events.iter().enumerate() {
         let site = event_number(src.dag, event.id)?;
+        if let Some((value, extent, n)) = array_loop::lower(
+            src,
+            event,
+            &scalars,
+            &params,
+            &inputs,
+            &sizes,
+            &mut builder,
+            &shader_name,
+            module,
+            next,
+            &mut storage_bindings,
+        )? {
+            sizes.insert(value, (extent, n));
+            scalars.results.insert(site, value);
+            continue;
+        }
         let Some(&plan) = src.physical.traversals.get(&event.op) else {
             let value =
                 match src.physical.reused_partials.get(&site).and_then(|old| scalars.results.get(old)) {
@@ -239,10 +261,22 @@ pub(super) fn lower(
         extents
     } else {
         let result = scalars.value(src, schedule.result, &mut builder)?;
-        publish_value(&mut builder, result, &targets, &sizes)?
-            .into_iter()
-            .map(|(extent, _)| extent)
-            .collect()
+        publish_value(&mut builder, result, &targets, &sizes, |b, v| {
+            iteration::forwarded_extent(
+                b,
+                v,
+                &scalars,
+                &params,
+                &inputs,
+                &shader_name,
+                module,
+                next,
+                &mut storage_bindings,
+            )
+        })?
+        .into_iter()
+        .map(|(extent, _)| extent)
+        .collect()
     };
     builder.terminate(Terminator::Return(None))?;
     if extents.len() != targets.len() {
@@ -367,4 +401,19 @@ pub(super) fn lower(
     }
     reconcile_storage_binding_access(&mut pipeline.bindings, pipeline.stages.iter().map(|s| &s.uses));
     Ok(entry.into_shader())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_capacity_agrees_with_fixed_storage_aliases() {
+        for (n, expected) in [(0, 4), (7, 28)] {
+            assert_eq!(
+                bytes(allocation_count(ScalarExpr::U32(n)), &types::i32()).unwrap(),
+                crate::host::BufferLen::Fixed { bytes: expected }
+            );
+        }
+    }
 }

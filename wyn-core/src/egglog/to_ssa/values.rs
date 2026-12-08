@@ -23,8 +23,9 @@ pub(in crate::egglog) fn lower_region(
 
 #[derive(Clone, Default)]
 pub(super) struct ScalarScope {
-    locals: LookupMap<SymbolId, ValueRef>,
+    pub(super) locals: LookupMap<SymbolId, ValueRef>,
     pub(super) results: LookupMap<i64, ValueRef>,
+    pub(super) events: LookupMap<TermId, Event>,
     calls: Vec<TermId>,
 }
 
@@ -68,6 +69,7 @@ impl ScalarScope {
         event: Event,
         b: &mut FuncBuilder,
     ) -> Result<ValueRef, OptimizeError> {
+        self.events.insert(event.id, event);
         let [ty] = src.vector(event.types)? else {
             return Err(OptimizeError::Unsupported("scalar event arity"));
         };
@@ -101,6 +103,7 @@ impl ScalarScope {
                         locals: params.into_iter().map(|(symbol, _)| symbol).zip(args).collect(),
                         results: LookupMap::default(),
                         calls,
+                        events: LookupMap::default(),
                     }
                     .region(src, body, b);
                 }
@@ -158,7 +161,11 @@ impl ScalarScope {
             (("WhileLoop", [acc, condition, body]), [init]) => {
                 return self.scalar_loop(src, b, *acc, *init, *body, LoopCondition::Region(*condition));
             }
-            _ => return Err(OptimizeError::Unsupported("operation in scalar region")),
+            ((op, _), _) => {
+                return Err(OptimizeError::Output(format!(
+                    "unsupported scalar region operation {op}"
+                )))
+            }
         };
         Ok(b.push_evaluation(
             InstKind::Op { tag, operands: args },

@@ -1,0 +1,9 @@
+--! command = "build"
+--! exit = 0
+--! args = ["--egglog"]
+--! targets = ["spirv", "wgsl"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = ["gpu-buffer-size","gpu-write-scalar"]
+
+entry main(xs: []i32) []i32 = xs

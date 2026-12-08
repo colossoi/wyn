@@ -13,7 +13,7 @@ use crate::egglog::OptimizeError;
 use crate::host::{InitialContents, ModuleInterface, ScalarExpr, ScalarSource, ScalarType};
 use crate::interface::lowering::AUTO_STORAGE_SET;
 use crate::interface::publish::{EntryInput, StorageBindingDecl, StorageHost};
-use crate::interface::{EntryInputKind, StorageRole};
+use crate::interface::StorageRole;
 use crate::op::BinaryOperator;
 use crate::op::OpTag;
 use crate::ssa::builder::FuncBuilder;
@@ -107,59 +107,12 @@ impl Scope<'_, '_> {
                     .try_into()
                     .map_err(|_| invalid("range width"))?,
             )),
-            ("Param", [sym, ty]) => {
-                let symbol = self.src.symbol(*sym)?;
-                let Some(i) = self.params.iter().position(|(s, _)| *s == symbol) else {
-                    return Err(invalid("scalar width parameter"));
-                };
-                let input = &self.inputs[i];
-                let source = match input.kind {
-                    EntryInputKind::PushConstant { slot } => ScalarSource::PushConstant {
-                        name: input.name.clone(),
-                        offset: slot.offset,
-                    },
-                    _ => {
-                        let Some(slot) = input.descriptor_binding() else {
-                            return Err(invalid("scalar width binding"));
-                        };
-                        ScalarSource::Binding {
-                            set: slot.set,
-                            binding: slot.binding,
-                        }
-                    }
-                };
-                let ty = self.src.ty(*ty)?;
-                let source_ty = if ty == types::i32() {
-                    ScalarType::I32
-                } else if ty == uint() {
-                    ScalarType::U32
-                } else {
-                    return Err(invalid("integer width"));
-                };
-                let value = ScalarExpr::Parameter {
-                    source,
-                    offset: 0,
-                    ty: source_ty,
-                };
-                if source_ty == ScalarType::U32 {
-                    return Ok(value);
-                }
-                Ok(ScalarExpr::Apply {
-                    op: "to-u32".into(),
-                    ty: ScalarType::I32,
-                    args: vec![ScalarExpr::Apply {
-                        op: "max".into(),
-                        ty: ScalarType::I32,
-                        args: vec![value, ScalarExpr::I32(0)],
-                    }],
-                })
-            }
             ("Intrinsic", [_, id, _, args])
                 if self.src.usize(*id)? == catalog().known().length.as_index() =>
             {
                 self.count(self.src.vector(*args)?[0])
             }
-            _ => Err(OptimizeError::Unsupported("host scalar extent")),
+            _ => super::extent::count(self.src, self.scalars, self.params, self.inputs, term),
         }
     }
     fn prior(
@@ -559,7 +512,9 @@ pub(super) fn emit(
     }
     if let Some(i) = final_state {
         let value = load(b, carries.get(i).ok_or_else(|| invalid("final state"))?.0)?;
-        let results = publish_value(b, value, targets, sizes)?;
+        let results = publish_value(b, value, targets, sizes, |b, v| {
+            forwarded_extent(b, v, scalars, params, inputs, stage, module, next, &mut storage)
+        })?;
         return Ok((results, storage));
     }
     let output = if let Some(p) = cursor {
@@ -790,11 +745,34 @@ fn ranked(
     })
 }
 
+pub(super) fn forwarded_extent(
+    b: &mut FuncBuilder,
+    value: ValueRef,
+    scalars: &ScalarScope,
+    params: &[(SymbolId, Type)],
+    inputs: &[EntryInput],
+    stage: &str,
+    module: &mut ModuleInterface,
+    next: &mut u32,
+    storage: &mut Vec<StorageBindingDecl>,
+) -> Result<(OutputExtent, ValueRef), OptimizeError> {
+    let input = params
+        .iter()
+        .zip(inputs)
+        .find(|((symbol, _), _)| scalars.locals.get(symbol) == Some(&value))
+        .map(|(_, input)| input)
+        .ok_or_else(|| invalid("returned collection extent"))?;
+    let count = input_length_expr(input)?;
+    let (n, bindings) = device_width(b, &count, stage, module, next)?;
+    storage.extend(bindings);
+    Ok((OutputExtent::exact(count), n))
+}
 pub(super) fn publish_value(
     b: &mut FuncBuilder,
     value: ValueRef,
     targets: &[Target],
     sizes: &LookupMap<ValueRef, (OutputExtent, ValueRef)>,
+    mut forwarded: impl FnMut(&mut FuncBuilder, ValueRef) -> Result<(OutputExtent, ValueRef), OptimizeError>,
 ) -> Result<Vec<(OutputExtent, ValueRef)>, OptimizeError> {
     let mut results = Vec::new();
     for (i, target) in targets.iter().enumerate() {
@@ -804,12 +782,11 @@ pub(super) fn publish_value(
             (OutputExtent::exact(ScalarExpr::U32(1)), number(1))
         } else if let Some(size) = sizes.get(&value) {
             size.clone()
-        } else {
-            let Some(n) = fixed_collection_size(&b.func().value_ref_type(value)) else {
-                return Err(invalid("returned collection extent"));
-            };
+        } else if let Some(n) = fixed_collection_size(&b.func().value_ref_type(value)) {
             let n = u32::try_from(n).map_err(|_| invalid("array length"))?;
             (OutputExtent::exact(ScalarExpr::U32(n)), number(n))
+        } else {
+            forwarded(b, value)?
         };
         let dest = view(b, target.binding, target.element(), n)?;
         if is_array {

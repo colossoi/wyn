@@ -1,0 +1,11 @@
+--! command = "build"
+--! exit = 0
+--! args = ["--egglog"]
+--! targets = ["spirv", "wgsl"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = ["gpu-alloc (i64 16)","main_compute"]
+
+entry main(xs: [4]i32, rounds: i32) []i32 =
+  loop values = xs for stage < rounds do
+    map(|i| values[(i+1)%4] + stage, iota(4))
