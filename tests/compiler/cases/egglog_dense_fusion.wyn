@@ -1,0 +1,46 @@
+--! command = "build"
+--! exit = 0
+--! args = ["--egglog"]
+--! targets = ["wgsl", "spirv"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = ["twice_compute", "total_compute"]
+--! [[shader]]
+--! entry = "twice"
+--! targets = ["wgsl"]
+--! loop_depths = [0]
+--! [[shader]]
+--! entry = "total"
+--! targets = ["wgsl"]
+--! loop_depths = [0]
+--! [[shader]]
+--! entry = "partial"
+--! targets = ["wgsl"]
+--! loop_depths = [0, 0]
+--! [[shader]]
+--! entry = "retained"
+--! targets = ["wgsl"]
+--! loop_depths = [0, 0, 0, 0]
+--! [[shader]]
+--! entry = "observed"
+--! targets = ["wgsl"]
+--! loop_depths = [0, 0]
+--! [[shader]]
+--! entry = "ordered"
+--! targets = ["wgsl"]
+--! loop_depths = [0, 0]
+--! [[shader]]
+--! entry = "prefix"
+--! targets = ["wgsl"]
+--! loop_depths = [0]
+
+entry twice(xs: []i32) []i32 = map(|y| y*2, map(|x| x+1, xs))
+entry total(xs: []i32) i32 = reduce((+), 0, map(|x| x+1, xs))
+entry partial(xs: []i32) []i32 = map(|y| y+1, map(|x| 10/x, xs))
+entry retained(xs: []i32) ([]i32, []i32) =
+  let ys = map(|x| x+1, xs) in (ys, map(|y| y*2, ys))
+entry observed(xs: []i32) []i32 =
+  let ys = map(|x| x+1, xs) in map(|y| y+ys[0], ys)
+entry ordered(xs: []i32, zs: []i32) []i32 =
+  let ys = map(|x| x+1, xs) in let z = zs[0] in map(|y| y+z, ys)
+entry prefix(xs: []i32) []i32 = scan((+), 0, map(|x| x+1, xs))

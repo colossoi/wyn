@@ -116,6 +116,7 @@ pub fn fuse(mut program: Program<Imported>) -> Result<Program<Fused>, OptimizeEr
             "array rows must have the same shape".into(),
         ));
     }
+    program.graph.parse_and_run_program(None, include_str!("dense_fusion.egg"))?;
     Ok(program.advance())
 }
 

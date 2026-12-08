@@ -1,8 +1,40 @@
 # Taxonomy of fusion
 
-This is a source-programmer's account of Wyn fusion: **what you write, and how the resulting computation is intended to be structured**. It covers the compiler's existing fusion families, their combinations, and useful extensions suggested by Futhark and other compilers. It deliberately does not explain the generic screma representation.
+Fusion depends on **when a value becomes available, which coordinate the consumer uses, and which other uses must survive**. For example, `map(g, map(f, xs))` can pass `f(x)` directly to `g`. In `map(g, filter(p, xs))`, the same substitution also needs a guard. If `g` reads a second array in compacted order, it additionally needs the survivor's rank.
 
-The main examples show the intended transformation. **A dagger (†) marks a current implementation shortcoming**, explained immediately below the example. Aspirations that require additional fusion capabilities are in a separate section. A successful compilation is evidence of generated structure, not a proof of runtime correctness or optimal performance.
+## Coverage at the start of the Screma rewrite
+
+At Wyn commit `0500fc93`, all nine TLC array operations have unfused lowering. A producer and a consumer in the same compute entry can already share one dispatch while running separate loops connected by a storage buffer. The regression baseline for fusion is therefore **loop structure and intermediate storage**, together with the observable output. [TLC import](../wyn-core/src/egglog/from_tlc.rs) · [Compute lowering](../wyn-core/src/egglog/to_ssa/compute.rs) · [Unfused fixtures](../tests/compiler/cases/egglog_unfused_traversals.wyn)
+
+| Value the producer makes available | Consumer that can use it | What a contraction has to preserve |
+|---|---|---|
+| One value per input coordinate (`Map`) | Another lane call, a predicate, a state update, or the key/value computation of a write | Bind the producer result once per coordinate. Preserve alignment of all other inputs, strict captures, and any externally observed result. |
+| Inclusive state at a coordinate (`Scan`) | An output computation or destination update | Supply the globally correct prefix and any original lane values the consumer also needs. A tile-local prefix still needs its carry. |
+| State after the whole domain (`Reduce`) | A scalar epilogue or a later traversal | Completion precedes the consumer. Empty input yields the seed. An array-valued state may have a different length from the traversed input. |
+| An admitted element (`Filter`) | A guarded lane call, another predicate, or a gated state update | Keep rejected-lane work unevaluated. Dense output positions require survivor ranks. A length observer requires the final count. |
+| A completed destination (`Scatter`, `ReduceByIndex`) | A reader of the updated array | Lane producers may supply keys and contributions. Reads of final bins depend on initialization, collisions and all contributing writes. |
+| Ranked bucket writes (`BucketScatter`) | A mapped leaf can supply a predicate, key and item at its mapped coordinates | Preserve axis mappings, capacity, counts and overflow. A full bucket can reject an item while its count still advances. |
+| A bounded row and a side result (`FlatMap`) | A row-local producer, or a consumer of the published row descriptor and side result | Preserve whole-row admission. An oversized row leaves the cursor available to a later row. An empty successful row and a failed reservation have different descriptors. |
+| Repeated emissions (`ScatterRanges`) | An outer producer can prepare the count and state. An inner producer can prepare each address and item. | The inner coordinate restarts for every outer lane. A nonpositive count suppresses the inner callback. Destination bounds and collisions apply to each emission. |
+
+The last two cases explain why “variable output length” alone is too coarse. For example, with room for two items, rows of lengths three and two leave room for the entire second row. Turning those rows into five individual writes changes the result. [Destination actions and serial semantics](../wyn-core/src/egglog/to_ssa/compute/iteration.rs)
+
+### Graphs, scopes and phases
+
+* **Vertical, horizontal and diagonal fusion.** A vertical edge passes a produced element to a consumer. Independent traversals of the same width can fuse horizontally even with different input arrays. In diagonal fusion the consumer uses the producer and the fused traversal also returns a producer result needed elsewhere. For `ys = map(f, xs); (ys, reduce(op, e, ys))`, the array remains observable, but the reduction can consume the very value being stored. With several consumers, check for an intervening use or an alternate dependency path before contracting the group. [Redomap paper, §3](https://futhark-lang.org/publications/array16.pdf) · [T2 graph-reduction paper](https://futhark-lang.org/publications/fhpc13.pdf)
+* **Post-prefix consumers.** The pinned Futhark compiler combines compatible Scremas and treats internally consumed collective outputs specially. Newer upstream code has a separate `scremaPostLambda`. It can bind the prefix and original lane values together once the prefix is ready. An accumulator update in that phase accounts for scan-to-scatter. A destination allocation that depends on the completed scan still introduces a barrier. Wyn's `InclusiveState` can publish a prefix, but the current lane calls run before state updates. A post-prefix callback needs an explicit place in that order. [Pinned fusion rules](../extra/futhark/src/Futhark/Optimise/Fusion/TryFusion.hs) · [Upstream Screma form](https://github.com/diku-dk/futhark/blob/master/src/Futhark/IR/SOACS/SOAC.hs) · [Scan-scatter design](https://futhark-lang.org/blog/2026-03-24-scan-scatter-fusion.html)
+* **Fusion across accumulator scopes.** Futhark handles a mapped nest whose indices and values are flattened before a scatter by moving the updates into the nest. It also combines compatible accumulator scopes when shared accumulators have matching operators and an ordinary input of one scope does not alias an accumulator of the other. For Wyn, sharing the producer traversal and sharing a mutable destination require separate legality checks. [Pinned accumulator fusion rules](../extra/futhark/src/Futhark/Optimise/Fusion/RulesWithAccs.hs)
+* **Nested domains and interchange.** Fusing callbacks within each row preserves the row domain. Flattening rows introduces a new coordinate system and may require segment lengths and offsets. Hashemi also describes interchanging a scan or reduction whose combiner is itself a map, exposing independent inner coordinates, and splitting some already-fused forms before flattening. A legal local fusion can therefore affect the parallelism available at the next nesting level. [Hashemi, §§2 and 6.3](https://futhark-lang.org/student-projects/amir-msc-thesis.pdf)
+
+### Implemented first case of vertical fusion
+
+For `reduce((+), 0, map(f, xs))`, the fused traversal computes `f(x)` once per coordinate and feeds it directly to the state update. The seed and final publication come from the consumer. An inclusive publication uses the same state rule for `scan((+), 0, map(f, xs))`. For `map(g, map(f, xs))`, the second lane call reads the first call's result. In all three cases the producer array disappears. [Egglog rules](../wyn-core/src/egglog/dense_fusion.egg)
+
+The rule accepts an ordered two-event region returning only the consumer result. The consumer must take its width and sole indexed input from the producer's dense publication. A positive proof over callback bodies permits interleaving total arithmetic; the rule also checks any consumer lane captures and state seed it would move. A retained producer, a consumer reading the whole producer array, an intervening ordered read, and an integer division in the producer all keep their separate traversals. Longer chains and additional aligned inputs remain open. [Shader regression cases](../tests/compiler/cases/egglog_dense_fusion.wyn)
+
+## Historical examples and implementation observations
+
+From here onward, the examples, matrix, dagger marks and dispatch counts describe the planner **before** the Screma rewrite. They record restoration targets and proposed extensions. In these sections “current” refers to that earlier implementation. The table above covers the two additional TLC operations absent from the historical matrix.
 
 ## Reading the examples
 
@@ -24,7 +56,7 @@ Three distinctions matter:
 * **Horizontal fusion:** independent operations share an iteration domain and can execute together. Their result arrays may all still need storage.
 * **Scheduling:** one fused computation can still require several GPU dispatches and internal buffers. Eliminating a source-level temporary does not eliminate synchronization scratch.
 
-The normal parallel-entry schedules in this checkout are:
+The earlier planner generated the following parallel-entry schedules:
 
 | Computation | Current generated organization |
 |---|---|
