@@ -346,22 +346,8 @@ impl Import<'_, '_, '_> {
                     }
                     self.sink.add(kind, (interface, expr))?
                 }
-                (None, []) if compute && params.is_empty() && result.ty == types::unit() => {
-                    if !has_events {
-                        self.sink.add("EmptyBody", RawValues(vec![]))?
-                    } else {
-                        self.sink.add("UnitBody", result_region)?
-                    }
-                }
-                (None, [out])
-                    if compute
-                        && out.attribute.is_none()
-                        && params.is_empty()
-                        && out.ty == types::i32()
-                        && result.ty == types::i32() =>
-                {
-                    self.buffer_output(name, BindingRef::new(AUTO_STORAGE_SET, bindings.next_id()), 1)?;
-                    self.sink.add("ReturnBody", result_region)?
+                (None, []) if compute && params.is_empty() && result.ty == types::unit() && !has_events => {
+                    self.sink.add("EmptyBody", RawValues(vec![]))?
                 }
                 (None, _) if decl.entry_kind == EntryKind::Compute => {
                     if decl.buffer_demand {
@@ -470,18 +456,6 @@ impl Import<'_, '_, '_> {
         if entries == 0 {
             return Err(OptimizeError::Output("program has no entries".into()));
         }
-        Ok(())
-    }
-
-    fn buffer_output(&mut self, name: &str, binding: BindingRef, length: i64) -> Result<(), OptimizeError> {
-        let resource = self.sink.add("Resource", (i64::from(binding.set), i64::from(binding.binding)))?;
-        self.sink.set("ComputeOutputBuffer", (name, 0_i64), resource)?;
-        let n = self.sink.base_to_value(length);
-        let one = self.sink.base_to_value(1_i64);
-        let shape = self.vector(vec![n]);
-        let strides = self.vector(vec![one]);
-        let view = self.sink.add("BufferView", (resource, 0_i64, shape, strides))?;
-        self.sink.set("EntryOutput", (name, 0_i64), view)?;
         Ok(())
     }
 
@@ -1177,7 +1151,10 @@ impl Import<'_, '_, '_> {
                 let cond = self.term(cond)?;
                 let (yes_region, yes) = self.scoped(then_branch)?;
                 let (no_region, no) = self.scoped(else_branch)?;
-                if yes_region.events.is_empty() && no_region.events.is_empty() {
+                if yes_region.events.is_empty()
+                    && no_region.events.is_empty()
+                    && crate::builtins::select::supported_type(&term.ty)
+                {
                     latest = cond.latest.max(yes.latest).max(no.latest);
                     self.sink.add("If", (cond.value, yes.value, no.value))?
                 } else {

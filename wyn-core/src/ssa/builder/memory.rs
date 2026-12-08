@@ -63,13 +63,13 @@ impl FuncBuilder {
             return Ok(value);
         }
         if let (
-            Type::Constructed(TypeName::Tuple(_), fields),
-            Type::Constructed(TypeName::Tuple(_), targets),
+            Type::Constructed(from @ (TypeName::Tuple(_) | TypeName::Record(_)), fields),
+            Type::Constructed(to @ (TypeName::Tuple(_) | TypeName::Record(_)), targets),
         ) = (&ty, target)
         {
-            if fields.len() != targets.len() {
+            if from != to || fields.len() != targets.len() {
                 return Err(BuilderError::InvalidOperand(
-                    "expected tuple storage arity".into(),
+                    "expected matching storage product fields".into(),
                 ));
             }
             let mut values = Vec::new();
