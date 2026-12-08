@@ -149,6 +149,9 @@ pub(crate) fn whl_scalar(
         ScalarExpr::F32(bits) => format!("(wyn-f32-bits (u32 {bits}))"),
         ScalarExpr::Bool(b) => if *b { "t" } else { "nil" }.into(),
         ScalarExpr::Local(name) => name.clone(),
+        ScalarExpr::InputDimension { source, axis, .. } => {
+            format!("(u32 (nth {axis} shape-{}))", resolve(source)?.0)
+        }
         ScalarExpr::BufferLength { source, stride } => format!(
             "(i32 (floor (gpu-buffer-size resource-{}) {stride}))",
             resolve(source)?.0
@@ -214,6 +217,11 @@ pub(crate) fn rust_scalar(
         ScalarExpr::Local(name) => {
             let name = format_ident!("{}", name.replace('-', "_"));
             quote!(#name)
+        }
+        ScalarExpr::InputDimension { source, axis, .. } => {
+            let (id, _) = resolve(source)?;
+            let shape = format_ident!("shape_{}", id.0);
+            quote!(#shape[#axis])
         }
         ScalarExpr::BufferLength { source, stride } => {
             let (resource, _) = resolve(source)?;

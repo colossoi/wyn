@@ -20,6 +20,13 @@
 (datatype*
     (Expr
         (Param SymbolId Type)
+        (AxisLength Expr i64)
+        (BufferRows SymbolId i64)
+        (CallerDimension SymbolId i64 Dimensions i64)
+        (CountCast Type Expr)
+        (InitialAxisCapacity i64)
+        (ViewAxisCapacity Expr i64)
+        (MaxAxisCapacity Expr Expr)
         (Var SymbolId Type)
         (Builtin Type i64 i64)
         (BinOp Type BinaryOp)
@@ -76,7 +83,9 @@
 (datatype UsePosition (Argument i64) (UseField UsePosition i64))
 (relation ActiveEventInput (Event UsePosition Expr))
 
+(datatype InputBytes (FixedInputBytes String) (RuntimeInputBytes))
 (datatype ShaderInput
+    (RectangularInput ShaderInput Type InputBytes Exprs)
     (NamedInput ShaderInput String)
     (BackedInput ShaderInput i64 i64)
     (BuiltinInput i64)
@@ -97,6 +106,7 @@
 (sort SourceSlots (Vec SourceSlot))
 (datatype StorageResult (StorageOutput Type i64 i64 SourceSlots))
 (sort StorageResults (Vec StorageResult))
+(function InputAxis (SymbolId i64) Expr :no-merge)
 (datatype Body (KernelBody String Parameters StorageResults Region) (EmptyBody) (UnitBody Region) (ReturnBody Region)
     (VertexBody StageInterface Region) (FragmentBody StageInterface Region))
 (datatype Entry (EntryDef String Body))
@@ -135,7 +145,9 @@
     (TraversalWidth Exprs LaneSteps StateUpdates Publications) Operation)
 
 (sort AxisMappings (Vec Dimensions))
-(datatype WriteDomain (LinearWidth TraversalWidth) (AxisDomain i64 AxisMappings))
+(datatype AxisSource (OperandAxis i64 i64))
+(sort AxisSources (Vec AxisSource))
+(datatype WriteDomain (LinearWidth TraversalWidth) (RankedDomain i64 AxisMappings) (AxisDomain AxisSources AxisMappings))
 (datatype WriteAction
     (ReplaceAt LaneValueRef LaneValueRef)
     (AccumulateAt LaneValueRef LaneValueRef Expr Expr Exprs)
@@ -169,9 +181,6 @@
 (relation LocalArrayValueType (Type))
 (relation StorageShaderParameter (SymbolId))
 (relation ConsumingShaderParameter (SymbolId))
-(relation FixedScalarArrayLength (Type i64))
-(relation ScalarArrayElement (Type Type))
-(relation FixedI32ArrayLength (Type i64))
 (relation IntegerMaxBuiltin (i64 i64))
 (ruleset destination-boundaries)
 (rule ((= r (RegionDef events orders (Result id j))) (= ev (Eval id op args ts))
@@ -287,18 +296,13 @@
 (relation TotalLaneFunction (Expr))
 (relation PartialLaneFunction (Expr))
 (relation TotalLaneValue (Expr))
+(relation LeafLane (Type))
 (relation SharedScalar (Type))
 (SharedScalar (TyBool))
 (SharedScalar (TyI32))
 (SharedScalar (TyU32))
 (SharedScalar (TyF32))
 
-(relation ScalarArrayType (Type))
-(relation RuntimeRowType (Type))
-(relation StridedArrayType (Type))
-(relation StridedArrayElementBytes (Type i64))
-(relation StridedArrayElementType (Type Type))
-(relation StridedProductType (Type))
 
 (function TypeOf (Expr) Type :no-merge)
 (ruleset value-types)
@@ -347,6 +351,5 @@
 (relation LayoutTransformBuiltin (i64))
 
 (relation LengthBuiltin (i64))
-(relation RuntimeCollectionType (Type))
 
 (relation GeneratedResultKernel (String))

@@ -610,6 +610,17 @@ impl WgpuBackend {
 
 impl Backend for WgpuBackend {
     fn validate_parameter(&self, parameter: &Parameter, value: &Value) -> Result<()> {
+        let value = if let Some((buffer, bytes)) = parameter.shaped_buffer(value)? {
+            if self.buffer_size(buffer)? < bytes {
+                return Err(gpu_error(format!(
+                    "{} shape exceeds its buffer capacity",
+                    parameter.name
+                )));
+            }
+            buffer
+        } else {
+            value
+        };
         match parameter.kind.as_str() {
             ":buffer" => {
                 self.buffer(value)?;

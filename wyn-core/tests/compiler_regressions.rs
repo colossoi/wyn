@@ -167,16 +167,21 @@ entry case_5(xs:[][17]i32) []i32=map(|row|if row[0]>0 then reduce((+),0,row) els
         let program = pipeline::lower(&source, CodegenTarget::Portable);
         let results = &program.global_context.pipeline.source_results;
         assert_eq!(results.len(), 1);
-        let mut dimensions = results[0].shape.expressions().len();
+        let dimensions = results[0].shape.expressions().len();
+        let mut element_axes = 0;
         let ResultLayout::Array { element, .. } = &results[0].layout else {
             panic!("source array result");
         };
         let mut layout = element.as_ref();
         while let ResultLayout::Sequence { element, .. } | ResultLayout::Array { element, .. } = layout {
-            dimensions += 1;
+            element_axes += 1;
             layout = element;
         }
         assert_eq!(dimensions, rank, "case_{index}: source array rank");
+        assert_eq!(
+            element_axes, results[0].element_axes,
+            "case_{index}: inline row axes"
+        );
         shaders(program);
     }
 }

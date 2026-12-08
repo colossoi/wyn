@@ -81,8 +81,21 @@ impl Parameter {
                 ":value-layout",
                 ":segmented-rank",
                 ":host-bytes",
+                ":array-shape",
             ],
         )?;
+        if let Some(layout) = options.optional(":array-shape") {
+            let Some((stride, dims)) = layout.list()?.split_first() else {
+                return Err(Error::Invalid("missing array shape layout".into()));
+            };
+            if kind != ":buffer" || stride.u32()? == 0 || dims.is_empty() {
+                return Err(Error::Invalid("invalid rectangular buffer layout".into()));
+            }
+            for n in dims.iter().filter(|n| **n != Value::Nil) {
+                i32::try_from(n.u32()?)
+                    .map_err(|_| Error::Invalid("array dimension exceeds i32".into()))?;
+            }
+        }
         if kind == ":segmented-buffer" && options.get(":segmented-rank")?.u64()? < 2 {
             return Err(Error::Invalid("segmented rank must be at least two".into()));
         }
@@ -125,6 +138,9 @@ impl Parameter {
             }
             return Ok(Value::Number(number.convert(kind)?));
         }
+        if self.shaped_buffer(&value)?.is_some() {
+            return Ok(value);
+        }
         match (&*self.kind, &value) {
             (":segmented-buffer", Value::List(buffers))
                 if buffers.len() as u64 == self.options.get(":segmented-rank")?.u64()?
@@ -137,6 +153,42 @@ impl Parameter {
             _ => return Err(Error::Invalid(format!("{} requires {}", self.name, self.kind))),
         }
         Ok(value)
+    }
+
+    /// Return the backing handle and live byte count of a shaped argument.
+    pub(crate) fn shaped_buffer<'a>(&self, value: &'a Value) -> Result<Option<(&'a Value, u64)>> {
+        let Some(layout) = self.options.optional(":array-shape") else {
+            return Ok(None);
+        };
+        let [buffer, shape] = value.list()? else {
+            return Err(Error::Invalid(format!(
+                "{} expects a buffer and its dimensions",
+                self.name
+            )));
+        };
+        buffer.handle()?;
+        let dimensions = shape.list()?;
+        let (stride, expected) =
+            layout.list()?.split_first().ok_or_else(|| Error::Invalid("missing leaf stride".into()))?;
+        if dimensions.len() != expected.len() {
+            return Err(Error::Invalid(format!("{} has the wrong rank", self.name)));
+        }
+        let mut cells = Some(1u32);
+        let mut empty = false;
+        for (d, declared) in dimensions.iter().zip(expected) {
+            let n = d.u32()?;
+            if n > i32::MAX as u32 || (*declared != Value::Nil && n != declared.u32()?) {
+                return Err(Error::Invalid(format!("{} has an invalid dimension", self.name)));
+            }
+            empty |= n == 0;
+            cells = cells.and_then(|p| p.checked_mul(n));
+        }
+        let cells = if empty {
+            0
+        } else {
+            cells.ok_or_else(|| Error::Invalid("input exceeds device index range".into()))?
+        };
+        Ok(Some((buffer, u64::from(cells) * u64::from(stride.u32()?))))
     }
 
     pub fn minimum_bytes(&self) -> Result<Option<u64>> {

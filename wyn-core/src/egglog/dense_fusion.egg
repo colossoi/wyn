@@ -162,7 +162,7 @@
 ; A returned pair keeps both original slots live. Its field order determines
 ; publication order, even when that differs from callback execution order.
 (relation RetainableOutput (Publication Type))
-(rule ((= p (WriteEach (FullDomain) value)) (ScalarArrayType ty)) ((RetainableOutput p ty)) :ruleset dense-fusion)
+(rule ((= p (WriteEach (FullDomain) value)) (LeafLane ty) (RectangularLeaf ty leaf) (SharedScalar leaf)) ((RetainableOutput p ty)) :ruleset dense-fusion)
 (rule ((= p (FinalValue i)) (SharedScalar ty)) ((RetainableOutput p ty)) :ruleset dense-fusion)
 (relation ReturnedPair (TraversalChain Type Exprs Expr Publication Expr Publication))
 (rule ((ComposedTraversal chain (Screma w xs steps states (vec-of final)))
@@ -172,7 +172,7 @@
        (= edge (MustPrecede a b)) (set-contains edges edge)
        (RegionMember r first) (= first (Eval a producer args ats)) (set-contains visited first)
        (= producer (Screma pw px ps (vec-empty) (vec-of (WriteEach (FullDomain) (FromLane (StepValue 0))))))
-       (ScalarArrayType (vec-get ats 0)) (= left (Result a 0)) (= right (Result b 0)))
+       (= input-type (vec-get ats 0)) (LeafLane input-type) (RectangularLeaf input-type leaf) (SharedScalar leaf) (= left (Result a 0)) (= right (Result b 0)))
       ((ReturnedPair chain ty fields left (WriteEach (FullDomain) (FromLane (StepValue 0))) right final))
       :ruleset dense-fusion)
 (relation ReturnedPublications (TraversalChain Type Publications))

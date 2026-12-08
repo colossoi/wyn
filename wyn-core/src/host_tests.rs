@@ -47,6 +47,7 @@ fn result_program(fields: Vec<(&str, crate::types::Type)>, kind: crate::host::Re
             .into_iter()
             .enumerate()
             .map(|(index, (name, ty))| SourceResultBinding {
+                element_axes: 0,
                 entry: "main".into(),
                 name: name.into(),
                 kind,
@@ -209,6 +210,7 @@ fn map_program(input: &str, alias: bool, push_constant: bool) -> Program {
         pipelines,
         frame_graph,
         source_results: vec![SourceResultBinding {
+            element_axes: 0,
             entry: "main".into(),
             name: "main".into(),
             kind: ResultKind::Value,

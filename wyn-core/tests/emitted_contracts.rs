@@ -1073,7 +1073,14 @@ fn empty_dimensions_keep_logical_counts_and_physical_strides() {
             else {
                 panic!("array result");
             };
-            assert_eq!(*stride, if result.entry == "fields" { 8 } else { 4 });
+            assert_eq!(
+                *stride,
+                match result.entry.as_str() {
+                    "fields" => 8,
+                    "rows" => 0,
+                    _ => 4,
+                }
+            );
             let expected = match result.entry.as_str() {
                 "empty" => 0,
                 "rows" => 3,

@@ -47,7 +47,7 @@ pub fn to_ssa(
         match src.app(*body)? {
             ("EmptyBody", []) => {
                 graphics::publish(std::mem::take(&mut graphics), &mut pipeline, &mut entries)?;
-                entries.push(compute::empty(name, ids.next_id(), &mut pipeline)?);
+                entries.push(compute::empty(&src, name, ids.next_id(), &mut pipeline)?);
             }
             ("KernelBody", [owner, inputs, outputs, expr]) => {
                 graphics::publish(std::mem::take(&mut graphics), &mut pipeline, &mut entries)?;

@@ -5,22 +5,103 @@ use crate::ast::Span;
 use crate::types::Type;
 use crate::{LookupMap, LookupSet, SymbolId};
 use egglog_engine::extract::{Extractor, TreeAdditiveCostModel};
-use egglog_engine::{ast::Literal, EGraph, Term, TermDag, TermId};
+use egglog_engine::{ast::Literal, EGraph, Term, TermDag, TermId, Value};
 use wyn_module_graph::{ModuleId, TextRange};
 
 pub(super) fn invalid(expected: &str) -> OptimizeError {
     OptimizeError::Output(format!("expected {expected} in extracted egglog term"))
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CapacityBasis {
+    Fixed(u32),
+    Domain,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Publication {
+    Each {
+        gate: TermId,
+        source: TermId,
+        compact: bool,
+    },
+    Final(usize),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum WriteRoles {
+    Destination,
+    Rows,
+    Buckets,
+}
+
+pub(super) enum JoinAxis {
+    Constant(u32),
+    ArmLengthsMaxCapacity,
+}
+
 #[derive(Default)]
 pub(super) struct PhysicalPlan {
+    pub(super) write_roles: LookupMap<TermId, WriteRoles>,
+    pub(super) publications: LookupMap<TermId, Publication>,
+    pub(super) allocations: LookupMap<TermId, TermId>,
+    pub(super) private_layouts: LookupMap<(TermId, i64, usize), TermId>,
+    pub(super) side_extents: LookupMap<(TermId, usize), TermId>,
+    pub(super) geometry: LookupMap<String, ((u32, u32, u32), (u32, u32, u32))>,
+    pub(super) local_execution: LookupSet<(TermId, i64)>,
+    pub(super) loop_storage: LookupMap<(TermId, i64), TermId>,
+    pub(super) intermediate: LookupMap<(TermId, i64, usize), Option<(u32, u32)>>,
+    pub(super) input_axes: LookupMap<(TermId, usize), TermId>,
+    pub(super) live_shapes: LookupMap<TermId, TermId>,
+    pub(super) published_axes: LookupMap<(TermId, usize), TermId>,
+    pub(super) returned_fields: LookupMap<TermId, std::collections::BTreeMap<usize, TermId>>,
+    pub(super) direct_rows: LookupMap<(TermId, i64, usize), usize>,
+    pub(super) host_dimensions: LookupMap<(i64, usize, usize), TermId>,
+    pub(super) branch_destinations: LookupSet<(TermId, i64)>,
+    pub(super) forward_calls: LookupMap<(TermId, TermId), TermId>,
+    pub(super) region_writers: LookupSet<(TermId, TermId)>,
+    pub(super) allocation_tails: LookupMap<(i64, usize, usize), TermId>,
     pub(super) reused_partials: LookupMap<i64, i64>,
-    pub(super) loop_carry_domains: LookupSet<(TermId, TermId)>,
-    pub(super) loop_carry_fields: LookupMap<(TermId, TermId), Vec<(usize, usize)>>,
-    pub(super) static_widths: LookupMap<TermId, u32>,
-    pub(super) traversals: LookupMap<TermId, TermId>,
+    pub(super) loop_carry_fields: LookupMap<i64, Vec<(usize, usize)>>,
+    pub(super) branch_axes: LookupMap<i64, std::collections::BTreeMap<usize, JoinAxis>>,
+    pub(super) loop_initial: LookupMap<i64, TermId>,
+    pub(super) invariant_axes: LookupSet<(i64, usize)>,
+    pub(super) loop_capacities: LookupMap<(i64, usize), TermId>,
+    pub(super) spaces: LookupMap<TermId, TermId>,
+    pub(super) output_width: LookupSet<TermId>,
+    pub(super) host_counts: LookupMap<TermId, TermId>,
+    pub(super) publication_capacities: LookupMap<TermId, CapacityBasis>,
+    pub(super) slice_capacities: LookupMap<i64, CapacityBasis>,
     pub(super) strict_operands: LookupMap<TermId, Vec<TermId>>,
     pub(super) schedules: LookupMap<TermId, Schedule>,
+}
+
+impl PhysicalPlan {
+    pub(super) fn field(&self, value: TermId, i: usize, count: usize) -> Result<TermId, OptimizeError> {
+        if count == 1 {
+            return Ok(value);
+        }
+        self.returned_fields
+            .get(&value)
+            .and_then(|fs| fs.get(&i))
+            .copied()
+            .ok_or_else(|| invalid("planned result field"))
+    }
+}
+
+fn facts<const N: usize>(graph: &EGraph, name: &str) -> Result<Vec<[Value; N]>, OptimizeError> {
+    let mut rows = Vec::new();
+    graph.constructor_enodes(name, |r| {
+        rows.push(r.children.try_into().map_err(|_| invalid(name)))
+    })?;
+    rows.into_iter().collect()
+}
+fn mappings<const N: usize>(graph: &EGraph, name: &str) -> Result<Vec<([Value; N], Value)>, OptimizeError> {
+    let mut rows = Vec::new();
+    graph.function_entries(name, |r| {
+        rows.push(r.inputs.try_into().map(|key| (key, r.output)).map_err(|_| invalid(name)))
+    })?;
+    rows.into_iter().collect()
 }
 
 // The extractor computes costs once. Entries and helper definitions share one term DAG.
@@ -33,25 +114,25 @@ pub(super) struct Extracted {
 }
 
 pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeError> {
-    let (Some(entry_sort), Some(symbol_sort), Some(region_sort)) = (
-        graph.get_sort_by_name("Entry"),
-        graph.get_sort_by_name("SymbolId"),
-        graph.get_sort_by_name("Region"),
-    ) else {
-        return Err(invalid("program sorts"));
-    };
-    let Some(plan_sort) = graph.get_sort_by_name("LaneIteration") else {
-        return Err(invalid("iteration plan sort"));
-    };
-    let Some(operation_sort) = graph.get_sort_by_name("Operation") else {
-        return Err(invalid("operation sort"));
-    };
+    let sort = |name: &str| graph.get_sort_by_name(name).ok_or_else(|| invalid(name));
+    let entry_sort = sort("Entry")?;
+    let region_sort = sort("Region")?;
+    let symbol_sort = sort("SymbolId")?;
+    let op_sort = sort("Operation")?;
+    let domain_sort = sort("WriteDomain")?;
+    let expr_sort = sort("Expr")?;
     let extractor = Extractor::compute_costs_from_rootsorts(
         Some(vec![
             entry_sort.clone(),
             region_sort.clone(),
             symbol_sort.clone(),
-            plan_sort.clone(),
+            domain_sort.clone(),
+            sort("ShapeSource")?.clone(),
+            sort("PublishedAxis")?.clone(),
+            sort("LaneSchedule")?.clone(),
+            sort("PrivateAxes")?.clone(),
+            sort("SideExtent")?.clone(),
+            sort("LoopStorage")?.clone(),
         ]),
         graph,
         TreeAdditiveCostModel::default(),
@@ -63,81 +144,219 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
         };
         Ok(id)
     };
-    let mut entry_roots = Vec::with_capacity(graph.get_size("ProgramEntry"));
-    graph.constructor_enodes("ProgramEntry", |row| entry_roots.push(row.children[0]))?;
-    let mut order = LookupMap::default();
-    graph.function_entries("EntryOrder", |row| {
-        order.insert(row.inputs[0], graph.value_to_base::<i64>(row.output));
-    })?;
-    entry_roots.sort_by_key(|e| order.get(e).copied());
+    let num = |v| graph.value_to_base::<i64>(v);
+    let index = |v| usize::try_from(num(v)).map_err(|_| invalid("plan index"));
+    let size = |v| u32::try_from(num(v)).map_err(|_| invalid("plan size"));
+    let mut roots = facts::<1>(graph, "ProgramEntry")?;
+    let order: LookupMap<_, _> =
+        mappings(graph, "EntryOrder")?.into_iter().map(|([e], v)| (e, num(v))).collect();
+    roots.sort_by_key(|[e]| order.get(e).copied());
     let entries: Vec<_> =
-        entry_roots.into_iter().map(|root| extract(root, entry_sort.clone())).collect::<Result<_, _>>()?;
-    let mut roots = Vec::with_capacity(graph.get_size("DefinitionBody"));
-    graph.function_entries("DefinitionBody", |row| roots.push((row.inputs[0], row.output)))?;
+        roots.into_iter().map(|[e]| extract(e, entry_sort.clone())).collect::<Result<_, _>>()?;
     let mut definitions = LookupMap::default();
-    for (symbol, body) in roots {
-        definitions.insert(
-            extract(symbol, symbol_sort.clone())?,
-            extract(body, region_sort.clone())?,
+    for ([s], r) in mappings(graph, "DefinitionBody")? {
+        definitions.insert(extract(s, symbol_sort.clone())?, extract(r, region_sort.clone())?);
+    }
+    let mut plan = PhysicalPlan::default();
+    let action_sort = sort("WriteAction")?;
+    let mut roles = LookupMap::default();
+    for (constructor, role) in [
+        ("DestinationOnly", WriteRoles::Destination),
+        ("ReservedRows", WriteRoles::Rows),
+        ("BucketCounts", WriteRoles::Buckets),
+    ] {
+        graph.constructor_enodes(constructor, |r| {
+            roles.insert(r.eclass, role);
+        })?;
+    }
+    for ([action], role) in mappings(graph, "ActionOutputs")? {
+        plan.write_roles.insert(extract(action, action_sort.clone())?, roles[&role]);
+    }
+    let axes_sort = sort("Exprs")?;
+    for ([op, s, f], layout) in mappings(graph, "PrivateLayout")? {
+        plan.private_layouts.insert(
+            (extract(op, op_sort.clone())?, num(s), index(f)?),
+            extract(layout, sort("PrivateAxes")?.clone())?,
         );
     }
-    let mut plans = Vec::new();
-    graph.function_entries("SelectedIteration", |row| plans.push((row.inputs[0], row.output)))?;
-    let mut widths = LookupMap::default();
-    graph.function_entries("StaticIterationWidth", |row| {
-        widths.insert(row.inputs[0], graph.value_to_base::<i64>(row.output));
-    })?;
-    let mut static_widths = LookupMap::default();
-    let mut traversals = LookupMap::default();
-    for (operation, iteration) in plans {
-        let op = extract(operation, operation_sort.clone())?;
-        if let Some(&n) = widths.get(&operation) {
-            static_widths.insert(op, u32::try_from(n).map_err(|_| invalid("iteration width"))?);
+    for ([a, f], extent) in mappings(graph, "SideOutputExtent")? {
+        plan.side_extents.insert(
+            (extract(a, action_sort.clone())?, index(f)?),
+            extract(extent, sort("SideExtent")?.clone())?,
+        );
+    }
+    for (name, target) in [
+        ("AllocationShape", &mut plan.allocations),
+        ("LiveShape", &mut plan.live_shapes),
+    ] {
+        for ([a], recipe) in mappings(graph, name)? {
+            target.insert(
+                extract(a, expr_sort.clone())?,
+                extract(recipe, sort("ShapeSource")?.clone())?,
+            );
         }
-        traversals.insert(op, extract(iteration, plan_sort.clone())?);
     }
-    let Some(expr_sort) = graph.get_sort_by_name("Expr") else {
-        return Err(invalid("expression sort"));
+    for ([a, d], recipe) in mappings(graph, "PublishedAxisSource")? {
+        plan.published_axes.insert(
+            (extract(a, expr_sort.clone())?, index(d)?),
+            extract(recipe, sort("PublishedAxis")?.clone())?,
+        );
+    }
+    let mut array_types = LookupSet::default();
+    for [t] in facts(graph, "RegularArrayType")? {
+        array_types.insert(extract(t, sort("Type")?.clone())?);
+    }
+    for ([base, field], value) in mappings(graph, "ReturnedField")? {
+        plan.returned_fields
+            .entry(extract(base, expr_sort.clone())?)
+            .or_default()
+            .insert(index(field)?, extract(value, expr_sort.clone())?);
+    }
+    let mut bounds = LookupMap::default();
+    graph.constructor_enodes("FixedBound", |row| {
+        if let [n] = row.children {
+            bounds.insert(row.eclass, size(*n).map(CapacityBasis::Fixed));
+        }
+    })?;
+    graph.constructor_enodes("DomainBound", |row| {
+        bounds.insert(row.eclass, Ok(CapacityBasis::Domain));
+    })?;
+    let bound = |n| {
+        bounds.get(&n).and_then(|r| r.as_ref().ok()).copied().ok_or_else(|| invalid("publication bound"))
     };
-    let mut operands = Vec::new();
-    graph.constructor_enodes("StrictLaneOperand", |row| {
-        operands.push((row.children[0], row.children[1]))
-    })?;
-    let mut strict_operands = LookupMap::<TermId, Vec<TermId>>::default();
-    for (op, term) in operands {
-        let op = extract(op, operation_sort.clone())?;
-        strict_operands.entry(op).or_default().push(extract(term, expr_sort.clone())?);
+    for ([op], n) in mappings(graph, "PublicationCapacity")? {
+        plan.publication_capacities.insert(extract(op, op_sort.clone())?, bound(n)?);
     }
-    let mut domains = Vec::new();
-    graph.constructor_enodes("LoopCarryDomain", |row| {
-        domains.push((row.children[0], row.children[1]))
+    for ([site], n) in mappings(graph, "SliceCapacity")? {
+        plan.slice_capacities.insert(num(site), bound(n)?);
+    }
+    for ([op], d) in mappings(graph, "LaneScheduleFor")? {
+        plan.spaces.insert(
+            extract(op, op_sort.clone())?,
+            extract(d, sort("LaneSchedule")?.clone())?,
+        );
+    }
+    for [op] in facts(graph, "UsesOutputWidth")? {
+        plan.output_width.insert(extract(op, op_sort.clone())?);
+    }
+    for ([x], n) in mappings(graph, "HostCount")? {
+        plan.host_counts.insert(extract(x, expr_sort.clone())?, extract(n, expr_sort.clone())?);
+    }
+    for ([s, f, rank], axes) in mappings(graph, "TailPrefix")? {
+        plan.allocation_tails.insert(
+            (num(s), index(f)?, index(rank)?),
+            extract(axes, axes_sort.clone())?,
+        );
+    }
+    for ([s, f, d], n) in mappings(graph, "HostDimension")? {
+        plan.host_dimensions.insert((num(s), index(f)?, index(d)?), extract(n, expr_sort.clone())?);
+    }
+    for ([op, s, step], f) in mappings(graph, "DirectRowField")? {
+        plan.direct_rows.insert((extract(op, op_sort.clone())?, num(s), index(f)?), index(step)?);
+    }
+    for [op, s] in facts(graph, "BranchDestination")? {
+        plan.branch_destinations.insert((extract(op, op_sort.clone())?, num(s)));
+    }
+    for ([r, op], f) in mappings(graph, "ForwardRowCall")? {
+        plan.forward_calls.insert(
+            (extract(r, region_sort.clone())?, extract(op, op_sort.clone())?),
+            extract(f, expr_sort.clone())?,
+        );
+    }
+    let mut writer_ops = Vec::new();
+    for [op, s] in facts(graph, "OutputWriter")? {
+        writer_ops.push((extract(op, op_sort.clone())? as i64, num(s)));
+    }
+    for [body, op] in facts(graph, "RegionWriter")? {
+        plan.region_writers.insert((extract(body, region_sort.clone())?, extract(op, op_sort.clone())?));
+    }
+    let mut allocated_fields = LookupMap::default();
+    for [s, op, f, rank] in facts(graph, "AllocatesSeries")? {
+        allocated_fields
+            .entry((num(s), extract(op, op_sort.clone())?))
+            .or_insert_with(Vec::new)
+            .push((index(f)?, index(rank)?));
+    }
+    for [op, term] in facts(graph, "StrictLaneOperand")? {
+        plan.strict_operands
+            .entry(extract(op, op_sort.clone())?)
+            .or_default()
+            .push(extract(term, expr_sort.clone())?);
+    }
+    for [s, f, n] in facts(graph, "FixedCarryField")? {
+        plan.loop_carry_fields.entry(num(s)).or_default().push((index(f)?, index(n)?));
+    }
+    for [s, d, n] in facts(graph, "ConstantJoinAxis")? {
+        plan.branch_axes.entry(num(s)).or_default().insert(index(d)?, JoinAxis::Constant(size(n)?));
+    }
+    for [s, d] in facts(graph, "JoinArmLengthsMaxCapacity")? {
+        plan.branch_axes.entry(num(s)).or_default().insert(index(d)?, JoinAxis::ArmLengthsMaxCapacity);
+    }
+    for ([s], v) in mappings(graph, "LoopShapeInitial")? {
+        plan.loop_initial.insert(num(s), extract(v, expr_sort.clone())?);
+    }
+    for [s, d] in facts(graph, "InvariantAxis")? {
+        plan.invariant_axes.insert((num(s), index(d)?));
+    }
+    for ([s, d], n) in mappings(graph, "LoopCapacity")? {
+        plan.loop_capacities.insert((num(s), index(d)?), extract(n, expr_sort.clone())?);
+    }
+    for ([s], v) in mappings(graph, "ReusedPartial")? {
+        plan.reused_partials.insert(num(s), num(v));
+    }
+    for [op, s] in facts(graph, "LocalExecution")? {
+        plan.local_execution.insert((extract(op, op_sort.clone())?, num(s)));
+    }
+    let mut sizes = LookupMap::default();
+    graph.constructor_enodes("Grid", |row| {
+        if let [x, y, z] = row.children {
+            sizes.insert(row.eclass, (num(*x), num(*y), num(*z)));
+        }
     })?;
-    let mut loop_carry_domains = LookupSet::default();
-    let binder_sort = graph.get_sort_by_name("Binder").ok_or_else(|| invalid("binder sort"))?;
-    for (body, binder) in domains {
-        loop_carry_domains.insert((
-            extract(body, region_sort.clone())?,
-            extract(binder, binder_sort.clone())?,
+    let grid = |id| -> Result<_, OptimizeError> {
+        let (x, y, z) = sizes[&id];
+        let axis = |n| u32::try_from(n).map_err(|_| invalid("grid dimension"));
+        Ok((axis(x)?, axis(y)?, axis(z)?))
+    };
+    let mut geometries = LookupMap::default();
+    graph.constructor_enodes("StageGrid", |row| {
+        if let [local, dispatch] = row.children {
+            geometries.insert(row.eclass, (*local, *dispatch));
+        }
+    })?;
+    for ([name], g) in mappings(graph, "ComputeGeometry")? {
+        let (local, dispatch) = geometries[&g];
+        plan.geometry.insert(
+            graph.value_to_base::<egglog_engine::sort::S>(name).as_str().to_owned(),
+            (grid(local)?, grid(dispatch)?),
+        );
+    }
+    for ([s, d], term) in mappings(graph, "InputAxis")? {
+        plan.input_axes.insert(
+            (extract(s, symbol_sort.clone())?, index(d)?),
+            extract(term, expr_sort.clone())?,
+        );
+    }
+    let mut words = Vec::new();
+    for ([op, s, f], n) in mappings(graph, "ScratchWords")? {
+        words.push((extract(op, op_sort.clone())? as i64, num(s), num(f), num(n)));
+    }
+    let mut loops = Vec::new();
+    for ([op, s, producer], buffers) in mappings(graph, "LoopStorageFor")? {
+        loops.push((
+            extract(op, op_sort.clone())?,
+            num(s),
+            extract(producer, op_sort.clone())?,
+            extract(buffers, sort("LoopStorage")?.clone())?,
         ));
     }
-    let mut fields = Vec::new();
-    graph.constructor_enodes("LoopCarryField", |row| {
-        fields.push((
-            row.children[0],
-            row.children[1],
-            graph.value_to_base::<i64>(row.children[2]),
-            graph.value_to_base::<i64>(row.children[3]),
-        ))
-    })?;
-    let mut loop_carry_fields = LookupMap::<_, Vec<_>>::default();
-    for (body, binder, field, from) in fields {
-        let key = (
-            extract(body, region_sort.clone())?,
-            extract(binder, binder_sort.clone())?,
-        );
-        let field = usize::try_from(field).map_err(|_| invalid("loop carry field"))?;
-        let from = usize::try_from(from).map_err(|_| invalid("loop carry source field"))?;
-        loop_carry_fields.entry(key).or_default().push((field, from));
+    let mut type_fields = LookupMap::default();
+    for [t, i, _] in facts(graph, "TupleComponent")? {
+        let len = index(i)? + 1;
+        type_fields
+            .entry(extract(t, sort("Type")?.clone())?)
+            .and_modify(|n: &mut usize| *n = (*n).max(len))
+            .or_insert(len);
     }
     let mut ranges = LookupMap::default();
     graph.constructor_enodes("SourceRange", |row| {
@@ -168,28 +387,165 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
             }
         }
     }
-    let mut reused_partials = LookupMap::default();
-    graph.function_entries("ReusedPartial", |row| {
-        reused_partials.insert(
-            graph.value_to_base::<i64>(row.inputs[0]),
-            graph.value_to_base::<i64>(row.output),
-        );
+    plan.schedules = plan_schedules(graph, &dag, entries.iter().chain(definitions.values()).copied())?;
+    graph.update(|mut db| {
+        use egglog_engine::Write;
+        for &key in &writer_ops {
+            db.add("WitnessWriterOp", key)?;
+        }
+        Ok(())
     })?;
-    let physical = PhysicalPlan {
-        loop_carry_domains,
-        loop_carry_fields,
-        reused_partials,
-        static_widths,
-        traversals,
-        strict_operands,
-        schedules: plan_schedules(graph, &dag, entries.iter().chain(definitions.values()).copied())?,
-    };
+    graph.parse_and_run_program(
+        None,
+        "(run-schedule (run selected-writer-ranks) (run selected-writer-numbers) (run selected-writers))",
+    )?;
+    let index = |v| usize::try_from(graph.value_to_base::<i64>(v)).map_err(|_| invalid("witness index"));
+    for [r, site] in facts(graph, "WitnessReturnedWriter")? {
+        plan.schedules.get_mut(&index(r)?).ok_or_else(|| invalid("writer region"))?.returned_writer =
+            Some(index(site)?);
+    }
+    graph.update(|mut db| {
+        use egglog_engine::Write;
+        Ok((|| -> Result<(), OptimizeError> {
+            for &w in &words {
+                db.add("WitnessWords", w)?;
+            }
+            for &(op, s, producer, buffers) in &loops {
+                let (_, args) = app(&dag, op)?;
+                db.add(
+                    "WitnessLoopCandidate",
+                    (op as i64, s, args[2] as i64, producer as i64, buffers as i64),
+                )?;
+            }
+            for (&r, schedule) in &plan.schedules {
+                let mut i = 0i64;
+                for event in &schedule.events {
+                    if Some(event.id) == schedule.returned_writer {
+                        continue;
+                    }
+                    let s = event_number(&dag, event.id)?;
+                    if !plan.spaces.contains_key(&event.op)
+                        && !plan.branch_destinations.contains(&(event.op, s))
+                    {
+                        continue;
+                    }
+                    let [ty] = vector(&dag, event.types)? else {
+                        continue;
+                    };
+                    let count = type_fields.get(ty).copied().unwrap_or(1);
+                    for f in 0..count {
+                        db.add("WitnessField", (r as i64, i, s, event.op as i64, f as i64))?;
+                        i += 1;
+                    }
+                }
+            }
+            Ok(())
+        })())
+    })??;
+    graph.parse_and_run_program(
+        None,
+        "(run-schedule (run storage-costs) (run zero-costs) (saturate selected-storage))",
+    )?;
+    let n = |v| graph.value_to_base::<i64>(v);
+    for [r, s, f] in facts(graph, "WitnessBuffer")? {
+        plan.intermediate.insert((n(r) as usize, n(s), n(f) as usize), None);
+    }
+    for [r, s, f, id, w] in facts(graph, "WitnessShared")? {
+        plan.intermediate.insert(
+            (n(r) as usize, n(s), n(f) as usize),
+            Some((n(id) as u32, n(w) as u32)),
+        );
+    }
+    for [op, s, buffers] in facts(graph, "WitnessCopyBack")? {
+        plan.loop_storage.insert((n(op) as usize, n(s)), n(buffers) as usize);
+    }
+    for &entry in &entries {
+        let ("EntryDef", [name, body]) = app(&dag, entry)? else {
+            return Err(invalid("entry"));
+        };
+        if let ("KernelBody", [_, _, outputs, root]) = app(&dag, *body)? {
+            let mut region = *root;
+            loop {
+                let schedule = plan.schedules.get(&region).ok_or_else(|| invalid("kernel region"))?;
+                if let ("Lambda", [_, _, inner]) = app(&dag, schedule.result)? {
+                    region = *inner;
+                    continue;
+                }
+                if schedule.returned_writer.is_none() {
+                    let outputs = vector(&dag, *outputs)?;
+                    for (i, &out) in outputs.iter().enumerate() {
+                        let ("StorageOutput", [t, ..]) = app(&dag, out)? else {
+                            return Err(invalid("storage output"));
+                        };
+                        if !array_types.contains(t) {
+                            continue;
+                        }
+                        let operand = plan.field(schedule.result, i, outputs.len())?;
+                        if !plan.allocations.contains_key(&operand) {
+                            return Err(OptimizeError::Output(format!(
+                                "{}: no allocation shape for output {i} ({})",
+                                dag.to_string(*name),
+                                dag.to_string(operand)
+                            )));
+                        }
+                    }
+                }
+                for event in &schedule.events {
+                    let site = event_number(&dag, event.id)?;
+                    if let ("ApplyWrites", [_, _, _, initial, _]) = app(&dag, event.op)? {
+                        if !plan.allocations.contains_key(initial) {
+                            return Err(OptimizeError::Output(format!(
+                                "{}: no allocation shape for indexed destination at site {site} ({})",
+                                dag.to_string(*name),
+                                dag.to_string(*initial)
+                            )));
+                        }
+                    }
+                    for &(field, rank) in allocated_fields.get(&(site, event.op)).into_iter().flatten() {
+                        if !plan.allocation_tails.contains_key(&(site, field, rank)) {
+                            return Err(OptimizeError::Output(format!(
+                                "{}: missing allocation axes at site {site}, field {field}",
+                                dag.to_string(*name)
+                            )));
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    for schedule in plan.schedules.values_mut() {
+        for event in &schedule.events {
+            match app(&dag, event.op)? {
+                ("Screma", [_, _, _, _, fields]) => {
+                    for &field in vector(&dag, *fields)? {
+                        let recipe = match app(&dag, field)? {
+                            ("WriteEach", [gate, source]) => Publication::Each {
+                                gate: *gate,
+                                source: *source,
+                                compact: app(&dag, *gate)?.0 != "FullDomain",
+                            },
+                            ("FinalValue", [i]) => Publication::Final(
+                                usize::try_from(number(&dag, *i)?).map_err(|_| invalid("carry index"))?,
+                            ),
+                            _ => return Err(invalid("selected publication")),
+                        };
+                        plan.publications.insert(field, recipe);
+                    }
+                }
+                ("ApplyWrites", [_, _, _, _, action]) if !plan.write_roles.contains_key(action) => {
+                    return Err(invalid("selected write outputs"))
+                }
+                _ => {}
+            }
+        }
+    }
     Ok(Extracted {
         entries,
         definitions,
         dag,
         spans,
-        physical,
+        physical: plan,
     })
 }
 

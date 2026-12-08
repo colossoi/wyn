@@ -72,9 +72,6 @@
        (RowExtentParam row symbol))
       ((VaryingRows f)) :ruleset row-shapes)
 
-(function StaticResultExtent (i64 i64) i64 :no-merge)
-(rule ((StaticExtent (Result (Ev site) 0) axis n))
-      ((set (StaticResultExtent site axis) n)) :ruleset row-shapes)
 (rule ((= x (ArrayLit ty fields)))
       ((StaticExtent x 0 (vec-length fields))) :ruleset row-shapes)
 ; A literal has one extent per axis, shared by every row.
@@ -116,9 +113,4 @@
        (LoopInput result i x) (OuterExtentFrom x (TupleProj ft (Param sym ty) j))
        (= binder (Bind sym ty)))
       ((LoopCarryField body binder i j)) :ruleset row-shapes)
-(relation LoopCarryDomain (Region Binder))
-(rule ((= body (RegionDef events orders result)) (OuterExtentFrom result (Param sym ty))
-       (= binder (Bind sym ty)))
-      ((LoopCarryDomain body binder)) :ruleset row-shapes)
-
 (run-schedule (saturate loop-dependencies) (saturate collection-semantics) (saturate row-shapes))

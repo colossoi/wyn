@@ -147,7 +147,11 @@ fn empty_array_results_publish_their_actual_storage_stride() {
         };
         assert_eq!(
             stride,
-            if result.entry == "fields" { 8 } else { 4 },
+            match result.entry.as_str() {
+                "fields" => 8,
+                "rows" => 0,
+                _ => 4,
+            },
             "{}: host stride",
             result.entry
         );
@@ -179,7 +183,12 @@ fn empty_array_results_publish_their_actual_storage_stride() {
         else {
             panic!("storage array");
         };
-        assert_eq!(stride, shader_stride, "{}: host and shader agree", result.entry);
+        assert_eq!(
+            shader_stride,
+            if result.entry == "fields" { 8 } else { 4 },
+            "{}: storage leaf stride",
+            result.entry
+        );
     }
 }
 
@@ -555,39 +564,95 @@ fn sliced_results_wait_for_their_producer_dispatch() {
 }
 
 #[test]
+fn rectangular_results_keep_extents_in_axis_order() {
+    // A zero interior dimension must preserve the dimensions on either side.
+    let dynamic = compile("entry main(n:i32) []i32=map(|i|i+n,iota(n))");
+    let innermost = &dynamic.interface.source_results[0].shape.expressions()[0];
+    for prefix in [&[0_u32][..], &[2], &[2, 0, 5], &[2, 3, 4, 5, 6]] {
+        let mut expr = "map(|i|i+n,iota(n))".to_owned();
+        for (axis, width) in prefix.iter().enumerate().rev() {
+            expr = format!("map(|_x{axis}|{expr},iota({width}))");
+        }
+        let ty = "[]".repeat(prefix.len() + 1);
+        let output = compile(&format!("entry main(n:i32) {ty}i32={expr}"));
+        let mut expected: Vec<_> = prefix.iter().map(|n| Expr::Scalar(host::ScalarExpr::U32(*n))).collect();
+        expected.push(innermost.clone());
+        assert_eq!(
+            output.interface.source_results[0].shape,
+            host::ResultShape::Rectangular(expected)
+        );
+    }
+}
+#[test]
+fn forwarding_a_dynamic_rectangular_input_retains_each_supplied_axis() {
+    let artifact = compile("entry main(xs:[][][]i32) [][][]i32=xs");
+    let axes = artifact.interface.source_results[0].shape.expressions();
+    assert_eq!(axes.len(), 3);
+    for (expected, expr) in axes.iter().enumerate() {
+        assert!(
+            matches!(expr, Expr::Scalar(host::ScalarExpr::InputDimension {axis, dimensions, stride: 4, ..})
+            if *axis == expected && dimensions == &[None, None, None])
+        );
+    }
+}
+
+#[test]
+fn zero_trip_preserves_the_selected_empty_array_shape() {
+    let args = "n:i32,m:i32,b:bool";
+    let yes = "map(|_x|map(|i|i,iota(n)),iota(0))";
+    let no = "map(|_x|map(|i|i,iota(m)),iota(0))";
+    let branch = format!("if b then {yes} else {no}");
+    let shape = |body: &str| {
+        let artifact = compile(&format!("entry main({args}) [][]i32={body}"));
+        let mut shape = artifact.interface.source_results[0].shape.clone();
+        // Resource numbering is local to each compiled entry.
+        for axis in shape.expressions_mut() {
+            axis.reads_mut(&mut |source, offset| {
+                let host::ScalarSource::Resource(id) = source else {
+                    panic!("resolved entry parameter")
+                };
+                *source = host::ScalarSource::PushConstant {
+                    name: artifact.interface.frame_graph.resources[id.0].name.clone(),
+                    offset: *offset,
+                };
+            });
+        }
+        shape
+    };
+    let taken = shape(&branch);
+    let host::ResultShape::Rectangular(axes) = &taken else {
+        panic!("rectangular result");
+    };
+    assert_eq!(axes.len(), 2);
+    assert_eq!(axes[0], Expr::Scalar(host::ScalarExpr::U32(0)));
+    let Expr::Scalar(host::ScalarExpr::If { yes: a, no: b, .. }) = &axes[1] else {
+        panic!("selected inner extent");
+    };
+    assert_ne!(a, b);
+    assert_eq!(Expr::Scalar(*a.clone()), shape(yes).expressions()[1]);
+    assert_eq!(Expr::Scalar(*b.clone()), shape(no).expressions()[1]);
+    assert_eq!(
+        shape(&format!(
+            "let xs={branch} in loop out=xs for _i<0 do out[0..length(out)]"
+        )),
+        taken
+    );
+}
+
+#[test]
 fn fixed_length_rows_publish_their_nested_shape() {
     let artifact = compile("entry main(xs:[137]i32) [2][137]i32=[map(|x|x+1,xs),map(|x|x+2,xs)]");
     let [result] = artifact.interface.source_results.as_slice() else {
         panic!("one nested result");
     };
-    let rank = match &result.shape {
-        host::ResultShape::Rectangular(dimensions) => dimensions.len(),
-        host::ResultShape::Segmented { offsets, .. } => offsets.len() + 1,
-    };
-    if rank == 1 {
-        let host::ResultLayout::Array {
-            length: Some(2),
-            stride: 548,
-            element,
-            ..
-        } = &result.layout
-        else {
-            panic!("expected two inline rows");
-        };
-        assert!(matches!(element.as_ref(),
-            host::ResultLayout::Sequence { count: 137, stride: 4, element }
-                if **element == host::ResultLayout::Scalar(host::ResultScalar::I32)));
-    } else {
-        assert_eq!(rank, 2, "the source result keeps both array dimensions");
-    }
+    assert_eq!(
+        result.shape.expressions().iter().map(constant).collect::<Vec<_>>(),
+        [Some(2), Some(137)]
+    );
     assert_eq!(result.kind, host::ResultKind::Value);
-    if let host::ResultShape::Segmented { .. } = &result.shape {
-        let host::ResultLayout::Array { element, stride, .. } = &result.layout else {
-            panic!("segmented payload");
-        };
-        assert_eq!(*stride, 4);
-        assert_eq!(**element, host::ResultLayout::Scalar(host::ResultScalar::I32));
-    }
+    assert!(matches!(&result.layout,
+        host::ResultLayout::Array { element, stride: 548, length: Some(2) }
+            if matches!(element.as_ref(), host::ResultLayout::Sequence { count: 137, stride: 4, .. })));
 }
 
 #[test]

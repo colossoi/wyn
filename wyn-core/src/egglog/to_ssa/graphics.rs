@@ -60,7 +60,11 @@ pub(super) fn lower(
         })?,
     };
     let (params, body) = src.function_body(expr)?;
-    let inputs = src.vector(*inputs)?.iter().map(|id| input(src, *id)).collect::<Result<Vec<_>, _>>()?;
+    let inputs = src
+        .vector(*inputs)?
+        .iter()
+        .map(|id| input(src, *id).map(|(input, _)| input))
+        .collect::<Result<Vec<_>, _>>()?;
     if params.len() != inputs.len() {
         return Err(invalid("stage parameter arity"));
     }
@@ -284,16 +288,25 @@ pub(super) fn bind_inputs(
     Ok((locals, accesses))
 }
 
-pub(super) fn input(src: &Decode<'_>, id: TermId) -> Result<EntryInput, OptimizeError> {
+pub(super) fn input(
+    src: &Decode<'_>,
+    id: TermId,
+) -> Result<(EntryInput, Vec<crate::host::ScalarExpr>), OptimizeError> {
     let ("ShaderParam", [name, ty, kind]) = src.app(id)? else {
         return Err(invalid("shader parameter"));
     };
     let logical = src.ty(*ty)?;
     let mut ty = storage_value_type(&canonical_storage_buffer_ty(&logical));
     let mut host = InputHost::default();
+    let mut dimensions = Vec::new();
+    let mut layout = None;
     let mut decoration = *kind;
     loop {
         match src.app(decoration)? {
+            ("RectangularInput", [inner, leaf, bytes, axes]) => {
+                layout = Some((*leaf, *bytes, *axes));
+                decoration = *inner;
+            }
             ("NamedInput", [inner, name]) => {
                 host.resource = Some(src.text(*name)?.to_owned());
                 decoration = *inner;
@@ -328,7 +341,28 @@ pub(super) fn input(src: &Decode<'_>, id: TermId) -> Result<EntryInput, Optimize
             match kind {
                 "StorageInput" => {
                     host.length = type_byte_size(&ty).map(|bytes| BufferLen::Fixed { bytes: bytes.into() });
-                    let (element, count) = if ty.is_array() {
+                    let mut flattened = None;
+                    if let Some((leaf, bytes, axes)) = layout {
+                        dimensions = src
+                            .vector(axes)?
+                            .iter()
+                            .map(|&axis| input_axis(src, axis, binding))
+                            .collect::<Result<_, _>>()?;
+                        if dimensions.len() > 1 {
+                            let bytes = match src.app(bytes)? {
+                                ("FixedInputBytes", [n]) => {
+                                    Some(src.text(*n)?.parse().map_err(|_| invalid("input bytes"))?)
+                                }
+                                ("RuntimeInputBytes", []) => None,
+                                _ => return Err(invalid("input bytes")),
+                            };
+                            flattened = Some((src.ty(leaf)?, bytes));
+                        }
+                    }
+                    let (element, count) = if let Some((leaf, bytes)) = flattened {
+                        host.length = bytes.map(|bytes| BufferLen::Fixed { bytes });
+                        (leaf, Type::Constructed(TypeName::SizePlaceholder, vec![]))
+                    } else if ty.is_array() {
                         let Some(elem) = collection_element(&ty) else {
                             return Err(invalid("storage array element"));
                         };
@@ -353,12 +387,15 @@ pub(super) fn input(src: &Decode<'_>, id: TermId) -> Result<EntryInput, Optimize
         }
         _ => return Err(invalid("shader input")),
     };
-    Ok(EntryInput {
-        name: src.text(*name)?.to_owned(),
-        ty,
-        host,
-        kind,
-    })
+    Ok((
+        EntryInput {
+            name: src.text(*name)?.to_owned(),
+            ty,
+            host,
+            kind,
+        },
+        dimensions,
+    ))
 }
 
 pub(super) fn publish(
@@ -468,4 +505,36 @@ fn publish_draw(
     reconcile_storage_binding_access(&mut graphics.bindings, graphics.stages.iter().map(|s| &s.uses));
     entries.extend([vs.entry.into_shader(), fs.entry.into_shader()]);
     Ok(())
+}
+
+pub(super) fn input_axis(
+    src: &Decode<'_>,
+    term: TermId,
+    binding: BindingRef,
+) -> Result<crate::host::ScalarExpr, OptimizeError> {
+    use crate::host::{ScalarExpr, ScalarSource};
+    match src.app(term)? {
+        ("I32", [n]) => Ok(ScalarExpr::U32(src.u32(*n)?)),
+        ("BufferRows", [_, stride]) => Ok(crate::interface::array_layout::buffer_length(
+            binding,
+            src.u32(*stride)?,
+        )),
+        ("CallerDimension", [_, axis, ds, stride]) => Ok(ScalarExpr::InputDimension {
+            source: ScalarSource::Binding {
+                set: binding.set,
+                binding: binding.binding,
+            },
+            axis: src.usize(*axis)?,
+            stride: src.u32(*stride)?,
+            dimensions: src
+                .vector(*ds)?
+                .iter()
+                .map(|&d| match src.number(d)? {
+                    -1 => Ok(None),
+                    _ => Ok(Some(src.u32(d)?)),
+                })
+                .collect::<Result<_, OptimizeError>>()?,
+        }),
+        _ => Err(invalid("ABI input axis")),
+    }
 }

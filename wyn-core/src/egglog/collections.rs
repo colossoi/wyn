@@ -1,6 +1,9 @@
 //! Collection shape queries shared by TLC import and SSA lowering.
 use crate::types::{self, Type, TypeExt, TypeName};
 
+/// Tensor dimensions can be grouped in one type node or nested across several.
+pub(super) use crate::interface::array_layout::rectangular_axes;
+
 pub(super) fn fixed_collection_size(ty: &Type) -> Option<usize> {
     if let Some(fields) = types::as_soa_tuple(ty) {
         let size = fixed_collection_size(&fields[0])?;

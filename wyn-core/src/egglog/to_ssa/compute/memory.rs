@@ -1,13 +1,17 @@
-use crate::egglog::collections::fixed_collection_size;
+use super::super::values::{element_place, read_element, store};
+use super::{allocation_count, Dimension, Shape};
 use crate::egglog::extract::invalid;
 use crate::egglog::OptimizeError;
 use crate::host::{BufferLen, Expr, ScalarExpr, ScalarSource, ScalarType};
-use crate::interface::publish::EntryInput;
+use crate::host::{InitialContents, ScalarTask};
+use crate::interface::lowering::AUTO_STORAGE_SET;
+use crate::interface::publish::{StorageBindingDecl, StorageHost};
+use crate::interface::StorageRole;
 use crate::op::{OpTag, PureViewSource};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::layout::{storage_elem_stride, storage_value_type};
 use crate::ssa::types::{ConstantValue, InstKind, ValueRef};
-use crate::types::{self, Type, TypeExt, TypeName};
+use crate::types::{self, Type, TypeName};
 use crate::BindingRef;
 
 pub(super) fn bytes(count: ScalarExpr, element: &Type) -> Result<BufferLen, OptimizeError> {
@@ -60,32 +64,116 @@ pub(in crate::egglog) fn view(
         .into())
 }
 
-pub(super) fn input_length_expr(input: &EntryInput) -> Result<ScalarExpr, OptimizeError> {
-    if let Some(n) = fixed_collection_size(&input.ty) {
-        return Ok(ScalarExpr::U32(
-            u32::try_from(n).map_err(|_| invalid("input extent"))?,
-        ));
+/// Assigns private storage slots for a compute stage and records their host ABI.
+pub(super) struct BindingAllocator<'a> {
+    stage: &'a str,
+    next: &'a mut u32,
+    tasks: &'a mut Vec<ScalarTask>,
+    declarations: Vec<StorageBindingDecl>,
+}
+
+impl<'a> BindingAllocator<'a> {
+    pub(super) fn new(stage: &'a str, next: &'a mut u32, tasks: &'a mut Vec<ScalarTask>) -> Self {
+        Self {
+            stage,
+            next,
+            tasks,
+            declarations: Vec::new(),
+        }
     }
-    let Some(binding) = input.storage_binding() else {
-        return Err(invalid("extent input binding"));
-    };
-    let Some(element) = input.ty.elem_type() else {
-        return Err(invalid("extent input element"));
-    };
-    let Some(stride) = storage_elem_stride(&storage_value_type(element)) else {
-        return Err(invalid("source element stride"));
-    };
-    let length = ScalarExpr::BufferLength {
-        source: ScalarSource::Binding {
-            set: binding.set,
-            binding: binding.binding,
-        },
-        stride,
-    };
-    // BufferLength has the source language's i32 length type. Iteration uses u32.
-    Ok(ScalarExpr::Apply {
-        op: "to-u32".into(),
-        ty: ScalarType::I32,
-        args: vec![length],
-    })
+
+    fn allocate(
+        &mut self,
+        purpose: &str,
+        element: &Type,
+        length: BufferLen,
+    ) -> Result<BindingRef, OptimizeError> {
+        let binding = BindingRef::new(AUTO_STORAGE_SET, *self.next);
+        *self.next = self.next.checked_add(1).ok_or_else(|| invalid("available storage binding"))?;
+        self.declarations.push(StorageBindingDecl {
+            binding,
+            role: StorageRole::Intermediate,
+            elem_ty: storage_value_type(element),
+            host: StorageHost {
+                initial_contents: InitialContents::Zeroed,
+                logical_resource: format!("{}_{purpose}_{}", self.stage, binding.binding),
+                length,
+            },
+        });
+        Ok(binding)
+    }
+
+    pub(super) fn intermediate(
+        &mut self,
+        shape: &Shape,
+        element: &Type,
+    ) -> Result<BindingRef, OptimizeError> {
+        self.allocate(
+            "intermediate",
+            element,
+            bytes(allocation_count(shape.leaf_capacity()?), element)?,
+        )
+    }
+
+    fn scalar_slot(
+        &mut self,
+        b: &mut FuncBuilder,
+        purpose: &str,
+    ) -> Result<(ScalarSource, ValueRef), OptimizeError> {
+        let uint = Type::Constructed(TypeName::UInt(32), vec![]);
+        let binding = self.allocate(purpose, &uint, bytes(ScalarExpr::U32(1), &uint)?)?;
+        let table = view(b, binding, &uint, ValueRef::Const(ConstantValue::U32(1)))?;
+        Ok((
+            ScalarSource::Binding {
+                set: binding.set,
+                binding: binding.binding,
+            },
+            table,
+        ))
+    }
+
+    pub(super) fn dimension(
+        &mut self,
+        b: &mut FuncBuilder,
+        count: ScalarExpr,
+    ) -> Result<Dimension, OptimizeError> {
+        if let ScalarExpr::U32(n) = count {
+            return Ok(Dimension::fixed(n));
+        }
+        let (destination, table) = self.scalar_slot(b, "width")?;
+        let device = read_element(
+            b,
+            table,
+            ValueRef::Const(ConstantValue::U32(0)),
+            &Type::Constructed(TypeName::UInt(32), vec![]),
+        )?;
+        self.tasks.push(ScalarTask {
+            stage: self.stage.into(),
+            destination,
+            offset: 0,
+            ty: ScalarType::U32,
+            value: count.clone(),
+            replaces_dispatch: false,
+        });
+        Ok(Dimension::exact(count, device))
+    }
+
+    pub(super) fn publish_count(
+        &mut self,
+        b: &mut FuncBuilder,
+        count: ValueRef,
+    ) -> Result<ScalarExpr, OptimizeError> {
+        let (source, table) = self.scalar_slot(b, "count")?;
+        let place = element_place(b, table, ValueRef::Const(ConstantValue::U32(0)))?;
+        store(b, place, count)?;
+        Ok(ScalarExpr::Read {
+            source,
+            offset: 0,
+            ty: ScalarType::U32,
+        })
+    }
+
+    pub(super) fn into_declarations(self) -> Vec<StorageBindingDecl> {
+        self.declarations
+    }
 }

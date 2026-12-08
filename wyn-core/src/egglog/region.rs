@@ -17,6 +17,7 @@ pub(super) struct Event {
 pub(super) struct Schedule {
     pub events: Vec<Event>,
     pub result: TermId,
+    pub returned_writer: Option<TermId>,
     pub captures: BTreeSet<(TermId, usize)>,
 }
 
@@ -129,6 +130,7 @@ fn record_regions(
                 ),
             )?;
             if recorded_members.insert(member) {
+                db.add("WitnessSelectedOp", (member as i64, op as i64))?;
                 record_reads(db, dag, member, &[op, args], &mut work)?;
             }
             events.push(Event { id, op, args, types });
@@ -149,12 +151,19 @@ fn record_regions(
             do_rebuild: false,
         });
         db.set("WitnessSites", region as i64, sites)?;
+        if let ("Result", [id, slot]) = app(dag, result)? {
+            db.add(
+                "WitnessReturnedSlot",
+                (region as i64, *id as i64, number(dag, *slot)?),
+            )?;
+        }
         record_reads(db, dag, region, &[result], &mut work)?;
         schedules.insert(
             region,
             Schedule {
                 events,
                 result,
+                returned_writer: None,
                 captures: BTreeSet::new(),
             },
         );

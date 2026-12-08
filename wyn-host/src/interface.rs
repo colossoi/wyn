@@ -32,12 +32,21 @@ pub struct SourceResultBinding {
     pub name: String,
     pub kind: ResultKind,
     pub layout: ResultLayout,
+    /// Trailing logical axes represented by fixed sequences in the array element layout.
+    pub element_axes: usize,
     /// Logical shape and any offset buffers over the flat element allocation.
     pub shape: ResultShape,
     pub result: usize,
     pub pipeline_index: usize,
     pub set: u32,
     pub binding: u32,
+}
+
+impl SourceResultBinding {
+    pub(crate) fn extents_over_element(&self) -> &[Expr] {
+        let axes = self.shape.expressions();
+        &axes[..axes.len() - self.element_axes]
+    }
 }
 
 /// Logical shape over flat element storage. Offsets are ordered outermost first.

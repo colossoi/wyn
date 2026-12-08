@@ -69,6 +69,7 @@ struct Dependencies {
     reads: BTreeSet<ResourceId>,
     writes: BTreeSet<ResourceId>,
     loop_allocations: BTreeSet<ResourceId>,
+    shapes: BTreeSet<(ResourceId, Vec<Option<u32>>, u32)>,
     host_inputs: BTreeMap<ResourceId, u64>,
     scalar_inputs: BTreeSet<String>,
 }
@@ -86,6 +87,7 @@ impl Dependencies {
 
     fn extend(&mut self, other: Self) {
         self.resources.extend(other.resources);
+        self.shapes.extend(other.shapes);
         self.reads.extend(other.reads);
         self.writes.extend(other.writes);
         self.loop_allocations.extend(other.loop_allocations);
@@ -101,14 +103,27 @@ impl Dependencies {
         resolve: impl Fn(&ScalarSource) -> Result<ResourceId, HostError>,
     ) -> Result<(), HostError> {
         let mut sources = Vec::new();
+        let mut shapes = Vec::new();
         value.visit(&mut |value| match value {
             ScalarExpr::Parameter { source, offset, .. } => {
                 sources.push((source, u64::from(*offset) + 4, false))
+            }
+            ScalarExpr::InputDimension {
+                source,
+                dimensions,
+                stride,
+                ..
+            } => {
+                shapes.push((source, dimensions, *stride));
+                sources.push((source, 0, false));
             }
             ScalarExpr::Read { source, .. } => sources.push((source, 0, true)),
             ScalarExpr::BufferLength { source, .. } => sources.push((source, 0, false)),
             _ => {}
         });
+        for (source, dims, stride) in shapes {
+            self.shapes.insert((resolve(source)?, dims.clone(), stride));
+        }
         for (source, bytes, read) in sources {
             let id = resolve(source)?;
             if read {
@@ -333,6 +348,7 @@ pub struct Entry {
     /// CPU parameter dependencies and their minimum byte spans. Includes push
     /// constants; buffer-backed parameters additionally retain a GPU binding.
     /// Derived from host expressions, independently of either output language.
+    pub input_shapes: BTreeMap<ResourceId, (Vec<Option<u32>>, u32)>,
     pub host_inputs: BTreeMap<ResourceId, u64>,
     pub scalar_inputs: BTreeSet<String>,
     pub operations: Vec<Operation>,
@@ -608,6 +624,7 @@ impl Program {
             let entry = entries.entry(owner.clone()).or_insert_with(|| Entry {
                 name: owner,
                 inputs: BTreeSet::new(),
+                input_shapes: BTreeMap::new(),
                 host_inputs: BTreeMap::new(),
                 scalar_inputs: BTreeSet::new(),
                 operations: vec![],
@@ -679,6 +696,7 @@ impl Program {
             entries.entry(result.entry.clone()).or_insert_with(|| Entry {
                 name: result.entry.clone(),
                 inputs: BTreeSet::new(),
+                input_shapes: BTreeMap::new(),
                 host_inputs: BTreeMap::new(),
                 scalar_inputs: BTreeSet::new(),
                 operations: vec![],
@@ -1092,6 +1110,17 @@ impl Program {
             {
                 return Err(HostError::Invalid(
                     "CPU parameter is not an entry buffer input".into(),
+                ));
+            }
+        }
+        for (id, dims, stride) in dependencies.shapes {
+            if !entry.inputs.contains(&id)
+                || dependencies.host_inputs.contains_key(&id)
+                || self.interface.frame_graph.resources[id.0].kind != FrameResourceKind::StorageBuffer
+                || entry.input_shapes.insert(id, (dims, stride)).is_some()
+            {
+                return Err(HostError::Invalid(
+                    "incompatible rectangular input layouts".into(),
                 ));
             }
         }

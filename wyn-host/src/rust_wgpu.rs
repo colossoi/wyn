@@ -334,7 +334,22 @@ impl Program {
             let id = resource(r);
             let ty = match self.interface.frame_graph.resources[r.0].kind {
                 FrameResourceKind::StorageBuffer | FrameResourceKind::Uniform => {
-                    if entry.host_inputs.contains_key(&r) {
+                    if let Some((dims, stride)) = entry.input_shapes.get(&r) {
+                        let rank = dims.len();
+                        let shape = format_ident!("shape_{}", r.0);
+                        let constraints = dims
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, n)| n.map(|n| quote!(#shape[#i] != #n)));
+                        input_checks.push(quote! {
+                            let (#id, #shape) = #id;
+                            if false #(|| #constraints)* {
+                                return Err(HostError::Invalid("input shape disagrees with its declared type".into()));
+                            }
+                            support::check_array_size(#id, &#shape, #stride)?;
+                        });
+                        quote!((&Buffer, [u32; #rank]))
+                    } else if entry.host_inputs.contains_key(&r) {
                         let bytes = host_parameter(r);
                         input_checks.push(quote! { let (#bytes, #id) = #id.upload(device, encoder); });
                         quote!(&ParameterBuffer)

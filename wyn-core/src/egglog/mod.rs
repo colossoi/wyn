@@ -111,6 +111,7 @@ pub enum ScalarOptimization {
 pub fn fuse(mut program: Program<Imported>) -> Result<Program<Fused>, OptimizeError> {
     program.graph.parse_and_run_program(None, include_str!("loop_dependencies.egg"))?;
     program.graph.parse_and_run_program(None, include_str!("row_shapes.egg"))?;
+    program.graph.parse_and_run_program(None, include_str!("array_shapes.egg"))?;
     if program.graph.get_size("UnequalRowExtents") != 0 || program.graph.get_size("VaryingRows") != 0 {
         return Err(OptimizeError::Output(
             "array rows must have the same shape".into(),
@@ -187,6 +188,7 @@ pub fn schedule_with_cost_model(
 ) -> Result<Program<Scheduled>, OptimizeError> {
     costs.validate().map_err(|message| OptimizeError::Output(message.into()))?;
     program.graph.parse_and_run_program(None, "(run-schedule (saturate select-iteration))")?;
+    program.graph.parse_and_run_program(None, include_str!("publication_plan.egg"))?;
     Ok(program.advance())
 }
 

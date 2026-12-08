@@ -334,6 +334,15 @@ dimensions, scalar work, and loops. Device-only buffers cannot satisfy it by
 reading back their contents. CPU parameter buffers cannot be shader-write or
 GPU-copy destinations; update both representations from the CPU instead.
 
+A compute storage input with an independent runtime inner dimension takes one
+rectangular array argument. In WHL the argument is `(list buffer dimensions)`.
+The parameter option `:array-shape (leaf-stride axis...)` gives the byte stride
+of one leaf and the outermost-first axes. A literal axis is fixed and `nil`
+accepts a runtime extent. The Rust host accepts `(&Buffer, [u32; N])` for the
+same input. All extents must fit a nonnegative source `i32`. The live elements
+must fit the backing allocation and the device index range. A zero on any axis
+makes the live byte count zero and preserves all the other extents.
+
 A texture parameter accepts a view with the declared dimension, format, and
 sample count. The ABI specifies sampled or storage usage. Sampled parameters
 are read-only and may specify `:sample-type` as `:filterable-float`, `:float`,

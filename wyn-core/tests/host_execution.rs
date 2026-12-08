@@ -271,6 +271,35 @@ fn copying_a_returned_slice_keeps_its_original_output_and_input_alive() {
 }
 
 #[test]
+fn literal_of_runtime_rows_keeps_the_input_width() {
+    let program = generated("entry main(xs:[]i32) [2][]i32=[xs,xs]");
+    for width in [0, 3] {
+        let mut backend = Trace::default();
+        let input = backend.input(vec![0; width * 4]);
+        let result = program.run("main", &[input], &mut backend).unwrap();
+        assert_eq!(backend.buffers[&result.handle().unwrap()].len(), 2 * width * 4);
+    }
+}
+
+#[test]
+fn rectangular_output_capacity_checks_device_index_range() {
+    let program = generated("entry main(n:i32) [][]i32=map(|x|map(|y|x+y,iota(n)),iota(n))");
+    let mut backend = Trace::default();
+    let input = backend.input(65_536i32.to_le_bytes().to_vec());
+    let error = program.run("main", &[input], &mut backend).unwrap_err();
+    assert!(error.to_string().contains("checked-mul"), "{error}");
+    assert!(backend.dispatches.is_empty());
+
+    let program = generated(
+        "entry main(n:i32,m:i32) [][][]i32=map(|x|map(|y|map(|z|x+y+z,iota(m)),iota(n)),iota(n))",
+    );
+    let mut backend = Trace::default();
+    let input = backend.input([65_536i32, 0].into_iter().flat_map(i32::to_le_bytes).collect());
+    let result = program.run("main", &[input], &mut backend).unwrap();
+    assert!(backend.buffers[&result.handle().unwrap()].is_empty());
+}
+
+#[test]
 fn rectangular_results_keep_their_source_layout_and_byte_range() {
     for (expression, result_type, row_bytes) in [
         ("map(|x|map(|j|x+j,iota(3)),xs)", "[137][3]i32", 12),
@@ -708,7 +737,7 @@ fn empty_row_scans_preserve_the_outer_length() {
         let mut backend = Trace::default();
         let input = backend.input(vec![0; rows * 17 * 4]);
         let result = program.run("main", &[input], &mut backend).unwrap();
-        assert_eq!(backend.buffers[&result.handle().unwrap()].len(), rows * 4);
+        assert!(backend.buffers[&result.handle().unwrap()].is_empty());
     }
 }
 

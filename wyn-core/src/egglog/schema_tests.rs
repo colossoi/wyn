@@ -43,3 +43,35 @@ fn map_row_shape_can_depend_on_a_capture_but_not_a_second_indexed_input() {
     );
     graph.parse_and_run_program(None, program).unwrap();
 }
+
+fn check_publication_facts(fixture: &str) {
+    let program = concat!(
+        include_str!("schema.egg"),
+        include_str!("physical_plan.egg"),
+        include_str!("loop_dependencies.egg"),
+        include_str!("row_shapes.egg"),
+        include_str!("array_shapes.egg"),
+        include_str!("publication_plan.egg")
+    );
+    EGraph::default().parse_and_run_program(None, &format!("{program}\n{fixture}")).unwrap();
+}
+
+#[test]
+fn loop_scratch_requires_a_bounded_writer_even_with_equal_result_dimensions() {
+    check_publication_facts(include_str!("tests/loop_scratch.egg"));
+}
+
+#[test]
+fn workgroup_cost_counts_all_stored_axes() {
+    check_publication_facts(include_str!("tests/scratch_words.egg"));
+}
+
+#[test]
+fn selected_workgroup_budget_spills_only_fields_that_do_not_fit() {
+    let program = concat!(
+        include_str!("selected_regions.egg"),
+        "\n",
+        include_str!("tests/selected_storage.egg")
+    );
+    EGraph::default().parse_and_run_program(None, program).unwrap();
+}

@@ -71,6 +71,21 @@ impl ParameterBuffer {
     }
 }
 
+pub(super) fn check_array_size(buffer: &Buffer, shape: &[u32], stride: u32) -> Result<(), HostError> {
+    if shape.iter().any(|&n| n > i32::MAX as u32) {
+        return Err(HostError::Invalid("input dimension exceeds i32".into()));
+    }
+    if shape.contains(&0) {
+        return Ok(());
+    }
+    let cells = shape.iter().try_fold(1u32, |p, n| p.checked_mul(*n))
+        .ok_or_else(|| HostError::Invalid("input shape exceeds device index range".into()))?;
+    if u64::from(cells) * u64::from(stride) > buffer.size() {
+        return Err(HostError::Invalid("input shape exceeds its buffer capacity".into()));
+    }
+    Ok(())
+}
+
 pub fn scratch_buffer(
     device: &Device,
     buffers: &mut BTreeMap<usize, Buffer>,

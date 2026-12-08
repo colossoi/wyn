@@ -56,8 +56,7 @@ impl Program {
                         layout
                     } else {
                         let dimensions = descriptor
-                            .shape
-                            .expressions()
+                            .extents_over_element()
                             .iter()
                             .map(|extent| self.rust_expr(extent, entry))
                             .collect::<Result<Vec<_>, _>>()?;

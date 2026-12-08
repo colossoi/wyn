@@ -709,9 +709,21 @@ impl Program {
         for &id in &entry.inputs {
             let host =
                 entry.host_inputs.get(&id).map(|bytes| format!(" :host-bytes {bytes}")).unwrap_or_default();
+            let shape = entry
+                .input_shapes
+                .get(&id)
+                .map(|(dims, stride)| {
+                    let axes = dims
+                        .iter()
+                        .map(|n| n.map_or_else(|| "nil".into(), |n| n.to_string()))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!(" :array-shape ({stride} {axes})")
+                })
+                .unwrap_or_default();
             writeln!(
                 out,
-                "    ({} {} :source-name {}{host})",
+                "    ({} {} :source-name {}{host}{shape})",
                 resource(id),
                 self.resource_description(id, false),
                 string(&self.interface.frame_graph.resources[id.0].name)
@@ -746,10 +758,10 @@ impl Program {
                         let stride = u64::from(stride);
                         let minimum_bytes = length.map(|length| u64::from(length) * stride).or_else(|| {
                             // A caller-sized result can still have a known live view size.
-                            let ResultShape::Rectangular(dimensions) = &result.shape else {
+                            let ResultShape::Rectangular(_) = &result.shape else {
                                 return None;
                             };
-                            dimensions.iter().try_fold(stride, |bytes, dimension| {
+                            result.extents_over_element().iter().try_fold(stride, |bytes, dimension| {
                                 let Expr::Integer(size) = dimension else {
                                     return None;
                                 };
@@ -784,6 +796,11 @@ impl Program {
                 .join(" ")
         )?;
         writeln!(out, "  (let* (")?;
+        for id in entry.input_shapes.keys() {
+            let r = resource(*id);
+            writeln!(out, "    (shape-{} (nth 1 {r}))", id.0)?;
+            writeln!(out, "    ({r} (nth 0 {r}))")?;
+        }
         for id in entry.owned_resources() {
             writeln!(out, "    ({} nil)", resource(id))?;
         }
@@ -803,8 +820,7 @@ impl Program {
                     )));
                 };
                 let bytes = result
-                    .shape
-                    .expressions()
+                    .extents_over_element()
                     .iter()
                     .cloned()
                     .fold(Expr::Integer(i64::from(*stride)), Expr::multiply);

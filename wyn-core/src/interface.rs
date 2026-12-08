@@ -11,6 +11,7 @@
 //! phase entry point. Having a single typed home for these declarations
 //! gives backends one source of truth for the entry interface.
 
+pub(crate) mod array_layout;
 pub mod lowering;
 pub mod publish;
 pub(crate) mod results;

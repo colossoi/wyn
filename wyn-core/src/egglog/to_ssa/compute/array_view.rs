@@ -1,0 +1,337 @@
+//! A contiguous logical array. SSA storage views already carry the base offset.
+//! Dimensions are in elements; the storage ABI alone determines the leaf byte stride.
+use super::super::values::ScalarScope;
+use super::super::values::{binary, element_place, integer_cast, read_item, serial_range, store};
+use super::{invalid, FuncBuilder, OptimizeError};
+use crate::egglog::collections::collection_element;
+use crate::egglog::extract::Decode;
+use crate::host::{ScalarExpr, ScalarType};
+use crate::op::{BinaryOperator, OpTag, PureViewSource};
+use crate::ssa::types::{ConstantValue, InstKind, ValueRef};
+use crate::types::{self, Type, TypeExt, TypeName};
+use egglog_engine::TermId;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::egglog::to_ssa) struct Dimension {
+    pub(in crate::egglog::to_ssa) capacity: Option<ScalarExpr>,
+    pub(in crate::egglog::to_ssa) device: ValueRef,
+}
+impl Dimension {
+    pub(super) fn exact(host: ScalarExpr, device: ValueRef) -> Self {
+        Self {
+            capacity: Some(host),
+            device,
+        }
+    }
+
+    pub(in crate::egglog::to_ssa) fn fixed(n: u32) -> Self {
+        Self::exact(ScalarExpr::U32(n), ValueRef::Const(ConstantValue::U32(n)))
+    }
+}
+
+pub(super) fn product(outer: ScalarExpr, tail: impl Iterator<Item = ScalarExpr>) -> ScalarExpr {
+    let mut cells = outer;
+    let mut late_axes = Vec::new();
+    for (i, n) in tail.enumerate() {
+        if cells == ScalarExpr::U32(0) || n == ScalarExpr::U32(0) {
+            return ScalarExpr::U32(0);
+        }
+        if i > 0 && !matches!(n, ScalarExpr::U32(_)) {
+            late_axes.push(n.clone());
+        }
+        cells = ScalarExpr::Apply {
+            op: "checked-mul".into(),
+            ty: ScalarType::U32,
+            args: vec![cells, n],
+        };
+    }
+    // A later empty axis makes the entire allocation empty, even if a prefix overflows.
+    for axis in late_axes {
+        cells = ScalarExpr::If {
+            condition: Box::new(ScalarExpr::Apply {
+                op: "eq".into(),
+                ty: ScalarType::U32,
+                args: vec![axis, ScalarExpr::U32(0)],
+            }),
+            yes: Box::new(ScalarExpr::U32(0)),
+            no: Box::new(cells),
+        };
+    }
+    cells
+}
+fn cells(b: &mut FuncBuilder, mut n: ValueRef, tail: &[Dimension]) -> Result<ValueRef, OptimizeError> {
+    for axis in tail {
+        n = binary(
+            b,
+            BinaryOperator::Multiply,
+            n,
+            axis.device,
+            &Type::Constructed(TypeName::UInt(32), vec![]),
+        )?;
+    }
+    Ok(n)
+}
+
+/// Nonempty dimensions in outermost-first order.
+#[derive(Clone)]
+pub(in crate::egglog::to_ssa) struct Shape(Vec<Dimension>);
+impl Shape {
+    pub(super) fn new(outer: Dimension, inner: Vec<Dimension>) -> Self {
+        Self(std::iter::once(outer).chain(inner).collect())
+    }
+    pub(in crate::egglog::to_ssa) fn from_axes(axes: Vec<Dimension>) -> Result<Self, OptimizeError> {
+        if axes.is_empty() {
+            return Err(invalid("array axis"));
+        }
+        Ok(Self(axes))
+    }
+    pub(in crate::egglog::to_ssa) fn operand(
+        src: &Decode<'_>,
+        scope: &ScalarScope,
+        b: &mut FuncBuilder,
+        term: TermId,
+        value: ValueRef,
+    ) -> Result<Option<Self>, OptimizeError> {
+        let Some(&sources) = src.physical.live_shapes.get(&term) else {
+            return Ok(None);
+        };
+        Self::bind_axes(src, scope, b, (term, sources), value, |b, source, _| {
+            let n = scope.value(src, source, b)?;
+            let device = super::super::values::extent_u32(b, n)?;
+            Ok(Dimension {
+                device,
+                capacity: None,
+            })
+        })
+        .map(Some)
+    }
+    pub(super) fn bind_axes(
+        src: &Decode<'_>,
+        scope: &ScalarScope,
+        b: &mut FuncBuilder,
+        (term, sources): (TermId, TermId),
+        value: ValueRef,
+        mut scalar: impl FnMut(&mut FuncBuilder, TermId, Option<TermId>) -> Result<Dimension, OptimizeError>,
+    ) -> Result<Self, OptimizeError> {
+        let sources = match src.app(sources)? {
+            ("BoundView", []) => {
+                return scope
+                    .arrays
+                    .get(&value)
+                    .map(|v| v.shape.clone())
+                    .ok_or_else(|| invalid("planned array view"))
+            }
+            ("EvaluateAxes", [axes]) => *axes,
+            _ => return Err(invalid("array shape source")),
+        };
+        let axes = src
+            .vector(sources)?
+            .iter()
+            .map(|&n| match src.app(n)? {
+                ("I32", [size]) => Ok(Dimension::fixed(src.number(*size)?.max(0) as u32)),
+                ("AxisLength", [a, d]) => {
+                    let v = if *a == term { value } else { scope.value(src, *a, b)? };
+                    let axis = src.usize(*d)?;
+                    scope
+                        .arrays
+                        .get(&v)
+                        .and_then(|v| v.shape.axes().get(axis))
+                        .cloned()
+                        .ok_or_else(|| invalid("bound source axis"))
+                }
+                _ => scalar(b, n, src.physical.host_counts.get(&n).copied()),
+            })
+            .collect::<Result<_, _>>()?;
+        Self::from_axes(axes)
+    }
+    pub(super) fn fixed(n: u32) -> Self {
+        Self(vec![Dimension::fixed(n)])
+    }
+    pub(in crate::egglog::to_ssa) fn axes(&self) -> &[Dimension] {
+        &self.0
+    }
+    pub(in crate::egglog::to_ssa) fn outer(&self) -> &Dimension {
+        &self.0[0]
+    }
+    pub(super) fn inner(&self) -> &[Dimension] {
+        &self.0[1..]
+    }
+    pub(in crate::egglog::to_ssa) fn rank(&self) -> usize {
+        self.0.len()
+    }
+    pub(in crate::egglog::to_ssa) fn map_axes(
+        self,
+        mut f: impl FnMut(usize, Dimension) -> Result<Dimension, OptimizeError>,
+    ) -> Result<Self, OptimizeError> {
+        Ok(Self(
+            self.0.into_iter().enumerate().map(|(i, d)| f(i, d)).collect::<Result<_, _>>()?,
+        ))
+    }
+    pub(super) fn leaf_capacity(&self) -> Result<ScalarExpr, OptimizeError> {
+        let mut axes = self
+            .axes()
+            .iter()
+            .map(|d| d.capacity.clone())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| invalid("allocation bound for every axis"))?
+            .into_iter();
+        Ok(product(
+            axes.next().ok_or_else(|| invalid("allocation rank"))?,
+            axes,
+        ))
+    }
+    fn row(&self) -> Option<Self> {
+        (self.rank() > 1).then(|| Self(self.inner().to_vec()))
+    }
+
+    pub(super) fn cells(&self, b: &mut FuncBuilder) -> Result<ValueRef, OptimizeError> {
+        cells(b, self.outer().device, self.inner())
+    }
+    pub(in crate::egglog::to_ssa) fn view(self, data: ValueRef) -> ArrayView {
+        ArrayView { data, shape: self }
+    }
+}
+
+#[derive(Clone)]
+pub(in crate::egglog::to_ssa) struct ArrayView {
+    pub(in crate::egglog::to_ssa) data: ValueRef,
+    pub(in crate::egglog::to_ssa) shape: Shape,
+}
+impl ArrayView {
+    pub(in crate::egglog::to_ssa) fn width(&self) -> ValueRef {
+        self.shape.outer().device
+    }
+    fn subview(&self, b: &mut FuncBuilder, start: ValueRef, shape: Shape) -> Result<Self, OptimizeError> {
+        let offset = cells(b, start, self.shape.inner())?;
+        let length = shape.cells(b)?;
+        let ty = b.func().value_ref_type(self.data);
+        let Some(leaf) = ty.elem_type() else {
+            return Err(invalid("view leaf type"));
+        };
+        let Some(backing) = ty.array_buffer() else {
+            return Err(invalid("view buffer"));
+        };
+        let ty = types::view_array_with_size(
+            leaf,
+            Type::Constructed(TypeName::SizePlaceholder, vec![]),
+            backing.clone(),
+        );
+        let data = b
+            .push_inst(
+                InstKind::Op {
+                    tag: OpTag::StorageView(PureViewSource::Inherited),
+                    operands: vec![offset, length, self.data],
+                },
+                ty,
+            )?
+            .into();
+        Ok(shape.view(data))
+    }
+    pub(in crate::egglog::to_ssa) fn row(
+        &self,
+        b: &mut FuncBuilder,
+        i: ValueRef,
+    ) -> Result<Option<Self>, OptimizeError> {
+        let Some(shape) = self.shape.row() else {
+            return Ok(None);
+        };
+        let ty = b.func().value_ref_type(self.data);
+        if !ty.array_variant().is_some_and(types::is_array_variant_view) {
+            let elem = collection_element(&ty).ok_or_else(|| invalid("private array element"))?;
+            return Ok(Some(shape.view(read_item(b, self.data, i, &elem)?)));
+        }
+        let start = integer_cast(b, i, &Type::Constructed(TypeName::UInt(32), vec![]))?;
+        self.subview(b, start, shape).map(Some)
+    }
+    pub(in crate::egglog::to_ssa) fn slice(
+        &self,
+        b: &mut FuncBuilder,
+        start: ValueRef,
+        width: Dimension,
+    ) -> Result<Self, OptimizeError> {
+        let shape = Shape::new(width, self.shape.inner().to_vec());
+        let start = integer_cast(b, start, &Type::Constructed(TypeName::UInt(32), vec![]))?;
+        let ty = b.func().value_ref_type(self.data);
+        if !ty.array_variant().is_some_and(types::is_array_variant_view) {
+            let elem = collection_element(&ty).ok_or_else(|| invalid("private slice element"))?;
+            let Some(ScalarExpr::U32(cap)) = shape.outer().capacity else {
+                return Err(invalid("private slice capacity"));
+            };
+            let value =
+                super::build_private(b, cap as usize, &elem, shape.outer().device, true, |b, i| {
+                    let at = binary(b, BinaryOperator::Add, start, i, &b.func().value_ref_type(start))?;
+                    read_item(b, self.data, at, &elem)
+                })?;
+            return Ok(shape.view(value));
+        }
+        self.subview(b, start, shape)
+    }
+    pub(super) fn write(
+        &self,
+        b: &mut FuncBuilder,
+        i: ValueRef,
+        value: ValueRef,
+        source: Option<&ArrayView>,
+    ) -> Result<(), OptimizeError> {
+        if let Some(row) = self.row(b, i)? {
+            return row.copy_from(b, value, source);
+        }
+        let p = element_place(b, self.data, i)?;
+        store(b, p, value)
+    }
+    pub(super) fn copy_from(
+        &self,
+        b: &mut FuncBuilder,
+        value: ValueRef,
+        source: Option<&ArrayView>,
+    ) -> Result<(), OptimizeError> {
+        self.copy_field(b, value, source, None)
+    }
+    pub(super) fn copy_field(
+        &self,
+        b: &mut FuncBuilder,
+        value: ValueRef,
+        source: Option<&ArrayView>,
+        field: Option<usize>,
+    ) -> Result<(), OptimizeError> {
+        if field.is_none() && self.data == value {
+            return Ok(());
+        }
+        if field.is_none()
+            && source.is_some()
+            && b.func().value_ref_type(value).array_variant().is_some_and(types::is_array_variant_view)
+        {
+            let length = self.shape.cells(b)?;
+            let Some(leaf) = b.func().value_ref_type(self.data).elem_type().cloned() else {
+                return Err(invalid("view leaf"));
+            };
+            return serial_range(b, length, |b, i| {
+                let v = read_item(b, value, i, &leaf)?;
+                let p = element_place(b, self.data, i)?;
+                store(b, p, v)
+            });
+        }
+        let Some(elem) = collection_element(&b.func().value_ref_type(value)) else {
+            return Err(invalid("array row type"));
+        };
+        serial_range(b, self.width(), |b, i| {
+            let sub = match source {
+                Some(view) => view.shape.clone().view(value).row(b, i)?,
+                None => None,
+            };
+            let v = match &sub {
+                Some(inner) => inner.data,
+                None => read_item(b, value, i, &elem)?,
+            };
+            if let Some(field) = field {
+                if let Some(row) = self.row(b, i)? {
+                    return row.copy_field(b, v, sub.as_ref(), Some(field));
+                }
+                let item = super::iteration::field(b, v, field)?;
+                self.write(b, i, item, None)
+            } else {
+                self.write(b, i, v, sub.as_ref())
+            }
+        })
+    }
+}

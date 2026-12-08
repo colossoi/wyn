@@ -147,98 +147,38 @@ impl Import<'_, '_, '_> {
             self.sink.add("LocalArrayValueType", value)?;
         }
         let unwrapped = types::strip_existentials(ty);
-        if crate::interface::results::descriptor_rows(unwrapped).is_some() {
-            self.sink.add("DescriptorRowsType", value)?;
+        if unwrapped.is_array() {
+            self.sink.add("RegularArrayType", value)?;
+        }
+        if let Type::Constructed(TypeName::Tuple(_), fields) = unwrapped {
+            for (slot, field) in fields.iter().enumerate() {
+                let field = self.ty(field)?;
+                self.sink.add("TupleComponent", (value, slot as i64, field))?;
+            }
         }
         if unwrapped.is_array() || types::as_soa_tuple(unwrapped).is_some() {
             self.sink.add("CollectionType", value)?;
-            if let Some(extent) = super::collections::fixed_collection_size(unwrapped) {
-                let extent =
-                    i64::try_from(extent).map_err(|_| OptimizeError::Unsupported("array extent"))?;
-                let table =
-                    if unwrapped.is_array() { "FixedCollectionExtent" } else { "FixedProductCollection" };
-                self.sink.add(table, (value, extent))?;
-            } else {
-                self.sink.add("RuntimeCollectionType", value)?;
-            }
         }
         let member = types::as_soa_tuple(unwrapped).and_then(|fields| fields.first()).unwrap_or(unwrapped);
         if member.is_array() {
             let mut axis = 0_i64;
-            let mut array = member;
-            while let Some(tensor) = array.as_tensor().filter(|_| array.is_array()) {
-                for dim in tensor.dims {
-                    if let Type::Constructed(TypeName::Size(size), _) = dim {
-                        let size =
-                            i64::try_from(*size).map_err(|_| OptimizeError::Unsupported("array extent"))?;
-                        self.sink.add("FixedCollectionAxis", (value, axis, size))?;
-                    }
-                    axis += 1;
+            let (dimensions, array) = super::collections::rectangular_axes(member);
+            for dim in dimensions {
+                if let Type::Constructed(TypeName::Size(size), _) = dim {
+                    let size =
+                        i64::try_from(*size).map_err(|_| OptimizeError::Unsupported("array extent"))?;
+                    self.sink.add("FixedCollectionAxis", (value, axis, size))?;
+                } else {
+                    self.sink.add("DynamicCollectionAxis", (value, axis))?;
                 }
-                array = tensor.elem;
+                axis += 1;
             }
             self.sink.add("CollectionRank", (value, axis))?;
-            if axis > 1 && unwrapped.is_array() {
+            if unwrapped.is_array() {
                 let leaf = self.ty(array)?;
                 self.sink.add("RectangularLeaf", (value, leaf))?;
-            }
-        }
-        if member.elem_type().is_some_and(|row| {
-            let row = types::strip_existentials(row);
-            (row.is_array() || types::as_soa_tuple(row).is_some())
-                && crate::ssa::layout::storage_elem_stride(&crate::ssa::layout::storage_value_type(row))
-                    .is_none()
-        }) || member.array_dims().is_some_and(|dims| {
-            dims.iter().skip(1).any(|dim| !matches!(dim, Type::Constructed(TypeName::Size(_), _)))
-        }) {
-            self.sink.add("RuntimeRowType", value)?;
-        }
-        if unwrapped.array_rank() == Some(1) {
-            self.sink.add("RankOneArray", value)?;
-        }
-        if member.array_rank() == Some(1) {
-            let stride = super::collections::collection_element(unwrapped).and_then(|element| {
-                crate::ssa::layout::storage_elem_stride(&crate::ssa::layout::storage_value_type(&element))
-            });
-            if let Some(stride) = stride {
-                self.sink.add("StridedArrayType", value)?;
-                self.sink.add("StridedArrayElementBytes", (value, i64::from(stride)))?;
-                if unwrapped.array_rank() == Some(1) {
-                    let element = self.ty(unwrapped.elem_type().expect("rank-one array element"))?;
-                    self.sink.add("StridedArrayElementType", (value, element))?;
-                }
-            }
-        }
-        if matches!(
-            unwrapped,
-            Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)
-        ) && crate::ssa::layout::storage_elem_stride(&crate::ssa::layout::storage_value_type(unwrapped))
-            .is_some()
-        {
-            self.sink.add("StridedProductType", value)?;
-            if matches!(unwrapped, Type::Constructed(TypeName::Tuple(_), _)) {
-                self.sink.add("StorageIndexTuple", value)?;
-            }
-        }
-        if ty.array_rank() == Some(1)
-            && matches!(
-                ty.elem_type(),
-                Some(Type::Constructed(
-                    TypeName::Bool | TypeName::Int(32) | TypeName::UInt(32) | TypeName::Float(32),
-                    _
-                ))
-            )
-        {
-            self.sink.add("ScalarArrayType", value)?;
-            if let Some(element) = ty.elem_type() {
-                let element = self.ty(element)?;
-                self.sink.add("ScalarArrayElement", (value, element))?;
-            }
-            if let Some(Type::Constructed(TypeName::Size(size), _)) = ty.array_size() {
-                let size = i64::try_from(*size).map_err(|_| OptimizeError::Unsupported("array length"))?;
-                self.sink.add("FixedScalarArrayLength", (value, size))?;
-                if ty.elem_type() == Some(&types::i32()) {
-                    self.sink.add("FixedI32ArrayLength", (value, size))?;
+                if super::collections::collection_element(unwrapped).as_ref() == Some(array) {
+                    self.sink.add("LeafLane", value)?;
                 }
             }
         }
@@ -266,10 +206,10 @@ impl Import<'_, '_, '_> {
         }
         self.sink.add("ViewSliceBuiltin", catalog().known().slice.as_index() as i64)?;
         let known = catalog().known();
+        self.sink.add("SizedArrayBuiltin", known.scratch_alloc.as_index() as i64)?;
         self.sink.add("LengthBuiltin", known.length.as_index() as i64)?;
         self.sink.add("RecordUpdateBuiltin", known.record_with.as_index() as i64)?;
         self.sink.add("TextureLoadBuiltin", known.texture_load.as_index() as i64)?;
-        self.sink.add("ImmutableArrayUpdateBuiltin", known.array_with.as_index() as i64)?;
         for builtin in [
             known.array_with,
             known.array_with_in_place,
@@ -277,12 +217,6 @@ impl Import<'_, '_, '_> {
         ] {
             self.sink.add("CopiesExtentBuiltin", builtin.as_index() as i64)?;
         }
-        self.sink.add(
-            "ScratchAnnotationBuiltin",
-            known.scratch_annotation.as_index() as i64,
-        )?;
-        self.sink.add("ExplicitExtentBuiltin", known.scratch_alloc.as_index() as i64)?;
-        self.sink.add("HostScalarIntrinsic", known.select.as_index() as i64)?;
         let host_types = [
             TypeName::Bool,
             TypeName::Int(32),
@@ -292,12 +226,12 @@ impl Import<'_, '_, '_> {
         for from in &host_types {
             for to in &host_types {
                 if let Some(id) = catalog().conversion(to, from) {
-                    self.sink.add("HostScalarIntrinsic", id.as_index() as i64)?;
+                    if *to != TypeName::Bool {
+                        self.sink.add("ShapeCastBuiltin", id.as_index() as i64)?;
+                    }
                 }
             }
         }
-        self.sink.add("TransposeBuiltin", known.transpose.as_index() as i64)?;
-        self.sink.add("FlattenBuiltin", known.flatten.as_index() as i64)?;
         for id in [known.transpose, known.flatten] {
             self.sink.add("LayoutTransformBuiltin", id.as_index() as i64)?;
         }
@@ -317,9 +251,6 @@ impl Import<'_, '_, '_> {
             {
                 self.sink.add("SerialBuiltin", builtin.id.as_index() as i64)?;
             }
-        }
-        if let Some(cast) = catalog().conversion(&TypeName::Int(32), &TypeName::Float(32)) {
-            self.sink.add("ShapeCastBuiltin", cast.as_index() as i64)?;
         }
         for def in &source.defs {
             let sym = self.symbol(def.name)?;
@@ -516,10 +447,6 @@ impl Import<'_, '_, '_> {
                             aliases.push(self.sink.add("SourceField", (i as i64, label.as_str(), kind))?);
                         }
                         let aliases = self.vector(aliases);
-                        let physical = types::strip_existentials(ty);
-                        if physical.is_array() || types::as_soa_tuple(physical).is_some() {
-                            self.sink.add("CollectionOutput", (name, i as i64))?;
-                        }
                         let ty = self.ty(ty)?;
                         outputs.push(self.sink.add(
                             "StorageOutput",
@@ -649,7 +576,13 @@ impl Import<'_, '_, '_> {
                         "StorageInput",
                         (i64::from(field.binding.set), i64::from(field.binding.binding)),
                     )?;
-                    inputs.push(self.sink.add("ShaderParam", (name.as_str(), ty, storage))?);
+                    let storage = if decl.entry_kind == EntryKind::Compute {
+                        self.input_layout(storage, sym, &field.ty)?
+                    } else {
+                        storage
+                    };
+                    let input = self.sink.add("ShaderParam", (name.as_str(), ty, storage))?;
+                    inputs.push(input);
                 }
                 continue;
             }
@@ -719,12 +652,75 @@ impl Import<'_, '_, '_> {
                     )));
                 }
             };
-            let ty = self.ty(ty)?;
-            inputs.push(self.sink.add("ShaderParam", (param.name.as_str(), ty, input))?);
+            let t = self.ty(ty)?;
+            let input = if decl.entry_kind == EntryKind::Compute
+                && ty.is_array()
+                && (pinned.is_some() || extract_storage_binding(param).is_some())
+            {
+                let sym = self.symbol(*sym)?;
+                self.input_layout(input, sym, ty)?
+            } else {
+                input
+            };
+            let parameter = self.sink.add("ShaderParam", (param.name.as_str(), t, input))?;
+            inputs.push(parameter);
         }
         Ok(self.vector(inputs))
     }
 
+    fn input_layout(
+        &mut self,
+        storage_input: Value,
+        sym: Value,
+        ty: &Type,
+    ) -> Result<Value, OptimizeError> {
+        let storage = storage_value_type(&types::canonical_storage_buffer_ty(ty));
+        let (axes, leaf) = super::collections::rectangular_axes(&storage);
+        if axes.is_empty() {
+            return Ok(storage_input);
+        }
+        let fixed = axes
+            .into_iter()
+            .map(|a| match a {
+                Type::Constructed(TypeName::Size(n), _) => i64::try_from(*n)
+                    .ok()
+                    .filter(|n| *n <= i64::from(u32::MAX))
+                    .ok_or(OptimizeError::Unsupported("array dimension")),
+                _ => Ok(-1),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let stride = crate::ssa::layout::storage_elem_stride(leaf)
+            .ok_or(OptimizeError::Unsupported("array leaf stride"))?;
+        let row = fixed[1..].iter().try_fold(stride, |n, &d| n.checked_mul(u32::try_from(d).ok()?));
+        let constraints = fixed.iter().map(|&d| self.sink.base_to_value(d)).collect();
+        let constraints = self.vector(constraints);
+        let mut axes = Vec::new();
+        for (i, &d) in fixed.iter().enumerate() {
+            let source = match (d, i, row) {
+                (n, _, _) if n >= 0 => self.sink.add("I32", n)?,
+                (_, 0, Some(n)) if n > 0 => self.sink.add("BufferRows", (sym, i64::from(n)))?,
+                _ => self.sink.add("CallerDimension", (sym, i as i64, constraints, i64::from(stride)))?,
+            };
+            self.sink.set("InputAxis", (sym, i as i64), source)?;
+            axes.push(source);
+        }
+        let bytes = if fixed.contains(&-1) {
+            self.sink.add("RuntimeInputBytes", RawValues(vec![]))?
+        } else {
+            let n = if fixed.contains(&0) {
+                0
+            } else {
+                fixed
+                    .iter()
+                    .try_fold(u64::from(stride), |n, &d| n.checked_mul(d as u64))
+                    .ok_or(OptimizeError::Unsupported("input size overflow"))?
+            };
+            self.sink.add("FixedInputBytes", n.to_string().as_str())?
+        };
+        let axes = self.vector(axes);
+        let leaf = self.ty(leaf)?;
+        Ok(self.sink.add("RectangularInput", (storage_input, leaf, bytes, axes))?)
+    }
     fn vector(&mut self, data: Vec<Value>) -> Value {
         self.sink.container_to_value(VecContainer {
             data,
@@ -1429,14 +1425,16 @@ impl Import<'_, '_, '_> {
                     ..
                 } = soac
                 {
-                    let mut axes = Vec::new();
-                    for mapping in input_dimensions {
-                        let dims =
-                            mapping.iter().map(|&axis| self.sink.base_to_value(i64::from(axis))).collect();
-                        axes.push(self.vector(dims));
+                    if input_dimensions.len() != indexed.len() {
+                        return Err(OptimizeError::Unsupported("ranked operand mappings"));
                     }
-                    let axes = self.vector(axes);
-                    let domain = self.sink.add("AxisDomain", (i64::from(*domain_rank), axes))?;
+                    let mut mappings = Vec::with_capacity(indexed.len());
+                    for mapping in input_dimensions {
+                        let dims = mapping.iter().map(|&d| self.sink.base_to_value(i64::from(d))).collect();
+                        mappings.push(self.vector(dims));
+                    }
+                    let mappings = self.vector(mappings);
+                    let domain = self.sink.add("RankedDomain", (i64::from(*domain_rank), mappings))?;
                     let item = self.sink.add("RowField", (result, 2_i64))?;
                     let append = self.sink.add("AppendAtKey", (second, item))?;
                     let gate = self.sink.add("WhereTrue", (full, first))?;

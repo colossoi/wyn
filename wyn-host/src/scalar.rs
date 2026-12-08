@@ -58,6 +58,13 @@ pub enum ScalarExpr {
         source: ScalarSource,
         stride: u32,
     },
+    /// Logical axis of a rectangular host array, even if its storage is empty.
+    InputDimension {
+        source: ScalarSource,
+        axis: usize,
+        dimensions: Vec<Option<u32>>,
+        stride: u32,
+    },
     Read {
         source: ScalarSource,
         offset: u32,
@@ -150,6 +157,7 @@ impl ScalarExpr {
         self.visit(&mut |value| match value {
             Self::Read { source, .. }
             | Self::Parameter { source, .. }
+            | Self::InputDimension { source, .. }
             | Self::BufferLength { source, .. } => out.push(source),
             _ => {}
         });
@@ -160,7 +168,9 @@ impl ScalarExpr {
             Self::Read { source, offset, .. } | Self::Parameter { source, offset, .. } => {
                 visit(source, offset)
             }
-            Self::BufferLength { source, .. } => visit(source, &mut 0),
+            Self::InputDimension { source, .. } | Self::BufferLength { source, .. } => {
+                visit(source, &mut 0)
+            }
             Self::Apply { args, .. } | Self::Tuple(args) => {
                 for arg in args {
                     arg.reads_mut(visit);

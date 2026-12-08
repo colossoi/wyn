@@ -9,7 +9,7 @@
 (rule ((BoundsDemand ctx value (WholeValue)) (= value (I32 n)))
       ((Bounds ctx value (WholeValue) n n)) :ruleset integer-bounds)
 (rule ((BoundsDemand ctx value (WholeValue)) (= (TyI32) (TypeOf value))
-       (= (FixedExtent n) (ScalarExtent value)) (>= n 0) (<= n 2147483647))
+       (CollectionLength value array) (= (I32 n) (ArrayDimension array 0)) (>= n 0) (<= n 2147483647))
       ((Bounds ctx value (WholeValue) n n)) :ruleset integer-bounds)
 
 (relation BoundsOperand (BoundsContext Expr BoundsProjection Expr))
