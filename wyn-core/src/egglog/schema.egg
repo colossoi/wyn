@@ -69,6 +69,7 @@
     (sort Orders (Set Order))
     (sort Exprs (Vec Expr)))
 
+(relation StaticExtent (Expr i64 i64))
 (relation RegionMember (Region Event))
 (relation ActiveRegionReturn (Region Expr))
 (relation ActiveRegionMember (Region Event))

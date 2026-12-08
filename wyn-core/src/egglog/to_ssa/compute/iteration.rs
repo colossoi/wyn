@@ -71,6 +71,15 @@ struct Scope<'a, 'db> {
     inputs: &'a [EntryInput],
 }
 impl Scope<'_, '_> {
+    fn bind(&mut self, b: &mut FuncBuilder, op: TermId) -> Result<(), OptimizeError> {
+        if let Some(operands) = self.src.physical.strict_operands.get(&op) {
+            for &term in operands {
+                let value = self.value(b, term)?;
+                self.bound.insert(term, value);
+            }
+        }
+        Ok(())
+    }
     fn count(&self, term: TermId) -> Result<ScalarExpr, OptimizeError> {
         let src = self.src;
         match src.app(term)? {
@@ -119,17 +128,26 @@ impl Scope<'_, '_> {
         &self,
         b: &mut FuncBuilder,
         term: TermId,
-    ) -> Result<Option<&(OutputExtent, ValueRef)>, OptimizeError> {
+    ) -> Result<Option<(OutputExtent, ValueRef)>, OptimizeError> {
         if !matches!(self.src.app(term)?.0, "Result" | "TupleProj") {
             return Ok(None);
         }
         let value = self.value(b, term)?;
         if let Some(extent) = self.sizes.get(&value) {
-            return Ok(Some(extent));
+            return Ok(Some(extent.clone()));
         }
         if let Some(fields) = types::as_soa_tuple(&b.func().value_ref_type(value)) {
             let first = project_field(b, value, 0, &fields[0])?;
-            return Ok(self.sizes.get(&first));
+            return Ok(self.sizes.get(&first).cloned());
+        }
+        let ty = b.func().value_ref_type(value);
+        if ty
+            .array_variant()
+            .is_some_and(|v| types::is_array_variant_composite(v) || types::is_array_variant_view(v))
+        {
+            if let Some(n) = fixed_collection_size(&ty).and_then(|n| u32::try_from(n).ok()) {
+                return Ok(Some((OutputExtent::exact(ScalarExpr::U32(n)), number(n))));
+            }
         }
         Ok(None)
     }
@@ -189,10 +207,16 @@ impl Scope<'_, '_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StepResult {
+    Value(ValueRef),
+    Guarded(PlaceId),
+}
+
 struct Lane<'a, 's, 'db> {
     scope: &'a Scope<'s, 'db>,
     items: Vec<ValueRef>,
-    steps: Vec<ValueRef>,
+    steps: Vec<StepResult>,
     repeat: Option<ValueRef>,
 }
 impl Lane<'_, '_, '_> {
@@ -202,9 +226,11 @@ impl Lane<'_, '_, '_> {
             ("IndexedElement", [n]) => {
                 self.items.get(src.usize(*n)?).copied().ok_or_else(|| invalid("indexed element"))
             }
-            ("StepValue", [n]) => {
-                self.steps.get(src.usize(*n)?).copied().ok_or_else(|| invalid("lane step result"))
-            }
+            ("StepValue", [n]) => match self.steps.get(src.usize(*n)?) {
+                Some(StepResult::Value(value)) => Ok(*value),
+                Some(StepResult::Guarded(place)) => load(b, *place),
+                None => Err(invalid("lane step result")),
+            },
             ("BoundValue", [term]) => self.scope.bound(*term),
             ("RowField", [base, i]) => {
                 let v = self.value(b, *base)?;
@@ -212,6 +238,21 @@ impl Lane<'_, '_, '_> {
             }
             ("RepeatIndex", []) => self.repeat.ok_or_else(|| invalid("repeat index")),
             _ => Err(invalid("lane value")),
+        }
+    }
+    fn published(
+        &self,
+        b: &mut FuncBuilder,
+        source: TermId,
+        carries: &[Carry],
+    ) -> Result<ValueRef, OptimizeError> {
+        match self.scope.src.app(source)? {
+            ("FromLane", [item]) => self.value(b, *item),
+            ("InclusiveState", [i]) => load(
+                b,
+                carries.get(self.scope.src.usize(*i)?).ok_or_else(|| invalid("state index"))?.0,
+            ),
+            _ => Err(invalid("series value")),
         }
     }
     fn gated(
@@ -251,16 +292,169 @@ impl Lane<'_, '_, '_> {
             let ("InvokeLane", [gate, f, actuals]) = src.app(step)? else {
                 return Err(invalid("lane step"));
             };
-            if src.app(*gate)?.0 != "FullDomain" {
-                return Err(invalid("guarded call in unfused traversal"));
-            }
-            let args = src.vector(*actuals)?.iter().map(|a| self.value(b, *a)).collect::<Result<_, _>>()?;
-            self.steps.push(self.scope.invoke(b, *f, args)?);
+            let invoke = |b: &mut FuncBuilder| {
+                let args =
+                    src.vector(*actuals)?.iter().map(|a| self.value(b, *a)).collect::<Result<_, _>>()?;
+                self.scope.invoke(b, *f, args)
+            };
+            let result = if src.app(*gate)?.0 == "FullDomain" {
+                StepResult::Value(invoke(b)?)
+            } else {
+                let ty = match src.app(*f)? {
+                    ("Lambda", [ty, ..]) | ("BinOp", [ty, _]) | ("Var", [_, ty]) => ty,
+                    _ => return Err(invalid("guarded callback type")),
+                };
+                let (_, result_ty) = types::extract_function_signature(&src.ty(*ty)?);
+                let place = b.new_place(result_ty);
+                b.push_void_inst(InstKind::Alloca { result: place })?;
+                self.gated(b, *gate, |b| {
+                    let value = invoke(b)?;
+                    store(b, place, value)
+                })?;
+                StepResult::Guarded(place)
+            };
+            self.steps.push(result);
         }
         Ok(())
     }
 }
 
+type Carry = (PlaceId, TermId, TermId, Vec<ValueRef>, TermId);
+fn init_carries(
+    scope: &Scope<'_, '_>,
+    b: &mut FuncBuilder,
+    states: &[TermId],
+) -> Result<Vec<Carry>, OptimizeError> {
+    let src = scope.src;
+    let mut carries = Vec::new();
+    for &state in states {
+        let ("CarryStep", [gate, seed, f, captures, item]) = src.app(state)? else {
+            return Err(invalid("state update"));
+        };
+        let seed = scope.bound(*seed)?;
+        let captures =
+            src.vector(*captures)?.iter().map(|t| scope.bound(*t)).collect::<Result<Vec<_>, _>>()?;
+        carries.push((variable(b, seed)?, *gate, *f, captures, *item));
+    }
+    Ok(carries)
+}
+fn advance(lane: &Lane<'_, '_, '_>, b: &mut FuncBuilder, carries: &[Carry]) -> Result<(), OptimizeError> {
+    for (place, gate, f, captures, item) in carries {
+        lane.gated(b, *gate, |b| {
+            let mut args = vec![load(b, *place)?, lane.value(b, *item)?];
+            args.extend(captures);
+            let value = lane.scope.invoke(b, *f, args)?;
+            store(b, *place, value)
+        })?;
+    }
+    Ok(())
+}
+pub(in crate::egglog::to_ssa) fn local(
+    src: &Decode<'_>,
+    scalars: &ScalarScope,
+    b: &mut FuncBuilder,
+    op: TermId,
+    ty: &Type,
+) -> Result<ValueRef, OptimizeError> {
+    let ("Screma", [w, inputs, steps, states, outputs]) = src.app(op)? else {
+        return Err(invalid("local traversal"));
+    };
+    let ("OuterLength", [source]) = src.app(*w)? else {
+        return Err(OptimizeError::Unsupported("local explicit width"));
+    };
+    let mut scope = Scope {
+        src,
+        scalars,
+        bound: LookupMap::default(),
+        sizes: &LookupMap::default(),
+        params: &[],
+        inputs: &[],
+    };
+    scope.bind(b, op)?;
+    let source = scope.value(b, *source)?;
+    let width = array_length(b, source)?;
+    let arrays =
+        src.vector(*inputs)?.iter().map(|id| scope.value(b, *id)).collect::<Result<Vec<_>, _>>()?;
+    let carries = init_carries(&scope, b, src.vector(*states)?)?;
+    let [publication] = src.vector(*outputs)? else {
+        return Err(invalid("local traversal publications"));
+    };
+    let publication = src.app(*publication)?;
+    let buffer = if let ("WriteEach", [gate, _]) = publication {
+        let input_ty = b.func().value_ref_type(source);
+        let capacity = fixed_collection_size(&input_ty)
+            .ok_or(OptimizeError::Unsupported("unbounded local array publication"))?;
+        let element = types::strip_existentials(ty)
+            .elem_type()
+            .ok_or_else(|| invalid("local publication element"))?
+            .clone();
+        let place = b.new_place(types::sized_array(capacity, element.clone()));
+        b.push_void_inst(InstKind::Alloca { result: place })?;
+        let compact = src.app(*gate)?.0 != "FullDomain"
+            || input_ty.array_variant().is_some_and(types::is_array_variant_bounded);
+        let cursor = if compact { Some(variable(b, number(0))?) } else { None };
+        Some((place, element, capacity, cursor))
+    } else {
+        None
+    };
+    serial_range(b, width, |b, i| {
+        let items = arrays.iter().map(|&xs| coordinates(b, xs, &[0], &[i])).collect::<Result<_, _>>()?;
+        let mut lane = Lane {
+            scope: &scope,
+            items,
+            steps: vec![],
+            repeat: None,
+        };
+        lane.run(b, *steps)?;
+        advance(&lane, b, &carries)?;
+        if let (Some((place, element, _, cursor)), ("WriteEach", [gate, source])) = (&buffer, publication) {
+            lane.gated(b, *gate, |b| {
+                let value = lane.published(b, *source, &carries)?;
+                let index = if let Some(p) = cursor { load(b, *p)? } else { i };
+                let result = b.new_place(element.clone());
+                b.push_void_inst(InstKind::PlaceIndex {
+                    place: *place,
+                    index,
+                    result,
+                })?;
+                store(b, result, value)?;
+                if let Some(p) = cursor {
+                    let next = binary(b, BinaryOperator::Add, index, number(1), &uint())?;
+                    store(b, *p, next)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })?;
+    match (buffer, publication) {
+        (Some((place, element, capacity, cursor)), _) => {
+            let data = load(b, place)?;
+            let Some(cursor) = cursor else { return Ok(data) };
+            let len = load(b, cursor)?;
+            let len = integer_cast(b, len, &types::i32())?;
+            let bounded = types::make_array1(
+                element,
+                types::array_variant_bounded(),
+                Type::Constructed(TypeName::Size(capacity), vec![]),
+                types::no_buffer(),
+            );
+            Ok(b.push_inst(
+                InstKind::Op {
+                    tag: OpTag::Tuple,
+                    operands: vec![data, len],
+                },
+                bounded,
+            )?
+            .into())
+        }
+        (_, ("FinalValue", [i])) => load(
+            b,
+            carries.get(src.usize(*i)?).ok_or_else(|| invalid("final state"))?.0,
+        ),
+        _ => Err(invalid("local traversal publication")),
+    }
+}
 fn publish_count(
     b: &mut FuncBuilder,
     length: ValueRef,
@@ -314,26 +508,22 @@ pub(super) fn emit(
         sizes,
         bound: LookupMap::default(),
     };
-    if let Some(operands) = src.physical.strict_operands.get(&op) {
-        for &term in operands {
-            let value = scope.value(b, term)?;
-            scope.bound.insert(term, value);
-        }
-    }
+    scope.bind(b, op)?;
     let (target, extra) = targets.split_first().ok_or_else(|| invalid("traversal result"))?;
-    let binding = target.binding;
+
     let element = target.element();
-    let (w, indexed, steps, states, publication, initial, action) = match src.app(op)? {
+    let (w, indexed, steps, states, publications, initial, action) = match src.app(op)? {
         ("Screma", [w, indexed, steps, states, pubs]) => {
-            let [publication] = src.vector(*pubs)? else {
-                return Err(invalid("unfused traversal publication"));
-            };
+            let publications = src.vector(*pubs)?;
+            if publications.is_empty() {
+                return Err(invalid("traversal without publications"));
+            }
             (
                 *w,
                 *indexed,
                 *steps,
                 src.vector(*states)?,
-                Some(*publication),
+                publications,
                 None,
                 None,
             )
@@ -344,7 +534,7 @@ pub(super) fn emit(
                 ("AxisDomain", _) => domain,
                 _ => return Err(invalid("write domain")),
             };
-            (*w, *indexed, *steps, &[][..], None, Some(*dest), Some(*action))
+            (*w, *indexed, *steps, &[][..], &[][..], Some(*dest), Some(*action))
         }
         _ => return Err(invalid("traversal plan")),
     };
@@ -364,28 +554,40 @@ pub(super) fn emit(
         _ => None,
     };
     let (domain, width, mut storage) = if let Some((extent, width)) = existing {
-        (extent.clone(), *width, Vec::new())
+        (extent, width, Vec::new())
     } else {
         let count = if rank == 0 { scope.width(w)? } else { ScalarExpr::U32(1) };
         let (width, storage) = device_width(b, &count, stage, module, next)?;
         (OutputExtent::exact(count), width, storage)
     };
     let arrays = src.vector(indexed)?.iter().map(|t| scope.value(b, *t)).collect::<Result<Vec<_>, _>>()?;
-    let mut carries = Vec::new();
-    for &state in states {
-        let ("CarryStep", [gate, seed, f, captures, item]) = src.app(state)? else {
-            return Err(invalid("state update"));
-        };
-        let seed = scope.bound(*seed)?;
-        let captures =
-            src.vector(*captures)?.iter().map(|t| scope.bound(*t)).collect::<Result<Vec<_>, _>>()?;
-        carries.push((variable(b, seed)?, *gate, *f, captures, *item));
-    }
+    let carries = init_carries(&scope, b, states)?;
     let mut final_state = None;
     let mut series = None;
     let mut cursor = None;
-    if let Some(publication) = publication {
-        match src.app(publication)? {
+    let mut dense_fields = Vec::new();
+    let mut final_fields = Vec::new();
+    let mut field_extents = Vec::new();
+    if publications.len() > 1 {
+        if publications.len() != targets.len() {
+            return Err(invalid("publication target count"));
+        }
+        for (&publication, target) in publications.iter().zip(targets) {
+            match src.app(publication)? {
+                ("WriteEach", [gate, value]) if src.app(*gate)?.0 == "FullDomain" => {
+                    dense_fields.push((*value, target.view(b, width)?));
+                    field_extents.push((domain.clone(), width));
+                }
+                ("FinalValue", [i]) => {
+                    let carry = carries.get(src.usize(*i)?).ok_or_else(|| invalid("final state"))?;
+                    final_fields.push((carry.0, target.view(b, number(1))?));
+                    field_extents.push((OutputExtent::exact(ScalarExpr::U32(1)), number(1)));
+                }
+                _ => return Err(invalid("multi-result publication")),
+            }
+        }
+    } else if let [publication] = publications {
+        match src.app(*publication)? {
             ("FinalValue", [i]) => final_state = Some(src.usize(*i)?),
             ("WriteEach", [gate, source]) => {
                 series = Some((*gate, *source));
@@ -398,7 +600,7 @@ pub(super) fn emit(
     }
     let (base_extent, output_width) = if let Some(initial) = initial {
         if let Some((extent, n)) = scope.prior(b, initial)? {
-            (extent.clone(), *n)
+            (extent, n)
         } else {
             let capacity = scope.count(initial)?;
             let (n, bindings) = device_width(b, &capacity, stage, module, next)?;
@@ -410,7 +612,7 @@ pub(super) fn emit(
     } else {
         (domain.clone(), width)
     };
-    let dest = view(b, binding, element, output_width)?;
+    let dest = target.view(b, output_width)?;
     if let Some(initial) = initial {
         let xs = scope.value(b, initial)?;
         serial_range(b, output_width, |b, i| {
@@ -424,7 +626,7 @@ pub(super) fn emit(
     if series.is_some() {
         series_targets.push(dest);
         for target in extra {
-            series_targets.push(view(b, target.binding, target.element(), output_width)?);
+            series_targets.push(target.view(b, output_width)?);
         }
     }
     let aux = match extra {
@@ -433,19 +635,19 @@ pub(super) fn emit(
         [records] => {
             extents.push((domain.clone(), width));
             Aux::Rows {
-                records: view(b, records.binding, records.element(), width)?,
+                records: records.view(b, width)?,
                 cursor: variable(b, number(0))?,
             }
         }
         [counts, flag] => {
             extents.push((base_extent.clone(), output_width));
             extents.push((OutputExtent::exact(ScalarExpr::U32(1)), number(1)));
-            let counts = view(b, counts.binding, &uint(), output_width)?;
+            let counts = counts.view(b, output_width)?;
             serial_range(b, output_width, |b, i| {
                 let p = element_place(b, counts, i)?;
                 store(b, p, number(0))
             })?;
-            let flag = view(b, flag.binding, &uint(), number(1))?;
+            let flag = flag.view(b, number(1))?;
             let flag = element_place(b, flag, number(0))?;
             store(b, flag, number(0))?;
             let cap = fixed_collection_size(element).ok_or_else(|| invalid("bucket row capacity"))?;
@@ -465,24 +667,10 @@ pub(super) fn emit(
             repeat: None,
         };
         lane.run(b, steps)?;
-        for (place, gate, f, captures, item) in &carries {
-            lane.gated(b, *gate, |b| {
-                let mut args = vec![load(b, *place)?, lane.value(b, *item)?];
-                args.extend(captures);
-                let value = scope.invoke(b, *f, args)?;
-                store(b, *place, value)
-            })?;
-        }
+        advance(&lane, b, &carries)?;
         if let Some((gate, source)) = series {
             lane.gated(b, gate, |b| {
-                let value = match src.app(source)? {
-                    ("FromLane", [item]) => lane.value(b, *item)?,
-                    ("InclusiveState", [i]) => load(
-                        b,
-                        carries.get(src.usize(*i)?).ok_or_else(|| invalid("state index"))?.0,
-                    )?,
-                    _ => return Err(invalid("series value")),
-                };
+                let value = lane.published(b, source, &carries)?;
                 let position = if let Some(p) = cursor { load(b, p)? } else { index };
                 for (i, &target) in series_targets.iter().enumerate() {
                     let item = if series_targets.len() == 1 { value } else { field(b, value, i)? };
@@ -495,6 +683,11 @@ pub(super) fn emit(
                 }
                 Ok(())
             })?;
+        }
+        for &(source, target) in &dense_fields {
+            let value = lane.published(b, source, &carries)?;
+            let place = element_place(b, target, index)?;
+            store(b, place, value)?;
         }
         if let Some(action) = action {
             lane.write(b, action, dest, output_width, element, &aux, index)?;
@@ -509,6 +702,14 @@ pub(super) fn emit(
         })?;
     } else {
         ranked(b, &arrays, &axes, rank, &mut Vec::new(), &mut visit)?;
+    }
+    if !field_extents.is_empty() {
+        for (state, target) in final_fields {
+            let value = load(b, state)?;
+            let place = element_place(b, target, number(0))?;
+            store(b, place, value)?;
+        }
+        return Ok((field_extents, storage));
     }
     if let Some(i) = final_state {
         let value = load(b, carries.get(i).ok_or_else(|| invalid("final state"))?.0)?;
@@ -788,7 +989,7 @@ pub(super) fn publish_value(
         } else {
             forwarded(b, value)?
         };
-        let dest = view(b, target.binding, target.element(), n)?;
+        let dest = target.view(b, n)?;
         if is_array {
             serial_range(b, n, |b, i| {
                 let item = read_item(b, value, i, target.element())?;

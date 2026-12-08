@@ -1,0 +1,25 @@
+--! command = "build"
+--! exit = 0
+--! args = ["--egglog"]
+--! targets = ["wgsl", "spirv"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = ["quotients_compute", "prefixes_compute", "twice_selected_compute"]
+--! [[shader]]
+--! entry = "quotients"
+--! binary = { Divide = 1 }
+--! guarded_binary = { Divide = 1 }
+--! targets = ["wgsl"]
+--! loop_depths = [0]
+--! [[shader]]
+--! entry = "prefixes"
+--! targets = ["wgsl"]
+--! loop_depths = [0]
+--! [[shader]]
+--! entry = "twice_selected"
+--! targets = ["wgsl"]
+--! loop_depths = [0]
+
+entry quotients(xs: []i32) []i32 = map(|x| 12/x, filter(|x| x==2, xs))
+entry prefixes(xs: []i32) []i32 = scan((+), 0, filter(|x| x==2, xs))
+entry twice_selected(xs: []i32) []i32 = filter(|x| x==2, filter(|x| x*x==4, xs))

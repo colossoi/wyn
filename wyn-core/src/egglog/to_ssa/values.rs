@@ -113,11 +113,47 @@ impl ScalarScope {
                 let Some(def) = catalog().defs().get(src.usize(*id)?) else {
                     return Err(invalid("builtin"));
                 };
+                if def.id == catalog().known().slice {
+                    if let [base, ValueRef::Const(ConstantValue::I32(start)), ValueRef::Const(ConstantValue::I32(end))] =
+                        args.as_slice()
+                    {
+                        let a = b.func().value_ref_type(*base);
+                        if a.array_rank() == Some(1)
+                            && a.array_variant().is_some_and(types::is_array_variant_view)
+                            && *start >= 0
+                            && *end >= *start
+                        {
+                            let n = (*end - *start) as u32;
+                            let element = a.elem_type().ok_or_else(|| invalid("slice element"))?;
+                            let buffer = a.array_storage().ok_or_else(|| invalid("slice storage"))?.region;
+                            let ty = types::view_array_with_size(
+                                element,
+                                Type::Constructed(TypeName::Size(n as usize), vec![]),
+                                buffer.clone(),
+                            );
+                            return Ok(b
+                                .push_evaluation(
+                                    InstKind::Op {
+                                        tag: OpTag::StorageView(crate::op::PureViewSource::Inherited),
+                                        operands: vec![
+                                            ValueRef::Const(ConstantValue::U32(*start as u32)),
+                                            ValueRef::Const(ConstantValue::U32(n)),
+                                            *base,
+                                        ],
+                                    },
+                                    ty,
+                                    src.spans.get(&event.id).copied(),
+                                )?
+                                .into());
+                        }
+                    }
+                }
                 OpTag::Intrinsic {
                     id: def.id,
                     overload_idx: src.usize(*overload)?,
                 }
             }
+            (("Screma", _), []) => return super::compute::local_traversal(src, self, b, event.op, &ty),
             (("IndexAt", []), [array, index]) => return read_item(b, *array, *index, &ty),
             (("ConvertTo", [_]), [value]) => return integer_cast(b, *value, &ty),
             (("Choose", [yes, no]), [cond]) => {

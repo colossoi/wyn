@@ -20,7 +20,7 @@
 --! [[shader]]
 --! entry = "retained"
 --! targets = ["wgsl"]
---! loop_depths = [0, 0, 0, 0]
+--! loop_depths = [0]
 --! [[shader]]
 --! entry = "observed"
 --! targets = ["wgsl"]
@@ -31,6 +31,14 @@
 --! loop_depths = [0, 0]
 --! [[shader]]
 --! entry = "prefix"
+--! targets = ["wgsl"]
+--! loop_depths = [0]
+--! [[shader]]
+--! entry = "independent"
+--! targets = ["wgsl"]
+--! loop_depths = [0]
+--! [[shader]]
+--! entry = "retained_total"
 --! targets = ["wgsl"]
 --! loop_depths = [0]
 
@@ -44,3 +52,6 @@ entry observed(xs: []i32) []i32 =
 entry ordered(xs: []i32, zs: []i32) []i32 =
   let ys = map(|x| x+1, xs) in let z = zs[0] in map(|y| y+z, ys)
 entry prefix(xs: []i32) []i32 = scan((+), 0, map(|x| x+1, xs))
+entry independent(xs: []i32) ([]i32, []i32) = (map(|x| x*2, xs), map(|x| x+3, xs))
+entry retained_total(xs: []i32) (i32, []i32) =
+  let ys = map(|x| x+1, xs) in (reduce((+), 0, ys), ys)

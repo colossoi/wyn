@@ -16,19 +16,20 @@ use crate::interface::publish::{
 };
 use crate::interface::results::result_layout_with_storage;
 use crate::interface::{BindingExposure, EntryOutputKind, StorageRole};
-use crate::op::OpTag;
+use crate::op::{OpTag, PureViewSource};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::layout::storage_value_type;
 use crate::ssa::types::{ConstantValue, EntryPoint as ShaderEntry, InstKind, Terminator, ValueRef};
 use crate::types::{self, Type, TypeExt, TypeName};
 use crate::{BindingRef, EntryId, LookupMap, ResourceAccess};
-use egglog_engine::{Read, TermId};
+use egglog_engine::{Core, Read, TermId};
 use memory::{bytes, view};
 use std::num::NonZeroU32;
 
 mod array_loop;
 mod extent;
 mod iteration;
+pub(super) use iteration::local as local_traversal;
 mod memory;
 use iteration::{emit, publish_value};
 
@@ -87,18 +88,123 @@ fn allocation_count(count: ScalarExpr) -> ScalarExpr {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Destination {
+    Buffer(BindingRef),
+    Workgroup(ValueRef),
+}
+
 struct Target {
     ty: Type,
-    binding: BindingRef,
+    destination: Destination,
     aliases: Option<TermId>,
 }
 impl Target {
+    fn binding(&self) -> Result<BindingRef, OptimizeError> {
+        match self.destination {
+            Destination::Buffer(binding) => Ok(binding),
+            Destination::Workgroup(_) => Err(invalid("external result binding")),
+        }
+    }
+
+    fn view(&self, b: &mut FuncBuilder, n: ValueRef) -> Result<ValueRef, OptimizeError> {
+        match self.destination {
+            Destination::Workgroup(view) => Ok(view),
+            Destination::Buffer(binding) => view(b, binding, self.element(), n),
+        }
+    }
     fn element(&self) -> &Type {
         let ty = types::strip_existentials(&self.ty);
         ty.elem_type().filter(|_| ty.is_array()).unwrap_or(ty)
     }
 }
 
+fn fixed_scratch(
+    b: &mut FuncBuilder,
+    ty: &Type,
+    n: u32,
+    remaining: &mut u32,
+) -> Result<Option<ValueRef>, OptimizeError> {
+    let Some(elem) = ty.elem_type() else {
+        return Ok(None);
+    };
+    let stored = storage_value_type(elem);
+    if !matches!(
+        stored,
+        Type::Constructed(TypeName::Int(32) | TypeName::UInt(32) | TypeName::Float(32), _)
+    ) || n == 0
+        || n > *remaining
+    {
+        return Ok(None);
+    }
+    *remaining -= n;
+    let view_ty = types::view_array_with_size(
+        &stored,
+        Type::Constructed(TypeName::Size(n as usize), vec![]),
+        types::no_buffer(),
+    );
+    Ok(Some(
+        b.push_inst(
+            InstKind::Op {
+                tag: OpTag::StorageView(PureViewSource::Workgroup {
+                    id: *remaining,
+                    count: n,
+                }),
+                operands: vec![
+                    ValueRef::Const(ConstantValue::U32(0)),
+                    ValueRef::Const(ConstantValue::U32(n)),
+                ],
+            },
+            view_ty,
+        )?
+        .into(),
+    ))
+}
+fn serial_stage(module: &mut ModuleInterface, name: &str, owner: &str) {
+    let local_size = (1, 1, 1);
+    let stage = ComputeStage {
+        entry_point: name.into(),
+        owner: owner.into(),
+        workgroup_size: local_size,
+        dispatch_size: DispatchSize::Fixed {
+            x: 1,
+            y: 1,
+            z: 1,
+            explicit: true,
+        },
+        dependencies: vec![],
+        uses: Default::default(),
+    };
+    module.pipelines.push(Pipeline::Compute(ComputePipeline {
+        stages: vec![stage],
+        bindings: vec![],
+        default_total_threads: NonZeroU32::new(1),
+    }));
+}
+pub(super) fn empty(
+    name: &str,
+    id: EntryId,
+    module: &mut ModuleInterface,
+) -> Result<ShaderEntry, OptimizeError> {
+    let mut builder = FuncBuilder::new(vec![], types::unit());
+    builder.terminate(Terminator::Return(None))?;
+    serial_stage(module, name, name);
+    Ok(ShaderEntry {
+        id,
+        name: name.into(),
+        body: builder.finish()?,
+        execution_model: ExecutionModel::Compute {
+            local_size: (1, 1, 1),
+        },
+        inputs: vec![],
+        parameter_inputs: vec![],
+        outputs: vec![],
+        storage_bindings: vec![],
+        stage_descriptor_storage_accesses: Default::default(),
+        pipeline_storage_accesses: Default::default(),
+        span: Span::generated(),
+    })
+}
 pub(super) fn lower(
     src: &Decode<'_>,
     name: &str,
@@ -124,7 +230,7 @@ pub(super) fn lower(
         };
         targets.push(Target {
             ty: src.ty(*ty)?,
-            binding: BindingRef::new(src.u32(*set)?, src.u32(*slot)?),
+            destination: Destination::Buffer(BindingRef::new(src.u32(*set)?, src.u32(*slot)?)),
             aliases: Some(*aliases),
         });
     }
@@ -141,6 +247,8 @@ pub(super) fn lower(
     let mut sizes = LookupMap::default();
     let mut extents = None;
     let mut storage_bindings = Vec::new();
+    // One workgroup executes this entry. Budget all of its local intermediates together.
+    let mut scratch_words = 4096u32;
     for (ordinal, &event) in schedule.events.iter().enumerate() {
         let site = event_number(src.dag, event.id)?;
         if let Some((value, extent, n)) = array_loop::lower(
@@ -186,14 +294,30 @@ pub(super) fn lower(
                 Type::Constructed(TypeName::Tuple(_), fields) => fields.clone(),
                 _ => vec![ty],
             };
+            let width = src.graph.read(|db| -> Result<_, OptimizeError> {
+                Ok(db
+                    .lookup("DenseScratchExtent", site)?
+                    .and_then(|v| u32::try_from(db.value_to_base::<i64>(v)).ok()))
+            })?;
             scratch = fields
                 .into_iter()
                 .map(|ty| {
-                    let binding = BindingRef::new(AUTO_STORAGE_SET, *next);
-                    *next = next.checked_add(1).ok_or_else(|| invalid("available intermediate binding"))?;
+                    let local = if let Some(n) = width {
+                        fixed_scratch(&mut builder, &ty, n, &mut scratch_words)?
+                    } else {
+                        None
+                    };
+                    let destination = if let Some(view) = local {
+                        Destination::Workgroup(view)
+                    } else {
+                        let binding = BindingRef::new(AUTO_STORAGE_SET, *next);
+                        *next =
+                            next.checked_add(1).ok_or_else(|| invalid("available intermediate binding"))?;
+                        Destination::Buffer(binding)
+                    };
                     Ok(Target {
                         ty,
-                        binding,
+                        destination,
                         aliases: None,
                     })
                 })
@@ -221,18 +345,20 @@ pub(super) fn lower(
         let mut values = Vec::new();
         for (target, (extent, n)) in destinations.iter().zip(results) {
             let elem = target.element();
-            let capacity = allocation_count(extent.capacity.clone());
-            storage_bindings.push(StorageBindingDecl {
-                binding: target.binding,
-                role: StorageRole::Intermediate,
-                elem_ty: storage_value_type(elem),
-                host: StorageHost {
-                    initial_contents: InitialContents::Zeroed,
-                    logical_resource: format!("{shader_name}_intermediate_{}", target.binding.binding),
-                    length: bytes(capacity, elem)?,
-                },
-            });
-            let array = view(&mut builder, target.binding, elem, n)?;
+            if let Destination::Buffer(binding) = target.destination {
+                let capacity = allocation_count(extent.capacity.clone());
+                storage_bindings.push(StorageBindingDecl {
+                    binding,
+                    role: StorageRole::Intermediate,
+                    elem_ty: storage_value_type(elem),
+                    host: StorageHost {
+                        initial_contents: InitialContents::Zeroed,
+                        logical_resource: format!("{shader_name}_intermediate_{}", binding.binding),
+                        length: bytes(capacity, elem)?,
+                    },
+                });
+            }
+            let array = target.view(&mut builder, n)?;
             let value = if types::strip_existentials(&target.ty).is_array() {
                 sizes.insert(array, (extent, n));
                 array
@@ -284,7 +410,7 @@ pub(super) fn lower(
     }
     let mut outputs = Vec::new();
     for (slot, (target, extent)) in targets.iter().zip(extents).enumerate() {
-        let binding = target.binding;
+        let binding = target.binding()?;
         let logical = types::strip_existentials(&target.ty);
         let element = target.element();
         let live = Expr::Scalar(extent.live.clone());
@@ -340,7 +466,7 @@ pub(super) fn lower(
         accesses.entry(binding).and_modify(|old| *old = old.merge(access)).or_insert(access);
     }
     for target in &targets {
-        accesses.entry(target.binding).or_insert(ResourceAccess::Write);
+        accesses.entry(target.binding()?).or_insert(ResourceAccess::Write);
     }
     let local_size = (1, 1, 1);
     let entry = EntryPoint {
@@ -356,24 +482,7 @@ pub(super) fn lower(
         pipeline_storage_accesses: accesses,
         span: Span::generated(),
     };
-    let stage = ComputeStage {
-        entry_point: shader_name,
-        owner: owner.into(),
-        workgroup_size: local_size,
-        dispatch_size: DispatchSize::Fixed {
-            x: 1,
-            y: 1,
-            z: 1,
-            explicit: true,
-        },
-        dependencies: vec![],
-        uses: Default::default(),
-    };
-    module.pipelines.push(Pipeline::Compute(ComputePipeline {
-        stages: vec![stage],
-        bindings: vec![],
-        default_total_threads: NonZeroU32::new(1),
-    }));
+    serial_stage(module, &shader_name, owner);
     let mut associations = vec![vec![]; index];
     associations.push(vec![entry.id]);
     module

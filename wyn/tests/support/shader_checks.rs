@@ -19,6 +19,8 @@ pub struct Expectation {
     #[serde(default)]
     self_binary: BTreeMap<String, usize>,
     #[serde(default)]
+    guarded_binary: BTreeMap<String, usize>,
+    #[serde(default)]
     math: BTreeMap<String, usize>,
     #[serde(default)]
     parameter_loads: BTreeMap<String, usize>,
@@ -351,6 +353,7 @@ fn check_entries(
     }
     let mut depths = Vec::new();
     let mut guards = Vec::new();
+    let mut guarded_binary = BTreeMap::<String, usize>::new();
     let mut barrier = false;
     let mut atomics = Vec::new();
     for function in &functions {
@@ -363,10 +366,25 @@ fn check_entries(
                     depths.push(depth);
                     guards.push(guard);
                 }
+                Statement::Emit(range) if guard > 0 && !expected.guarded_binary.is_empty() => {
+                    for expr in range.clone() {
+                        if let Expression::Binary { op, .. } = function.expressions[expr] {
+                            *guarded_binary.entry(format!("{op:?}")).or_default() += 1;
+                        }
+                    }
+                }
                 Statement::ControlBarrier(_) => barrier = true,
                 Statement::Atomic { fun, .. } => atomics.push(format!("{fun:?}")),
                 _ => {}
             },
+        );
+    }
+    for (op, wanted) in &expected.guarded_binary {
+        assert_eq!(
+            guarded_binary.get(op).copied().unwrap_or(0),
+            *wanted,
+            "{} guarded {op}",
+            expected.entry
         );
     }
     if let Some(wanted) = &expected.loop_depths {

@@ -45,6 +45,10 @@ pub fn to_ssa(
         };
         let name = src.text(*name)?;
         match src.app(*body)? {
+            ("EmptyBody", []) => {
+                graphics::publish(std::mem::take(&mut graphics), &mut pipeline, &mut entries)?;
+                entries.push(compute::empty(name, ids.next_id(), &mut pipeline)?);
+            }
             ("KernelBody", [owner, inputs, outputs, expr]) => {
                 graphics::publish(std::mem::take(&mut graphics), &mut pipeline, &mut entries)?;
                 entries.push(compute::lower(

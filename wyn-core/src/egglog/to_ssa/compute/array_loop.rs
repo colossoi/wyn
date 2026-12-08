@@ -100,7 +100,7 @@ pub(super) fn lower(
             }
             let target = Target {
                 ty: ty.clone(),
-                binding: scratch,
+                destination: Destination::Buffer(scratch),
                 aliases: None,
             };
             let mut sizes = sizes.clone();

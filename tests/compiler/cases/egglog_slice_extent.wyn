@@ -1,0 +1,9 @@
+--! command = "build"
+--! exit = 0
+--! args = ["--egglog"]
+--! targets = ["spirv","wgsl"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = ["main_compute"]
+
+entry main(xs: []i32) [3]i32 = map(|x| x+1, xs[1..4])

@@ -132,6 +132,13 @@
 (datatype LaneIteration (SerialTraversal Operation))
 (function SelectedIteration (Operation) LaneIteration :no-merge)
 (ruleset select-iteration)
+
+; A single dense publication has one output slot per input coordinate.
+(function DenseScratchExtent (i64) i64 :no-merge)
+(rule ((= ev (Eval (Ev site) (Screma (OuterLength input) inputs steps states outputs) args types))
+       (= 1 (vec-length outputs)) (= (WriteEach (FullDomain) source) (vec-get outputs 0))
+       (StaticExtent input 0 n))
+      ((set (DenseScratchExtent site) n)) :ruleset select-iteration)
 (rule ((= op (Screma w inputs steps states outputs)))
       ((set (SelectedIteration op) (SerialTraversal op))) :ruleset select-iteration)
 (rule ((= op (ApplyWrites domain inputs steps dest action)))

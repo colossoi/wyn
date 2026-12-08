@@ -72,7 +72,6 @@
        (RowExtentParam row symbol))
       ((VaryingRows f)) :ruleset row-shapes)
 
-(relation StaticExtent (Expr i64 i64))
 (function StaticResultExtent (EventId i64) i64 :no-merge)
 (rule ((= x (ArrayLit ty fields)))
       ((StaticExtent x 0 (vec-length fields))) :ruleset row-shapes)
