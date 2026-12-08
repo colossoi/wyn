@@ -10,6 +10,9 @@
 (rule ((= x (Sub ty a b)) (TotalLaneValue a) (TotalLaneValue b)) ((TotalLaneValue x)) :ruleset dense-fusion)
 (rule ((= x (Mul ty a b)) (TotalLaneValue a) (TotalLaneValue b)) ((TotalLaneValue x)) :ruleset dense-fusion)
 (rule ((= x (Eq ty a b)) (TotalLaneValue a) (TotalLaneValue b)) ((TotalLaneValue x)) :ruleset dense-fusion)
+(rule ((= pair (Tuple ty fields)) (= 2 (vec-length fields))
+       (TotalLaneValue (vec-get fields 0)) (TotalLaneValue (vec-get fields 1)))
+      ((TotalLaneValue pair)) :ruleset dense-fusion)
 (relation TotalLaneFunction (Expr))
 (rule ((= f (Lambda ty params (RegionDef (set-empty) (set-empty) result))) (TotalLaneValue result))
       ((TotalLaneFunction f)) :ruleset dense-fusion)
@@ -37,6 +40,11 @@
 (rule ((DenseProducer (Through r evs os a ts) w xs steps result) (= stream (Result a 0)))
       ((CompatibleWidth w (OuterLength stream) stream) (CompatibleWidth w w stream)) :ruleset dense-fusion)
 
+(relation FusionInputs (Operation TraversalWidth Exprs))
+(rule ((= op (Screma w ys calls states outputs)))
+      ((FusionInputs op w ys)) :ruleset dense-fusion)
+(rule ((= op (ApplyWrites (LinearWidth w) ys calls dest action)) (= dest (Param dst dt)))
+      ((FusionInputs op w ys)) :ruleset dense-fusion)
 (relation DenseEdge (TraversalChain TraversalWidth Exprs LaneSteps Operation Exprs Expr LaneValueRef))
 (relation InputBindings (Exprs Expr Exprs LaneValueRef i64 Exprs LaneRefs))
 (relation AlignedConsumer (TraversalChain TraversalWidth Exprs LaneSteps Operation LaneRefs LaneGate))
@@ -44,7 +52,7 @@
        (= r (RegionDef members orders ret)) (RegionMember r second)
        (= second (Eval b op (vec-empty) ts)) (set-contains members second)
        (= edge (MustPrecede a b)) (set-contains orders edge) (set-not-contains visited second)
-       (= op (Screma cw ys calls states outputs)) (= stream (Result a 0)) (CompatibleWidth w cw stream))
+       (FusionInputs op cw ys) (= stream (Result a 0)) (CompatibleWidth w cw stream))
       ((DenseEdge (Through r (set-insert visited second) (set-insert edges edge) b ts)
                   w inputs steps op ys stream result)
        (InputBindings ys stream inputs result 0 inputs (vec-empty))) :ruleset dense-fusion)
@@ -117,6 +125,31 @@
        (TotalLaneValue seed) (TotalLaneFunction f) (StatePublication outputs gate pubs))
       ((ComposedTraversal chain
         (Screma w xs steps (vec-of (CarryStep gate seed f (vec-empty) item)) pubs))) :ruleset dense-fusion)
+; Bind the key and contribution at their original positions. The write keeps
+; its destination, bounds check and collision order.
+(relation IndexedConsumer (TraversalChain TraversalWidth Exprs LaneSteps LaneRefs LaneSteps Expr WriteAction))
+(rule ((AlignedConsumer chain w xs steps op bindings (FullDomain))
+       (= op (ApplyWrites domain ys calls dest action))
+       (DenseEdge chain w (vec-of source) steps op ys stream result)
+       (= source (Param sym ty)) (= dest (Param dst dt)) (!= sym dst))
+      ((IndexedConsumer chain w xs steps bindings calls dest action)) :ruleset dense-fusion)
+(rule ((IndexedConsumer chain w xs steps bindings (vec-empty) dest
+                       (AccumulateAt (IndexedElement ki) (IndexedElement vi) seed f (vec-empty)))
+       (TotalLaneValue seed) (TotalLaneFunction f)
+       (= key (vec-get bindings ki)) (= value (vec-get bindings vi)))
+      ((ComposedTraversal chain
+        (ApplyWrites (LinearWidth w) xs steps dest (AccumulateAt key value seed f (vec-empty))))) :ruleset dense-fusion)
+(rule ((IndexedConsumer chain w xs steps bindings calls dest action)
+       (= 1 (vec-length calls)) (= (InvokeLane (FullDomain) f refs) (vec-get calls 0)))
+      ((ReboundArguments bindings refs 0 (vec-empty))) :ruleset dense-fusion)
+(rule ((IndexedConsumer chain w xs steps bindings calls dest
+                       (ReplaceAt (RowField (StepValue 0) keyField) (RowField (StepValue 0) itemField)))
+       (= 1 (vec-length calls)) (= (InvokeLane (FullDomain) f refs) (vec-get calls 0))
+       (TotalLaneFunction f) (ReboundArguments bindings refs n rebound) (= n (vec-length refs)))
+      ((let output (StepValue (vec-length steps)))
+       (ComposedTraversal chain
+        (ApplyWrites (LinearWidth w) xs (vec-push steps (InvokeLane (FullDomain) f rebound))
+                     dest (ReplaceAt (RowField output keyField) (RowField output itemField))))) :ruleset dense-fusion)
 ; A compact series feeds its admitted elements directly to a consumer. This
 ; substitution needs no compact index because the consumer has no other input.
 (relation AdmittedSeries (TraversalChain TraversalWidth Exprs LaneSteps LaneGate LaneValueRef))

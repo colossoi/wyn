@@ -1,0 +1,26 @@
+--! command = "build"
+--! exit = 0
+--! args = ["--egglog"]
+--! targets = ["wgsl", "spirv"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = ["keyed_compute", "weighted_compute"]
+--! [[shader]]
+--! entry = "keyed"
+--! targets = ["wgsl"]
+--! loop_depths = [0, 0]
+--! [[shader]]
+--! entry = "weighted"
+--! targets = ["wgsl"]
+--! loop_depths = [0, 0]
+--! [[shader]]
+--! entry = "replaced"
+--! targets = ["wgsl"]
+--! loop_depths = [0, 0]
+
+entry keyed(dest: *[3]i32, xs: [4]i32, items: [4]i32) [3]i32 =
+  reduce_by_index(dest, (+), 0, map(|x| x-1, xs), items)
+entry weighted(dest: *[3]i32, keys: [4]i32) [3]i32 =
+  reduce_by_index(dest, (+), 0, keys, map(|k| k+2, keys))
+entry replaced(dest: *[3]i32, xs: [4]i32, items: [4]i32) [3]i32 =
+  scatter(dest, map(|x| x-1, xs), items)

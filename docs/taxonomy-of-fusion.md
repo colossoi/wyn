@@ -34,6 +34,8 @@ A compacting predicate can feed another lane callback, another predicate, or a s
 
 For a compute entry returning two results, two dense maps over the same input can run horizontally, and a consumer can retain its dense producer alongside a second dense result, inclusive state, or final scalar. The fused traversal writes the fields in the order specified by the return expression. [Returned-result fixtures](../tests/compiler/cases/egglog_dense_fusion.wyn)
 
+An indexed write can consume a dense producer directly when their iteration widths match. An accumulation binds the key and contribution separately. A replacement callback computes a key and item from the rebound inputs. The destination is initialized once, and its bounds check and collision handling run in the original update order. [Indexed update fixtures](../tests/compiler/cases/egglog_indexed_fusion.wyn)
+
 The chain records exactly which region events and order edges it covers. Replacement requires the entire witness to match the returned result. A trapping callback, an intervening ordered read, or a consumer that observes the intermediate array as a whole keeps the original evaluation order. [Shader regression cases](../tests/compiler/cases/egglog_dense_fusion.wyn)
 
 ## Historical examples and implementation observations
