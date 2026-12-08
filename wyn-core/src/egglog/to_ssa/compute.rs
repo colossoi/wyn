@@ -228,7 +228,7 @@ pub(super) fn lower(
             continue;
         }
         let op = if src.physical.spaces.contains_key(&event.op)
-            || src.physical.branch_destinations.contains(&(event.op, site))
+            || src.physical.branch_destinations.contains_key(&(event.op, site))
         {
             event.op
         } else {

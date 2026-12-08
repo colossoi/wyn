@@ -62,6 +62,11 @@ fn loop_scratch_requires_a_bounded_writer_even_with_equal_result_dimensions() {
 }
 
 #[test]
+fn allocations_bound_device_choices_and_split_publications() {
+    check_publication_facts(include_str!("tests/allocation_axes.egg"));
+}
+
+#[test]
 fn workgroup_cost_counts_all_stored_axes() {
     check_publication_facts(include_str!("tests/scratch_words.egg"));
 }

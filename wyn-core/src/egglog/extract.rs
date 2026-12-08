@@ -56,8 +56,7 @@ pub(super) struct PhysicalPlan {
     pub(super) published_axes: LookupMap<(TermId, usize), TermId>,
     pub(super) returned_fields: LookupMap<TermId, std::collections::BTreeMap<usize, TermId>>,
     pub(super) direct_rows: LookupMap<(TermId, i64, usize), usize>,
-    pub(super) host_dimensions: LookupMap<(i64, usize, usize), TermId>,
-    pub(super) branch_destinations: LookupSet<(TermId, i64)>,
+    pub(super) branch_destinations: LookupMap<(TermId, i64), TermId>,
     pub(super) forward_calls: LookupMap<(TermId, TermId), TermId>,
     pub(super) region_writers: LookupSet<(TermId, TermId)>,
     pub(super) allocation_tails: LookupMap<(i64, usize, usize), TermId>,
@@ -248,14 +247,14 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
             extract(axes, axes_sort.clone())?,
         );
     }
-    for ([s, f, d], n) in mappings(graph, "HostDimension")? {
-        plan.host_dimensions.insert((num(s), index(f)?, index(d)?), extract(n, expr_sort.clone())?);
-    }
     for ([op, s, step], f) in mappings(graph, "DirectRowField")? {
         plan.direct_rows.insert((extract(op, op_sort.clone())?, num(s), index(f)?), index(step)?);
     }
-    for [op, s] in facts(graph, "BranchDestination")? {
-        plan.branch_destinations.insert((extract(op, op_sort.clone())?, num(s)));
+    for ([op, s], axes) in mappings(graph, "BranchShape")? {
+        plan.branch_destinations.insert(
+            (extract(op, op_sort.clone())?, num(s)),
+            extract(axes, axes_sort.clone())?,
+        );
     }
     for ([r, op], f) in mappings(graph, "ForwardRowCall")? {
         plan.forward_calls.insert(
@@ -425,7 +424,7 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
                     }
                     let s = event_number(&dag, event.id)?;
                     if !plan.spaces.contains_key(&event.op)
-                        && !plan.branch_destinations.contains(&(event.op, s))
+                        && !plan.branch_destinations.contains_key(&(event.op, s))
                     {
                         continue;
                     }

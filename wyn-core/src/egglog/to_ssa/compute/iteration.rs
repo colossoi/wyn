@@ -741,21 +741,33 @@ impl TraversalLowering<'_, '_> {
         let (target, extra) = targets.split_first().ok_or_else(|| invalid("traversal result"))?;
 
         if let ("Choose", [yes, no]) = src.app(op)? {
-            let v = if let Destination::Row(v) = target.destination {
-                v.clone()
-            } else {
-                let Some(&n) = src.physical.host_dimensions.get(&(site, 0, 0)) else {
-                    return Err(invalid("branch result dimension"));
-                };
-                let host = scope.scalar_count(n)?;
-                let outer = bindings.dimension(b, host)?;
-                let inner = result_tail(&scope, b, site, 0, &target.ty, Some(bindings))?;
-                target.resolve(b, Shape::new(outer, inner), bindings)?
-            };
             let [c] = src.vector(event.args)? else {
                 return Err(invalid("branch predicate"));
             };
             let cond = scope.value(b, *c)?;
+            let v = if let Destination::Row(v) = target.destination {
+                v.clone()
+            } else {
+                let &axes = src
+                    .physical
+                    .branch_destinations
+                    .get(&(op, site))
+                    .ok_or_else(|| invalid("branch shape"))?;
+                let mut dims = Vec::new();
+                for &axis in src.vector(axes)? {
+                    dims.push(if let ("ArmExtents", [yes, no]) = src.app(axis)? {
+                        let yes = scope.scalar_count(*yes)?;
+                        let no = scope.scalar_count(*no)?;
+                        let a = bindings.dimension(b, yes.clone())?;
+                        let z = bindings.dimension(b, no.clone())?;
+                        let live = b.push_inst(InstKind::select(z.device, a.device, cond), types::u32())?;
+                        Dimension::exact(super::max_capacity(yes, no), live.into())
+                    } else {
+                        bindings.dimension(b, scope.scalar_count(axis)?)?
+                    });
+                }
+                target.resolve(b, Shape::from_axes(dims)?, bindings)?
+            };
             use crate::ssa::types::Terminator;
             let (a, z, merge) = b.selection(cond)?;
             for (block, region) in [(a, *yes), (z, *no)] {
@@ -1463,6 +1475,18 @@ impl TraversalLowering<'_, '_> {
         let Self { src, params, inputs } = *self;
         let &source =
             src.physical.allocations.get(&operand).ok_or_else(|| invalid("planned allocation source"))?;
+        if let ("LiveWithBounds", [bounds]) = src.app(source)? {
+            let bounds = src.vector(*bounds)?;
+            let shape = Shape::operand(src, scalars, b, operand, value)?
+                .ok_or_else(|| invalid("live allocation shape"))?;
+            if shape.rank() != bounds.len() {
+                return Err(invalid("allocation bound rank"));
+            }
+            return shape.map_axes(|axis, mut d| {
+                d.capacity = Some(super::extent::count(src, params, inputs, bounds[axis])?);
+                Ok(d)
+            });
+        }
         Shape::bind_axes(src, scalars, b, (operand, source), value, |b, _, host| {
             let n = host.ok_or_else(|| invalid("host allocation extent"))?;
             bindings.dimension(b, super::extent::count(src, params, inputs, n)?)

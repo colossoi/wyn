@@ -11,6 +11,12 @@ pub(super) fn count(
     inputs: &[EntryInput],
     term: TermId,
 ) -> Result<ScalarExpr, OptimizeError> {
+    if let ("MaxAxisCapacity", [a, b]) = src.app(term)? {
+        return Ok(super::max_capacity(
+            count(src, params, inputs, *a)?,
+            count(src, params, inputs, *b)?,
+        ));
+    }
     if let ("I32", [n]) = src.app(term)? {
         return Ok(ScalarExpr::U32(
             u32::try_from(src.number(*n)?.max(0)).map_err(|_| invalid("dimension"))?,

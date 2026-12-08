@@ -27,6 +27,7 @@
         (InitialAxisCapacity i64)
         (ViewAxisCapacity Expr i64)
         (MaxAxisCapacity Expr Expr)
+        (ArmExtents Expr Expr)
         (Var SymbolId Type)
         (Builtin Type i64 i64)
         (BinOp Type BinaryOp)
