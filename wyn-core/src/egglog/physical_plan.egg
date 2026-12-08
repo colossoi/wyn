@@ -133,11 +133,15 @@
 (function SelectedIteration (Operation) LaneIteration :no-merge)
 (ruleset select-iteration)
 
+; The source type can erase the length of a generated range.
+(function StaticIterationWidth (Operation) i64 :no-merge)
+(rule ((= op (Screma (OuterLength input) inputs steps states outputs)) (StaticExtent input 0 n))
+      ((set (StaticIterationWidth op) n)) :ruleset select-iteration)
 ; A single dense publication has one output slot per input coordinate.
 (function DenseScratchExtent (i64) i64 :no-merge)
-(rule ((= ev (Eval (Ev site) (Screma (OuterLength input) inputs steps states outputs) args types))
+(rule ((= ev (Eval (Ev site) op args types)) (= op (Screma w inputs steps states outputs))
        (= 1 (vec-length outputs)) (= (WriteEach (FullDomain) source) (vec-get outputs 0))
-       (StaticExtent input 0 n))
+       (= n (StaticIterationWidth op)))
       ((set (DenseScratchExtent site) n)) :ruleset select-iteration)
 (rule ((= op (Screma w inputs steps states outputs)))
       ((set (SelectedIteration op) (SerialTraversal op))) :ruleset select-iteration)

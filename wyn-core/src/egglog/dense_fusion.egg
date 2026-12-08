@@ -1,27 +1,6 @@
 ; Interleaving two traversals changes evaluation order. Start with callbacks
 ; whose complete bodies consist of total scalar expressions.
 (ruleset dense-fusion)
-(relation TotalLaneValue (Expr))
-(rule ((= x (Param sym ty)) (SharedScalar ty)) ((TotalLaneValue x)) :ruleset dense-fusion)
-(rule ((= x (I32 n))) ((TotalLaneValue x)) :ruleset dense-fusion)
-(rule ((= x (F32 bits))) ((TotalLaneValue x)) :ruleset dense-fusion)
-(rule ((= x (BoolLit bit))) ((TotalLaneValue x)) :ruleset dense-fusion)
-(rule ((= x (Add ty a b)) (TotalLaneValue a) (TotalLaneValue b)) ((TotalLaneValue x)) :ruleset dense-fusion)
-(rule ((= x (Sub ty a b)) (TotalLaneValue a) (TotalLaneValue b)) ((TotalLaneValue x)) :ruleset dense-fusion)
-(rule ((= x (Mul ty a b)) (TotalLaneValue a) (TotalLaneValue b)) ((TotalLaneValue x)) :ruleset dense-fusion)
-(rule ((= x (Eq ty a b)) (TotalLaneValue a) (TotalLaneValue b)) ((TotalLaneValue x)) :ruleset dense-fusion)
-(rule ((= pair (Tuple ty fields)) (= 2 (vec-length fields))
-       (TotalLaneValue (vec-get fields 0)) (TotalLaneValue (vec-get fields 1)))
-      ((TotalLaneValue pair)) :ruleset dense-fusion)
-(relation TotalLaneFunction (Expr))
-(rule ((= f (Lambda ty params (RegionDef (set-empty) (set-empty) result))) (TotalLaneValue result))
-      ((TotalLaneFunction f)) :ruleset dense-fusion)
-(rule ((= f (Lambda ty params (RegionDef (set-empty) (set-empty) inner))) (TotalLaneFunction inner))
-      ((TotalLaneFunction f)) :ruleset dense-fusion)
-(rule ((= f (Var sym ty)) (= (DefinitionBody sym) (RegionDef (set-empty) (set-empty) inner))
-       (TotalLaneFunction inner)) ((TotalLaneFunction f)) :ruleset dense-fusion)
-(rule ((= f (BinOp ty (Binary "+")))) ((TotalLaneFunction f)) :ruleset dense-fusion)
-
 ; Track the exact events and ordering edges covered by each candidate. Only a
 ; complete witness can replace the region and discard its intermediate arrays.
 (datatype TraversalChain (Through Region Events Orders EventId ResultTypes))
@@ -101,13 +80,6 @@
 
 ; A partial scalar callback may end a chain: all earlier callbacks are total,
 ; and the admitted lanes still execute in their original order.
-(relation PartialLaneFunction (Expr))
-(rule ((= f (Lambda ty ps (RegionDef (set-of ev) (set-empty) (Result id 0))))
-       (= ev (Eval id (ApplyBinary operator) args ts)) (= 2 (vec-length args))
-       (TotalLaneValue (vec-get args 0)) (TotalLaneValue (vec-get args 1)))
-      ((PartialLaneFunction f)) :ruleset dense-fusion)
-(rule ((= f (Var sym ty)) (= (DefinitionBody sym) (RegionDef (set-empty) (set-empty) inner))
-       (PartialLaneFunction inner)) ((PartialLaneFunction f)) :ruleset dense-fusion)
 (rule ((LaneComposition (Through r visited edges b ts) (WhereTrue parent test) f op)
        (PartialLaneFunction f) (= r (RegionDef visited edges (Result b 0))))
       ((union r (RegionDef (set-of (Eval b op (vec-empty) ts)) (set-empty) (Result b 0)))) :ruleset dense-fusion)

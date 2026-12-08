@@ -74,6 +74,7 @@ fn required_atomic_order_survives_erasure_of_the_value_dependency() {
             let mut import = Import {
                 sink,
                 types: &mut types,
+                safety: Default::default(),
                 locals: LookupMap::default(),
                 next_event: 0,
                 definition_symbol: None,
@@ -158,6 +159,7 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
             let mut import = Import {
                 sink,
                 types: &mut types,
+                safety: Default::default(),
                 locals: LookupMap::default(),
                 next_event: 0,
                 definition_symbol: None,
@@ -238,6 +240,7 @@ fn fundamental_types_round_trip_without_arena_slots() {
             let mut import = Import {
                 sink,
                 types: &mut types,
+                safety: Default::default(),
                 locals: LookupMap::default(),
                 next_event: 0,
                 definition_symbol: None,
@@ -309,6 +312,7 @@ fn imported_scalar_literals_keep_integer_limits_and_float_bits() {
             let mut import = Import {
                 sink,
                 types: &mut types,
+                safety: Default::default(),
                 locals: LookupMap::default(),
                 next_event: 0,
                 definition_symbol: None,

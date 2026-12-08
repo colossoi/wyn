@@ -111,6 +111,8 @@ def status_for(rows, complete):
 
 
 def integration_detail(log):
+    if totals := re.search(r"^(\d+) passed, (\d+) failed$", log, re.MULTILINE):
+        return f"{totals[1]} integration cases passed and {totals[2]} failed."
     passed = len(re.findall(r"^\d+\.\d+s ok: ", log, re.MULTILINE))
     first = re.search(r"^\d+\.\d+s FAILED: (.+)$", log, re.MULTILINE)
     if first:

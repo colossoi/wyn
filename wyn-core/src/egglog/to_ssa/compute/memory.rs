@@ -34,14 +34,6 @@ pub(super) fn bytes(count: ScalarExpr, element: &Type) -> Result<BufferLen, Opti
     })
 }
 
-pub(super) fn bound_view_type(binding: BindingRef, element: &Type) -> Type {
-    types::view_array_with_size(
-        &storage_value_type(element),
-        Type::Constructed(TypeName::SizePlaceholder, vec![]),
-        types::buffer_tag(binding),
-    )
-}
-
 pub(in crate::egglog) fn view(
     builder: &mut FuncBuilder,
     binding: BindingRef,
@@ -54,7 +46,16 @@ pub(in crate::egglog) fn view(
                 tag: OpTag::StorageView(PureViewSource::Storage(binding)),
                 operands: vec![ValueRef::Const(ConstantValue::U32(0)), length],
             },
-            bound_view_type(binding, element),
+            types::view_array_with_size(
+                &storage_value_type(element),
+                match length {
+                    ValueRef::Const(ConstantValue::U32(n)) => {
+                        Type::Constructed(TypeName::Size(n as usize), vec![])
+                    }
+                    _ => Type::Constructed(TypeName::SizePlaceholder, vec![]),
+                },
+                types::buffer_tag(binding),
+            ),
         )?
         .into())
 }

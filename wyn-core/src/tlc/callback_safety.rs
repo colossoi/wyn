@@ -1,0 +1,175 @@
+//! Evaluation guarantees for fully applied callbacks in closure-converted TLC.
+use super::data::{ExplicitCapturesPayload, ExplicitClosurePayload};
+use super::stage::OwnershipApplied;
+use super::{extract_lambda_params_ref, Term, TermKind, VarRef};
+use crate::builtins::by_id;
+use crate::{LookupMap, SymbolId};
+
+type TypedTerm = Term<ExplicitClosurePayload, ExplicitCapturesPayload>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallbackSafety {
+    Total,
+    /// A pure binary operation can fail after its total operands are evaluated.
+    MayTrap,
+    Unknown,
+}
+
+#[derive(Default)]
+pub(crate) struct SafetyAnalysis<'a> {
+    definitions: LookupMap<SymbolId, &'a TypedTerm>,
+    summaries: LookupMap<SymbolId, CallbackSafety>,
+}
+
+impl<'a> SafetyAnalysis<'a> {
+    pub(crate) fn new(program: &'a OwnershipApplied) -> Self {
+        Self {
+            definitions: program.defs.iter().map(|d| (d.name, &d.body)).collect(),
+            summaries: LookupMap::default(),
+        }
+    }
+
+    pub(crate) fn callback(&mut self, term: &TypedTerm) -> CallbackSafety {
+        use CallbackSafety::*;
+        match &term.kind {
+            TermKind::Var(VarRef::Symbol(id)) => {
+                if let Some(&known) = self.summaries.get(id) {
+                    return known;
+                }
+                let Some(&definition) = self.definitions.get(id) else {
+                    return Unknown;
+                };
+                // A recursive path has no termination proof.
+                self.summaries.insert(*id, Unknown);
+                let summary = self.callback(definition);
+                self.summaries.insert(*id, summary);
+                summary
+            }
+            TermKind::BinOp(op) => {
+                if op.op.is_speculatable() {
+                    Total
+                } else {
+                    MayTrap
+                }
+            }
+            TermKind::UnOp(_) => Total,
+            TermKind::Lambda(_) => {
+                let (body, params) = extract_lambda_params_ref(term);
+                let bound = |id| params.iter().any(|(sym, _)| *sym == id);
+                if self.total_value(body, &bound) {
+                    return Total;
+                }
+                if let TermKind::App { func, args } = &body.kind {
+                    if matches!(&func.kind, TermKind::BinOp(op) if !op.op.is_speculatable())
+                        && args.len() == 2
+                        && args.iter().all(|a| self.total_value(a, &bound))
+                    {
+                        return MayTrap;
+                    }
+                }
+                Unknown
+            }
+            _ => Unknown,
+        }
+    }
+
+    pub(crate) fn total_value(&mut self, term: &TypedTerm, bound: &dyn Fn(SymbolId) -> bool) -> bool {
+        match &term.kind {
+            TermKind::Var(VarRef::Symbol(id)) => bound(*id),
+            TermKind::IntLit(_) | TermKind::FloatLit(_) | TermKind::BoolLit(_) | TermKind::UnitLit => true,
+            TermKind::Tuple(fields) | TermKind::VecLit(fields) => {
+                fields.iter().all(|v| self.total_value(v, bound))
+            }
+            TermKind::TupleProj { tuple, .. } => self.total_value(tuple, bound),
+            TermKind::Let { name, rhs, body, .. } => {
+                self.total_value(rhs, bound) && self.total_value(body, &|id| id == *name || bound(id))
+            }
+            TermKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => [cond, then_branch, else_branch].iter().all(|v| self.total_value(v, bound)),
+            TermKind::App { func, args } => {
+                let safe = match &func.kind {
+                    TermKind::Var(VarRef::Builtin { id, overload_idx }) => {
+                        by_id(*id).is_speculatable(*overload_idx)
+                    }
+                    _ => self.callback(func) == CallbackSafety::Total,
+                };
+                safe && args.iter().all(|v| self.total_value(v, bound))
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{BinaryOp, Span};
+    use crate::op::BinaryOperator;
+    use crate::tlc::{Lambda, TermIdSource};
+    use crate::types;
+
+    #[test]
+    fn callback_summaries_follow_typed_operands_and_stop_at_recursion() {
+        let mut ids = TermIdSource::new();
+        let int = types::i32();
+        let unary = types::function(int.clone(), int.clone());
+        let x = SymbolId(1);
+        let helper = SymbolId(2);
+        let mut node = |ty, kind| TypedTerm::fresh(&mut ids, ty, Span::generated(), kind);
+        let arg = node(int.clone(), TermKind::Var(VarRef::Symbol(x)));
+        let reference = node(unary.clone(), TermKind::Var(VarRef::Symbol(helper)));
+        let div = node(
+            types::function(int.clone(), unary.clone()),
+            TermKind::BinOp(BinaryOp {
+                op: BinaryOperator::Divide,
+            }),
+        );
+        let quotient = node(
+            int.clone(),
+            TermKind::App {
+                func: Box::new(div),
+                args: vec![arg.clone(), arg.clone()],
+            },
+        );
+        let call = node(
+            int.clone(),
+            TermKind::App {
+                func: Box::new(reference.clone()),
+                args: vec![arg.clone()],
+            },
+        );
+        let pair = node(
+            types::tuple(vec![int.clone(), int.clone()]),
+            TermKind::Tuple(vec![arg.clone(), arg.clone()]),
+        );
+        let mixed = node(
+            pair.ty.clone(),
+            TermKind::Tuple(vec![arg.clone(), quotient.clone()]),
+        );
+        let mut lambda = |body: TypedTerm| {
+            let ret_ty = body.ty.clone();
+            node(
+                types::function(int.clone(), ret_ty.clone()),
+                TermKind::Lambda(Lambda {
+                    params: vec![(x, int.clone())],
+                    body: Box::new(body),
+                    ret_ty,
+                }),
+            )
+        };
+        let mut safety = SafetyAnalysis::default();
+        assert_eq!(safety.callback(&lambda(pair)), CallbackSafety::Total);
+        assert_eq!(safety.callback(&lambda(mixed)), CallbackSafety::Unknown);
+        assert_eq!(safety.callback(&lambda(quotient)), CallbackSafety::MayTrap);
+        let identity = lambda(arg);
+        let caller = lambda(call);
+        safety.definitions.insert(helper, &identity);
+        assert_eq!(safety.callback(&caller), CallbackSafety::Total);
+        let mut recursive = SafetyAnalysis::default();
+        recursive.definitions.insert(helper, &caller);
+        assert_eq!(recursive.callback(&reference), CallbackSafety::Unknown);
+    }
+}

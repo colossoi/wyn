@@ -3,7 +3,7 @@ use super::super::values::{
     array_length, binary, callback_body, guard_if, integer_cast, project_field, read_item, serial_range,
     storage_cast, ScalarScope,
 };
-use super::super::values::{element_place, lower_region, read_element, store};
+use super::super::values::{element_place, lower_region, store};
 use super::memory::{bytes, input_length_expr, view};
 use super::{device_width, Target};
 use crate::builtins::catalog;
@@ -21,7 +21,7 @@ use crate::ssa::types::{ConstantValue, ValueRef};
 use crate::ssa::types::{InstKind, PlaceId};
 use crate::types::{self, Type, TypeExt, TypeName};
 use crate::{BindingRef, LookupMap, SymbolId};
-use egglog_engine::TermId;
+use egglog_engine::{Core, Read, TermId};
 
 #[derive(Clone)]
 pub(super) struct OutputExtent {
@@ -353,19 +353,31 @@ fn advance(lane: &Lane<'_, '_, '_>, b: &mut FuncBuilder, carries: &[Carry]) -> R
     }
     Ok(())
 }
+fn local_element(src: &Decode<'_>, site: i64, axis: i64, element: &Type) -> Result<Type, OptimizeError> {
+    if !element.is_array() {
+        return Ok(element.clone());
+    }
+    let n = src.graph.read(|db| -> Result<_, OptimizeError> {
+        Ok(db
+            .lookup("StaticResultExtent", (site, axis))?
+            .and_then(|v| usize::try_from(db.value_to_base::<i64>(v)).ok()))
+    })?;
+    match (n, element.elem_type(), element.array_rank()) {
+        (Some(n), Some(inner), Some(1)) => {
+            Ok(types::sized_array(n, local_element(src, site, axis + 1, inner)?))
+        }
+        _ => Ok(element.clone()),
+    }
+}
+
 pub(in crate::egglog::to_ssa) fn local(
     src: &Decode<'_>,
     scalars: &ScalarScope,
     b: &mut FuncBuilder,
     op: TermId,
+    site: i64,
     ty: &Type,
 ) -> Result<ValueRef, OptimizeError> {
-    let ("Screma", [w, inputs, steps, states, outputs]) = src.app(op)? else {
-        return Err(invalid("local traversal"));
-    };
-    let ("OuterLength", [source]) = src.app(*w)? else {
-        return Err(OptimizeError::Unsupported("local explicit width"));
-    };
     let mut scope = Scope {
         src,
         scalars,
@@ -375,23 +387,69 @@ pub(in crate::egglog::to_ssa) fn local(
         inputs: &[],
     };
     scope.bind(b, op)?;
+    let (w, inputs, steps, states, outputs, write) = match src.app(op)? {
+        ("Screma", [w, inputs, steps, states, outputs]) => (
+            w,
+            inputs,
+            steps,
+            src.vector(*states)?,
+            src.vector(*outputs)?,
+            None,
+        ),
+        ("ApplyWrites", [domain, inputs, steps, initial, action]) => {
+            let ("LinearWidth", [w]) = src.app(*domain)? else {
+                return Err(OptimizeError::Unsupported("ranked local writes"));
+            };
+            let initial = scope.value(b, *initial)?;
+            let ty = b.func().value_ref_type(initial);
+            let cap = fixed_collection_size(&ty)
+                .ok_or(OptimizeError::Unsupported("unbounded local destination"))?;
+            let elem = collection_element(&ty).ok_or_else(|| invalid("local destination element"))?;
+            let data = if ty.array_variant().is_some_and(types::is_array_variant_composite) {
+                initial
+            } else {
+                storage_cast(b, initial, &types::sized_array(cap, elem.clone()))?
+            };
+            let n = array_length(b, initial)?;
+            (
+                w,
+                inputs,
+                steps,
+                &[][..],
+                &[][..],
+                Some((variable(b, data)?, n, elem, *action)),
+            )
+        }
+        _ => return Err(invalid("local traversal")),
+    };
+    let ("OuterLength", [source]) = src.app(*w)? else {
+        return Err(OptimizeError::Unsupported("local explicit width"));
+    };
     let source = scope.value(b, *source)?;
-    let width = array_length(b, source)?;
+    let fixed_width = src.physical.static_widths.get(&op).copied();
+    let width = match fixed_width {
+        Some(n) => number(n),
+        None => array_length(b, source)?,
+    };
     let arrays =
         src.vector(*inputs)?.iter().map(|id| scope.value(b, *id)).collect::<Result<Vec<_>, _>>()?;
-    let carries = init_carries(&scope, b, src.vector(*states)?)?;
-    let [publication] = src.vector(*outputs)? else {
-        return Err(invalid("local traversal publications"));
+    let carries = init_carries(&scope, b, states)?;
+    let publication = match outputs {
+        [publication] => Some(src.app(*publication)?),
+        [] if write.is_some() => None,
+        _ => return Err(invalid("local traversal publications")),
     };
-    let publication = src.app(*publication)?;
-    let buffer = if let ("WriteEach", [gate, _]) = publication {
+    let buffer = if let Some(("WriteEach", [gate, _])) = publication {
         let input_ty = b.func().value_ref_type(source);
-        let capacity = fixed_collection_size(&input_ty)
+        let capacity = fixed_width
+            .map(|n| n as usize)
+            .or_else(|| fixed_collection_size(&input_ty))
             .ok_or(OptimizeError::Unsupported("unbounded local array publication"))?;
         let element = types::strip_existentials(ty)
             .elem_type()
             .ok_or_else(|| invalid("local publication element"))?
             .clone();
+        let element = local_element(src, site, 1, &element)?;
         let place = b.new_place(types::sized_array(capacity, element.clone()));
         b.push_void_inst(InstKind::Alloca { result: place })?;
         let compact = src.app(*gate)?.0 != "FullDomain"
@@ -411,7 +469,12 @@ pub(in crate::egglog::to_ssa) fn local(
         };
         lane.run(b, *steps)?;
         advance(&lane, b, &carries)?;
-        if let (Some((place, element, _, cursor)), ("WriteEach", [gate, source])) = (&buffer, publication) {
+        if let Some((dest, n, element, action)) = &write {
+            lane.write(b, *action, WriteTarget::Local(*dest), *n, element, &Aux::None, i)?;
+        }
+        if let (Some((place, element, _, cursor)), Some(("WriteEach", [gate, source]))) =
+            (&buffer, publication)
+        {
             lane.gated(b, *gate, |b| {
                 let value = lane.published(b, *source, &carries)?;
                 let index = if let Some(p) = cursor { load(b, *p)? } else { i };
@@ -431,6 +494,9 @@ pub(in crate::egglog::to_ssa) fn local(
         }
         Ok(())
     })?;
+    if let Some((dest, ..)) = write {
+        return load(b, dest);
+    }
     match (buffer, publication) {
         (Some((place, element, capacity, cursor)), _) => {
             let data = load(b, place)?;
@@ -452,7 +518,7 @@ pub(in crate::egglog::to_ssa) fn local(
             )?
             .into())
         }
-        (_, ("FinalValue", [i])) => load(
+        (_, Some(("FinalValue", [i]))) => load(
             b,
             carries.get(src.usize(*i)?).ok_or_else(|| invalid("final state"))?.0,
         ),
@@ -694,7 +760,15 @@ pub(super) fn emit(
             store(b, place, value)?;
         }
         if let Some(action) = action {
-            lane.write(b, action, dest, output_width, element, &aux, index)?;
+            lane.write(
+                b,
+                action,
+                WriteTarget::Storage(dest),
+                output_width,
+                element,
+                &aux,
+                index,
+            )?;
         }
         Ok(())
     };
@@ -741,12 +815,31 @@ pub(super) fn emit(
     Ok((extents, storage))
 }
 
+#[derive(Clone, Copy)]
+enum WriteTarget {
+    Storage(ValueRef),
+    Local(PlaceId),
+}
+
+impl WriteTarget {
+    fn element(self, b: &mut FuncBuilder, index: ValueRef, ty: &Type) -> Result<PlaceId, OptimizeError> {
+        match self {
+            Self::Storage(view) => element_place(b, view, index),
+            Self::Local(place) => {
+                let result = b.new_place(ty.clone());
+                b.push_void_inst(InstKind::PlaceIndex { place, index, result })?;
+                Ok(result)
+            }
+        }
+    }
+}
+
 impl Lane<'_, '_, '_> {
     fn write(
         &self,
         b: &mut FuncBuilder,
         action: TermId,
-        dest: ValueRef,
+        dest: WriteTarget,
         length: ValueRef,
         element: &Type,
         aux: &Aux,
@@ -759,15 +852,16 @@ impl Lane<'_, '_, '_> {
                 let key = integer_cast(b, key, &uint())?;
                 let valid = binary(b, BinaryOperator::Less, key, length, &types::bool_type())?;
                 guard_if(b, valid, |b| {
+                    let place = dest.element(b, key, element)?;
                     let mut value = self.value(b, *item)?;
                     if let ("AccumulateAt", [_, _, _, f, captures]) = src.app(action)? {
-                        let mut args = vec![read_element(b, dest, key, element)?, value];
+                        let old = load(b, place)?;
+                        let mut args = vec![storage_cast(b, old, element)?, value];
                         for &t in src.vector(*captures)? {
                             args.push(self.scope.bound(t)?);
                         }
                         value = self.scope.invoke(b, *f, args)?;
                     }
-                    let place = element_place(b, dest, key)?;
                     store(b, place, value)
                 })
             }
@@ -813,7 +907,7 @@ impl Lane<'_, '_, '_> {
                     serial_range(b, n, |b, j| {
                         let at = binary(b, BinaryOperator::Add, start, j, &uint())?;
                         let v = read_item(b, row, j, element)?;
-                        let p = element_place(b, dest, at)?;
+                        let p = dest.element(b, at, element)?;
                         store(b, p, v)
                     })
                 })?;
@@ -843,7 +937,7 @@ impl Lane<'_, '_, '_> {
                     let next = binary(b, BinaryOperator::Add, offset, number(1), &uint())?;
                     store(b, place, next)?;
                     bounded(b, offset, *cap, *flag, |b| {
-                        let row = element_place(b, dest, key)?;
+                        let row = dest.element(b, key, element)?;
                         let ty = b
                             .place_elem_ty(row)
                             .elem_type()

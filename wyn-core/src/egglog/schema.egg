@@ -283,6 +283,10 @@
 (relation UniformShapeValue (Expr))
 (relation ShapeCastBuiltin (i64))
 
+; TLC proves these for the imported callback or strict traversal operand.
+(relation TotalLaneFunction (Expr))
+(relation PartialLaneFunction (Expr))
+(relation TotalLaneValue (Expr))
 (relation SharedScalar (Type))
 (SharedScalar (TyBool))
 (SharedScalar (TyI32))

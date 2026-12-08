@@ -121,8 +121,11 @@ def cases(artifacts, root, selected):
 
 
 def main():
+    # Redirected Windows consoles may use a code page that cannot print shader diagnostics.
+    sys.stdout.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--filter", default="", help="Run labels containing this text")
+    parser.add_argument("--keep-going", action="store_true", help="Run remaining cases after a failure")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     os.chdir(root)
@@ -142,6 +145,7 @@ def main():
     runner = Runner()
     started = time.monotonic()
     count = 0
+    failures = 0
     # All fixture workers share one stable compiler snapshot, not a copy per case.
     with tempfile.TemporaryDirectory(prefix="wyn_integration_compiler_") as directory:
         binaries = [m["executable"] for m in messages if m["reason"] == "compiler-artifact"
@@ -168,16 +172,20 @@ def main():
                         ok, elapsed, output = future.result()
                         print(f"{elapsed:.3f}s {'ok' if ok else 'FAILED'}: {label}", flush=True)
                         if not ok:
-                            runner.cancel()
+                            failures += 1
                             print(output, flush=True)
-                            return 1
+                            if not args.keep_going:
+                                runner.cancel()
+                                return 1
                         count += 1
                     for _ in done:
                         submit()
             finally:
                 runner.cancel()
     print(f"{count} integration cases completed in {time.monotonic() - started:.3f}s (build excluded)")
-    return int(count == 0)
+    if args.keep_going:
+        print(f"{count - failures} passed, {failures} failed")
+    return int(count == 0 or failures != 0)
 
 
 if __name__ == "__main__":

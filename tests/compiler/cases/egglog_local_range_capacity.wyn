@@ -1,0 +1,9 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["wgsl", "spirv"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = ["kept_compute"]
+
+entry kept(ns: []i32) []i32 =
+  map(|n| length(filter(|i| i<n, iota(3))), ns)

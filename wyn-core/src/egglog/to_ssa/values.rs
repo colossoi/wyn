@@ -73,7 +73,7 @@ impl ScalarScope {
         let [ty] = src.vector(event.types)? else {
             return Err(OptimizeError::Unsupported("scalar event arity"));
         };
-        let ty = src.ty(*ty)?;
+        let mut ty = src.ty(*ty)?;
         let args = src
             .vector(event.args)?
             .iter()
@@ -113,7 +113,22 @@ impl ScalarScope {
                 let Some(def) = catalog().defs().get(src.usize(*id)?) else {
                     return Err(invalid("builtin"));
                 };
-                if def.id == catalog().known().slice {
+                let known = catalog().known();
+                if (def.id == known.array_with || def.id == known.array_with_in_place) && args.len() == 3 {
+                    ty = b.func().value_ref_type(args[0]);
+                }
+                if def.id == known.scratch_annotation {
+                    if let [base] = args.as_slice() {
+                        if b.func()
+                            .value_ref_type(*base)
+                            .array_variant()
+                            .is_some_and(types::is_array_variant_composite)
+                        {
+                            return Ok(*base);
+                        }
+                    }
+                }
+                if def.id == known.slice {
                     if let [base, ValueRef::Const(ConstantValue::I32(start)), ValueRef::Const(ConstantValue::I32(end))] =
                         args.as_slice()
                     {
@@ -153,7 +168,16 @@ impl ScalarScope {
                     overload_idx: src.usize(*overload)?,
                 }
             }
-            (("Screma", _), []) => return super::compute::local_traversal(src, self, b, event.op, &ty),
+            (("Screma" | "ApplyWrites", _), []) => {
+                return super::compute::local_traversal(
+                    src,
+                    self,
+                    b,
+                    event.op,
+                    event_number(src.dag, event.id)?,
+                    &ty,
+                )
+            }
             (("IndexAt", []), [array, index]) => return read_item(b, *array, *index, &ty),
             (("ConvertTo", [_]), [value]) => return integer_cast(b, *value, &ty),
             (("Choose", [yes, no]), [cond]) => {
@@ -163,7 +187,7 @@ impl ScalarScope {
                 let then_target = b.create_block();
                 let else_target = b.create_block();
                 let merge = b.create_block();
-                let result = b.add_block_param(merge, ty).into();
+
                 b.set_control_header(header, ControlHeader::Selection { merge });
                 b.terminate(Terminator::CondBranch {
                     cond: *cond,
@@ -172,14 +196,20 @@ impl ScalarScope {
                     else_target,
                     else_args: vec![],
                 })?;
+                let mut branches = Vec::new();
                 for (block, region) in [(then_target, *yes), (else_target, *no)] {
                     b.switch_to_block(block)?;
                     let value = self.clone().region(src, region, b)?;
+                    branches.push(b.func().value_ref_type(value));
                     b.terminate(Terminator::Branch {
                         target: merge,
                         args: vec![value],
                     })?;
                 }
+                if branches[0] == branches[1] {
+                    ty = branches.swap_remove(0);
+                }
+                let result = b.add_block_param(merge, ty).into();
                 b.switch_to_block(merge)?;
                 return Ok(result);
             }
@@ -224,7 +254,69 @@ impl ScalarScope {
         let active = b.create_block();
         let continuing = b.create_block();
         let merge = b.create_block();
-        let (acc, ty) = src.binder(binder)?;
+        let (acc, mut ty) = src.binder(binder)?;
+        let init_ty = b.func().value_ref_type(init);
+        if let (
+            Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields),
+            Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), initial),
+            Some(indices),
+        ) = (
+            &mut ty,
+            &init_ty,
+            src.physical.loop_carry_fields.get(&(body, binder)),
+        ) {
+            // A field can inherit a width from another carry (for example in a swap).
+            // Keep only closed chains whose initial widths agree at every back edge.
+            let mut stable = vec![None; fields.len()];
+            for &(i, j) in indices {
+                if let (Some(left), Some(right)) = (initial.get(i), initial.get(j)) {
+                    if left.elem_type() == fields[i].elem_type()
+                        && left.elem_type() == right.elem_type()
+                        && left.array_rank() == Some(1)
+                        && left.array_size() == right.array_size()
+                    {
+                        stable[i] = crate::egglog::collections::fixed_collection_size(left);
+                    }
+                }
+            }
+            loop {
+                let mut changed = false;
+                for &(i, j) in indices {
+                    if stable.get(j).copied().flatten().is_none() && stable[i].take().is_some() {
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for (i, size) in stable.into_iter().enumerate() {
+                if let (Some(n), Some(elem)) = (size, initial[i].elem_type()) {
+                    fields[i] = if initial[i].array_variant().is_some_and(types::is_array_variant_composite)
+                    {
+                        initial[i].clone()
+                    } else {
+                        types::sized_array(n, elem.clone())
+                    };
+                }
+            }
+        }
+        let ty = if init_ty.array_variant().is_some_and(types::is_array_variant_composite)
+            && init_ty.elem_type() == ty.elem_type()
+            && src.physical.loop_carry_domains.contains(&(body, binder))
+        {
+            init_ty.clone()
+        } else {
+            ty
+        };
+        let init = if matches!(&ty, Type::Constructed(TypeName::Tuple(_), _))
+            && init_ty != ty
+            && src.physical.loop_carry_fields.contains_key(&(body, binder))
+        {
+            storage_cast(b, init, &ty)?
+        } else {
+            init
+        };
         let state = b.add_block_param(header, ty).into();
         let mut scope = self.clone();
         scope.locals.insert(acc, state);
@@ -357,11 +449,31 @@ fn scalar_value(
             let Some(def) = catalog().defs().get(src.usize(*id)?) else {
                 return Err(invalid("scalar intrinsic"));
             };
-            let operands = src
+            let operands: Vec<_> = src
                 .vector(*args)?
                 .iter()
                 .map(|id| scalar_value(src, *id, builder, locals, results))
                 .collect::<Result<_, _>>()?;
+            let known = catalog().known();
+            if def.id == known.scratch_annotation {
+                if let [base] = operands.as_slice() {
+                    if builder
+                        .func()
+                        .value_ref_type(*base)
+                        .array_variant()
+                        .is_some_and(types::is_array_variant_composite)
+                    {
+                        return Ok(*base);
+                    }
+                }
+            }
+            let ty = if (def.id == known.array_with || def.id == known.array_with_in_place)
+                && operands.len() == 3
+            {
+                builder.func().value_ref_type(operands[0])
+            } else {
+                src.ty(*ty)?
+            };
             (
                 InstKind::Op {
                     tag: OpTag::Intrinsic {
@@ -370,7 +482,7 @@ fn scalar_value(
                     },
                     operands,
                 },
-                src.ty(*ty)?,
+                ty,
             )
         }
         ("I32", [n]) => {
@@ -625,6 +737,33 @@ pub(super) fn storage_cast(
                 target.clone(),
             )?
             .into());
+    }
+    if target.array_variant().is_some_and(types::is_array_variant_composite)
+        && ty
+            .array_variant()
+            .is_some_and(|v| types::is_array_variant_virtual(v) || types::is_array_variant_view(v))
+        && ty.array_size() == target.array_size()
+    {
+        if let Some(n) = crate::egglog::collections::fixed_collection_size(target) {
+            let elem = crate::egglog::collections::collection_element(target)
+                .ok_or_else(|| invalid("materialized array element"))?;
+            let dst = builder.new_place(target.clone());
+            builder.push_void_inst(InstKind::Alloca { result: dst })?;
+            let n = u32::try_from(n).map_err(|_| invalid("materialized array length"))?;
+            if n != 0 {
+                serial_range(builder, ValueRef::Const(ConstantValue::U32(n)), |b, i| {
+                    let item = read_item(b, value, i, &elem)?;
+                    let p = b.new_place(elem.clone());
+                    b.push_void_inst(InstKind::PlaceIndex {
+                        place: dst,
+                        index: i,
+                        result: p,
+                    })?;
+                    store(b, p, item)
+                })?;
+            }
+            return Ok(builder.push_inst(InstKind::Load { place: dst }, target.clone())?.into());
+        }
     }
     let bool_ty = types::bool_type();
     let uint = Type::Constructed(TypeName::UInt(32), vec![]);
@@ -925,6 +1064,11 @@ pub(super) fn read_item(
     if array.array_variant().is_some_and(types::is_array_variant_view) {
         return read_element(b, value, index, ty);
     }
+    let ty = if ty.is_array() && array.array_variant().is_some_and(types::is_array_variant_composite) {
+        array.elem_type().filter(|elem| elem.is_array()).unwrap_or(ty)
+    } else {
+        ty
+    };
     let index = if array.array_variant().is_some_and(types::is_array_variant_virtual) {
         integer_cast(b, index, ty)?
     } else {

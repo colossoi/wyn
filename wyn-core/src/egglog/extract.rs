@@ -3,7 +3,7 @@ use super::region::{plan_schedules, Schedule};
 use super::{OptimizeError, FUNDAMENTAL_TYPES};
 use crate::ast::Span;
 use crate::types::Type;
-use crate::{LookupMap, SymbolId};
+use crate::{LookupMap, LookupSet, SymbolId};
 use egglog_engine::extract::{Extractor, TreeAdditiveCostModel};
 use egglog_engine::{ast::Literal, EGraph, Term, TermDag, TermId};
 use wyn_module_graph::{ModuleId, TextRange};
@@ -15,6 +15,9 @@ pub(super) fn invalid(expected: &str) -> OptimizeError {
 #[derive(Default)]
 pub(super) struct PhysicalPlan {
     pub(super) reused_partials: LookupMap<i64, i64>,
+    pub(super) loop_carry_domains: LookupSet<(TermId, TermId)>,
+    pub(super) loop_carry_fields: LookupMap<(TermId, TermId), Vec<(usize, usize)>>,
+    pub(super) static_widths: LookupMap<TermId, u32>,
     pub(super) traversals: LookupMap<TermId, TermId>,
     pub(super) strict_operands: LookupMap<TermId, Vec<TermId>>,
     pub(super) schedules: LookupMap<TermId, Schedule>,
@@ -80,12 +83,18 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
     }
     let mut plans = Vec::new();
     graph.function_entries("SelectedIteration", |row| plans.push((row.inputs[0], row.output)))?;
+    let mut widths = LookupMap::default();
+    graph.function_entries("StaticIterationWidth", |row| {
+        widths.insert(row.inputs[0], graph.value_to_base::<i64>(row.output));
+    })?;
+    let mut static_widths = LookupMap::default();
     let mut traversals = LookupMap::default();
     for (operation, iteration) in plans {
-        traversals.insert(
-            extract(operation, operation_sort.clone())?,
-            extract(iteration, plan_sort.clone())?,
-        );
+        let op = extract(operation, operation_sort.clone())?;
+        if let Some(&n) = widths.get(&operation) {
+            static_widths.insert(op, u32::try_from(n).map_err(|_| invalid("iteration width"))?);
+        }
+        traversals.insert(op, extract(iteration, plan_sort.clone())?);
     }
     let Some(expr_sort) = graph.get_sort_by_name("Expr") else {
         return Err(invalid("expression sort"));
@@ -98,6 +107,37 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
     for (op, term) in operands {
         let op = extract(op, operation_sort.clone())?;
         strict_operands.entry(op).or_default().push(extract(term, expr_sort.clone())?);
+    }
+    let mut domains = Vec::new();
+    graph.constructor_enodes("LoopCarryDomain", |row| {
+        domains.push((row.children[0], row.children[1]))
+    })?;
+    let mut loop_carry_domains = LookupSet::default();
+    let binder_sort = graph.get_sort_by_name("Binder").ok_or_else(|| invalid("binder sort"))?;
+    for (body, binder) in domains {
+        loop_carry_domains.insert((
+            extract(body, region_sort.clone())?,
+            extract(binder, binder_sort.clone())?,
+        ));
+    }
+    let mut fields = Vec::new();
+    graph.constructor_enodes("LoopCarryField", |row| {
+        fields.push((
+            row.children[0],
+            row.children[1],
+            graph.value_to_base::<i64>(row.children[2]),
+            graph.value_to_base::<i64>(row.children[3]),
+        ))
+    })?;
+    let mut loop_carry_fields = LookupMap::<_, Vec<_>>::default();
+    for (body, binder, field, from) in fields {
+        let key = (
+            extract(body, region_sort.clone())?,
+            extract(binder, binder_sort.clone())?,
+        );
+        let field = usize::try_from(field).map_err(|_| invalid("loop carry field"))?;
+        let from = usize::try_from(from).map_err(|_| invalid("loop carry source field"))?;
+        loop_carry_fields.entry(key).or_default().push((field, from));
     }
     let mut ranges = LookupMap::default();
     graph.constructor_enodes("SourceRange", |row| {
@@ -136,7 +176,10 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
         );
     })?;
     let physical = PhysicalPlan {
+        loop_carry_domains,
+        loop_carry_fields,
         reused_partials,
+        static_widths,
         traversals,
         strict_operands,
         schedules: plan_schedules(graph, &dag, entries.iter().chain(definitions.values()).copied())?,

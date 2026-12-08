@@ -14,6 +14,7 @@ use crate::interface::{
 };
 use crate::op::BinaryOperator;
 use crate::ssa::layout::{std430_type_layout, storage_value_type};
+use crate::tlc::callback_safety::{CallbackSafety, SafetyAnalysis};
 use crate::tlc::data::{ExplicitCapturesPayload, ExplicitClosurePayload, PinnedEntry};
 use crate::tlc::stage::OwnershipApplied;
 use crate::tlc::{
@@ -60,6 +61,7 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
             Ok(Import {
                 sink,
                 types: &mut types,
+                safety: SafetyAnalysis::new(source),
                 locals: LookupMap::default(),
                 next_event: 0,
                 definition_symbol: None,
@@ -122,6 +124,7 @@ struct Import<'a, 'db, 't> {
     sink: FullState<'a, 'db>,
     types: &'t mut wyn_base::Interner<u32, Type>,
     locals: LookupMap<SymbolId, Binding>,
+    safety: SafetyAnalysis<'t>,
     next_event: i64,
     definition_symbol: Option<Value>,
     region: OpenRegion,
@@ -915,11 +918,37 @@ impl Import<'_, '_, '_> {
         Ok(self.operands(&items))
     }
 
+    fn callback(&mut self, term: &TlcTerm) -> Result<Value, OptimizeError> {
+        let value = self.term(term)?.value;
+        match self.safety.callback(term) {
+            CallbackSafety::Total => self.sink.add("TotalLaneFunction", value)?,
+            CallbackSafety::MayTrap => self.sink.add("PartialLaneFunction", value)?,
+            CallbackSafety::Unknown => return Ok(value),
+        };
+        Ok(value)
+    }
+
+    fn traversal_operand(&mut self, term: &TlcTerm) -> Result<Value, OptimizeError> {
+        let operand = self.term(term)?;
+        let locals = &self.locals;
+        if operand.latest.is_none()
+            && self.safety.total_value(term, &|sym| {
+                matches!(
+                    locals.get(&sym),
+                    Some(Binding::Parameter | Binding::ParameterProjection(_))
+                )
+            })
+        {
+            self.sink.add("TotalLaneValue", operand.value)?;
+        }
+        Ok(operand.value)
+    }
+
     fn captures(
         &mut self,
         callback: &tlc::SoacBody<ExplicitClosurePayload, ExplicitCapturesPayload>,
     ) -> Result<Vec<Value>, OptimizeError> {
-        callback.data.captures.iter().map(|(_, _, capture)| Ok(self.term(capture)?.value)).collect()
+        callback.data.captures.iter().map(|(_, _, capture)| self.traversal_operand(capture)).collect()
     }
 
     fn lane_call(
@@ -1272,7 +1301,7 @@ impl Import<'_, '_, '_> {
                 let Some(&first) = indexed.first() else {
                     return Err(OptimizeError::Unsupported("traversal without an input width"));
                 };
-                let callback = self.term(&lam.lam.body)?.value;
+                let callback = self.callback(&lam.lam.body)?;
                 let width = self.sink.add("OuterLength", first)?;
                 let full = self.sink.add("FullDomain", RawValues(vec![]))?;
                 let step = self.lane_call(full, callback, lam, lane_args)?;
@@ -1288,9 +1317,9 @@ impl Import<'_, '_, '_> {
                 return self.event(op, args, &term.ty, term.span);
             }
             TermKind::Soac(SoacOp::Reduce { op, ne, input } | SoacOp::Scan { op, ne, input }) => {
-                let seed = self.term(ne)?.value;
+                let seed = self.traversal_operand(ne)?;
                 let input = self.array_operand(input)?.value;
-                let callback = self.term(&op.lam.body)?.value;
+                let callback = self.callback(&op.lam.body)?;
                 let captures = self.captures(op)?;
                 let captures = self.vector(captures);
                 let full = self.sink.add("FullDomain", RawValues(vec![]))?;
@@ -1316,7 +1345,7 @@ impl Import<'_, '_, '_> {
                 let arg = self.array_operand(input)?.value;
                 let item = self.sink.add("IndexedElement", 0_i64)?;
                 let actuals = vec![item];
-                let callback = self.term(&pred.lam.body)?.value;
+                let callback = self.callback(&pred.lam.body)?;
 
                 let width = self.sink.add("OuterLength", arg)?;
                 let full = self.sink.add("FullDomain", RawValues(vec![]))?;
@@ -1341,10 +1370,10 @@ impl Import<'_, '_, '_> {
                 values,
             }) => {
                 let dest = self.term(dest)?.value;
-                let seed = self.term(ne)?.value;
+                let seed = self.traversal_operand(ne)?;
                 let keys = self.array_operand(indices)?.value;
                 let items = self.array_operand(values)?.value;
-                let callback = self.term(&op.lam.body)?.value;
+                let callback = self.callback(&op.lam.body)?;
                 let captures = self.captures(op)?;
                 let captures = self.vector(captures);
                 let key = self.sink.add("IndexedElement", 0_i64)?;
@@ -1374,7 +1403,7 @@ impl Import<'_, '_, '_> {
                 let dest = self.term(dest)?.value;
                 // The indexed replacement callback precedes the input expressions in TLC.
                 let early = if matches!(soac, SoacOp::Scatter { .. }) {
-                    Some(self.term(&lam.lam.body)?.value)
+                    Some(self.callback(&lam.lam.body)?)
                 } else {
                     None
                 };
@@ -1386,7 +1415,7 @@ impl Import<'_, '_, '_> {
                 }
                 let callback = match early {
                     Some(f) => f,
-                    None => self.term(&lam.lam.body)?.value,
+                    None => self.callback(&lam.lam.body)?,
                 };
                 let full = self.sink.add("FullDomain", RawValues(vec![]))?;
                 let invoke = self.lane_call(full, callback, lam, actuals)?;
@@ -1421,7 +1450,7 @@ impl Import<'_, '_, '_> {
                     let action = match soac {
                         SoacOp::FlatMap { .. } => self.sink.add("ReserveWholeRow", (first, second))?,
                         SoacOp::ScatterRanges { emit, .. } => {
-                            let callback = self.term(&emit.lam.body)?.value;
+                            let callback = self.callback(&emit.lam.body)?;
                             let offset = self.sink.add("RepeatIndex", RawValues(vec![]))?;
                             let invoke = self.lane_call(full, callback, emit, vec![second, offset])?;
                             let child = self.vector(vec![invoke]);

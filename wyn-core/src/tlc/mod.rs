@@ -5,6 +5,7 @@
 
 pub mod anf;
 mod bindings;
+pub(crate) mod callback_safety;
 pub mod data;
 mod dataflow;
 mod dce;
