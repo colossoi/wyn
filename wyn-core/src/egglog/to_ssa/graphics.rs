@@ -1,9 +1,8 @@
 //! Emit direct draws from their extracted stage interfaces and vertex expressions.
-use super::values::{lower_region, storage_cast, Destination};
+use super::values::{lower_region, read_element, storage_cast};
 use crate::ast::Span;
 use crate::builtins::catalog;
 use crate::egglog::collections::collection_element;
-use crate::egglog::destinations::Representation;
 use crate::egglog::extract::{invalid, Decode};
 use crate::egglog::{counted_draw_buffer, GraphicsDraws, OptimizeError};
 use crate::flow::ExecutionModel;
@@ -109,12 +108,8 @@ pub(super) fn lower(
         })
         .collect::<Result<Vec<_>, OptimizeError>>()?;
     let (locals, accesses) = bind_inputs(src, &mut builder, &inputs, &params, body)?;
-    let value = lower_region(src, body, &mut builder, locals, Destination::Virtual, None)?
-        .ok_or_else(|| invalid("graphics return value"))?;
+    let value = lower_region(src, body, &mut builder, &locals)?;
     for (index, output) in outputs.iter().enumerate() {
-        if src.entry_output_at(name, index as i64)? != Representation::OutputParameter(index as i64) {
-            return Err(invalid("stage output destination"));
-        }
         let field = if outputs.len() == 1 {
             value
         } else {
@@ -265,7 +260,7 @@ pub(super) fn bind_inputs(
             if types::strip_existentials(logical).is_array() {
                 view
             } else {
-                super::values::ArrayPlace::Value(view).read(builder, literal(0), logical)?
+                read_element(builder, view, literal(0), logical)?
             }
         } else {
             let value = builder.get_param(i).into();

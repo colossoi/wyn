@@ -35,10 +35,6 @@ fn region_parts(dag: &TermDag, id: TermId) -> Result<(&[TermId], &[TermId], Term
 }
 
 impl<'a> Decode<'a> {
-    pub(super) fn set(&self, id: TermId) -> Result<&[TermId], OptimizeError> {
-        set(self.dag, id)
-    }
-
     pub(super) fn region_parts(&self, id: TermId) -> Result<(&[TermId], &[TermId], TermId), OptimizeError> {
         region_parts(self.dag, id)
     }

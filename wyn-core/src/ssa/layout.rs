@@ -16,7 +16,9 @@ pub(crate) fn storage_value_type(ty: &Type) -> Type {
         Type::Constructed(name, fields) => {
             let mut fields = fields.iter().map(storage_value_type).collect::<Vec<_>>();
             if *name == TypeName::Array
-                && matches!(ty.array_variant(), Some(Type::Variable(_)))
+                && (matches!(ty.array_variant(), Some(Type::Variable(_)))
+                    || (ty.array_variant().is_some_and(types::is_array_variant_composite)
+                        && matches!(fields.last(), Some(Type::Variable(_)))))
                 && ty.array_dims().is_some_and(|dims| {
                     dims.iter().all(|size| matches!(size, Type::Constructed(TypeName::Size(_), _)))
                 })

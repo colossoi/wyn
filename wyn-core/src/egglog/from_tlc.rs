@@ -159,14 +159,6 @@ impl Import<'_, '_, '_> {
                 self.sink.add("RuntimeCollectionType", value)?;
             }
         }
-        if unwrapped.elem_type().is_some_and(|element| {
-            !matches!(
-                element,
-                Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)
-            )
-        }) {
-            self.sink.add("DirectMapResult", value)?;
-        }
         let member = types::as_soa_tuple(unwrapped).and_then(|fields| fields.first()).unwrap_or(unwrapped);
         if member.is_array() {
             let mut axis = 0_i64;
@@ -245,11 +237,6 @@ impl Import<'_, '_, '_> {
                 if ty.elem_type() == Some(&types::i32()) {
                     self.sink.add("FixedI32ArrayLength", (value, size))?;
                 }
-                if size > 256 {
-                    self.sink.add("StagedScanArray", value)?;
-                }
-            } else {
-                self.sink.add("StagedScanArray", value)?;
             }
         }
         Ok(value)
@@ -928,6 +915,27 @@ impl Import<'_, '_, '_> {
         Ok(self.operands(&items))
     }
 
+    fn captures(
+        &mut self,
+        callback: &tlc::SoacBody<ExplicitClosurePayload, ExplicitCapturesPayload>,
+    ) -> Result<Vec<Value>, OptimizeError> {
+        callback.data.captures.iter().map(|(_, _, capture)| Ok(self.term(capture)?.value)).collect()
+    }
+
+    fn lane_call(
+        &mut self,
+        gate: Value,
+        f: Value,
+        callback: &tlc::SoacBody<ExplicitClosurePayload, ExplicitCapturesPayload>,
+        mut actuals: Vec<Value>,
+    ) -> Result<Value, OptimizeError> {
+        for capture in self.captures(callback)? {
+            actuals.push(self.sink.add("BoundValue", capture)?);
+        }
+        let actuals = self.vector(actuals);
+        Ok(self.sink.add("InvokeLane", (gate, f, actuals))?)
+    }
+
     fn array_operand(
         &mut self,
         array: &ArrayExpr<ExplicitClosurePayload, ExplicitCapturesPayload>,
@@ -967,17 +975,6 @@ impl Import<'_, '_, '_> {
 
     fn pending(&mut self, term: &TlcTerm) -> Result<Operand, OptimizeError> {
         let name = match &term.kind {
-            TermKind::Soac(s) => match s {
-                SoacOp::Map { .. } => "Map",
-                SoacOp::Reduce { .. } => "Reduce",
-                SoacOp::Scan { .. } => "Scan",
-                SoacOp::Filter { .. } => "Filter",
-                SoacOp::FlatMap { .. } => "FlatMap",
-                SoacOp::ScatterRanges { .. } => "ScatterRanges",
-                SoacOp::Scatter { .. } => "Scatter",
-                SoacOp::BucketScatter { .. } => "BucketScatter",
-                SoacOp::ReduceByIndex { .. } => "ReduceByIndex",
-            },
             TermKind::ArrayExpr(a) => match a {
                 ArrayExpr::Literal(_) => "ArrayLiteral",
                 ArrayExpr::Range { .. } => "Range",
@@ -1266,21 +1263,75 @@ impl Import<'_, '_, '_> {
                 return self.event(op, args.value, &term.ty, term.span);
             }
             TermKind::Soac(SoacOp::Map { lam, inputs }) => {
-                let mut operands = Vec::new();
-                for input in inputs {
-                    operands.push(self.array_operand(input)?.value);
+                let mut indexed = Vec::new();
+                let mut lane_args = Vec::new();
+                for (i, input) in inputs.iter().enumerate() {
+                    indexed.push(self.array_operand(input)?.value);
+                    lane_args.push(self.sink.add("IndexedElement", i as i64)?);
                 }
-                let callback = self.term(&lam.lam.body)?;
-                for (_, _, capture) in &lam.data.captures {
-                    operands.push(self.term(capture)?.value);
-                }
-                let callbacks = self.vector(vec![callback.value]);
-                let op = self.sink.add(
-                    "Map",
-                    (inputs.len() as i64, lam.data.captures.len() as i64, callbacks),
-                )?;
-                let args = self.vector(operands);
+                let Some(&first) = indexed.first() else {
+                    return Err(OptimizeError::Unsupported("traversal without an input width"));
+                };
+                let callback = self.term(&lam.lam.body)?.value;
+                let width = self.sink.add("OuterLength", first)?;
+                let full = self.sink.add("FullDomain", RawValues(vec![]))?;
+                let step = self.lane_call(full, callback, lam, lane_args)?;
+                let result = self.sink.add("StepValue", 0_i64)?;
+                let value = self.sink.add("FromLane", result)?;
+                let output = self.sink.add("WriteEach", (full, value))?;
+                let indexed = self.vector(indexed);
+                let steps = self.vector(vec![step]);
+                let states = self.vector(vec![]);
+                let outputs = self.vector(vec![output]);
+                let op = self.sink.add("Screma", (width, indexed, steps, states, outputs))?;
+                let args = self.vector(vec![]);
                 return self.event(op, args, &term.ty, term.span);
+            }
+            TermKind::Soac(SoacOp::Reduce { op, ne, input } | SoacOp::Scan { op, ne, input }) => {
+                let seed = self.term(ne)?.value;
+                let input = self.array_operand(input)?.value;
+                let callback = self.term(&op.lam.body)?.value;
+                let captures = self.captures(op)?;
+                let captures = self.vector(captures);
+                let full = self.sink.add("FullDomain", RawValues(vec![]))?;
+
+                let width = self.sink.add("OuterLength", input)?;
+                let item = self.sink.add("IndexedElement", 0_i64)?;
+                let state = self.sink.add("CarryStep", (full, seed, callback, captures, item))?;
+                let output = if matches!(term.kind, TermKind::Soac(SoacOp::Scan { .. })) {
+                    let value = self.sink.add("InclusiveState", 0_i64)?;
+                    self.sink.add("WriteEach", (full, value))?
+                } else {
+                    self.sink.add("FinalValue", 0_i64)?
+                };
+                let inputs = self.vector(vec![input]);
+                let steps = self.vector(vec![]);
+                let states = self.vector(vec![state]);
+                let outputs = self.vector(vec![output]);
+                let traversal = self.sink.add("Screma", (width, inputs, steps, states, outputs))?;
+                let args = self.vector(vec![]);
+                return self.event(traversal, args, &term.ty, term.span);
+            }
+            TermKind::Soac(SoacOp::Filter { pred, input }) => {
+                let arg = self.array_operand(input)?.value;
+                let item = self.sink.add("IndexedElement", 0_i64)?;
+                let actuals = vec![item];
+                let callback = self.term(&pred.lam.body)?.value;
+
+                let width = self.sink.add("OuterLength", arg)?;
+                let full = self.sink.add("FullDomain", RawValues(vec![]))?;
+                let step = self.lane_call(full, callback, pred, actuals)?;
+                let predicate = self.sink.add("StepValue", 0_i64)?;
+                let gate = self.sink.add("WhereTrue", (full, predicate))?;
+                let value = self.sink.add("FromLane", item)?;
+                let output = self.sink.add("WriteEach", (gate, value))?;
+                let inputs = self.vector(vec![arg]);
+                let steps = self.vector(vec![step]);
+                let states = self.vector(vec![]);
+                let outputs = self.vector(vec![output]);
+                let traversal = self.sink.add("Screma", (width, inputs, steps, states, outputs))?;
+                let args = self.vector(vec![]);
+                return self.event(traversal, args, &term.ty, term.span);
             }
             TermKind::Soac(SoacOp::ReduceByIndex {
                 dest,
@@ -1289,116 +1340,105 @@ impl Import<'_, '_, '_> {
                 indices,
                 values,
             }) => {
-                let dest = self.term(dest)?;
-                let neutral = self.term(ne)?;
-                let indices = self.array_operand(indices)?;
-                let values = self.array_operand(values)?;
-                let callback = self.term(&op.lam.body)?;
-                let mut operands = vec![dest.value, neutral.value, indices.value, values.value];
-                for (_, _, capture) in &op.data.captures {
-                    operands.push(self.term(capture)?.value);
-                }
-                let operation = self.sink.add("ReduceByIndex", callback.value)?;
-                let args = self.vector(operands);
+                let dest = self.term(dest)?.value;
+                let seed = self.term(ne)?.value;
+                let keys = self.array_operand(indices)?.value;
+                let items = self.array_operand(values)?.value;
+                let callback = self.term(&op.lam.body)?.value;
+                let captures = self.captures(op)?;
+                let captures = self.vector(captures);
+                let key = self.sink.add("IndexedElement", 0_i64)?;
+                let item = self.sink.add("IndexedElement", 1_i64)?;
+
+                let action = self.sink.add("AccumulateAt", (key, item, seed, callback, captures))?;
+
+                let indexed = self.vector(vec![keys, items]);
+                let width = self.sink.add("OuterLength", keys)?;
+                let domain = self.sink.add("LinearWidth", width)?;
+
+                let steps = self.vector(vec![]);
+                let operation = self.sink.add("ApplyWrites", (domain, indexed, steps, dest, action))?;
+                let args = self.vector(vec![]);
                 return self.event(operation, args, &term.ty, term.span);
-            }
-            TermKind::Soac(SoacOp::BucketScatter {
-                dest,
-                lam,
-                inputs,
-                input_dimensions,
-                domain_rank,
-            }) => {
-                let mut operands = vec![self.term(dest)?.value];
-                for input in inputs {
-                    operands.push(self.array_operand(input)?.value);
-                }
-                let callback = self.term(&lam.lam.body)?;
-                for (_, _, capture) in &lam.data.captures {
-                    operands.push(self.term(capture)?.value);
-                }
-                let mut axes = Vec::with_capacity(input_dimensions.len());
-                for mapping in input_dimensions {
-                    let mapping =
-                        mapping.iter().map(|&axis| self.sink.base_to_value(i64::from(axis))).collect();
-                    axes.push(self.vector(mapping));
-                }
-                let axes = self.vector(axes);
-                let op = self.sink.add("BucketScatter", (callback.value, axes, i64::from(*domain_rank)))?;
-                let args = self.vector(operands);
-                return self.event(op, args, &term.ty, term.span);
             }
             TermKind::Soac(
-                SoacOp::FlatMap { dest, lam, inputs }
+                soac @ (SoacOp::Scatter { dest, lam, inputs }
+                | SoacOp::FlatMap { dest, lam, inputs }
                 | SoacOp::ScatterRanges {
                     dest, lam, inputs, ..
-                },
+                }
+                | SoacOp::BucketScatter {
+                    dest, lam, inputs, ..
+                }),
             ) => {
-                let [input] = inputs.as_slice() else {
-                    return Err(OptimizeError::Output(
-                        "segmented traversal needs one input".into(),
-                    ));
+                let dest = self.term(dest)?.value;
+                // The indexed replacement callback precedes the input expressions in TLC.
+                let early = if matches!(soac, SoacOp::Scatter { .. }) {
+                    Some(self.term(&lam.lam.body)?.value)
+                } else {
+                    None
                 };
-                let mut operands = vec![self.term(dest)?.value, self.array_operand(input)?.value];
-                let callback = self.term(&lam.lam.body)?.value;
-                for (_, _, capture) in &lam.data.captures {
-                    operands.push(self.term(capture)?.value);
+                let mut indexed = Vec::new();
+                let mut actuals = Vec::new();
+                for (i, input) in inputs.iter().enumerate() {
+                    indexed.push(self.array_operand(input)?.value);
+                    actuals.push(self.sink.add("IndexedElement", i as i64)?);
                 }
-                let operation = if let TermKind::Soac(SoacOp::ScatterRanges { emit, .. }) = &term.kind {
-                    let writer = self.term(&emit.lam.body)?.value;
-                    for (_, _, capture) in &emit.data.captures {
-                        operands.push(self.term(capture)?.value);
+                let callback = match early {
+                    Some(f) => f,
+                    None => self.term(&lam.lam.body)?.value,
+                };
+                let full = self.sink.add("FullDomain", RawValues(vec![]))?;
+                let invoke = self.lane_call(full, callback, lam, actuals)?;
+                let steps = self.vector(vec![invoke]);
+                let result = self.sink.add("StepValue", 0_i64)?;
+                let first = self.sink.add("RowField", (result, 0_i64))?;
+                let second = self.sink.add("RowField", (result, 1_i64))?;
+                let (domain, action) = if let SoacOp::BucketScatter {
+                    input_dimensions,
+                    domain_rank,
+                    ..
+                } = soac
+                {
+                    let mut axes = Vec::new();
+                    for mapping in input_dimensions {
+                        let dims =
+                            mapping.iter().map(|&axis| self.sink.base_to_value(i64::from(axis))).collect();
+                        axes.push(self.vector(dims));
                     }
-                    self.sink.add(
-                        "ScatterRanges",
-                        (callback, writer, lam.data.captures.len() as i64),
-                    )?
+                    let axes = self.vector(axes);
+                    let domain = self.sink.add("AxisDomain", (i64::from(*domain_rank), axes))?;
+                    let item = self.sink.add("RowField", (result, 2_i64))?;
+                    let append = self.sink.add("AppendAtKey", (second, item))?;
+                    let gate = self.sink.add("WhereTrue", (full, first))?;
+                    (domain, self.sink.add("WhenWriting", (gate, append))?)
                 } else {
-                    self.sink.add("SegmentedFlatMap", callback)?
+                    let Some(&source) = indexed.first() else {
+                        return Err(OptimizeError::Unsupported("write traversal without width"));
+                    };
+                    let width = self.sink.add("OuterLength", source)?;
+                    let domain = self.sink.add("LinearWidth", width)?;
+                    let action = match soac {
+                        SoacOp::FlatMap { .. } => self.sink.add("ReserveWholeRow", (first, second))?,
+                        SoacOp::ScatterRanges { emit, .. } => {
+                            let callback = self.term(&emit.lam.body)?.value;
+                            let offset = self.sink.add("RepeatIndex", RawValues(vec![]))?;
+                            let invoke = self.lane_call(full, callback, emit, vec![second, offset])?;
+                            let child = self.vector(vec![invoke]);
+                            let pair = self.sink.add("StepValue", 1_i64)?;
+                            let key = self.sink.add("RowField", (pair, 0_i64))?;
+                            let item = self.sink.add("RowField", (pair, 1_i64))?;
+                            let action = self.sink.add("ReplaceAt", (key, item))?;
+                            self.sink.add("RepeatEmissions", (first, child, action))?
+                        }
+                        _ => self.sink.add("ReplaceAt", (first, second))?,
+                    };
+                    (domain, action)
                 };
-                let args = self.vector(operands);
-                return self.event(operation, args, &term.ty, term.span);
-            }
-            TermKind::Soac(SoacOp::Scatter { dest, lam, inputs }) => {
-                let dest = self.term(dest)?;
-                let callback = self.term(&lam.lam.body)?;
-                let mut operands = vec![dest.value];
-                for input in inputs {
-                    operands.push(self.array_operand(input)?.value);
-                }
-                for (_, _, capture) in &lam.data.captures {
-                    operands.push(self.term(capture)?.value);
-                }
-                let op = self.sink.add("Scatter", (callback.value, inputs.len() as i64))?;
-                let args = self.vector(operands);
-                return self.event(op, args, &term.ty, term.span);
-            }
-            TermKind::Soac(SoacOp::Reduce { op, ne, input } | SoacOp::Scan { op, ne, input }) => {
-                let head = if matches!(&term.kind, TermKind::Soac(SoacOp::Reduce { .. })) {
-                    "Reduce"
-                } else {
-                    "Scan"
-                };
-                let initial = self.term(ne)?;
-                let input = self.array_operand(input)?;
-                let callback = self.term(&op.lam.body)?;
-                let mut operands = vec![initial.value, input.value];
-                for (_, _, capture) in &op.data.captures {
-                    operands.push(self.term(capture)?.value);
-                }
-                let operation = self.sink.add(head, callback.value)?;
-                let args = self.vector(operands);
-                return self.event(operation, args, &term.ty, term.span);
-            }
-            TermKind::Soac(SoacOp::Filter { pred, input }) => {
-                let input = self.array_operand(input)?;
-                let callback = self.term(&pred.lam.body)?;
-                let mut operands = vec![input.value];
-                for (_, _, capture) in &pred.data.captures {
-                    operands.push(self.term(capture)?.value);
-                }
-                let op = self.sink.add("Filter", callback.value)?;
-                let args = self.vector(operands);
+
+                let indexed = self.vector(indexed);
+                let op = self.sink.add("ApplyWrites", (domain, indexed, steps, dest, action))?;
+                let args = self.vector(vec![]);
                 return self.event(op, args, &term.ty, term.span);
             }
             TermKind::ArrayExpr(ArrayExpr::Range { start, len, step }) => {

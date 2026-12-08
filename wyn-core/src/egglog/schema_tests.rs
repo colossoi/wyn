@@ -17,11 +17,12 @@ fn standalone_constant_folding() {
 }
 
 #[test]
-fn maps_require_lane_independent_callbacks() {
+fn lane_independence_requires_every_callback_and_serial_iteration_accepts_either() {
     let mut graph = EGraph::default();
     let program = concat!(
         include_str!("schema.egg"),
         "\n",
+        include_str!("physical_plan.egg"),
         include_str!("tests/parallel_maps.egg")
     );
     graph.parse_and_run_program(None, program).unwrap();

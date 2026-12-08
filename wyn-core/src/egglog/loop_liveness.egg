@@ -1,7 +1,7 @@
 (ruleset loop-liveness)
 ; All imported regions are execution contexts, including bodies with no emitted shader.
 ; A use is a live slot across any equivalent form. It is not a dynamic invocation count.
-(datatype LoopUse (LoopOperand Expr i64) (LoopArgument EventId i64) (LoopTarget EventId i64) (LoopReturn Region))
+(datatype LoopUse (LoopOperand Expr i64) (LoopArgument EventId UsePosition) (LoopTarget EventId i64) (LoopReturn Region))
 (relation LoopLive (Expr))
 (relation LoopLiveEvent (EventId))
 (relation LoopUsedAt (Expr LoopUse))

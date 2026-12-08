@@ -13,6 +13,9 @@
 (rule ((= region (RegionDef events orders result)) (ActiveEventSetSlot events slot))
       ((ActiveRegionMember region (set-get events slot))) :ruleset active-dependencies)
 (rule ((ActiveRegionMember region ev) (= ev (Eval id op args types)) (LoopSlot args slot))
-      ((ActiveEventInput ev slot (vec-get args slot))) :ruleset active-dependencies)
+      ((ActiveEventInput ev (Argument slot) (vec-get args slot))) :ruleset active-dependencies)
+
+(rule ((ActiveRegionMember region ev) (TraversalInput ev p value))
+      ((ActiveEventInput ev p value)) :ruleset active-dependencies)
 
 (run-schedule (saturate active-dependencies))

@@ -105,8 +105,6 @@ fn required_atomic_order_survives_erasure_of_the_value_dependency() {
         types: &arena,
         graph: &graph,
         definitions: &Default::default(),
-        callables: &Default::default(),
-        reused_partials: &Default::default(),
         physical: &physical,
     };
     let plan = src.schedule(term).unwrap();
@@ -188,8 +186,6 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
             types: &types,
             graph: &graph,
             definitions: &Default::default(),
-            callables: &Default::default(),
-            reused_partials: &Default::default(),
             physical: &physical,
         };
         let counter = AtomicI32::new(0);
@@ -267,8 +263,6 @@ fn fundamental_types_round_trip_without_arena_slots() {
             types: &arena,
             graph: &graph,
             definitions: &Default::default(),
-            callables: &Default::default(),
-            reused_partials: &Default::default(),
             physical: &Default::default(),
         };
         assert_eq!(src.app(root).unwrap(), (*head, &[][..]));
@@ -278,7 +272,7 @@ fn fundamental_types_round_trip_without_arena_slots() {
 
 #[test]
 fn imported_scalar_literals_keep_integer_limits_and_float_bits() {
-    use crate::egglog::to_ssa::{lower_region, Destination};
+    use crate::egglog::to_ssa::lower_region;
     use crate::ssa::builder::FuncBuilder;
     use crate::ssa::types::{ConstantValue, ValueRef};
     use crate::types::TypeName;
@@ -340,20 +334,10 @@ fn imported_scalar_literals_keep_integer_limits_and_float_bits() {
             types: &types,
             graph: &graph,
             definitions: &Default::default(),
-            callables: &Default::default(),
-            reused_partials: &Default::default(),
             physical: &physical,
         };
         let mut builder = FuncBuilder::new(vec![], ty);
-        let value = lower_region(
-            &src,
-            term,
-            &mut builder,
-            Default::default(),
-            Destination::Virtual,
-            None,
-        )
-        .unwrap();
-        assert_eq!(value, Some(ValueRef::Const(expected)));
+        let value = lower_region(&src, term, &mut builder, &Default::default()).unwrap();
+        assert_eq!(value, ValueRef::Const(expected));
     }
 }

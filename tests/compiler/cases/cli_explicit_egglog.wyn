@@ -3,6 +3,16 @@
 --! targets = ["wgsl"]
 --! args = ["--verbose", "--egglog"]
 --! emit_mir = true
+--! [[host]]
+--! entry = "main"
+--! inputs = { xs = [-10, 0, 41] }
+--! result_bytes = 12
+--! dispatches = 1
+--! [[host]]
+--! entry = "main"
+--! inputs = { xs = [] }
+--! result_bytes = 0
+--! dispatches = 1
 --! [[artifacts]]
 --! path = "output.ssa"
 --! contains = ["main_compute"]

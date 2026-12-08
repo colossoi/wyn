@@ -10,7 +10,6 @@ use wyn_base::timing;
 
 mod collections;
 pub mod cost;
-mod destinations;
 mod extract;
 mod from_tlc;
 mod loop_benchmark;
@@ -110,23 +109,11 @@ pub enum ScalarOptimization {
 }
 
 pub fn fuse(mut program: Program<Imported>) -> Result<Program<Fused>, OptimizeError> {
-    timing::time("egglog / row shapes", || {
-        program.graph.parse_and_run_program(
-            Some("row shapes".into()),
-            concat!(
-                include_str!("loop_dependencies.egg"),
-                include_str!("row_shapes.egg")
-            ),
-        )
-    })?;
-    if program.graph.get_size("UnequalRowExtents") != 0 {
+    program.graph.parse_and_run_program(None, include_str!("loop_dependencies.egg"))?;
+    program.graph.parse_and_run_program(None, include_str!("row_shapes.egg"))?;
+    if program.graph.get_size("UnequalRowExtents") != 0 || program.graph.get_size("VaryingRows") != 0 {
         return Err(OptimizeError::Output(
-            "array literal rows must have the same shape".into(),
-        ));
-    }
-    if program.graph.get_size("VaryingRows") != 0 {
-        return Err(OptimizeError::Output(
-            "map callback results must have the same array shape".into(),
+            "array rows must have the same shape".into(),
         ));
     }
     Ok(program.advance())
@@ -185,9 +172,6 @@ pub fn place_with_cost_model(
     if topology == PipelineTopologyPolicy::AllowGenerated {
         program.graph.parse_and_run_program(None, "(GeneratedStages)")?;
     }
-    timing::time("egglog / destinations", || {
-        destinations::assign(&mut program.graph)
-    })?;
     Ok(program.advance())
 }
 
@@ -197,31 +181,11 @@ pub fn schedule(program: Program<Placed>) -> Result<Program<Scheduled>, Optimize
 
 pub fn schedule_with_cost_model(
     mut program: Program<Placed>,
-    subgroups: bool,
+    _subgroups: bool,
     costs: cost::CostModel,
 ) -> Result<Program<Scheduled>, OptimizeError> {
     costs.validate().map_err(|message| OptimizeError::Output(message.into()))?;
-    timing::time("egglog / execution geometry", || {
-        program.graph.parse_and_run_program(
-            None,
-            &format!("(ResidentWorkgroups {})", costs.resident_workgroups),
-        )?;
-        program.graph.parse_and_run_program(
-            None,
-            "(run-schedule (saturate map-legality) (saturate parallel-maps) indexed-group-scheduling)",
-        )?;
-        program.graph.parse_and_run_program(
-            Some("row collective candidates".into()),
-            include_str!("workgroup_rows.egg"),
-        )?;
-        if subgroups {
-            program.graph.parse_and_run_program(
-                Some("native subgroup planning".into()),
-                include_str!("subgroups.egg"),
-            )?;
-        }
-        program.graph.parse_and_run_program(None, "(run-schedule row-collective-launch (saturate row-region-launch) invocation-row-launch pointwise-launch grid-stride-default execution-geometry)")
-    })?;
+    program.graph.parse_and_run_program(None, "(run-schedule (saturate select-iteration))")?;
     Ok(program.advance())
 }
 
@@ -234,113 +198,8 @@ pub fn prepare_interfaces(
 pub fn prepare_host(
     mut program: Program<InterfacesPrepared>,
 ) -> Result<Program<HostPrepared>, OptimizeError> {
-    timing::time("egglog / physical planning", || {
-        program.graph.parse_and_run_program(
-            Some("conditional backing".into()),
-            include_str!("conditional_plan.egg"),
-        )?;
-        for (label, schedule) in [
-            (
-                "egglog / physical facts",
-                "(run-schedule (saturate collection-semantics) (saturate physical-planning) carry-field-bodies \
-                 (saturate planning-bodies) (saturate physical-planning))",
-            ),
-            (
-                "egglog / carry and collection layouts",
-                "(run-schedule (saturate carry-extents) carry-candidates (saturate nested-carry-candidates) (saturate choose-carry) \
-                 backing-candidates choose-backing)",
-            ),
-            (
-                "egglog / integer bounds",
-                "(run-schedule stream-bounds-demand (saturate integer-bounds))",
-            ),
-            (
-                "egglog / collection and conditional layouts",
-                "(run-schedule \
-                 (saturate collection-candidates) choose-collection \
-                 array-join-candidates (saturate plan-conditional-results))",
-            ),
-            (
-                "egglog / nested index plans",
-                "(run-schedule (saturate storage-index-planning))",
-            ),
-            (
-                "egglog / virtual array planning",
-                "(run-schedule stream-fold-analysis (saturate stream-fold-plans))",
-            ),
-            (
-                "egglog / execution group legality",
-                "(run-schedule (saturate producer-dispatch-candidates) execution-group-demand \
-                 (saturate planning-bodies) (saturate execution-group-legality) execution-group-selection \
-                 stream-fold-group-selection (saturate scalar-dispatch-transfers) producer-dispatch-selection)",
-            ),
-            ("egglog / update deferral", "(run-schedule update-deferral)"),
-            (
-                "egglog / scratch map demand",
-                "(run-schedule (saturate scratch-map-demand) scratch-map-elision)",
-            ),
-        ] {
-            timing::time(label, || program.graph.parse_and_run_program(None, schedule))?;
-        }
-        if timing::enabled() {
-            for table in [
-                "FilterHandoffCandidate",
-                "SliceWindowCandidate",
-                "VirtualMapCandidate",
-                "ValidSliceWindow",
-                "ProducerUses",
-                "FoldUses",
-                "StreamFoldConsumer",
-                "StreamableMap",
-                "VirtualMap",
-                "GroupPlacement",
-                "CanPlaceGroupAt",
-                "StreamFoldGroup",
-            ] {
-                eprintln!(
-                    "egglog planning rows / {table}: {}",
-                    program.graph.get_size(table)
-                );
-            }
-        }
-        Ok::<(), OptimizeError>(())
-    })?;
-    timing::time("egglog / rectangular output shapes", || {
-        program.graph.parse_and_run_program(
-            Some("rectangular output shapes".into()),
-            include_str!("rectangular_shapes.egg"),
-        )
-    })?;
-    timing::time("egglog / host execution", || {
-        program.graph.parse_and_run_program(Some("host execution".into()), include_str!("host_plan.egg"))
-    })?;
-    timing::time("egglog / allocation readbacks", || {
-        program.graph.parse_and_run_program(
-            Some("allocation readbacks".into()),
-            include_str!("allocation_readback.egg"),
-        )
-    })?;
-    timing::time("egglog / region plans", || {
-        program.graph.parse_and_run_program(
-            Some("collective groups".into()),
-            include_str!("collective_regions.egg"),
-        )?;
-        program
-            .graph
-            .parse_and_run_program(Some("region plans".into()), include_str!("region_planning.egg"))
-    })?;
-    if timing::enabled() {
-        eprintln!(
-            "egglog planning rows / EntryDispatches: {}",
-            program.graph.get_size("EntryDispatches")
-        );
-    }
-    timing::time("egglog / partial evaluation reuse", || {
-        program.graph.parse_and_run_program(Some("partial reuse".into()), include_str!("partial_reuse.egg"))
-    })?;
-    timing::time("egglog / input lengths", || {
-        program.graph.parse_and_run_program(Some("input lengths".into()), include_str!("input_lengths.egg"))
-    })?;
+    program.graph.parse_and_run_program(None, "(run-schedule (saturate physical-planning))")?;
+    program.graph.parse_and_run_program(None, include_str!("partial_reuse.egg"))?;
     Ok(program.advance())
 }
 

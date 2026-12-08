@@ -36,7 +36,9 @@ fn group_placement_accounts_for_order_and_nested_value_inputs() {
         ; A result used inside a callback imposes the same dependency.
         (let $fixture-body (RegionDef (set-empty) (set-empty) (Result (Ev 2) 0)))
         (let $fixture-callback (Lambda (TyI32) (vec-empty) $fixture-body))
-        (let $fixture-captured (Eval (Ev 4) (Reduce $fixture-callback) (vec-of (I32 0) (Result (Ev 0) 0)) $fixture-types))
+        (let $fixture-captured (Eval (Ev 4) (Screma (OuterLength (Result (Ev 0) 0)) (vec-of (Result (Ev 0) 0))
+                 (vec-of (InvokeLane (FullDomain) $fixture-callback (vec-of (IndexedElement 0))))
+                 (vec-empty) (vec-of (WriteEach (FullDomain) (FromLane (StepValue 0))))) (vec-empty) $fixture-types))
         (let $fixture-with-capture (RegionDef (set-of $fixture-input $fixture-first $fixture-outside $fixture-captured)
                                   (set-of $fixture-ready (MustPrecede (Ev 1) (Ev 4))) (Result (Ev 4) 0)))
         (GroupPlacement $fixture-with-capture (set-of (Ev 1) (Ev 4)) (Ev 1))
