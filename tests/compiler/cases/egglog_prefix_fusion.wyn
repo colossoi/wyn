@@ -1,0 +1,13 @@
+--! command = "build"
+--! exit = 0
+--! args = ["--egglog"]
+--! targets = ["wgsl", "spirv"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = ["doubled_prefix_compute"]
+--! [[shader]]
+--! entry = "doubled_prefix"
+--! targets = ["wgsl"]
+--! loop_depths = [0]
+
+entry doubled_prefix(xs: []i32) []i32 = map(|p| p*2, scan((+), 0, xs))

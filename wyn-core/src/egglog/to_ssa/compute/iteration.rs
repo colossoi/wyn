@@ -252,6 +252,10 @@ impl Lane<'_, '_, '_> {
                 b,
                 carries.get(self.scope.src.usize(*i)?).ok_or_else(|| invalid("state index"))?.0,
             ),
+            ("ApplySeries", [callback, source]) => {
+                let value = self.published(b, *source, carries)?;
+                self.scope.invoke(b, *callback, vec![value])
+            }
             _ => Err(invalid("series value")),
         }
     }

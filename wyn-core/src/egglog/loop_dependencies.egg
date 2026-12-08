@@ -75,6 +75,8 @@
        (ReadRef ev (UseField p 4) item)) :ruleset loop-dependencies)
 (rule ((ReadOutput ev p (WriteEach gate value)))
       ((ReadGate ev (UseField p 0) gate) (ReadSeries ev (UseField p 1) value)) :ruleset loop-dependencies)
+(rule ((ReadSeries ev p (ApplySeries callback source)))
+      ((TraversalInput ev (UseField p 0) callback) (ReadSeries ev (UseField p 1) source)) :ruleset loop-dependencies)
 (rule ((ReadSeries ev p (FromLane ref)))
       ((ReadRef ev (UseField p 0) ref)) :ruleset loop-dependencies)
 (rule ((ReadRef ev p (BoundValue value)))

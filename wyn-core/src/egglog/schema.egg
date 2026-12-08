@@ -127,7 +127,7 @@
 
 (datatype StateUpdate (CarryStep LaneGate Expr Expr Exprs LaneValueRef))
 (sort StateUpdates (Vec StateUpdate))
-(datatype SeriesValue (FromLane LaneValueRef) (InclusiveState i64))
+(datatype SeriesValue (FromLane LaneValueRef) (InclusiveState i64) (ApplySeries Expr SeriesValue))
 (datatype Publication (WriteEach LaneGate SeriesValue) (FinalValue i64))
 (sort Publications (Vec Publication))
 

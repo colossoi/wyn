@@ -125,6 +125,22 @@
        (TotalLaneValue seed) (TotalLaneFunction f) (StatePublication outputs gate pubs))
       ((ComposedTraversal chain
         (Screma w xs steps (vec-of (CarryStep gate seed f (vec-empty) item)) pubs))) :ruleset dense-fusion)
+; An inclusive state is ready at publication, after the current lane's update.
+; Compose its consumer there so the next update still sees the original state.
+(rule ((RegionMember r first) (RegionMember r second)
+       (= first (Eval a (Screma w xs (vec-empty) states
+                          (vec-of (WriteEach (FullDomain) (InclusiveState 0)))) (vec-empty) ats))
+       (= 1 (vec-length states))
+       (= (CarryStep (FullDomain) seed combine (vec-empty) item) (vec-get states 0))
+       (TotalLaneFunction combine)
+       (= second (Eval b (Screma (OuterLength stream) (vec-of stream) calls (vec-empty)
+                           (vec-of (WriteEach (FullDomain) (FromLane (StepValue 0))))) (vec-empty) ts))
+       (= stream (Result a 0)) (= 1 (vec-length calls))
+       (= (InvokeLane (FullDomain) f (vec-of (IndexedElement 0))) (vec-get calls 0)) (TotalLaneFunction f)
+       (= r (RegionDef (set-of first second) (set-of (MustPrecede a b)) (Result b 0))))
+      ((ComposedTraversal (Through r (set-of first second) (set-of (MustPrecede a b)) b ts)
+        (Screma w xs (vec-empty) states (vec-of (WriteEach (FullDomain) (ApplySeries f (InclusiveState 0)))))))
+      :ruleset dense-fusion)
 ; Bind the key and contribution at their original positions. The write keeps
 ; its destination, bounds check and collision order.
 (relation IndexedConsumer (TraversalChain TraversalWidth Exprs LaneSteps LaneRefs LaneSteps Expr WriteAction))
