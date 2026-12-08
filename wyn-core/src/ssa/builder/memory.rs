@@ -58,8 +58,23 @@ impl FuncBuilder {
         value: ValueRef,
         target: &Type,
     ) -> Result<ValueRef, BuilderError> {
+        self.storage_cast_with(value, target, &|_, _, _| Ok(None))
+    }
+
+    pub(crate) fn storage_cast_with<E: From<BuilderError>>(
+        &mut self,
+        value: ValueRef,
+        target: &Type,
+        materialize: &impl Fn(&mut Self, ValueRef, &Type) -> Result<Option<ValueRef>, E>,
+    ) -> Result<ValueRef, E> {
         let ty = self.func().value_ref_type(value);
-        if &ty == target || (target.is_array() && ty == storage_value_type(target)) {
+        if &ty == target {
+            return Ok(value);
+        }
+        if let Some(owned) = materialize(self, value, target)? {
+            return Ok(self.storage_cast(owned, target)?);
+        }
+        if target.is_array() && ty == storage_value_type(target) {
             return Ok(value);
         }
         if let (
@@ -70,14 +85,52 @@ impl FuncBuilder {
             if from != to || fields.len() != targets.len() {
                 return Err(BuilderError::InvalidOperand(
                     "expected matching storage product fields".into(),
-                ));
+                )
+                .into());
             }
             let mut values = Vec::new();
             for (i, (from, to)) in fields.iter().zip(targets).enumerate() {
                 let field = self.project_field(value, i as u32, from)?;
-                values.push(self.storage_cast(field, to)?);
+                values.push(self.storage_cast_with(field, to, materialize)?);
             }
-            return self.tuple(values, target.clone());
+            return Ok(self.tuple(values, target.clone())?);
+        }
+        Ok(self.cast_leaf_storage(value, &ty, target)?)
+    }
+
+    fn cast_leaf_storage(
+        &mut self,
+        value: ValueRef,
+        ty: &Type,
+        target: &Type,
+    ) -> Result<ValueRef, BuilderError> {
+        if let (Some(fields), Some(n)) = (types::as_soa_tuple(target), fixed_collection_size(target)) {
+            if ty
+                .array_variant()
+                .is_some_and(|v| types::is_array_variant_composite(v) || types::is_array_variant_view(v))
+                && fixed_collection_size(ty) == Some(n)
+            {
+                let width = ValueRef::u32(u32::try_from(n).map_err(|_| {
+                    BuilderError::InvalidOperand("expected representable product array length".into())
+                })?);
+                let mut storage = Vec::with_capacity(fields.len());
+                for field in fields {
+                    let elem = collection_element(field).ok_or_else(|| {
+                        BuilderError::InvalidOperand("expected array field element".into())
+                    })?;
+                    storage.push((self.allocate_local(n, &elem)?, elem));
+                }
+                self.copy_product_rows(value, width, fields.len(), |b, j, i| {
+                    let (place, elem) = &storage[i];
+                    b.place_index(*place, j, elem)
+                })?;
+                let mut columns = Vec::with_capacity(fields.len());
+                for ((place, _), field) in storage.into_iter().zip(fields) {
+                    let column = self.load(place)?;
+                    columns.push(self.storage_cast(column, field)?);
+                }
+                return self.tuple(columns, target.clone());
+            }
         }
         if target.array_variant().is_some_and(types::is_array_variant_composite)
             && ty
@@ -100,15 +153,40 @@ impl FuncBuilder {
         let bool_ty = types::bool_type();
         let uint = types::u32();
         let zero = ValueRef::u32(0);
-        if ty == bool_ty && *target == uint {
+        if ty == &bool_ty && *target == uint {
             return Ok(self.push_inst(InstKind::select(zero, ValueRef::u32(1), value), uint)?.into());
         }
-        if ty == uint && *target == bool_ty {
+        if ty == &uint && *target == bool_ty {
             return self.binary(BinaryOperator::NotEqual, value, zero, &bool_ty);
         }
         Err(BuilderError::InvalidOperand(format!(
             "cannot convert storage value {ty} to {target}"
         )))
+    }
+
+    pub(crate) fn copy_product_rows(
+        &mut self,
+        source: ValueRef,
+        width: ValueRef,
+        columns: usize,
+        mut destination: impl FnMut(&mut Self, ValueRef, usize) -> Result<PlaceId, BuilderError>,
+    ) -> Result<(), BuilderError> {
+        let row = collection_element(&self.func().value_ref_type(source))
+            .ok_or_else(|| BuilderError::InvalidOperand("expected product array".into()))?;
+        if !matches!(&row, Type::Constructed(TypeName::Tuple(_), fields) if fields.len() == columns) {
+            return Err(BuilderError::InvalidOperand(
+                "expected matching product fields".into(),
+            ));
+        }
+        self.serial_range(width, |b, j| {
+            let item = b.read_item(source, j, &row)?;
+            for i in 0..columns {
+                let dest = destination(b, j, i)?;
+                let field = b.field(item, i)?;
+                b.store(dest, field)?;
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn read_item(

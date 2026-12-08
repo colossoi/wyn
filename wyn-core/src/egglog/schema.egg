@@ -179,6 +179,7 @@
 (relation TerminalOutput (Region EventId i64))
 (relation FormalOutput (EventId i64))
 (relation StorageArrayType (Type))
+(function FixedValueStorage (Type) Type :no-merge)
 (relation LocalArrayValueType (Type))
 (relation StorageShaderParameter (SymbolId))
 (relation ConsumingShaderParameter (SymbolId))

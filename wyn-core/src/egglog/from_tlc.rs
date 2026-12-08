@@ -31,6 +31,27 @@ use wyn_base::timing;
 
 pub type TlcTerm = tlc::Term<ExplicitClosurePayload, ExplicitCapturesPayload>;
 
+// A private value owns its cells. A dynamic axis needs a separate capacity proof.
+fn fixed_value_storage(ty: &Type) -> Option<Type> {
+    let ty = types::strip_existentials(ty);
+    if ty.is_array() {
+        let (axes, leaf) = types::rectangular_axes(ty);
+        return axes.into_iter().rev().try_fold(fixed_value_storage(leaf)?, |elem, axis| {
+            let Type::Constructed(TypeName::Size(n), _) = axis else {
+                return None;
+            };
+            Some(types::sized_array(*n, elem))
+        });
+    }
+    if let Type::Constructed(name @ (TypeName::Tuple(_) | TypeName::Record(_)), fields) = ty {
+        return Some(Type::Constructed(
+            name.clone(),
+            fields.iter().map(fixed_value_storage).collect::<Option<_>>()?,
+        ));
+    }
+    Some(ty.clone())
+}
+
 // Linked arrays cross the shader ABI by value, with their declared dimensions.
 fn linked_value_type(ty: &Type) -> Type {
     let Type::Constructed(name, args) = ty else {
@@ -147,6 +168,18 @@ impl Import<'_, '_, '_> {
             self.sink.add("LocalArrayValueType", value)?;
         }
         let unwrapped = types::strip_existentials(ty);
+        if unwrapped.is_array()
+            || matches!(
+                unwrapped,
+                Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)
+            )
+        {
+            if let Some(storage) = fixed_value_storage(unwrapped) {
+                let slot = self.types.intern(&storage);
+                let physical = self.sink.add("TypeRef", i64::from(slot))?;
+                self.sink.set("FixedValueStorage", value, physical)?;
+            }
+        }
         if unwrapped.is_array() {
             self.sink.add("RegularArrayType", value)?;
         }

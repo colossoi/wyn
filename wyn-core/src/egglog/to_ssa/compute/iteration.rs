@@ -221,7 +221,7 @@ impl Lane<'_, '_, '_> {
                 let place = b.alloca(result_ty)?;
                 self.gated(b, *gate, |b| {
                     let value = invoke(b)?;
-                    store_private(b, place, value, self.scope.scalars.arrays.get(&value))
+                    store_private(b, place, value, |v| self.scope.scalars.arrays.get(&v))
                 })?;
                 StepResult::Guarded(place)
             };
@@ -251,10 +251,17 @@ fn init_carries(
             return Err(invalid("state update"));
         };
         let value = scope.bound(*seed)?;
+        let place = if let Some(&storage) = src.physical.accumulator_storage.get(&state) {
+            let place = b.alloca(src.ty(storage)?)?;
+            store_private(b, place, value, |v| scope.scalars.arrays.get(&v))?;
+            place
+        } else {
+            b.variable(value)?
+        };
         let captures =
             src.vector(*captures)?.iter().map(|t| scope.bound(*t)).collect::<Result<Vec<_>, _>>()?;
         carries.push(Carry {
-            place: b.variable(value)?,
+            place,
             seed: *seed,
             gate: *gate,
             callback: *f,
@@ -277,8 +284,8 @@ fn advance(lane: &Lane<'_, '_, '_>, b: &mut FuncBuilder, carries: &[Carry]) -> R
         lane.gated(b, *gate, |b| {
             let mut args = vec![b.load(*place)?, lane.value(b, *item)?];
             args.extend(captures);
-            let value = lane.scope.invoke(b, *f, args)?;
-            Ok(b.store(*place, value)?)
+            let (value, views) = lane.scope.callback_result(b, *f, args)?;
+            store_private(b, *place, value, |item| views.iter().find(|v| v.data == item))
         })?;
     }
     Ok(())
@@ -1022,7 +1029,7 @@ impl Lane<'_, '_, '_> {
                             WriteTarget::Storage(view) => view.write(b, at, value, sub.as_ref()),
                             WriteTarget::Local(_) => {
                                 let p = dest.element(b, at, element)?;
-                                store_private(b, p, value, sub.as_ref())
+                                store_private(b, p, value, |v| sub.as_ref().filter(|row| row.data == v))
                             }
                         }
                     })
@@ -1080,7 +1087,7 @@ impl Lane<'_, '_, '_> {
                                 };
                                 let p = WriteTarget::Local(target).element(b, offset, &elem)?;
                                 let v = self.value(b, *item)?;
-                                store_private(b, p, v, self.scope.scalars.arrays.get(&v))?;
+                                store_private(b, p, v, |v| self.scope.scalars.arrays.get(&v))?;
                                 if is_bounded {
                                     let result = b.local_value(target, Some(width))?;
                                     b.store(row, result)?;
@@ -1122,19 +1129,16 @@ impl SideArray {
     }
 }
 
-fn store_private(
+fn store_private<'a>(
     b: &mut FuncBuilder,
     place: PlaceId,
     value: ValueRef,
-    view: Option<&ArrayView>,
+    view: impl Fn(ValueRef) -> Option<&'a ArrayView>,
 ) -> Result<(), OptimizeError> {
-    if b.place_elem_ty(place) == &b.func().value_ref_type(value) {
-        return Ok(b.store(place, value)?);
-    }
-    let value = match view {
-        Some(view) => private_array(b, view, &b.place_elem_ty(place).clone())?,
-        None => value,
-    };
+    let ty = b.place_elem_ty(place).clone();
+    let value = b.storage_cast_with(value, &ty, &|b, item, ty| {
+        view(item).map(|v| private_array(b, v, ty)).transpose()
+    })?;
     Ok(b.store(place, value)?)
 }
 
@@ -1380,21 +1384,20 @@ impl Traversal<'_> {
                     match items {
                         Items::Local { place, element, .. } => {
                             let target = WriteTarget::Local(*place).element(b, position, element)?;
-                            store_private(b, target, value, lane.scope.scalars.arrays.get(&value))?;
+                            store_private(b, target, value, |v| lane.scope.scalars.arrays.get(&v))?;
                         }
                         Items::Views(views) => {
-                            for (i, view) in views.iter().enumerate() {
-                                if views.len() > 1 && b.func().value_ref_type(value).is_array() {
-                                    let dest = view
-                                        .row(b, position)?
-                                        .ok_or_else(|| invalid("array field destination"))?;
-                                    dest.copy_field(
-                                        b,
-                                        value,
-                                        lane.scope.scalars.arrays.get(&value),
-                                        Some(i),
-                                    )?;
-                                } else {
+                            if views.len() > 1 && b.func().value_ref_type(value).is_array() {
+                                let columns = views
+                                    .iter()
+                                    .map(|view| {
+                                        view.row(b, position)?
+                                            .ok_or_else(|| invalid("array field destination"))
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()?;
+                                columns[0].shape.clone().view(value).split_rows(b, &columns)?;
+                            } else {
+                                for (i, view) in views.iter().enumerate() {
                                     let item = if views.len() == 1 { value } else { b.field(value, i)? };
                                     view.write(b, position, item, lane.scope.scalars.arrays.get(&item))?;
                                 }

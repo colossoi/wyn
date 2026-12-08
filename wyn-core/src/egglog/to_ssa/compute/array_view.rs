@@ -257,20 +257,10 @@ impl ArrayView {
         value: ValueRef,
         source: Option<&ArrayView>,
     ) -> Result<(), OptimizeError> {
-        self.copy_field(b, value, source, None)
-    }
-    pub(super) fn copy_field(
-        &self,
-        b: &mut FuncBuilder,
-        value: ValueRef,
-        source: Option<&ArrayView>,
-        field: Option<usize>,
-    ) -> Result<(), OptimizeError> {
-        if field.is_none() && self.data == value {
+        if self.data == value {
             return Ok(());
         }
-        if field.is_none()
-            && source.is_some()
+        if source.is_some()
             && b.func().value_ref_type(value).array_variant().is_some_and(types::is_array_variant_view)
         {
             let length = self.shape.cells(b)?;
@@ -295,15 +285,28 @@ impl ArrayView {
                 Some(inner) => inner.data,
                 None => b.read_item(value, i, &elem)?,
             };
-            if let Some(field) = field {
-                if let Some(row) = self.row(b, i)? {
-                    return row.copy_field(b, v, sub.as_ref(), Some(field));
-                }
-                let item = b.field(v, field)?;
-                self.write(b, i, item, None)
-            } else {
-                self.write(b, i, v, sub.as_ref())
-            }
+            self.write(b, i, v, sub.as_ref())
+        })
+    }
+
+    pub(super) fn split_rows(
+        &self,
+        b: &mut FuncBuilder,
+        columns: &[ArrayView],
+    ) -> Result<(), OptimizeError> {
+        let ty = b.func().value_ref_type(self.data);
+        if self.shape.rank() == 1 || ty.array_variant().is_some_and(types::is_array_variant_view) {
+            let width = self.shape.cells(b)?;
+            return Ok(b.copy_product_rows(self.data, width, columns.len(), |b, j, i| {
+                b.element_place(columns[i].data, j)
+            })?);
+        }
+        b.serial_range(self.width(), |b, i| {
+            let rows = columns
+                .iter()
+                .map(|v| v.row(b, i)?.ok_or_else(|| invalid("product destination row")))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.row(b, i)?.ok_or_else(|| invalid("product source row"))?.split_rows(b, &rows)
         })
     }
 }

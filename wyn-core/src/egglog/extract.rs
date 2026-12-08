@@ -46,6 +46,7 @@ pub(super) struct PhysicalPlan {
     pub(super) publications: LookupMap<TermId, Publication>,
     pub(super) allocations: LookupMap<TermId, TermId>,
     pub(super) private_layouts: LookupMap<(TermId, i64, usize), TermId>,
+    pub(super) accumulator_storage: LookupMap<TermId, TermId>,
     pub(super) side_extents: LookupMap<(TermId, usize), TermId>,
     pub(super) geometry: LookupMap<String, ((u32, u32, u32), (u32, u32, u32))>,
     pub(super) local_execution: LookupSet<(TermId, i64)>,
@@ -172,6 +173,12 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
         plan.write_roles.insert(extract(action, action_sort.clone())?, roles[&role]);
     }
     let axes_sort = sort("Exprs")?;
+    for ([state], storage) in mappings(graph, "AccumulatorStorage")? {
+        plan.accumulator_storage.insert(
+            extract(state, sort("StateUpdate")?.clone())?,
+            extract(storage, sort("Type")?.clone())?,
+        );
+    }
     for ([op, s, f], layout) in mappings(graph, "PrivateLayout")? {
         plan.private_layouts.insert(
             (extract(op, op_sort.clone())?, num(s), index(f)?),

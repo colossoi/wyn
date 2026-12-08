@@ -1,6 +1,7 @@
 ; Select publication strategies after fusion. A site can occur in several
 ; equivalent regions, so operation-specific plans include the operation key.
 (ruleset publication-planning)
+(rule ((= state (CarryStep gate seed f xs item))) ((ShapeCallback f)) :ruleset publication-planning)
 (datatype WriteOutputs (DestinationOnly) (ReservedRows) (BucketCounts))
 (function ActionOutputs (WriteAction) WriteOutputs :merge old)
 (rule ((= a (ReplaceAt i v))) ((set (ActionOutputs a) (DestinationOnly))) :ruleset publication-planning)
@@ -506,6 +507,12 @@
 ; length separately unless the length is also proven equal to that bound.
 (datatype PrivateAxis (ExactAxis i64) (BoundedAxis i64))
 (sort PrivateAxes (Vec PrivateAxis))
+; A fixed rectangular accumulator holds elements across updates, even when
+; its initial value is a view and a later update returns a private array.
+(function AccumulatorStorage (StateUpdate) Type :no-merge)
+(rule ((= state (CarryStep gate seed f xs item)) (ShapeCallbackBody f ps body)
+       (= (Bind sym t) (vec-get ps 0)) (= storage (FixedValueStorage t)))
+      ((set (AccumulatorStorage state) storage)) :ruleset private-layouts)
 (relation PrivateField (Operation i64 i64 Type Expr))
 (rule ((OutputArray s op f t) (= ev (Eval (Ev s) op xs ts)) (RegularArrayType (vec-get ts 0)))
       ((PrivateField op s f t (Result (Ev s) 0))) :ruleset private-layouts)

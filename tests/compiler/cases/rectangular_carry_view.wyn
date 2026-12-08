@@ -1,0 +1,17 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["spirv", "wgsl"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = [":source-name \"max_tile\"", ":source-name \"tile_and_sum\""]
+
+entry max_tile(xs:[][2][2]i32) [2][2]i32 =
+  reduce(|acc:[2][2]i32, tile:[2][2]i32| xs[i32.max(acc[0][0], tile[0][0])],
+         [[0,0],[0,0]], [[[2,0],[0,0]],[[1,0],[0,0]]])
+
+entry tile_and_sum(xs:[][2][2]i32) i32 =
+  let (tile, total) =
+    reduce(|(acc, a):([2][2]i32,i32), (row, b):([2][2]i32,i32)|
+             (xs[i32.max(acc[0][0], row[0][0])], a+b),
+           ([[0,0],[0,0]],0), [([[2,0],[0,0]],3),([[1,0],[0,0]],4)])
+  in tile[1][1] + total

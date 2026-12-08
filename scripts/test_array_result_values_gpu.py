@@ -51,6 +51,10 @@ def main():
     scan_rows = [list(range(32)), list(range(-16, 16))]
     scans = [[sum(row[:i+1]) + sum(row) + 1 for i in range(32)] for row in scan_rows]
     fixtures = [
+        ("cases/rectangular_carry_view.wyn", [], {
+            "max_tile": {"max_tile": [[2, 5], [6, 7]]},
+            "tile_and_sum": {"tile_and_sum": 14},
+        }),
         ("library/local_map_captures_are_computed_before_the_element_loop.wyn", [], {"main": {"main": scans}}),
         (ROOT / "testfiles/scalar_epilogues.wyn", [], {
             "attached": {"result_0": [9, 13, 6], "result_1": [0, 8, 16], "result_2": [8, 14]},
@@ -82,7 +86,10 @@ def main():
             path.write_bytes(struct.pack(f"<{len(values)}{code}", *values))
             return ["--input", f"{parameter or name}:{path}"]
 
+        tiles_input = words("rectangular_carry", "i", [0, 0, 0, 0, 1, 2, 3, 4, 2, 5, 6, 7], "xs")
         runtime_inputs = {
+            "max_tile": tiles_input,
+            "tile_and_sum": tiles_input,
             "main": words("scan_rows", "i", [x for row in scan_rows for x in row], "xs"),
             "attached": (words("scalars", "i", [1, 5, -2], "xs") + words("seed", "i", [5])
                          + ["--push-constant", "n:i32=3"]),
