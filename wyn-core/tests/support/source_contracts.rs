@@ -282,15 +282,26 @@ mod source_pipeline {
         let scan = shaders(include_str!(
             "../../../tests/compiler/library/scans_and_reductions_use_one_shared_bank_per_phase.wyn"
         ));
-        let shared = |module: &naga::Module| {
-            module.global_variables.iter().filter(|(_, v)| v.space == naga::AddressSpace::WorkGroup).count()
-        };
-        assert!(shared(&reduce) > 0);
-        assert_eq!(
-            shared(&reduce),
-            shared(&scan),
-            "scans reuse their bank after a read barrier"
-        );
+        for module in [&reduce, &scan] {
+            let info = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(module)
+            .unwrap();
+            let mut uses_shared = false;
+            for (i, entry) in module.entry_points.iter().enumerate() {
+                let uses = info.get_entry_point(i);
+                let banks = module
+                    .global_variables
+                    .iter()
+                    .filter(|(id, var)| var.space == naga::AddressSpace::WorkGroup && !uses[*id].is_empty())
+                    .count();
+                assert!(banks <= 1, "{} uses {banks} shared banks", entry.name);
+                uses_shared |= banks == 1;
+            }
+            assert!(uses_shared, "expected a cooperative phase");
+        }
     }
     #[test]
     fn row_maps_capture_scans_and_reductions() {
@@ -659,10 +670,10 @@ mod source_host {
         let [result] = output.program.interface.source_results.as_slice() else {
             panic!("one scalar result");
         };
-        assert!(combine
-            .writes
-            .iter()
-            .any(|&binding| p.bindings[binding].slot() == Some((result.set, result.binding))));
+        let published =
+            p.bindings.iter().position(|b| b.slot() == Some((result.set, result.binding))).unwrap();
+        assert!(!chunks.writes.contains(&published));
+        assert!(combine.writes.contains(&published));
         assert!(combine.dependencies.contains(&(0, 0)));
         assert_eq!(output.program.interface.frame_graph.passes.len(), 2);
         assert!(output.program.interface.frame_graph.topological_order().is_ok());

@@ -741,6 +741,12 @@ fn pointwise_scan_consumers_share_the_final_prefix_dispatch() {
                     .iter()
                     .position(|b| b.slot() == Some((result.set, result.binding)))
                     .unwrap();
+                if extent == "0" {
+                    let axes = result.shape.expressions();
+                    assert_eq!(axes.len(), 1);
+                    assert_eq!(axes[0].constant().unwrap(), Some(0));
+                    continue;
+                }
                 assert!(
                     compute.stages.last().unwrap().writes.contains(&buffer),
                     "both prefixes and mapped values complete in the last dispatch"

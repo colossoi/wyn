@@ -11,6 +11,10 @@ Create Git worktrees under `tmp/worktrees/<name>` in the main checkout.
 Preserve registered worktrees during `tmp/` cleanup. Keep `target/` and
 `extra/target/` available for disposable build output.
 
+Egglog selects the ordered compute passes and their intermediate storage. For a new
+schedule, test the selected passes in Egglog before SSA emission. Rust lowers each
+selected pass and binds its resources.
+
 Follow TESTS.md when adding compiler tests. Source-to-SSA and backend regressions
 belong in public integration tests or CLI fixtures. Unit tests should exercise a
 small phase or algorithm and finish within three seconds. Run the enforced unit

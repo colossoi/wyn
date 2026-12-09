@@ -14,45 +14,79 @@ use crate::BindingRef;
 use std::cell::{Cell, RefCell};
 
 pub(super) fn bytes(count: ScalarExpr, element: &Type) -> Result<BufferLen, OptimizeError> {
-    let physical = storage_value_type(element);
-    let stride = storage_elem_stride(&physical)
-        .ok_or_else(|| OptimizeError::Output(format!("no fixed storage stride for {physical}")))?;
-    let fixed = match &count {
-        ScalarExpr::U32(count) => Some(u64::from(*count)),
-        ScalarExpr::I32(count) => {
-            Some(u64::try_from(*count).map_err(|_| invalid("nonnegative buffer length"))?)
-        }
-        _ => None,
-    };
-    if let Some(count) = fixed {
+    storage_bytes(Expr::Scalar(count), element)
+}
+fn storage_bytes(count: Expr, element: &Type) -> Result<BufferLen, OptimizeError> {
+    let stride = storage_elem_stride(&storage_value_type(element))
+        .ok_or_else(|| invalid("storage element stride"))?;
+    if let Some(n) = count.constant().map_err(|e| OptimizeError::Output(e.to_string()))? {
+        let n = u64::try_from(n).map_err(|_| invalid("nonnegative buffer length"))?;
         return Ok(BufferLen::Fixed {
-            bytes: count * u64::from(stride),
+            bytes: n.checked_mul(stride.into()).ok_or_else(|| invalid("buffer size"))?,
         });
     }
     Ok(BufferLen::Computed {
-        bytes: Expr::Multiply(
-            Box::new(Expr::Scalar(count)),
-            Box::new(Expr::Integer(i64::from(stride))),
-        ),
+        bytes: Expr::Multiply(Box::new(count), Box::new(Expr::Integer(stride.into()))),
     })
 }
 
 /// Assigns private storage slots for a compute stage and records their host ABI.
 pub(super) struct BindingAllocator<'a> {
     stage: &'a str,
+    partials: Option<(BindingRef, &'a Expr)>,
+    dimensions: &'a RefCell<Vec<(ScalarExpr, StorageBindingDecl)>>,
     next: &'a Cell<u32>,
     tasks: RefCell<Vec<ScalarTask>>,
     declarations: RefCell<Vec<StorageBindingDecl>>,
 }
 
 impl<'a> BindingAllocator<'a> {
-    pub(super) fn new(stage: &'a str, next: &'a mut u32) -> Self {
+    pub(super) fn new(
+        stage: &'a str,
+        next: &'a mut u32,
+        dimensions: &'a RefCell<Vec<(ScalarExpr, StorageBindingDecl)>>,
+        partials: Option<(BindingRef, &'a Expr)>,
+    ) -> Self {
         Self {
             stage,
+            partials,
+            dimensions,
             next: Cell::from_mut(next),
             tasks: RefCell::default(),
             declarations: RefCell::default(),
         }
+    }
+
+    pub(super) fn carry_totals(
+        &self,
+        b: &mut FuncBuilder,
+        element: &Type,
+    ) -> Result<Option<ValueRef>, OptimizeError> {
+        let Some((binding, count)) = self.partials else {
+            return Ok(None);
+        };
+        let fixed = count.constant().map_err(|e| OptimizeError::Output(e.to_string()))?;
+        self.declarations.borrow_mut().push(StorageBindingDecl {
+            binding,
+            role: StorageRole::Intermediate,
+            elem_ty: storage_value_type(element),
+            host: StorageHost {
+                initial_contents: InitialContents::Uninitialized,
+                logical_resource: format!("carry_totals_{}", binding.binding),
+                length: storage_bytes(count.clone(), element)?,
+            },
+        });
+        let size = fixed.map_or(types::TypeName::SizePlaceholder, |n| {
+            types::TypeName::Size(n as usize)
+        });
+        Ok(Some(b.input_view(
+            binding,
+            &types::view_array_with_size(
+                &storage_value_type(element),
+                Type::Constructed(size, vec![]),
+                types::buffer_tag(binding),
+            ),
+        )?))
     }
 
     fn allocate(
@@ -121,7 +155,19 @@ impl<'a> BindingAllocator<'a> {
         if let ScalarExpr::U32(n) = count {
             return Ok(Dimension::fixed(n));
         }
+        if let Some((_, decl)) = self.dimensions.borrow().iter().find(|(n, _)| *n == count) {
+            if !self.declarations.borrow().iter().any(|d| d.binding == decl.binding) {
+                self.declarations.borrow_mut().push(decl.clone());
+            }
+            let table = b.storage_view(decl.binding, &types::u32(), ValueRef::u32(1))?;
+            return Ok(Dimension::exact(
+                count,
+                b.read_element(table, ValueRef::u32(0), &types::u32())?,
+            ));
+        }
         let (destination, table) = self.scalar_slot(b, "width")?;
+        let decl = self.declarations.borrow().last().cloned().ok_or_else(|| invalid("allocated width"))?;
+        self.dimensions.borrow_mut().push((count.clone(), decl));
         let device = b.read_element(table, ValueRef::u32(0), &types::u32())?;
         self.tasks.borrow_mut().push(ScalarTask {
             stage: self.stage.into(),

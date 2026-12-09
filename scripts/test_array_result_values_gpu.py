@@ -72,7 +72,16 @@ def main():
         }
         for a, b, c in branch_shapes
     }
+    affine_inputs = [(int(i % 67 != 0) << 16) + i % 7 for i in range(257)]
+    def compose(a, b):
+        return ((a >> 16) * (b >> 16) << 16) + (a & 65535) * (b >> 16) + (b & 65535)
+    ordered = list(accumulate(affine_inputs, compose, initial=65536))[1:]
+    carry_rows = [[(i*i + j) % 31 for j in range(4)] for i in range(519)]
+    row_prefixes = list(zip(*(accumulate(column) for column in zip(*carry_rows))))
     fixtures = [
+        ("cases/ordered_carry.wyn", [], {"prefixes": {"prefixes": ordered}, "doubled": {"doubled": list(accumulate(2*x for x in affine_inputs))}}),
+        ("cases/local_collective_storage_scan_rows.wyn", [],
+         {"scan_rows": {"scan_rows": [list(row) for row in row_prefixes]}}),
         ("cases/memory_ir_boundary_products.wyn", [], {
             "nested_products": {"nested_products": [[x+i, i % 2 == 0] for x in inputs for i in range(3)]},
             **branched,
@@ -196,6 +205,9 @@ def main():
         choices = words("choice_xs", "i", [11, 12], "xs") + words("choice_ys", "i", [21, 22, 23], "ys")
         cube_inputs = ["--input", f"xs:{data}", "--push-constant", "m:i32=2", "--push-constant", "n:i32=3"]
         runtime_inputs = {
+            "doubled": words("doubled_inputs", "I", affine_inputs, "xs"),
+            "prefixes": words("affine_inputs", "I", affine_inputs, "xs"),
+            "scan_rows": words("carry_rows", "i", [x for row in carry_rows for x in row], "xs"),
             "product_cube": cube_inputs,
             "shared_cube": cube_inputs,
             "shared_nested": cube_inputs,

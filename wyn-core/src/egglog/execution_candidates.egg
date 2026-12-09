@@ -1,3 +1,4 @@
+(function FixedValueStorage (Type) Type :no-merge)
 (function ScratchWords (Operation i64 i64) i64 :no-merge)
 
 (ruleset execution-candidates)
@@ -39,6 +40,51 @@
        (DomainCount op n) (= width (HostCount n)))
       ((LaunchMember op s width 1)) :ruleset lane-independence)
 
+; An ordered workgroup fold can publish any combination of prefixes and totals.
+; Footprints are expressed in storage words, including alignment of a complete accumulator.
+(relation AccumulatorWords (Type i64))
+(rule ((SharedScalar t)) ((AccumulatorWords t 1)) :ruleset lane-independence)
+(relation CarryPublications (Operation i64 Publications i64 i64 i64))
+(rule ((= e (Eval (Ev site) op args ts))
+       (= op (Screma w xs steps (vec-of (CarryStep (FullDomain) seed f captures item)) pubs))
+       (= (LinearWidth w) (IterationSpace op)) (IndependentPrefix steps (vec-length steps))
+       (= t (TypeOf seed)) (AccumulatorWords t words))
+      ((CarryPublications op site pubs 0 words 0)) :ruleset lane-independence)
+(rule ((CarryPublications op site pubs i words prefixes) (< i (vec-length pubs)) (= (FinalValue 0) (vec-get pubs i)))
+      ((CarryPublications op site pubs (+ i 1) words prefixes)) :ruleset lane-independence)
+(rule ((CarryPublications op site pubs i words prefixes) (< i (vec-length pubs))
+       (= (WriteEach (FullDomain) (InclusiveState 0)) (vec-get pubs i)))
+      ((CarryPublications op site pubs (+ i 1) words 1)) :ruleset lane-independence)
+(function WorkgroupLanes (i64) i64 :merge (max old new))
+(rule ((AccumulatorWords t words) (> words 0) (<= words 2048)) ((set (WorkgroupLanes words) 2)) :ruleset lane-independence)
+(rule ((= lanes (WorkgroupLanes words)) (< lanes 256) (<= (* (* 2 lanes) words) 4096))
+      ((set (WorkgroupLanes words) (* 2 lanes))) :ruleset lane-independence)
+(relation CooperativeCarry (Operation i64 Expr i64 i64))
+(rule ((GeneratedStages) (CarryPublications op site pubs i words prefixes) (> i 0) (= i (vec-length pubs))
+       (DomainCount op n) (= width (HostCount n)))
+      ((CooperativeCarry op site width prefixes words)) :ruleset lane-independence)
+
+(function MaxCarryGroups (Operation) i64 :merge (min old new))
+(rule ((CooperativeCarry op site width series words) (= lanes (WorkgroupLanes words)) (= n (StaticIterationWidth op)))
+      ((set (MaxCarryGroups op) (max 1 (/ (+ n (- lanes 1)) lanes)))) :ruleset lane-independence)
+(rule ((CooperativeCarry op site width series words))
+      ((set (MaxCarryGroups op) 65535)) :ruleset lane-independence)
+
+(rule ((CooperativeCarry op site width series words) (= lanes (WorkgroupLanes words))
+       (= op (Screma (OuterLength a) xs steps states pubs)) (= t (TypeOf a)) (FixedCollectionAxis t 0 n))
+      ((set (MaxCarryGroups op) (max 1 (/ (+ n (- lanes 1)) lanes)))) :ruleset lane-independence)
+(rule ((CooperativeCarry op site (I32 n) series words) (= lanes (WorkgroupLanes words)))
+      ((set (MaxCarryGroups op) (max 1 (/ (+ n (- lanes 1)) lanes)))) :ruleset lane-independence)
+
+; A bounded independent initializer may be evaluated privately by each lane.
+(relation CarryInitializer (Operation i64))
+(rule ((CooperativeCarry op site width series words)
+       (= op (Screma w a steps (vec-of (CarryStep gate (Result (Ev n) 0) f captures value)) pubs))
+       (= init (Screma iw ia initsteps (vec-empty) (vec-of (WriteEach (FullDomain) (FromLane v)))))
+       (= ev (Eval (Ev n) init args types)) (IndependentPrefix initsteps (vec-length initsteps))
+       (= cost (ScratchWords init n 0)) (<= cost 4096))
+      ((CarryInitializer op n)) :ruleset lane-independence)
+
 ; Disjoint length intervals keep the host predicate even after clamping negative lengths to zero.
 (relation EagerLaunchValue (Expr Expr))
 (rule ((LaunchMember op site width 1)) ((EagerLaunchValue width width)) :ruleset lane-independence)
@@ -51,3 +97,12 @@
 (rule ((EagerLaunchValue width x) (= x (BoundScalar (EntryShapeScope) (Result (Ev site) 0)))
        (HostScalarEvent (Ev site) op))
       ((LaunchMember op site width 0)) :ruleset lane-independence)
+
+; Intern only the terms referenced by a launch candidate in the selected program DAG.
+(relation LaunchWidth (Expr))
+(relation LaunchOperation (Operation))
+(rule ((LaunchMember op site w k)) ((LaunchOperation op) (LaunchWidth w)) :ruleset lane-independence)
+(rule ((CooperativeCarry op site w k words)) ((LaunchWidth w)) :ruleset lane-independence)
+(rule ((OutputWriter op site)) ((LaunchOperation op)) :ruleset lane-independence)
+(function OperationId (Operation) i64 :no-merge)
+(function WidthId (Expr) i64 :no-merge)

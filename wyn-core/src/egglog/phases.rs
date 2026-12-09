@@ -138,7 +138,9 @@ pub(super) const CANDIDATES: &str = concat!(
 );
 pub(super) const ORDER_EVENTS: &str =
     "(run-schedule (saturate selected-region-uses) (saturate selected-region-order))";
-pub(super) const SELECT_LAUNCH: &str = "(run-schedule selected-writer-ranks selected-writer-numbers selected-writers (saturate selected-launches) (saturate serial-stages))";
+pub(super) const SELECT_LAUNCH: &str = concat!(
+    include_str!("launch_witnesses.egg"),
+    "(run-schedule selected-writer-ranks selected-writer-numbers selected-writers (saturate selected-launches) (saturate serial-stages))");
 
 pub fn schedule(program: Program<Placed>) -> Result<Program<Scheduled>, OptimizeError> {
     schedule_with_cost_model(program, false, cost::CostModel::default())
@@ -149,19 +151,17 @@ pub fn schedule_with_cost_model(
     costs: cost::CostModel,
 ) -> Result<Program<Scheduled>, OptimizeError> {
     costs.validate().map_err(|message| OptimizeError::Output(message.into()))?;
-    for source in [
-        include_str!("integer_bounds.egg"),
-        CANDIDATES,
-        "(run-schedule (saturate select-iteration) destination-boundaries
+    for source in [include_str!("integer_bounds.egg"), CANDIDATES] {
+        program.graph.parse_and_run_program(None, source)?;
+    }
+    populate_fixed_storage(&mut program)?;
+    program.graph.parse_and_run_program(None, "(run-schedule (saturate select-iteration) destination-boundaries
                        (saturate (seq value-types collection-semantics row-shapes array-shapes publication-shapes))
                        (saturate ranked-domains) (saturate publication-shapes)
                        branch-bounds (saturate publication-shapes) (saturate execution-candidates)
-                       (saturate callback-independence) (saturate (seq lane-independence integer-bounds)))",
-    ] {
-        program.graph.parse_and_run_program(None, source)?;
-    }
+                       (saturate callback-independence) (saturate (seq lane-independence integer-bounds)))")?;
     let selected = timing::time("egglog / select schedule", || {
-        extract::select_schedule(&mut program.graph)
+        extract::select_schedule(&mut program.graph, costs.resident_workgroups)
     })?;
     Ok(program.advance(|_| Scheduled(selected)))
 }
@@ -184,7 +184,6 @@ pub fn prepare_interfaces(
         (saturate allocation-sources) range-shapes preferred-shape-source (saturate other-shape-source)
         bounded-allocation (saturate other-shape-source))",
     )?;
-    populate_fixed_storage(&mut program)?;
     program.graph.parse_and_run_program(
         None,
         "(run-schedule (saturate private-layouts) (saturate private-bounds)
@@ -209,7 +208,7 @@ pub fn prepare_host(
     Ok(program.advance(|stage| HostPrepared(stage.0)))
 }
 
-fn populate_fixed_storage(program: &mut Program<Scheduled>) -> Result<(), OptimizeError> {
+fn populate_fixed_storage(program: &mut Program<Placed>) -> Result<(), OptimizeError> {
     let types = &mut program.types;
     program.graph.update(|mut db| {
         for id in 0..types.len() as u32 {
@@ -218,6 +217,11 @@ fn populate_fixed_storage(program: &mut Program<Scheduled>) -> Result<(), Optimi
             {
                 if let Some(physical) = fixed_value_storage(ty) {
                     let value = db.add("TypeRef", i64::from(id))?;
+                    if ty.is_array() {
+                        if let Some(bytes) = crate::ssa::layout::storage_elem_stride(&physical) {
+                            db.add("AccumulatorWords", (value, i64::from(bytes.div_ceil(4))))?;
+                        }
+                    }
                     let physical = db.add("TypeRef", i64::from(types.intern(&physical)))?;
                     db.set("FixedValueStorage", value, physical)?;
                 }

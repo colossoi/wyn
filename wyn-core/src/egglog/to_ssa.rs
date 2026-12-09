@@ -50,7 +50,7 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                     *inputs,
                     *outputs,
                     *expr,
-                    ids.next_id(),
+                    &mut ids,
                     &mut module,
                     &mut next,
                 )?;

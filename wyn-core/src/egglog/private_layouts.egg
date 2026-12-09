@@ -1,4 +1,3 @@
-(function FixedValueStorage (Type) Type :no-merge)
 (datatype WriteOutputs (DestinationOnly) (ReservedRows) (BucketCounts))
 (function ActionOutputs (WriteAction) WriteOutputs :merge old)
 (rule ((= a (ReplaceAt i v))) ((set (ActionOutputs a) (DestinationOnly))) :ruleset storage-facts)

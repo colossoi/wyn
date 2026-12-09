@@ -22,32 +22,47 @@ pub(crate) struct ModulePublisher {
 impl ModulePublisher {
     pub(crate) fn add_compute(
         &mut self,
-        mut stage: ComputeStage,
-        mut entry: EntryPoint,
+        stage: ComputeStage,
+        entry: EntryPoint,
         tasks: Vec<ScalarTask>,
     ) -> Result<(), DescriptorError> {
-        let mut bindings = pipeline_bindings(&[&entry], &stage.owner)?;
-        for (i, binding) in bindings.iter().enumerate() {
-            if let Some((set, slot)) = binding.slot() {
-                if let Some(access) =
-                    entry.stage_descriptor_storage_accesses.get(&BindingRef::new(set, slot))
-                {
-                    stage.uses.record(
-                        i,
-                        match access {
-                            ResourceAccess::Read => Access::ReadOnly,
-                            ResourceAccess::Write => Access::WriteOnly,
-                            ResourceAccess::ReadWrite => Access::ReadWrite,
-                        },
-                    );
+        self.add_compute_phases(vec![(stage, entry, tasks)])
+    }
+
+    pub(crate) fn add_compute_phases(
+        &mut self,
+        mut phases: Vec<(ComputeStage, EntryPoint, Vec<ScalarTask>)>,
+    ) -> Result<(), DescriptorError> {
+        let (last, _, _) = phases.last().ok_or_else(|| DescriptorError("empty compute pipeline".into()))?;
+        let owner = last.owner.clone();
+        let entries = phases.iter().rev().map(|(_, entry, _)| entry).collect::<Vec<_>>();
+        let mut bindings = pipeline_bindings(&entries, &owner)?;
+        let index = self.module.pipelines.len();
+        for (ordinal, (stage, entry, _)) in phases.iter_mut().enumerate() {
+            if ordinal > 0 {
+                stage.dependencies.push((index, ordinal - 1));
+            }
+            for (i, binding) in bindings.iter().enumerate() {
+                if let Some((set, slot)) = binding.slot() {
+                    if let Some(access) =
+                        entry.stage_descriptor_storage_accesses.get(&BindingRef::new(set, slot))
+                    {
+                        stage.uses.record(
+                            i,
+                            match access {
+                                ResourceAccess::Read => Access::ReadOnly,
+                                ResourceAccess::Write => Access::WriteOnly,
+                                ResourceAccess::ReadWrite => Access::ReadWrite,
+                            },
+                        );
+                    }
+                } else {
+                    stage.uses.record(i, Access::ReadOnly);
                 }
-            } else {
-                stage.uses.record(i, Access::ReadOnly);
             }
         }
-        reconcile_storage_binding_access(&mut bindings, [&stage.uses]);
-        entry.pipeline_storage_accesses.clone_from(&entry.stage_descriptor_storage_accesses);
-        let index = self.module.pipelines.len();
+        reconcile_storage_binding_access(&mut bindings, phases.iter().map(|(stage, _, _)| &stage.uses));
+        let (stage, entry, _) = phases.last_mut().unwrap();
         for output in &mut entry.outputs {
             let Some(binding) = output.storage_binding() else {
                 continue;
@@ -73,13 +88,18 @@ impl ModulePublisher {
             }
         }
         let (x, y, z) = stage.workgroup_size;
+        let mut stages = Vec::with_capacity(phases.len());
+        for (stage, mut entry, tasks) in phases {
+            stages.push(stage);
+            entry.pipeline_storage_accesses.clone_from(&entry.stage_descriptor_storage_accesses);
+            self.module.scalar_tasks.extend(tasks);
+            self.entries.push(entry.into_shader());
+        }
         self.module.pipelines.push(Pipeline::Compute(ComputePipeline {
-            stages: vec![stage],
+            stages,
             bindings,
             default_total_threads: NonZeroU32::new(x * y * z),
         }));
-        self.module.scalar_tasks.extend(tasks);
-        self.entries.push(entry.into_shader());
         Ok(())
     }
 

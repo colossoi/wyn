@@ -1,0 +1,18 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["spirv", "wgsl"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = [':source-name "prefixes"']
+--! [[shader]]
+--! entry = "prefixes"
+--! targets = ["wgsl"]
+--! parallel = true
+--! barrier = true
+
+-- Packed affine composition distinguishes left and right operands.
+entry prefixes(xs:[257]u32) [257]u32 =
+  scan(|a,b| ((a>>16u32)*(b>>16u32)<<16u32)+(a&65535u32)*(b>>16u32)+(b&65535u32),65536u32,xs)
+
+entry doubled(xs:[257]u32) [257]u32 =
+  scan((+), 0u32, map(|x| x + x, xs))

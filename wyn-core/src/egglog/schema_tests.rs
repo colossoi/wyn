@@ -108,3 +108,22 @@ fn selected_workgroup_budget_spills_only_fields_that_do_not_fit() {
     );
     EGraph::default().parse_and_run_program(None, program).unwrap();
 }
+
+#[test]
+fn cooperative_schedule_selects_complete_pass_sequences() {
+    let program = concat!(
+        include_str!("selected_regions.egg"),
+        r#"
+        (WitnessCarry 10 1 3 0 256 1)
+        (WitnessCarry 11 2 4 1 256 1)
+        (WitnessCarry 12 3 5 0 256 17)
+        (WitnessCarry 13 4 6 1 256 17)
+        (run-schedule (saturate selected-launches))
+        (check (= (CarryPasses 1 0) (TilePipeline (NoPartials) (vec-of (OneGroup (WholeTile))))))
+        (check (= (CarryPasses 1 1) (TilePipeline (NoPartials) (vec-of (OneGroup (WholeTile))))))
+        (check (= (CarryPasses 17 0) (TilePipeline (OnePartialPerGroup) (vec-of (GroupGrid (ChunkTotals)) (OneGroup (FoldTotals))))))
+        (check (= (CarryPasses 17 1) (TilePipeline (OnePartialPerGroup) (vec-of (GroupGrid (ChunkTotals)) (OneGroup (PrefixTotals)) (GroupGrid (ScanWithGroupPrefix))))))
+    "#
+    );
+    EGraph::default().parse_and_run_program(None, program).unwrap();
+}

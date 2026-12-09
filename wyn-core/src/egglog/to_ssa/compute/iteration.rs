@@ -2,9 +2,9 @@
 use super::super::values::ScalarScope;
 use super::array_view::Shape;
 use super::memory::BindingAllocator;
-use super::{ArrayView, Destination, Dimension, Target};
-use crate::egglog::extract::event_number;
+use super::{ArrayView, Destination, Dimension, Target, TilePass};
 use crate::egglog::extract::Publication as PlannedPublication;
+use crate::egglog::extract::{event_number, StageExecution};
 use crate::egglog::extract::{invalid, Decode, WriteRoles};
 use crate::egglog::region::Event;
 use crate::egglog::OptimizeError;
@@ -235,6 +235,17 @@ impl Lane<'_, '_, '_> {
     }
 }
 
+fn gpu_index(b: &mut FuncBuilder, id: crate::builtins::BuiltinId) -> Result<ValueRef, OptimizeError> {
+    Ok(b.push_inst(
+        InstKind::Op {
+            tag: crate::op::OpTag::Intrinsic { id, overload_idx: 0 },
+            operands: vec![],
+        },
+        types::u32(),
+    )?
+    .into())
+}
+
 struct Carry {
     place: PlaceId,
     seed: TermId,
@@ -279,24 +290,30 @@ fn init_carries(
     }
     Ok(carries)
 }
-fn advance(lane: &Lane<'_, '_, '_>, b: &mut FuncBuilder, carries: &[Carry]) -> Result<(), OptimizeError> {
-    for Carry {
-        place,
-        gate,
-        callback: f,
-        captures,
-        item,
-        ..
-    } in carries
-    {
-        lane.gated(b, *gate, |b| {
-            let mut args = vec![b.load(*place)?, lane.value(b, *item)?];
-            args.extend(captures);
-            let (value, views) = lane.scope.callback_result(b, *f, args)?;
-            store_value(b, *place, value, |item| views.iter().find(|v| v.data == item))
-        })?;
+impl Carry {
+    fn combine(
+        &self,
+        b: &mut FuncBuilder,
+        scope: &Scope,
+        left: ValueRef,
+        right: ValueRef,
+    ) -> Result<ValueRef, OptimizeError> {
+        let mut args = vec![left, right];
+        args.extend(&self.captures);
+        let (value, views) = scope.callback_result(b, self.callback, args)?;
+        let ty = b.place_elem_ty(self.place).clone();
+        Ok(b.storage_cast_with(value, &ty, &|b, item, ty| {
+            views.iter().find(|v| v.data == item).map(|v| private_array(b, v, ty)).transpose()
+        })?)
     }
-    Ok(())
+    fn advance(&self, b: &mut FuncBuilder, lane: &Lane) -> Result<(), OptimizeError> {
+        lane.gated(b, self.gate, |b| {
+            let left = b.load(self.place)?;
+            let right = lane.value(b, self.item)?;
+            let value = self.combine(b, lane.scope, left, right)?;
+            Ok(b.store(self.place, value)?)
+        })
+    }
 }
 enum Space {
     Input(TermId),
@@ -674,6 +691,39 @@ enum Items {
     },
     Views(Vec<ArrayView>, Vec<Vec<usize>>),
 }
+impl Items {
+    fn write(
+        &self,
+        b: &mut FuncBuilder,
+        position: ValueRef,
+        value: ValueRef,
+        scope: &ScalarScope,
+    ) -> Result<(), OptimizeError> {
+        match self {
+            Items::Local { place, element, .. } => {
+                let target = WriteTarget::Local(*place).element(b, position, element)?;
+                store_value(b, target, value, |v| scope.arrays.get(&v))?;
+            }
+            Items::Views(views, paths) => {
+                if views.len() > 1 && b.func().value_ref_type(value).is_array() {
+                    let columns = views
+                        .iter()
+                        .map(|view| {
+                            view.row(b, position)?.ok_or_else(|| invalid("array field destination"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    columns[0].shape.clone().view(value).split_rows(b, &columns, paths)?;
+                } else {
+                    for (i, view) in views.iter().enumerate() {
+                        let item = b.field_path(value, &paths[i])?;
+                        view.write(b, position, item, |v| scope.arrays.get(&v))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
 enum Publication<'a> {
     LocalFinal(PlaceId),
     Each {
@@ -779,7 +829,7 @@ impl TraversalLowering<'_, '_> {
                     .collect::<Result<Vec<_>, OptimizeError>>()?,
                 _ => return Err(invalid("region storage action")),
             };
-            let views = self.emit(e, scope, b, &targets, bindings, None)?;
+            let views = self.emit(e, scope, b, &targets, bindings, None, None)?;
             super::bind_results(scope, b, &targets, views)
         })
     }
@@ -791,7 +841,8 @@ impl TraversalLowering<'_, '_> {
         b: &mut FuncBuilder,
         targets: &[Target],
         bindings: &BindingAllocator<'_>,
-        parallel_lanes: Option<u32>,
+        execution: Option<StageExecution>,
+        pass: Option<TilePass>,
     ) -> Result<Vec<ArrayView>, OptimizeError> {
         let Self { src, params, inputs } = *self;
         let op = event.op;
@@ -938,39 +989,43 @@ impl TraversalLowering<'_, '_> {
         } else {
             None
         };
-        traversal.emit_lanes(
-            &scope,
-            b,
-            width,
-            &outputs,
-            parallel_lanes,
-            |b, values, index, i, f, args| {
-                if let Some(dest) = outputs.iter().find_map(|out| out.row_for_step(i)) {
-                    let row = dest.row(b, index)?.ok_or_else(|| invalid("row destination"))?;
-                    let (mut child, body) = values.bind_callback(src, b, f, args)?;
-                    self.fill_region(body, &mut child, b, &row, bindings)?;
-                    let data = row.data;
-                    values.to_mut().arrays.insert(data, row);
-                    return Ok(Some(data));
-                }
+        if let (Some(StageExecution::OrderedTiles { lanes, .. }), Some(pass)) = (execution, pass) {
+            traversal.ordered_tiles(&scope, b, width, &outputs, lanes, pass, bindings)?;
+        } else {
+            traversal.emit_lanes(
+                &scope,
+                b,
+                width,
+                &outputs,
+                execution,
+                |b, values, index, i, f, args| {
+                    if let Some(dest) = outputs.iter().find_map(|out| out.row_for_step(i)) {
+                        let row = dest.row(b, index)?.ok_or_else(|| invalid("row destination"))?;
+                        let (mut child, body) = values.bind_callback(src, b, f, args)?;
+                        self.fill_region(body, &mut child, b, &row, bindings)?;
+                        let data = row.data;
+                        values.to_mut().arrays.insert(data, row);
+                        return Ok(Some(data));
+                    }
 
-                Ok(None)
-            },
-            |b, lane, index| {
-                if let Some((action, destination, aux, _)) = &write {
-                    lane.write(
-                        b,
-                        *action,
-                        WriteTarget::Storage(destination),
-                        destination.width(),
-                        element,
-                        &aux,
-                        index,
-                    )?;
-                }
-                Ok(())
-            },
-        )?;
+                    Ok(None)
+                },
+                |b, lane, index| {
+                    if let Some((action, destination, aux, _)) = &write {
+                        lane.write(
+                            b,
+                            *action,
+                            WriteTarget::Storage(destination),
+                            destination.width(),
+                            element,
+                            &aux,
+                            index,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
         if let Some((_, dest, _, mut side_outputs)) = write {
             side_outputs.insert(0, dest);
             return Ok(side_outputs);
@@ -1002,7 +1057,7 @@ impl TraversalLowering<'_, '_> {
                 }
                 Publication::Final { place, targets, seed } => {
                     let value = b.load(place)?;
-                    results.extend(self.publish_value(scalars, seed, b, value, targets, bindings)?);
+                    results.extend(self.publish_value(scalars, seed, b, value, targets, bindings, pass)?);
                 }
             }
         }
@@ -1408,13 +1463,204 @@ impl Traversal<'_> {
             }
         }
     }
+    fn ordered_tiles(
+        &self,
+        scope: &Scope<'_, '_>,
+        b: &mut FuncBuilder,
+        width: ValueRef,
+        outputs: &[Publication],
+        lanes: u32,
+        pass: TilePass,
+        bindings: &BindingAllocator,
+    ) -> Result<(), OptimizeError> {
+        let [carry] = self.carries.as_slice() else {
+            return Err(invalid("workgroup carry"));
+        };
+        let seed = b.load(carry.place)?;
+        let ty = b.func().value_ref_type(seed);
+        use BinaryOperator::{Add, Divide, Less, Remainder, Subtract};
+        let uint = types::u32();
+        let one = ValueRef::u32(1);
+        let zero = ValueRef::u32(0);
+        let totals = bindings.carry_totals(b, &ty)?;
+        let known = crate::builtins::catalog().known();
+        let grid = gpu_index(b, known.num_workgroups)?;
+        let global = gpu_index(b, known.thread_id)?;
+        let group = b.binary(Divide, global, ValueRef::u32(lanes), &uint)?;
+        // All phases use the same contiguous partition, including a short final group.
+        let (start, length) = if matches!(pass, TilePass::Fold | TilePass::Prefix) {
+            (
+                zero,
+                b.array_length(totals.ok_or_else(|| invalid("partial input"))?)?,
+            )
+        } else {
+            let q = b.binary(Divide, width, grid, &uint)?;
+            let r = b.binary(Remainder, width, grid, &uint)?;
+            let more = b.binary(Less, group, r, &types::bool_type())?;
+            let prior = b.push_inst(InstKind::select(r, group, more), uint.clone())?.into();
+            let extra = b.push_inst(InstKind::select(zero, one, more), uint.clone())?.into();
+            let start = b.binary(BinaryOperator::Multiply, group, q, &uint)?;
+            (
+                b.binary(Add, start, prior, &uint)?,
+                b.binary(Add, q, extra, &uint)?,
+            )
+        };
+        let lane = gpu_index(b, crate::builtins::catalog().known().local_id)?;
+        if matches!(pass, TilePass::SeededPrefixes) {
+            let has_prior = b.binary(Less, zero, group, &types::bool_type())?;
+            let totals = totals.ok_or_else(|| invalid("partial input"))?;
+            b.guard_if(has_prior, |b| {
+                let previous = b.binary(Subtract, group, one, &uint)?;
+                let prefix = b.read_element(totals, previous, &ty)?;
+                b.store(carry.place, prefix)
+            })?;
+        }
+        let bank = b.fixed_scratch(&ty, 0, lanes)?;
+        let slot = b.element_place(bank, lane)?;
+        let partial = b.variable(seed)?;
+        b.strided_range(length, ValueRef::u32(0), ValueRef::u32(lanes), |b, base| {
+            let remaining = b.binary(BinaryOperator::Subtract, length, base, &types::u32())?;
+            let active = b.binary(BinaryOperator::Less, lane, remaining, &types::bool_type())?;
+            let index = b.binary(BinaryOperator::Add, base, lane, &types::u32())?;
+            let index = b.binary(Add, start, index, &uint)?;
+            b.store(partial, seed)?;
+            b.guard_if(active, |b| {
+                if matches!(pass, TilePass::Fold | TilePass::Prefix) {
+                    let value =
+                        b.read_element(totals.ok_or_else(|| invalid("partial input"))?, index, &ty)?;
+                    return Ok::<_, OptimizeError>(b.store(partial, value)?);
+                }
+                let mut values = Cow::Borrowed(scope.scalars);
+                let items = self.linear_items(b, &mut values, index)?;
+                let scope = Scope {
+                    scalars: &values,
+                    ..*scope
+                };
+                self.with_lane(
+                    &scope,
+                    b,
+                    items,
+                    |_, _, _, _, _| Ok(None),
+                    |b, lane| {
+                        let value = lane.value(b, carry.item)?;
+                        store_value(b, partial, value, |v| lane.scope.scalars.arrays.get(&v))
+                    },
+                )
+            })?;
+            // Each round reads the preceding interval before any lane overwrites its slot.
+            for shift in (0..lanes.trailing_zeros()).map(|k| 1 << k) {
+                let value = b.load(partial)?;
+                b.store(slot, value)?;
+                b.push_void_inst(InstKind::ControlBarrier)?;
+                let offset = ValueRef::u32(shift);
+                let has_left = b.binary(BinaryOperator::GreaterEqual, lane, offset, &types::bool_type())?;
+                b.guard_if(has_left, |b| -> Result<(), OptimizeError> {
+                    let index = b.binary(BinaryOperator::Subtract, lane, offset, &types::u32())?;
+                    let left = b.read_element(bank, index, &ty)?;
+                    let prefix = carry.combine(b, scope, left, value)?;
+                    Ok(b.store(partial, prefix)?)
+                })?;
+                b.push_void_inst(InstKind::ControlBarrier)?;
+            }
+            let prior = b.load(carry.place)?;
+            let local = b.load(partial)?;
+            let prefix = carry.combine(b, scope, prior, local)?;
+            b.store(slot, prefix)?;
+            b.push_void_inst(InstKind::ControlBarrier)?;
+            let total = b.read_element(bank, ValueRef::u32(lanes - 1), &ty)?;
+            b.store(carry.place, total)?;
+            b.push_void_inst(InstKind::ControlBarrier)?;
+            b.guard_if(active, |b| -> Result<(), OptimizeError> {
+                if matches!(pass, TilePass::Fold | TilePass::Prefix) {
+                    if matches!(pass, TilePass::Prefix) {
+                        let dst =
+                            b.element_place(totals.ok_or_else(|| invalid("partial output"))?, index)?;
+                        b.store(dst, prefix)?;
+                    }
+                    return Ok(());
+                }
+                for output in outputs.iter().filter(|_| !matches!(pass, TilePass::Chunks)) {
+                    if let Publication::Each { items, .. } = output {
+                        items.write(b, index, prefix, scope.scalars)?;
+                    }
+                }
+                Ok(())
+            })
+        })?;
+        if matches!(pass, TilePass::Chunks) {
+            let leader = b.binary(BinaryOperator::Equal, lane, zero, &types::bool_type())?;
+            b.guard_if(leader, |b| -> Result<(), OptimizeError> {
+                let dst = b.element_place(totals.ok_or_else(|| invalid("partial output"))?, group)?;
+                let value = b.load(carry.place)?;
+                Ok(b.store(dst, value)?)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn linear_items(
+        &self,
+        b: &mut FuncBuilder,
+        values: &mut Cow<'_, ScalarScope>,
+        i: ValueRef,
+    ) -> Result<Vec<ValueRef>, OptimizeError> {
+        self.indexed.iter().map(|&xs| coordinates(b, values, xs, &[0], &[i])).collect()
+    }
+
+    fn with_lane<R>(
+        &self,
+        scope: &Scope<'_, '_>,
+        b: &mut FuncBuilder,
+        items: Vec<ValueRef>,
+        mut direct: impl FnMut(
+            &mut FuncBuilder,
+            &mut Cow<'_, ScalarScope>,
+            usize,
+            TermId,
+            &[ValueRef],
+        ) -> Result<Option<ValueRef>, OptimizeError>,
+        body: impl FnOnce(&mut FuncBuilder, &Lane<'_, '_, '_>) -> Result<R, OptimizeError>,
+    ) -> Result<R, OptimizeError> {
+        let active = *scope;
+        let mut lane = Lane {
+            scope: &active,
+            items,
+            steps: vec![],
+            repeat: None,
+        };
+        let mut values = Cow::Borrowed(active.scalars);
+        lane.run_with(b, self.steps, |b, i, _, f, args| {
+            if let Some(v) = direct(b, &mut values, i, f, &args)? {
+                return Ok(v);
+            }
+            let (value, views) = Scope {
+                scalars: &values,
+                ..active
+            }
+            .callback_result(b, f, args)?;
+            for view in views {
+                values.to_mut().arrays.insert(view.data, view);
+            }
+            Ok(value)
+        })?;
+        let active = Scope {
+            scalars: &values,
+            ..active
+        };
+        let lane = Lane {
+            scope: &active,
+            ..lane
+        };
+        body(b, &lane)
+    }
+
     fn emit_lanes(
         &self,
         scope: &Scope<'_, '_>,
         b: &mut FuncBuilder,
         width: ValueRef,
         outputs: &[Publication],
-        parallel_lanes: Option<u32>,
+        execution: Option<StageExecution>,
         mut direct: impl FnMut(
             &mut FuncBuilder,
             &mut Cow<'_, ScalarScope>,
@@ -1429,83 +1675,47 @@ impl Traversal<'_> {
         let carries = &self.carries;
         let mut visit = |b: &mut FuncBuilder, index, items, scalars: &ScalarScope| {
             let active = Scope { scalars, ..*scope };
-            let mut lane = Lane {
-                scope: &active,
+            self.with_lane(
+                &active,
+                b,
                 items,
-                steps: vec![],
-                repeat: None,
-            };
-            let mut values = Cow::Borrowed(active.scalars);
-            lane.run_with(b, self.steps, |b, i, _, f, args| {
-                if let Some(v) = direct(b, &mut values, index, i, f, &args)? {
-                    return Ok(v);
-                }
-                let (value, views) = Scope {
-                    scalars: &values,
-                    ..active
-                }
-                .callback_result(b, f, args)?;
-                for view in views {
-                    values.to_mut().arrays.insert(view.data, view);
-                }
-                Ok(value)
-            })?;
-            let active = Scope {
-                scalars: &values,
-                ..active
-            };
-            let lane = Lane {
-                scope: &active,
-                ..lane
-            };
-            advance(&lane, b, carries)?;
-            for (field, output) in outputs.iter().enumerate() {
-                let Publication::Each {
-                    gate,
-                    source,
-                    items,
-                    cursor,
-                    direct_step: None,
-                } = output
-                else {
-                    continue;
-                };
-                lane.gated(b, *gate, |b| {
-                    let value = lane.published(b, *source, carries)?;
-                    let position = if let Some(p) = cursor { b.load(*p)? } else { index };
-                    match items {
-                        Items::Local { place, element, .. } => {
-                            let target = WriteTarget::Local(*place).element(b, position, element)?;
-                            store_value(b, target, value, |v| lane.scope.scalars.arrays.get(&v))?;
-                        }
-                        Items::Views(views, paths) => {
-                            if views.len() > 1 && b.func().value_ref_type(value).is_array() {
-                                let columns = views
-                                    .iter()
-                                    .map(|view| {
-                                        view.row(b, position)?
-                                            .ok_or_else(|| invalid("array field destination"))
-                                    })
-                                    .collect::<Result<Vec<_>, _>>()?;
-                                columns[0].shape.clone().view(value).split_rows(b, &columns, paths)?;
-                            } else {
-                                for (i, view) in views.iter().enumerate() {
-                                    let item = b.field_path(value, &paths[i])?;
-                                    view.write(b, position, item, |v| lane.scope.scalars.arrays.get(&v))?;
-                                }
+                |b, values, i, f, args| direct(b, values, index, i, f, args),
+                |b, lane| {
+                    for carry in carries {
+                        carry.advance(b, lane)?;
+                    }
+                    for (field, output) in outputs.iter().enumerate() {
+                        let Publication::Each {
+                            gate,
+                            source,
+                            items,
+                            cursor,
+                            direct_step: None,
+                        } = output
+                        else {
+                            continue;
+                        };
+                        lane.gated(b, *gate, |b| {
+                            let value = lane.published(b, *source, carries)?;
+                            let position = if let Some(p) = cursor { b.load(*p)? } else { index };
+                            items.write(b, position, value, lane.scope.scalars)?;
+                            if let Some((p, _)) = self.cursors.get(gate).filter(|(_, last)| *last == field)
+                            {
+                                let next = b.binary(
+                                    BinaryOperator::Add,
+                                    position,
+                                    ValueRef::u32(1),
+                                    &types::u32(),
+                                )?;
+                                b.store(*p, next)?;
                             }
-                        }
+                            Ok(())
+                        })?;
                     }
-                    if let Some((p, _)) = self.cursors.get(gate).filter(|(_, last)| *last == field) {
-                        let next =
-                            b.binary(BinaryOperator::Add, position, ValueRef::u32(1), &types::u32())?;
-                        b.store(*p, next)?;
-                    }
-                    Ok(())
-                })?;
-            }
 
-            publish(b, &lane, index)
+                    publish(b, &lane, index)
+                },
+            )
         };
         if let Space::Axes { axes, bounds } = &self.space {
             ranked(
@@ -1520,25 +1730,13 @@ impl Traversal<'_> {
         } else {
             let element = |b: &mut FuncBuilder, i| {
                 let mut values = Cow::Borrowed(scope.scalars);
-                let items = arrays
-                    .iter()
-                    .map(|&xs| coordinates(b, &mut values, xs, &[0], &[i]))
-                    .collect::<Result<_, _>>()?;
+                let items = self.linear_items(b, &mut values, i)?;
                 visit(b, i, items, &values)
             };
-            if let Some(lanes) = parallel_lanes {
+            if let Some(StageExecution::GridStride { lanes, .. }) = execution {
                 let known = crate::builtins::catalog().known();
-                let mut builtin = |id| {
-                    b.push_inst(
-                        InstKind::Op {
-                            tag: crate::op::OpTag::Intrinsic { id, overload_idx: 0 },
-                            operands: vec![],
-                        },
-                        types::u32(),
-                    )
-                };
-                let first = builtin(known.thread_id)?.into();
-                let groups = builtin(known.num_workgroups)?.into();
+                let first = gpu_index(b, known.thread_id)?;
+                let groups = gpu_index(b, known.num_workgroups)?;
                 let stride = b.binary(
                     BinaryOperator::Multiply,
                     groups,
@@ -1626,6 +1824,7 @@ impl TraversalLowering<'_, '_> {
         value: ValueRef,
         targets: &[Target],
         bindings: &BindingAllocator<'_>,
+        pass: Option<TilePass>,
     ) -> Result<Vec<ArrayView>, OptimizeError> {
         let src = self.src;
         let mut results = Vec::new();
@@ -1640,11 +1839,23 @@ impl TraversalLowering<'_, '_> {
             };
             let source = shape.clone().view(value);
             let dest = target.resolve(b, shape, bindings, InitialContents::Zeroed)?;
-            if is_array {
-                dest.copy_from(b, value, Some(&source))?;
-            } else {
-                let p = b.element_place(dest.data, ValueRef::u32(0))?;
-                b.store(p, value)?;
+            let write = |b: &mut FuncBuilder| {
+                if is_array {
+                    dest.copy_from(b, value, Some(&source))
+                } else {
+                    let place = b.element_place(dest.data, ValueRef::u32(0))?;
+                    Ok(b.store(place, value)?)
+                }
+            };
+            match pass {
+                None => write(b)?,
+                Some(TilePass::Whole | TilePass::Fold | TilePass::Prefix) => {
+                    let lane = gpu_index(b, crate::builtins::catalog().known().local_id)?;
+                    let leader =
+                        b.binary(BinaryOperator::Equal, lane, ValueRef::u32(0), &types::bool_type())?;
+                    b.guard_if(leader, write)?;
+                }
+                _ => (),
             }
             results.push(dest);
         }

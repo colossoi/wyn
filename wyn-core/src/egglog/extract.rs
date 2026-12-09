@@ -41,14 +41,39 @@ pub(super) enum JoinAxis {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum TilePass {
+    Whole,
+    Chunks,
+    Fold,
+    Prefix,
+    SeededPrefixes,
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum StageExecution {
     SingleInvocation,
+    OrderedTiles {
+        lanes: u32,
+        width: TermId,
+        groups: u32,
+    },
     GridStride {
         width: TermId,
         lanes: u32,
     },
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum TileGrid {
+    OneGroup,
+    GroupGrid,
+}
+
+pub(super) struct TileSchedule {
+    pub(super) partial_per_group: bool,
+    pub(super) passes: Vec<(TilePass, TileGrid)>,
+    pub(super) private_initializer: Option<i64>,
+}
 #[derive(Default)]
 pub(super) struct PhysicalPlan {
     pub(super) compute_outputs: LookupMap<String, TermId>,
@@ -60,6 +85,7 @@ pub(super) struct PhysicalPlan {
     pub(super) private_layouts: LookupMap<(TermId, i64, usize), TermId>,
     pub(super) accumulator_storage: LookupMap<TermId, TermId>,
     pub(super) side_extents: LookupMap<(TermId, usize), TermId>,
+    pub(super) tiles: LookupMap<TermId, TileSchedule>,
     pub(super) stages: LookupMap<TermId, StageExecution>,
     pub(super) local_execution: LookupSet<(TermId, i64)>,
     pub(super) region_actions: LookupMap<(TermId, TermId, i64, bool), TermId>,
@@ -126,7 +152,10 @@ pub(super) struct Extracted {
     pub physical: PhysicalPlan,
 }
 
-pub(super) fn select_schedule(graph: &mut EGraph) -> Result<Extracted, OptimizeError> {
+pub(super) fn select_schedule(
+    graph: &mut EGraph,
+    resident_groups: u32,
+) -> Result<Extracted, OptimizeError> {
     let sort = |name: &str| graph.get_sort_by_name(name).ok_or_else(|| invalid(name));
     let entry_sort = sort("Entry")?;
     let region_sort = sort("Region")?;
@@ -160,18 +189,14 @@ pub(super) fn select_schedule(graph: &mut EGraph) -> Result<Extracted, OptimizeE
         definitions.insert(extract(s, symbol_sort.clone())?, extract(r, region_sort.clone())?);
     }
     let mut plan = PhysicalPlan::default();
-    let mut writer_ops = Vec::new();
-    for [op, s] in facts(graph, "OutputWriter")? {
-        writer_ops.push((extract(op, op_sort.clone())? as i64, num(s)));
-    }
-    let mut launch_members = Vec::new();
-    for [op, site, width, writer] in facts(graph, "LaunchMember")? {
-        launch_members.push((
-            extract(op, op_sort.clone())? as i64,
-            num(site),
-            extract(width, expr_sort.clone())? as i64,
-            num(writer),
-        ));
+    let mut term_ids = Vec::new();
+    for (relation, table, sort) in [
+        ("LaunchOperation", "OperationId", op_sort),
+        ("LaunchWidth", "WidthId", expr_sort),
+    ] {
+        for [term] in facts(graph, relation)? {
+            term_ids.push((table, term, extract(term, sort.clone())? as i64));
+        }
     }
     let mut ranges = LookupMap::default();
     graph.constructor_enodes("SourceRange", |row| {
@@ -205,11 +230,9 @@ pub(super) fn select_schedule(graph: &mut EGraph) -> Result<Extracted, OptimizeE
     plan.schedules = plan_schedules(graph, &dag, entries.iter().chain(definitions.values()).copied())?;
     graph.update(|mut db| {
         use egglog_engine::Write;
-        for &row in &launch_members {
-            db.add("WitnessLaunchMember", row)?;
-        }
-        for &key in &writer_ops {
-            db.add("WitnessWriterOp", key)?;
+        db.add("ResidentGroups", i64::from(resident_groups))?;
+        for (table, term, id) in term_ids {
+            db.set(table, term, id)?;
         }
         Ok(())
     })?;
@@ -217,6 +240,59 @@ pub(super) fn select_schedule(graph: &mut EGraph) -> Result<Extracted, OptimizeE
     let index = |v| usize::try_from(graph.value_to_base::<i64>(v)).map_err(|_| invalid("witness index"));
     for [r] in facts(graph, "WitnessSingleInvocation")? {
         plan.stages.insert(index(r)?, StageExecution::SingleInvocation);
+    }
+    let tile_sort = graph.get_sort_by_name("TileSchedule").ok_or_else(|| invalid("tile schedule"))?;
+    for [r, w, n, g, p] in facts(graph, "WitnessOrderedTiles")? {
+        let lanes = u32::try_from(index(n)?).map_err(|_| invalid("workgroup size"))?;
+        plan.stages.insert(
+            index(r)?,
+            StageExecution::OrderedTiles {
+                lanes,
+                width: index(w)?,
+                groups: index(g)? as u32,
+            },
+        );
+        let (terms, root, _) = graph.extract_value(&tile_sort, p)?;
+        let ("TilePipeline", [storage, dispatches]) = app(&terms, root)? else {
+            return Err(invalid("tile pipeline"));
+        };
+        let partial_per_group = match app(&terms, *storage)? {
+            ("NoPartials", []) => false,
+            ("OnePartialPerGroup", []) => true,
+            _ => return Err(invalid("partial storage")),
+        };
+        let mut passes = Vec::new();
+        for &dispatch in vector(&terms, *dispatches)? {
+            let (grid, [kernel]) = app(&terms, dispatch)? else {
+                return Err(invalid("tile dispatch"));
+            };
+            let grid = match grid {
+                "OneGroup" => TileGrid::OneGroup,
+                "GroupGrid" => TileGrid::GroupGrid,
+                _ => return Err(invalid("tile grid")),
+            };
+            let pass = match app(&terms, *kernel)? {
+                ("WholeTile", []) => TilePass::Whole,
+                ("ChunkTotals", []) => TilePass::Chunks,
+                ("FoldTotals", []) => TilePass::Fold,
+                ("PrefixTotals", []) => TilePass::Prefix,
+                ("ScanWithGroupPrefix", []) => TilePass::SeededPrefixes,
+                _ => return Err(invalid("tile kernel")),
+            };
+            passes.push((pass, grid));
+        }
+        plan.tiles.insert(
+            index(r)?,
+            TileSchedule {
+                partial_per_group,
+                passes,
+                private_initializer: None,
+            },
+        );
+    }
+    for [region, seed] in facts(graph, "WitnessPrivateInitializer")? {
+        let tile = plan.tiles.get_mut(&index(region)?).ok_or_else(|| invalid("initializer schedule"))?;
+        tile.private_initializer = Some(graph.value_to_base::<i64>(seed));
     }
     for [r, w, n] in facts(graph, "WitnessGridStride")? {
         let width = index(w)?;

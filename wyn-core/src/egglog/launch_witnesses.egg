@@ -1,0 +1,7 @@
+; Connect candidate facts to the identities in the selected term DAG.
+(rule ((OutputWriter op s) (= id (OperationId op))) ((WitnessWriterOp id s)) :ruleset selected-writer-ranks)
+(rule ((LaunchMember op n w k) (= id (OperationId op)) (= width (WidthId w))) ((WitnessLaunchMember id n width k)) :ruleset selected-launches)
+(rule ((CarryInitializer op n) (= id (OperationId op))) ((WitnessPrivateSeed id n)) :ruleset selected-launches)
+(rule ((CooperativeCarry op n w series words) (= id (OperationId op)) (= width (WidthId w))
+       (= lanes (WorkgroupLanes words)) (= limit (MaxCarryGroups op)))
+      ((WitnessCarry id n width series lanes limit)) :ruleset selected-launches)
