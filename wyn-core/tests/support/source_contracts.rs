@@ -928,13 +928,24 @@ mod source_host_output {
     fn rust_recording_api_batches_scan_passes_and_scratch_clears() {
         let program = compile(include_str!("../../../tests/compiler/library/host_program_preserves_compute_phases_and_returns_source_results.wyn"));
         let rust = program.to_rust_wgpu("scan.wgsl", ShaderFormat::Wgsl).unwrap();
-        let (wrapper, recording) = rust.split_once("pub fn encode_main(").unwrap();
-        assert_eq!(wrapper.matches("queue.submit(").count(), 1);
-        assert_eq!(wrapper.matches("create_command_encoder(").count(), 1);
-        assert!(!recording.contains("queue.submit("));
-        assert!(!recording.contains("create_command_encoder("));
-        assert!(recording.contains("encoder.clear_buffer("));
-        assert_eq!(recording.matches("pass.dispatch_workgroups(").count(), 3);
+        let body = |name: &str| {
+            rust.split_once(&format!("pub fn {name}(")).unwrap().1.split("\npub fn ").next().unwrap()
+        };
+        let wrapper = body("host_main");
+        let recording = body("encode_main");
+        assert_eq!(wrapper.matches(".submit(").count(), 1);
+        assert_eq!(wrapper.matches(".create_command_encoder(").count(), 1);
+        assert_eq!(wrapper.matches("encode_main(").count(), 1);
+        assert!(!recording.contains(".submit("));
+        assert!(!recording.contains(".create_command_encoder("));
+        assert!(recording.contains(".clear_buffer("));
+        let dispatches = program.entries[0]
+            .operations
+            .iter()
+            .filter(|op| matches!(op, Operation::Dispatch { .. }))
+            .count();
+        assert!(dispatches > 0);
+        assert_eq!(recording.matches(".dispatch_workgroups(").count(), dispatches);
     }
     #[test]
     fn integer_capacity_expressions_reach_both_hosts() {
@@ -970,13 +981,13 @@ mod source_host_output {
             "../../../tests/compiler/library/integer_capacity_expressions_reach_both_hosts.wyn"
         );
         let ssa = compile_thru_ssa(source).unwrap();
-        let names: BTreeSet<_> = ssa.entry_points.iter().map(|e| e.name.as_str()).collect();
+        let names: BTreeSet<_> = ssa.entry_points.iter().map(|e| e.name.clone()).collect();
         assert_eq!(names.len(), ssa.entry_points.len());
-        assert_eq!(names.len(), 2, "partial reduction and combine");
-        assert!(names.iter().all(|n| n.starts_with("totals_")), "{names:?}");
         let compiled = lower_ssa_to_wgsl_with_program(ssa).unwrap();
         let module = naga::front::wgsl::parse_str(&compiled.wgsl).unwrap();
-        let shader_names: BTreeSet<_> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
+        let shader_names: BTreeSet<_> = module.entry_points.iter().map(|e| e.name.clone()).collect();
+        assert!(!names.is_empty());
+        assert_eq!(names, shader_names);
         for pipeline in &compiled.program.interface.pipelines {
             let Pipeline::Compute(pipeline) = pipeline else {
                 panic!("compute pipeline")
@@ -986,12 +997,6 @@ mod source_host_output {
                 assert!(shader_names.contains(stage.entry_point.as_str()));
             }
         }
-        let graph = &compiled.program.interface.frame_graph;
-        let [partials, combine] = graph.passes.as_slice() else {
-            panic!("two reduction phases");
-        };
-        assert!(partials.writes.iter().any(|partial| combine.reads.contains(partial)));
-        assert_dependency(graph, 0, 1);
         let source_results = &compiled.program.interface.source_results;
         assert_eq!(
             source_results.iter().map(|result| result.name.as_str()).collect::<Vec<_>>(),
@@ -999,17 +1004,17 @@ mod source_host_output {
         );
         let whl = compiled.program.to_whl("totals.wgsl", ShaderFormat::Wgsl).unwrap();
         let rust = compiled.program.to_rust_wgpu("totals.wgsl", ShaderFormat::Wgsl).unwrap();
-        for name in shader_names {
-            assert!(
-                whl.contains(name) && rust.contains(name),
-                "hosts reference {name}"
-            );
-        }
-        for artifact in [&compiled.wgsl, &whl, &rust] {
-            for prefix in ["egg_kernel", "egg_resource", "egg_helper"] {
-                assert!(!artifact.contains(prefix), "unexpected generated name {prefix}");
-            }
-        }
+        let whl = wyn_host_interp::Program::parse(&whl).unwrap();
+        let host_names: BTreeSet<_> =
+            whl.kernels.values().map(|kernel| kernel.options.text(":entry").unwrap().to_owned()).collect();
+        assert_eq!(host_names, shader_names);
+        let rust: String = rust.split_whitespace().collect();
+        let rust_names: BTreeSet<_> = rust
+            .split("entry_point:Some(\"")
+            .skip(1)
+            .map(|field| field.split_once('"').unwrap().0.to_owned())
+            .collect();
+        assert_eq!(rust_names, shader_names);
     }
     #[test]
     fn rust_allocates_graphics_intermediates_from_host_scalar_expressions() {

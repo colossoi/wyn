@@ -10,15 +10,24 @@ use wyn_core::{lower_ssa_to_spirv, lower_ssa_to_wgsl_with_program, CodegenTarget
 use wyn_host_interp::Program as WhlProgram;
 
 fn host_outputs(source: &str) -> [Program; 2] {
+    host_shaders(source).map(|(program, module)| {
+        validate(module);
+        program
+    })
+}
+
+fn host_shaders(source: &str) -> [(Program, naga::Module); 2] {
     let source = pipeline::source(source);
     let ssa = pipeline::lower(&source, CodegenTarget::Portable);
     let spirv = lower_ssa_to_spirv(ssa.clone()).unwrap();
     let wgsl = lower_ssa_to_wgsl_with_program(ssa).unwrap();
-    validate(
-        naga::front::spv::Frontend::new(spirv.spirv.into_iter(), &Default::default()).parse().unwrap(),
-    );
-    validate(naga::front::wgsl::parse_str(&wgsl.wgsl).unwrap());
-    [spirv.program, wgsl.program]
+    [
+        (
+            spirv.program,
+            naga::front::spv::Frontend::new(spirv.spirv.into_iter(), &Default::default()).parse().unwrap(),
+        ),
+        (wgsl.program, naga::front::wgsl::parse_str(&wgsl.wgsl).unwrap()),
+    ]
 }
 fn validate(module: naga::Module) {
     naga::valid::Validator::new(
@@ -615,57 +624,75 @@ fn resolution_allocation_expressions_keep_cpu_parameters() {
 #[test]
 fn filter_phase_layout_matches_the_selected_shader_storage_access() {
     let source = include_str!("../../testfiles/rust_host_storage_access_mismatch.wyn");
-    for (program, format) in host_outputs(source).into_iter().zip([ShaderFormat::Spirv, ShaderFormat::Wgsl])
+    for ((program, module), format) in
+        host_shaders(source).into_iter().zip([ShaderFormat::Spirv, ShaderFormat::Wgsl])
     {
-        let rust = program.to_rust_wgpu("storage_access", format).unwrap();
-        let [Pipeline::Compute(pipeline)] = program.interface.pipelines.as_slice() else {
-            panic!("compute pipeline")
-        };
-        let (consumer, producers) = pipeline.stages.split_last().unwrap();
-        let shared = consumer
-            .reads
-            .iter()
-            .find(|binding| {
-                !consumer.writes.contains(binding)
-                    && producers.iter().any(|stage| stage.writes.contains(binding))
-            })
-            .unwrap();
-        let Binding::StorageBuffer {
-            set, binding: slot, ..
-        } = pipeline.bindings[*shared]
-        else {
-            panic!("shared storage buffer")
-        };
-        let phase = rust
-            .split("let compute_")
-            .find(|phase| phase.contains(&format!("entry_point: Some({:?})", consumer.entry_point)))
-            .unwrap();
-        let layout = phase.split("let pipeline =").next().unwrap();
-        let binding = layout
-            .split("BindGroupLayoutEntry {")
-            .find(|entry| entry.trim_start().starts_with(&format!("binding: {slot}u32,")))
-            .unwrap();
-        assert!(binding.contains("read_only: true"), "{format:?}: {binding}");
-
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap();
+        let rust: String =
+            program.to_rust_wgpu("storage_access", format).unwrap().split_whitespace().collect();
         let whl = WhlProgram::parse(&program.to_whl("storage_access", format).unwrap()).unwrap();
-        let phase = whl
-            .kernels
-            .values()
-            .find(|kernel| kernel.options.text(":entry").unwrap() == consumer.entry_point)
-            .unwrap();
-        let abi = phase.options.get(":abi").unwrap().list().unwrap();
-        let binding = abi
-            .iter()
-            .map(|value| value.list().unwrap())
-            .find(|binding| {
-                binding[1].text().unwrap() == ":storage"
-                    && binding[2].u32().unwrap() == set
-                    && binding[3].u32().unwrap() == slot
-            })
-            .unwrap();
-        let parameter =
-            phase.parameters.iter().find(|parameter| parameter.name == binding[0].text().unwrap()).unwrap();
-        assert_eq!(parameter.access.as_deref(), Some(":read"));
+        let mut modes = BTreeSet::new();
+        for kernel in whl.kernels.values() {
+            let name = kernel.options.text(":entry").unwrap();
+            let index = module.entry_points.iter().position(|entry| entry.name == name).unwrap();
+            let (before, _) = rust.split_once(&format!("entry_point:Some({name:?})")).unwrap();
+            let layouts = before.rsplit("entry_point:").next().unwrap();
+            for (global, var) in module.global_variables.iter() {
+                let naga::AddressSpace::Storage { access } = var.space else {
+                    continue;
+                };
+                if info.get_entry_point(index)[global].is_empty() {
+                    continue;
+                }
+                let slot = var.binding.unwrap();
+                let read_only = !access.contains(naga::StorageAccess::STORE);
+                modes.insert(read_only);
+                let group =
+                    layouts.split("&BindGroupLayoutDescriptor{").nth(slot.group as usize + 1).unwrap();
+                let descriptor = group
+                    .split("BindGroupLayoutEntry{")
+                    .find(|entry| entry.starts_with(&format!("binding:{}u32,", slot.binding)))
+                    .unwrap()
+                    .split("},")
+                    .next()
+                    .unwrap();
+                assert!(
+                    descriptor.contains(&format!("read_only:{read_only}")),
+                    "{format:?} {name} {slot:?}: {descriptor}"
+                );
+                let binding = kernel
+                    .options
+                    .get(":abi")
+                    .unwrap()
+                    .list()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.list().unwrap())
+                    .find(|b| {
+                        b[1].text().unwrap() == ":storage"
+                            && b[2].u32().unwrap() == slot.group
+                            && b[3].u32().unwrap() == slot.binding
+                    })
+                    .unwrap();
+                let parameter =
+                    kernel.parameters.iter().find(|p| p.name == binding[0].text().unwrap()).unwrap();
+                assert_eq!(
+                    parameter.access.as_deref() == Some(":read"),
+                    read_only,
+                    "{format:?} {name} {slot:?}"
+                );
+            }
+        }
+        assert_eq!(
+            modes,
+            BTreeSet::from([false, true]),
+            "exercise writable output and read-only input"
+        );
     }
 }
 

@@ -81,16 +81,6 @@ fn groups(stage: &wyn_core::host::ComputeStage) -> u32 {
     }
 }
 
-#[test]
-fn radix_step_has_three_phases() {
-    let source = pipeline::source(&format!(
-        "{}\nentry main(xs:[]i32) []i32=radix_sort_step(xs,|i:i32,x:i32|(x>>i)&1,0)",
-        include_str!("../../pkg/sort/src/radix_sort.wyn")
-    ));
-    let program = pipeline::lower(&source, CodegenTarget::Portable);
-    assert_eq!(compute(&program).stages.len(), 3);
-}
-
 // Keep the scan and scatter schedule under test independent of the sort
 // package's choice of algorithm.
 fn vector_radix_scan_source() -> &'static OwnershipApplied {

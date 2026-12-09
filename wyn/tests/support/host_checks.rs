@@ -43,6 +43,8 @@ pub struct Expectation {
     result_words: Option<Vec<i32>>,
     dispatches: Option<usize>,
     #[serde(default)]
+    parallel_dispatch: bool,
+    #[serde(default)]
     no_device_reads: bool,
     #[serde(default)]
     draws: Vec<String>,
@@ -321,6 +323,7 @@ pub fn check(source: &str, expectations: &[Expectation]) {
             && expected.result_at_least_bytes.is_none()
             && expected.result_words.is_none()
             && expected.dispatches.is_none()
+            && !expected.parallel_dispatch
             && !expected.no_device_reads
         {
             assert!(expected.inputs.is_empty() && expected.scalar_arguments.is_empty());
@@ -448,6 +451,18 @@ pub fn check(source: &str, expectations: &[Expectation]) {
                 let wanted: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
                 assert_eq!(bytes, &wanted, "{} result contents", expected.entry);
             }
+        }
+        if expected.parallel_dispatch {
+            assert!(
+                trace.storage.dispatches.iter().any(|(name, groups)| {
+                    let lanes =
+                        program.kernels[name].options.get(":workgroup-size").unwrap().list().unwrap();
+                    !groups.contains(&0)
+                        && (groups.iter().any(|&n| n > 1) || lanes.iter().any(|n| n.u32().unwrap() > 1))
+                }),
+                "{} needs a dispatch with multiple invocations",
+                expected.entry
+            );
         }
         if let Some(count) = expected.dispatches {
             assert_eq!(

@@ -10,6 +10,7 @@ pub struct Expectation {
     #[serde(default)]
     targets: Vec<String>,
     entry_count: Option<usize>,
+    maximum_entries: Option<usize>,
     parallel: Option<bool>,
     workgroup_arrays_scalar: Option<bool>,
     maximum_entry_loops: Option<usize>,
@@ -37,6 +38,7 @@ pub struct Expectation {
     #[serde(default)]
     barrier: bool,
     loop_depths: Option<Vec<usize>>,
+    maximum_loop_nesting: Option<usize>,
     guarded_loops: Option<[usize; 2]>,
     atomic: Option<String>,
 }
@@ -116,6 +118,20 @@ fn check_entries(
         })
         .collect();
     assert!(!entries.is_empty(), "missing shader entry {}", expected.entry);
+    if let Some(limit) = expected.maximum_entries {
+        assert_eq!(
+            entries.len(),
+            aliases.len(),
+            "{} host/shader entry agreement",
+            expected.entry
+        );
+        assert!(
+            entries.len() <= limit,
+            "{} has {} reachable shader entries",
+            expected.entry,
+            entries.len()
+        );
+    }
     if let Some(count) = expected.entry_count {
         assert_eq!(entries.len(), count, "{} shader entries", expected.entry);
     }
@@ -387,6 +403,13 @@ fn check_entries(
             expected.entry
         );
     }
+    if let Some(maximum) = expected.maximum_loop_nesting {
+        assert!(
+            depths.iter().all(|&depth| depth < maximum),
+            "{} loop depths {depths:?}",
+            expected.entry
+        );
+    }
     if let Some(wanted) = &expected.loop_depths {
         depths.sort_unstable();
         let mut wanted = wanted.clone();
@@ -432,6 +455,11 @@ fn checks_do_not_count_unrelated_entries() {
     check_module(&module, &expected, None);
     let wrong: Expectation = toml::from_str("entry = 'plain'\nloop_depths = [0]").unwrap();
     assert!(std::panic::catch_unwind(|| check_module(&module, &wrong, None)).is_err());
+    let budget: Expectation = toml::from_str("entry = 'source_entry'\nmaximum_entries = 1").unwrap();
+    let mut invoked = BTreeSet::from(["plain".to_string()]);
+    check_entries(&module, &budget, None, &invoked);
+    invoked.insert("looping".to_string());
+    assert!(std::panic::catch_unwind(|| check_entries(&module, &budget, None, &invoked)).is_err());
 }
 
 #[test]

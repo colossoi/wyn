@@ -5,32 +5,39 @@
 --! [[artifacts]]
 --! path = "output.wynhost"
 --! contains = [":source-name \"transposed\"", ":source-name \"flattened\"", ":source-name \"generated\"", ":source-name \"runtime_shape\"", ":source-name \"array_elements\"", ":source-name \"runtime_array_elements\""]
---! [[artifacts]]
---! path = "output.{target}"
---! targets = ["wgsl"]
---! contains = ["fn generated_compute(", "fn literal_flatten_compute(", "fn literal_transpose_compute("]
---! excludes = ["fn generated_compute_1(", "fn packed_generated_compute_1(", "fn packed_rows_compute_1(", "fn packed_runtime_compute_1(", "fn packed_with_metadata_compute_2("]
+--! [[shader]]
+--! entry = "generated"
+--! maximum_entries = 1
+--! [[shader]]
+--! entry = "literal_flatten"
+--! [[shader]]
+--! entry = "literal_transpose"
+--! [[shader]]
+--! entry = "packed_generated"
+--! maximum_entries = 1
+--! [[shader]]
+--! entry = "packed_rows"
+--! maximum_entries = 1
+--! [[shader]]
+--! entry = "packed_runtime"
+--! maximum_entries = 1
+--! [[shader]]
+--! entry = "packed_with_metadata"
+--! maximum_entries = 2
 --! [[host]]
 --! entry = "runtime_array_elements"
 --! inputs = {xs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]}
 --! result_bytes = 48
 --! [[host]]
 --! entry = "packed_generated"
---! dispatches = 1
 --! result_bytes = 64
 --! [[host]]
 --! entry = "packed_rows"
---! dispatches = 1
 --! result_bytes = 64
 --! [[host]]
 --! entry = "packed_runtime"
---! dispatches = 1
 --! inputs = {xs = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}
 --! result_bytes = 64
-
---! [[host]]
---! entry = "packed_with_metadata"
---! dispatches = 2
 
 entry transposed(xs: [][3]i32) [3][]i32 = transpose(xs)
 

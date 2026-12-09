@@ -1,0 +1,27 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["spirv", "wgsl"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = [':source-name "filtered_totals"', ':source-name "prefix_plus_total"', ':source-name "plus_total"', ':source-name "bucket_totals"', ':source-name "sliced_rows"']
+--! [[host]]
+--! entry = "sliced_rows"
+--! inputs = { xs = [10,20,30], n = [5] }
+--! result_bytes = 40
+--! no_device_reads = true
+
+entry filtered_totals(xs:[]i32) ([]i32,i32,i32) =
+  let ys = filter(|x|x>0,xs) in (scan((+),0,xs),length(ys),reduce((+),0,ys))
+
+entry prefix_plus_total(xs:[257]i32) [257]i32 =
+  let prefix = scan((+),0,xs) let total = reduce((+),0,xs) in map(|x|x+total,prefix)
+
+entry plus_total(xs:[257]i32) [257]i32 =
+  let total = reduce((+),0,xs) in map(|x|x+total,xs)
+
+entry bucket_totals(xs:[257]i32) [3]i32 =
+  let total = reduce((+),0,xs) in
+  reduce_by_index([0,0,0],(+),0,map(|x|x%3,xs),map(|x|x+total,xs))
+
+entry sliced_rows(xs:[]i32,n:i32) [][]i32 =
+  let rows = map(|x|map(|y|x+y,iota(n)),xs) in rows[1..length(rows)]

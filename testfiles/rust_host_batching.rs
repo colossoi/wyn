@@ -419,7 +419,9 @@ mod tests {
                     assert_eq!(&read(&device, &queue, buffer!($module, nested))[..n as usize], expected, "nested loop dependencies at {n}");
                     let total = $module::host_total(&mut context, &queue, &xs).unwrap();
                     assert_eq!(read(&device, &queue, buffer!($module, total))[0], values.iter().sum::<i32>(), "total at {n}");
-                    let prefixes = $module::host_prefixes(&mut context, &queue, &xs).unwrap();
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    let prefixes = $module::encode_prefixes(&mut context, &mut encoder, &xs).unwrap();
+                    queue.submit(Some(encoder.finish()));
                     let expected: Vec<i32> = values.iter().scan(0, |sum, value| { *sum += value; Some(*sum) }).collect();
                     assert_eq!(&read(&device, &queue, buffer!($module, prefixes))[..n as usize], expected, "prefixes at {n}");
                     let prefixes = $module::host_ordered_prefixes(&mut context, &queue, &xs).unwrap();

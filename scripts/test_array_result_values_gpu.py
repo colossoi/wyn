@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from itertools import accumulate
 from pathlib import Path
 import struct
 import subprocess
@@ -50,7 +51,28 @@ def main():
         updated[b] = [x - 1 for x in old_b]
     scan_rows = [list(range(32)), list(range(-16, 16))]
     scans = [[sum(row[:i+1]) + sum(row) + 1 for i in range(32)] for row in scan_rows]
+    keys = [i % 7 for i in range(257)]
+    total = sum(keys)
+    rows = [[x + i for i in range(5)] for x in (10, 20, 30)]
+    transport = {
+        "runtime_rows": {"result_0": [x for row in rows for x in row], "result_1": 60},
+        "row_extents": {"result_0": len(rows), "result_1": [len(row) for row in rows]},
+    }
     fixtures = [
+        ("cases/egglog_constant_folding.wyn", [], {"main": {"main": 5}}),
+        ("cases/collective_consumers.wyn", [], {
+            "filtered_totals": {"result_0": list(accumulate(inputs)), "result_1": 3, "result_2": 11},
+            "prefix_plus_total": {"prefix_plus_total": [p + total for p in accumulate(keys)]},
+            "plus_total": {"plus_total": [x + total for x in keys]},
+            "bucket_totals": {"bucket_totals": [sum(x + total for x in keys if x % 3 == b) for b in range(3)]},
+            "sliced_rows": {"sliced_rows": [x for row in rows[1:] for x in row]},
+        }),
+        ("cases/memory_ir_rectangular_transport.wyn", [], transport),
+        ("cases/memory_ir_rectangular_transport_optimized.wyn", ["-O"], transport),
+        ("cases/memory_ir_region_motion.wyn", [], {
+            "closed_reduction": {"closed_reduction": [13, 6, 12, 19]},
+            "guarded_division": {"guarded_division": []},
+        }),
         ("cases/runtime_array_branches_allocated_loop_0_main.wyn", [], {
             "allocated_loop_0_main": {"allocated_loop_0_main": [2, 3, 4, 5]},
             "stepped_window": {"stepped_window": [8]},
@@ -121,7 +143,18 @@ def main():
         tiles_input = words("rectangular_carry", "i", [0, 0, 0, 0, 1, 2, 3, 4, 2, 5, 6, 7], "xs")
         region_xs = words("region_items", "i", [3, 7], "xs")
         region_loop = region_xs + ["--push-constant", "n:i32=2"]
+        key_input = words("collective_keys", "i", keys, "xs")
+        row_input = words("transport_xs", "i", [10, 20, 30], "xs")
         runtime_inputs = {
+            "filtered_totals": ["--input", f"xs:{data}"],
+            "prefix_plus_total": key_input,
+            "plus_total": key_input,
+            "bucket_totals": key_input,
+            "sliced_rows": row_input + ["--push-constant", "n:i32=5"],
+            "row_extents": row_input + ["--push-constant", "n:i32=4"],
+            "runtime_rows": row_input + ["--push-constant", "n:i32=4"],
+            "closed_reduction": words("closed_xs", "i", [3, -4, 2, 9], "xs"),
+            "guarded_division": words("empty_xs", "i", [], "xs") + ["--push-constant", "d:i32=0"],
             "allocated_loop_0_main": ["--push-constant", "allocated_loop_0_n:i32=6"],
             "stepped_window": ["--push-constant", "trips:i32=1"],
             "choice": ["--push-constant", "n:i32=6", "--push-constant", "b:u32=1"],
@@ -147,7 +180,8 @@ def main():
             "loop_seed": words("seed_items", "f", [1, 2, 3], "xs"),
             "max_tile": tiles_input,
             "tile_and_sum": tiles_input,
-            "main": words("scan_rows", "i", [x for row in scan_rows for x in row], "xs"),
+            ("library/local_map_captures_are_computed_before_the_element_loop.wyn", "main"):
+                words("scan_rows", "i", [x for row in scan_rows for x in row], "xs"),
             "attached": (words("scalars", "i", [1, 5, -2], "xs") + words("seed", "i", [5])
                          + ["--push-constant", "n:i32=3"]),
             "update_pairs": words("input", "f", [x for row in positions for x in row])
@@ -176,7 +210,7 @@ def main():
                         output = directory / f"{name}.json"
                         output.unlink(missing_ok=True)
                         command += ["--output", f"{name}:{output}"]
-                    command += runtime_inputs.get(entry, [])
+                    command += runtime_inputs.get((fixture, entry), runtime_inputs.get(entry, []))
                     if entry == tuple_entry:
                         command += ["--input", f"projected_tuple_7_xs:{data}"]
                     if entry == scratch_entry:

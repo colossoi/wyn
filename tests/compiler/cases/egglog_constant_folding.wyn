@@ -4,8 +4,11 @@
 --! emit_mir = true
 --! warnings = []
 --! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = [':source-name "main"']
+--! [[artifacts]]
 --! path = "output.ssa"
---! contains = ["func @main_result() -> i32", "return 5"]
+--! excludes = ["binop +"]
 --! [[host]]
 --! entry = "main"
 --! result_min_bytes = [4]

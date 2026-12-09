@@ -63,6 +63,7 @@ struct Expectations {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Artifact {
+    ssa_entry: Option<String>,
     path: String,
     #[serde(default)]
     targets: Vec<String>,
@@ -384,6 +385,27 @@ fn run_fixture(path: &Path, compiler: &Path) {
                 || artifact.starts_with.is_some()
             {
                 let text = fs::read_to_string(&path).expect("read text artifact");
+                let text = if let Some(entry) = &artifact.ssa_entry {
+                    let whl = fs::read_to_string(path.with_extension("wynhost")).unwrap();
+                    let shaders = support::source_shaders(&whl, entry);
+                    assert!(!shaders.is_empty(), "no shaders for {entry}");
+                    shaders
+                        .into_iter()
+                        .map(|shader| {
+                            text.split("\n}")
+                                .find(|body| {
+                                    body.trim_start()
+                                        .lines()
+                                        .next()
+                                        .is_some_and(|header| header.contains(&format!(" func @{shader}(")))
+                                })
+                                .unwrap_or_else(|| panic!("missing SSA entry {shader}"))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    text
+                };
                 if let Some(prefix) = &artifact.starts_with {
                     assert!(
                         text.starts_with(prefix),

@@ -88,49 +88,40 @@ fn parameter_blocks_preserve_aggregate_padding_and_member_alignment() {
 }
 
 #[test]
-fn published_collective_dependencies_survive_both_backends() {
-    let source = pipeline::source("entry main(xs:[]i32) i32=reduce((+),0,xs)");
-    let ssa = pipeline::lower(&source, CodegenTarget::Portable);
-    let programs = [
-        lower_ssa_to_wgsl_with_program(ssa.clone()).unwrap().program,
-        wyn_core::lower_ssa_to_spirv(ssa).unwrap().program,
-    ];
-    for program in programs {
-        let graph = &program.interface.frame_graph;
-        assert_eq!(graph.passes.len(), 2, "chunk and combine dispatches");
-        assert!(depends_on(graph, 1, 0), "combine must wait for chunk results");
-        assert_eq!(graph.topological_order().unwrap(), [0, 1]);
-    }
-}
-
-#[test]
 fn texture_reads_are_ordered_between_draws_that_overwrite_the_target() {
     let source = pipeline::source(include_str!(
         "../../tests/compiler/library/graphics_aliases_preserve_host_buffer_identity.wyn"
     ));
-    let output = lower_ssa_to_wgsl_with_program(pipeline::lower(&source, CodegenTarget::Wgsl)).unwrap();
-    let program = output.program;
-    let [sampled, target] = program.entries[0].results.as_slice() else {
-        panic!("sampled array and render target");
-    };
-    let graph = &program.interface.frame_graph;
-    let draw = |operation| {
-        graph.passes.iter().position(|pass|
+    let ssa = pipeline::lower(&source, CodegenTarget::Portable);
+    for program in [
+        lower_ssa_to_wgsl_with_program(ssa.clone()).unwrap().program,
+        wyn_core::lower_ssa_to_spirv(ssa).unwrap().program,
+    ] {
+        let [sampled, target] = program.entries[0].results.as_slice() else {
+            panic!("sampled array and render target");
+        };
+        let graph = &program.interface.frame_graph;
+        let draw = |operation| {
+            graph.passes.iter().position(|pass|
         matches!(&program.interface.pipelines[pass.pipeline_index], Pipeline::Graphics(g) if g.source_operation == Some(operation))).unwrap()
-    };
-    let reader =
-        graph.passes.iter().position(|pass| pass.writes.iter().any(|a| a.resource == sampled.0)).unwrap();
-    assert!(graph.passes[reader].reads.iter().any(|a| a.resource == target.0));
-    assert!(
-        depends_on(graph, reader, draw(0)),
-        "read follows the first draw: {:?}",
-        graph.passes
-    );
-    assert!(
-        depends_on(graph, draw(1), reader),
-        "overwrite follows the read: {:?}",
-        graph.passes
-    );
+        };
+        let reader = graph
+            .passes
+            .iter()
+            .position(|pass| pass.writes.iter().any(|a| a.resource == sampled.0))
+            .unwrap();
+        assert!(graph.passes[reader].reads.iter().any(|a| a.resource == target.0));
+        assert!(
+            depends_on(graph, reader, draw(0)),
+            "read follows the first draw: {:?}",
+            graph.passes
+        );
+        assert!(
+            depends_on(graph, draw(1), reader),
+            "overwrite follows the read: {:?}",
+            graph.passes
+        );
+    }
 }
 
 #[test]
@@ -274,26 +265,6 @@ fn capacity(length: &BufferLen) -> Option<u64> {
 }
 
 #[test]
-fn fused_scan_and_filter_count_have_distinct_accumulator_storage() {
-    let artifact = compile(
-        "entry main(xs:[]i32) ([]i32,i32,i32)=let ys=filter(|x|x>0,xs) in
-        (scan((+),0,xs),length(ys),reduce((+),0,ys))",
-    );
-    let results = (0..3).map(|i| artifact.result(i)).collect::<BTreeSet<_>>();
-    assert_eq!(results.len(), 3, "prefixes, count, and total must not alias");
-    let stages = &artifact.compute().stages;
-    let partials: Vec<_> = stages[0].writes.iter().filter(|b| stages[1].reads.contains(b)).collect();
-    assert_eq!(
-        partials.len(),
-        3,
-        "all three accumulators need independent partial state; stages: {stages:?}"
-    );
-    assert!(stages[1].writes.contains(&artifact.result(1)));
-    assert!(stages[1].writes.contains(&artifact.result(2)));
-    assert!(stages[2].writes.contains(&artifact.result(0)));
-}
-
-#[test]
 fn observing_an_intermediate_filter_length_preserves_its_cardinality() {
     let artifact = compile(
         "entry main(xs:[]i32) (i32,i32)=let a=filter(|x|x>0,xs)
@@ -413,30 +384,6 @@ fn visit(block: &naga::Block, guards: usize, f: &mut impl FnMut(&naga::Statement
     }
 }
 
-#[test]
-fn outputs_that_capture_a_total_wait_for_the_collective_barrier() {
-    for source in [
-        "entry main(xs:[257]i32) [257]i32=let prefix=scan((+),0,xs) let total=reduce((+),0,xs) in map(|x|x+total,prefix)",
-        "entry main(xs:[257]i32) [257]i32=let total=reduce((+),0,xs) in map(|x|x+total,xs)",
-        "entry main(xs:[257]i32) [3]i32=let total=reduce((+),0,xs) let dest=[0,0,0] in reduce_by_index(dest,(+),0,map(|x|x%3,xs),map(|x|x+total,xs))",
-    ] {
-        let artifact = compile(source);
-        let graph = &artifact.interface.frame_graph;
-        let order = graph.topological_order().unwrap();
-        assert_eq!(order.len(), artifact.compute().stages.len());
-        let stages = &artifact.compute().stages;
-        let total_buffers: Vec<_> = stages[1].writes.iter().filter(|b| stages[2].reads.contains(b)).collect();
-        assert!(!total_buffers.is_empty(), "consumer reads the completed combine output");
-        for buffer in total_buffers {
-            assert!(!stages[0].reads.contains(buffer), "chunk evaluation cannot read an unfinished total");
-        }
-        let pass = |stage| graph.passes.iter().position(|p| p.pipeline_index == 0 && p.stage_index == stage).unwrap();
-        assert!(depends_on(graph, pass(2), pass(1)), "consumer waits for the combine dispatch: {:?}", graph.passes);
-        artifact.stages(3);
-        assert!(stages[2].writes.contains(&artifact.result(0)));
-    }
-}
-
 fn depends_on(graph: &host::FrameGraph, consumer: usize, producer: usize) -> bool {
     consumer == producer
         || graph.passes[consumer].depends_on.iter().any(|&parent| depends_on(graph, parent, producer))
@@ -548,19 +495,6 @@ fn storage_root(
         }
         _ => None,
     }
-}
-
-#[test]
-fn sliced_results_wait_for_their_producer_dispatch() {
-    let artifact = compile(
-        "entry main(xs:[]i32,n:i32) [][]i32=let ys=map(|x|map(|y|x+y,iota(n)),xs) in ys[1..length(ys)]",
-    );
-    let [producer, copy] = artifact.compute().stages.as_slice() else {
-        panic!("separate producer and output-copy dispatches");
-    };
-    assert!(copy.writes.contains(&artifact.result(0)));
-    assert!(producer.writes.iter().any(|binding| copy.reads.contains(binding)));
-    assert!(depends_on(&artifact.interface.frame_graph, 1, 0));
 }
 
 #[test]

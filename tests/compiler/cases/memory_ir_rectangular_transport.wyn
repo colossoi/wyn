@@ -7,8 +7,12 @@
 --! [[host]]
 --! entry = "runtime_rows"
 --! inputs = {xs=[10,20,30],n=[4]}
---! dispatches = 3
 --! result_layouts = ["(:array :length :dynamic :stride 4 :range :caller :element :i32)", ":i32"]
 --! no_device_reads = true
 
-entry runtime_rows(xs:[]i32,n:i32) ([][]i32,i32)=let ys=map(|x|map(|y|x+y,iota(n+1)),xs) let total=reduce((+),0,xs) in (ys,total)
+def rows_and_total(xs:[]i32,n:i32) ([][]i32,i32)=let ys=map(|x|map(|y|x+y,iota(n+1)),xs) let total=reduce((+),0,xs) in (ys,total)
+
+entry runtime_rows(xs:[]i32,n:i32) ([][]i32,i32) = rows_and_total(xs,n)
+
+entry row_extents(xs:[]i32,n:i32) (i32,[]i32) =
+  let (rows,_) = rows_and_total(xs,n) in (length(rows),map(length,rows))

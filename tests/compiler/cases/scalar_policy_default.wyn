@@ -7,8 +7,11 @@
 --! contains = [":source-name \"cancellation\"", ":source-name \"tiny_call\""]
 --! [[artifacts]]
 --! path = "output.ssa"
---! contains = ["func @tiny_call", "func @tiny_helper"]
 --! excludes = ["binop -"]
+--! [[artifacts]]
+--! path = "output.ssa"
+--! ssa_entry = "tiny_call"
+--! contains = ["call @"]
 
 -- Both policies must retain cheap x-x cleanup; only -O expands small helpers.
 def cancellation_helper(x:i32) i32 =
