@@ -40,6 +40,15 @@ pub(super) enum JoinAxis {
     ArmLengthsMaxCapacity,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum StageExecution {
+    SingleInvocation,
+    GridStride {
+        width: TermId,
+        lanes: u32,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct PhysicalPlan {
     pub(super) write_roles: LookupMap<TermId, WriteRoles>,
@@ -48,7 +57,7 @@ pub(super) struct PhysicalPlan {
     pub(super) private_layouts: LookupMap<(TermId, i64, usize), TermId>,
     pub(super) accumulator_storage: LookupMap<TermId, TermId>,
     pub(super) side_extents: LookupMap<(TermId, usize), TermId>,
-    pub(super) geometry: LookupMap<String, ((u32, u32, u32), (u32, u32, u32))>,
+    pub(super) stages: LookupMap<TermId, StageExecution>,
     pub(super) local_execution: LookupSet<(TermId, i64)>,
     pub(super) region_actions: LookupMap<(TermId, TermId, i64, bool), TermId>,
     pub(super) loop_storage: LookupMap<(TermId, i64), TermId>,
@@ -130,7 +139,6 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
             sort("Dimensions")?.clone(),
             sort("ShapeSource")?.clone(),
             sort("PublishedAxis")?.clone(),
-            sort("LaneSchedule")?.clone(),
             sort("PrivateAxes")?.clone(),
             sort("CarryStorage")?.clone(),
             sort("RegionAction")?.clone(),
@@ -239,11 +247,8 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
     for ([site], n) in mappings(graph, "SliceCapacity")? {
         plan.slice_capacities.insert(num(site), bound(n)?);
     }
-    for ([op], d) in mappings(graph, "LaneScheduleFor")? {
-        plan.spaces.insert(
-            extract(op, op_sort.clone())?,
-            extract(d, sort("LaneSchedule")?.clone())?,
-        );
+    for ([op], d) in mappings(graph, "SelectedDomain")? {
+        plan.spaces.insert(extract(op, op_sort.clone())?, extract(d, domain_sort.clone())?);
     }
     for [op] in facts(graph, "UsesOutputWidth")? {
         plan.output_width.insert(extract(op, op_sort.clone())?);
@@ -328,35 +333,20 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
         );
     }
 
-    let mut sizes = LookupMap::default();
-    graph.constructor_enodes("Grid", |row| {
-        if let [x, y, z] = row.children {
-            sizes.insert(row.eclass, (num(*x), num(*y), num(*z)));
-        }
-    })?;
-    let grid = |id| -> Result<_, OptimizeError> {
-        let (x, y, z) = sizes[&id];
-        let axis = |n| u32::try_from(n).map_err(|_| invalid("grid dimension"));
-        Ok((axis(x)?, axis(y)?, axis(z)?))
-    };
-    let mut geometries = LookupMap::default();
-    graph.constructor_enodes("StageGrid", |row| {
-        if let [local, dispatch] = row.children {
-            geometries.insert(row.eclass, (*local, *dispatch));
-        }
-    })?;
-    for ([name], g) in mappings(graph, "ComputeGeometry")? {
-        let (local, dispatch) = geometries[&g];
-        plan.geometry.insert(
-            graph.value_to_base::<egglog_engine::sort::S>(name).as_str().to_owned(),
-            (grid(local)?, grid(dispatch)?),
-        );
-    }
     for ([s, d], term) in mappings(graph, "InputAxis")? {
         plan.input_axes.insert(
             (extract(s, symbol_sort.clone())?, index(d)?),
             extract(term, expr_sort.clone())?,
         );
+    }
+    let mut launch_members = Vec::new();
+    for [op, site, width, writer] in facts(graph, "LaunchMember")? {
+        launch_members.push((
+            extract(op, op_sort.clone())? as i64,
+            num(site),
+            extract(width, expr_sort.clone())? as i64,
+            num(writer),
+        ));
     }
     let mut words = Vec::new();
     for ([op, s, f], n) in mappings(graph, "ScratchWords")? {
@@ -411,6 +401,9 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
     plan.schedules = plan_schedules(graph, &dag, entries.iter().chain(definitions.values()).copied())?;
     graph.update(|mut db| {
         use egglog_engine::Write;
+        for &row in &launch_members {
+            db.add("WitnessLaunchMember", row)?;
+        }
         for &key in &writer_ops {
             db.add("WitnessWriterOp", key)?;
         }
@@ -418,9 +411,17 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
     })?;
     graph.parse_and_run_program(
         None,
-        "(run-schedule (run selected-writer-ranks) (run selected-writer-numbers) (run selected-writers))",
+        "(run-schedule (run selected-writer-ranks) (run selected-writer-numbers) (run selected-writers) (saturate selected-launches) (saturate serial-stages))",
     )?;
     let index = |v| usize::try_from(graph.value_to_base::<i64>(v)).map_err(|_| invalid("witness index"));
+    for [r] in facts(graph, "WitnessSingleInvocation")? {
+        plan.stages.insert(index(r)?, StageExecution::SingleInvocation);
+    }
+    for [r, w, n] in facts(graph, "WitnessGridStride")? {
+        let width = index(w)?;
+        let lanes = u32::try_from(index(n)?).map_err(|_| invalid("workgroup size"))?;
+        plan.stages.insert(index(r)?, StageExecution::GridStride { width, lanes });
+    }
     for [r, site] in facts(graph, "WitnessReturnedWriter")? {
         plan.schedules.get_mut(&index(r)?).ok_or_else(|| invalid("writer region"))?.returned_writer =
             Some(index(site)?);

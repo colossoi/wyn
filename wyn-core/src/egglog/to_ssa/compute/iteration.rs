@@ -343,10 +343,7 @@ impl<'a> Traversal<'a> {
         let operands = src.vector(indexed)?;
         let indexed = operands.iter().map(|&v| scope.value(b, v)).collect::<Result<Vec<_>, _>>()?;
         let &domain = src.physical.spaces.get(&op).ok_or_else(|| invalid("selected iteration space"))?;
-        let ("SerialLanes", [domain]) = src.app(domain)? else {
-            return Err(invalid("lane schedule"));
-        };
-        let space = match src.app(*domain)? {
+        let space = match src.app(domain)? {
             ("LinearWidth", [w]) => match src.app(*w)? {
                 ("OuterLength", [a]) => Space::Input(*a),
                 ("ExplicitWidth", [n]) => Space::Count(*n),
@@ -585,6 +582,7 @@ pub(in crate::egglog::to_ssa) fn local(
         b,
         width,
         &publications,
+        None,
         |_, _, _, _, _, _| Ok(None),
         |b, lane, i| {
             if let Some((dest, n, element, action, aux, ..)) = &write {
@@ -783,7 +781,7 @@ impl TraversalLowering<'_, '_> {
                     .collect::<Result<Vec<_>, OptimizeError>>()?,
                 _ => return Err(invalid("region storage action")),
             };
-            let views = self.emit(e, scope, b, &targets, bindings)?;
+            let views = self.emit(e, scope, b, &targets, bindings, None)?;
             super::bind_results(scope, b, &targets, views)
         })
     }
@@ -795,6 +793,7 @@ impl TraversalLowering<'_, '_> {
         b: &mut FuncBuilder,
         targets: &[Target],
         bindings: &BindingAllocator<'_>,
+        parallel_lanes: Option<u32>,
     ) -> Result<Vec<ArrayView>, OptimizeError> {
         let Self { src, params, inputs } = *self;
         let op = event.op;
@@ -919,6 +918,7 @@ impl TraversalLowering<'_, '_> {
             b,
             width,
             &outputs,
+            parallel_lanes,
             |b, values, index, i, f, args| {
                 if let Some(dest) = outputs.iter().find_map(|out| out.row_for_step(i)) {
                     let row = dest.row(b, index)?.ok_or_else(|| invalid("row destination"))?;
@@ -1389,6 +1389,7 @@ impl Traversal<'_> {
         b: &mut FuncBuilder,
         width: ValueRef,
         outputs: &[Publication],
+        parallel_lanes: Option<u32>,
         mut direct: impl FnMut(
             &mut FuncBuilder,
             &mut Cow<'_, ScalarScope>,
@@ -1492,14 +1493,37 @@ impl Traversal<'_> {
                 &mut visit,
             )?;
         } else {
-            b.serial_range(width, |b, i| {
+            let element = |b: &mut FuncBuilder, i| {
                 let mut values = Cow::Borrowed(scope.scalars);
                 let items = arrays
                     .iter()
                     .map(|&xs| coordinates(b, &mut values, xs, &[0], &[i]))
                     .collect::<Result<_, _>>()?;
                 visit(b, i, items, &values)
-            })?;
+            };
+            if let Some(lanes) = parallel_lanes {
+                let known = crate::builtins::catalog().known();
+                let mut builtin = |id| {
+                    b.push_inst(
+                        InstKind::Op {
+                            tag: crate::op::OpTag::Intrinsic { id, overload_idx: 0 },
+                            operands: vec![],
+                        },
+                        types::u32(),
+                    )
+                };
+                let first = builtin(known.thread_id)?.into();
+                let groups = builtin(known.num_workgroups)?.into();
+                let stride = b.binary(
+                    BinaryOperator::Multiply,
+                    groups,
+                    ValueRef::u32(lanes),
+                    &types::u32(),
+                )?;
+                b.strided_range(width, first, stride, element)?;
+            } else {
+                b.serial_range(width, element)?;
+            }
         }
         Ok(())
     }

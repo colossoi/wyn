@@ -1,0 +1,36 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["spirv", "wgsl"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = [':source-name "affine"']
+--! [[host]]
+--! entry = "affine"
+--! inputs = { xs = [3,-1,5] }
+--! result_bytes = 12
+--! parallel_dispatch = true
+--! no_device_reads = true
+--! [[host]]
+--! entry = "plus"
+--! inputs = { n = [2] }
+--! result_bytes = 24
+--! parallel_dispatch = true
+--! [[host]]
+--! entry = "rows"
+--! inputs = { xs = [3,-1,5] }
+--! result_bytes = 24
+--! parallel_dispatch = true
+--! [[host]]
+--! entry = "paired"
+--! inputs = { xs = [3,-1,5] }
+--! parallel_dispatch = true
+--! [[host]]
+--! entry = "strict_predicate"
+--! inputs = { n = [2] }
+--! parallel_dispatch = true
+
+entry strict_predicate(n:i32) []i32 = let q=10/n in map(|i|i,iota(if q>0 then 2 else 0))
+entry paired(xs:[]i32) ([]i32, []i32) = (map(|x|x+1,xs),map(|x|x-1,xs))
+entry plus(n:i32) []i32 = map(|i|i,iota(10/n+1))
+entry rows(xs:[]i32) [][2]i32 = map(|x|[x,x+1],xs)
+entry affine(xs:[]i32) []i32 = map(|x|3*x-1,xs)

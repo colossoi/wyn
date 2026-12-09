@@ -1,0 +1,8 @@
+(let $pred (Param (Sym 3) (TyBool)))
+(let $distinct (If $pred (I32 0) (I32 2)))
+(let $clamped (If $pred (I32 -2) (I32 -1)))
+(EagerLaunchValue $distinct $distinct)
+(EagerLaunchValue $clamped $clamped)
+(run-schedule (saturate (seq lane-independence integer-bounds)))
+(check (EagerLaunchValue $distinct $pred))
+(fail (check (EagerLaunchValue $clamped $pred)))

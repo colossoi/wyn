@@ -46,7 +46,7 @@ pub fn to_ssa(
         match src.app(*body)? {
             ("EmptyBody", []) => {
                 graphics::publish(std::mem::take(&mut graphics), &mut module)?;
-                compute::empty(&src, name, ids.next_id(), &mut module)?;
+                compute::empty(&src, *body, name, ids.next_id(), &mut module)?;
             }
             ("KernelBody", [owner, inputs, outputs, expr]) => {
                 graphics::publish(std::mem::take(&mut graphics), &mut module)?;

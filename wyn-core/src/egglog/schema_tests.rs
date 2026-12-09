@@ -17,7 +17,7 @@ fn standalone_constant_folding() {
 }
 
 #[test]
-fn lane_independence_requires_every_callback_and_serial_iteration_accepts_either() {
+fn lane_independence_requires_every_callback() {
     let mut graph = EGraph::default();
     let program = concat!(
         include_str!("schema.egg"),
@@ -51,6 +51,7 @@ fn check_publication_facts(fixture: &str) {
         include_str!("loop_dependencies.egg"),
         include_str!("row_shapes.egg"),
         include_str!("array_shapes.egg"),
+        include_str!("integer_bounds.egg"),
         include_str!("publication_plan.egg")
     );
     EGraph::default().parse_and_run_program(None, &format!("{program}\n{fixture}")).unwrap();
@@ -74,6 +75,11 @@ fn nested_storage_obeys_result_lifetime_and_requires_every_axis() {
 #[test]
 fn workgroup_cost_counts_all_stored_axes() {
     check_publication_facts(include_str!("tests/scratch_words.egg"));
+}
+
+#[test]
+fn conditional_launch_requires_distinct_lengths_after_clamping() {
+    check_publication_facts(include_str!("tests/conditional_launch.egg"));
 }
 
 #[test]

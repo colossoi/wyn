@@ -5,7 +5,7 @@
 (relation CarrySource (EventId Expr Expr Expr))
 (run select-iteration 1)
 (rule ((ComputeEntryRegion name (RegionDef es orders result)) (= ev (Eval id op args ts))
-       (set-contains es ev) (= iter (SelectedIteration op)) (RegularArrayType (vec-get ts 0)))
+       (set-contains es ev) (TraversalOperation op) (RegularArrayType (vec-get ts 0)))
       ((BufferUpdateSource (Result id 0))) :ruleset input-updates)
 (rule ((= a (Param s t)) (StorageShaderParameter s) (RegularArrayType t))
       ((BufferUpdateSource a)) :ruleset input-updates)

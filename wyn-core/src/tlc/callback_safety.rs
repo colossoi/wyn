@@ -77,7 +77,9 @@ impl<'a> SafetyAnalysis<'a> {
         match &term.kind {
             TermKind::Var(VarRef::Symbol(id)) => bound(*id),
             TermKind::IntLit(_) | TermKind::FloatLit(_) | TermKind::BoolLit(_) | TermKind::UnitLit => true,
-            TermKind::Tuple(fields) | TermKind::VecLit(fields) => {
+            TermKind::Tuple(fields)
+            | TermKind::VecLit(fields)
+            | TermKind::ArrayExpr(super::ArrayExpr::Literal(fields)) => {
                 fields.iter().all(|v| self.total_value(v, bound))
             }
             TermKind::TupleProj { tuple, .. } => self.total_value(tuple, bound),

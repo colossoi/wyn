@@ -105,6 +105,15 @@ fn record_regions(
         let Term::App(head, args) = dag.get(region) else {
             continue;
         };
+        if let ("KernelBody", [_, _, _, body]) = (head.as_str(), args.as_slice()) {
+            let mut root = *body;
+            while let ("Lambda", [_, _, inner]) = app(dag, region_parts(dag, root)?.2)? {
+                root = *inner;
+            }
+            db.add("WitnessStageRoot", root as i64)?;
+        } else if head == "EmptyBody" {
+            db.add("WitnessStageRoot", region as i64)?;
+        }
         if head != "RegionDef" {
             work.extend(args);
             continue;

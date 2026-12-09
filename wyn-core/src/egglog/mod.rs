@@ -177,6 +177,7 @@ pub fn schedule_with_cost_model(
 ) -> Result<Program<Scheduled>, OptimizeError> {
     costs.validate().map_err(|message| OptimizeError::Output(message.into()))?;
     program.graph.parse_and_run_program(None, "(run-schedule (saturate select-iteration))")?;
+    program.graph.parse_and_run_program(None, include_str!("integer_bounds.egg"))?;
     program.graph.parse_and_run_program(None, include_str!("publication_plan.egg"))?;
     Ok(program.advance())
 }

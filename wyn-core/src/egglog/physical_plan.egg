@@ -33,8 +33,7 @@
       ((CollectionLength (Result id 0) array)) :ruleset collection-semantics)
 (rule ((= value (Intrinsic ty builtin ov args)) (LengthBuiltin builtin) (= array (vec-get args 0)))
       ((CollectionLength value array)) :ruleset collection-semantics)
-(datatype LaneIteration (SerialTraversal Operation))
-(function SelectedIteration (Operation) LaneIteration :no-merge)
+(relation TraversalOperation (Operation))
 (ruleset select-iteration)
 
 ; The source type can erase the length of a generated range.
@@ -57,9 +56,9 @@
 (relation FixedCarryField (i64 i64 i64))
 (relation ArrayLoopDestination (Operation i64 Operation))
 (rule ((= op (Screma w inputs steps states outputs)))
-      ((set (SelectedIteration op) (SerialTraversal op))) :ruleset select-iteration)
+      ((TraversalOperation op)) :ruleset select-iteration)
 (rule ((= op (ApplyWrites domain inputs steps dest action)))
-      ((set (SelectedIteration op) (SerialTraversal op))) :ruleset select-iteration)
+      ((TraversalOperation op)) :ruleset select-iteration)
 
 ; A callback inherits lane dependence from its callees. Finish this proof before
 ; consuming positive answers, since encountering a serial builtin refines true to false.
@@ -81,5 +80,5 @@
 (rule ((= op (Screma w inputs steps states outputs)))
       ((IndependentPrefix steps 0)) :ruleset lane-independence)
 (rule ((IndependentPrefix steps i) (< i (vec-length steps))
-       (= (InvokeLane gate f refs) (vec-get steps i)) (IndependentCallback f))
+       (= (InvokeLane (FullDomain) f refs) (vec-get steps i)) (IndependentCallback f) (TotalLaneFunction f))
       ((IndependentPrefix steps (+ i 1))) :ruleset lane-independence)

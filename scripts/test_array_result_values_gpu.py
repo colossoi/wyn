@@ -58,7 +58,15 @@ def main():
         "runtime_rows": {"result_0": [x for row in rows for x in row], "result_1": 60},
         "row_extents": {"result_0": len(rows), "result_1": [len(row) for row in rows]},
     }
+    dense = [i % 31 - 15 for i in range(257)]
     fixtures = [
+        ("cases/parallel_dense_result.wyn", [], {
+            "affine": {"affine": [3*x - 1 for x in dense]},
+            "rows": {"rows": [[x, x+1] for x in dense]},
+            "paired": {"result_0": [x+1 for x in dense], "result_1": [x-1 for x in dense]},
+            "plus": {"plus": list(range(6))},
+            "strict_predicate": {"strict_predicate": [0, 1]},
+        }),
         ("cases/egglog_constant_folding.wyn", [], {"main": {"main": 5}}),
         ("cases/collective_consumers.wyn", [], {
             "filtered_totals": {"result_0": list(accumulate(inputs)), "result_1": 3, "result_2": 11},
@@ -145,7 +153,11 @@ def main():
         region_loop = region_xs + ["--push-constant", "n:i32=2"]
         key_input = words("collective_keys", "i", keys, "xs")
         row_input = words("transport_xs", "i", [10, 20, 30], "xs")
+        dense_input = words("dense_input", "i", dense, "xs")
         runtime_inputs = {
+            **{entry: dense_input for entry in ("affine", "rows", "paired")},
+            "plus": ["--push-constant", "n:i32=2"],
+            "strict_predicate": ["--push-constant", "n:i32=2"],
             "filtered_totals": ["--input", f"xs:{data}"],
             "prefix_plus_total": key_input,
             "plus_total": key_input,

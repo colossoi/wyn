@@ -130,20 +130,35 @@ impl FuncBuilder {
         length: ValueRef,
         emit: impl FnOnce(&mut FuncBuilder, ValueRef) -> Result<(), E>,
     ) -> Result<(), E> {
-        let zero = ValueRef::u32(0);
-        let one = ValueRef::u32(1);
-        if length == zero {
+        self.strided_range(length, ValueRef::u32(0), ValueRef::u32(1), emit)
+    }
+
+    pub(crate) fn strided_range<E: From<BuilderError>>(
+        &mut self,
+        length: ValueRef,
+        first: ValueRef,
+        stride: ValueRef,
+        emit: impl FnOnce(&mut FuncBuilder, ValueRef) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if length == ValueRef::u32(0) {
             return Ok(());
         }
         let uint = types::u32();
         let blocks = self.create_loop();
         let index = self.add_block_param(blocks.header, uint.clone()).into();
-        blocks.enter(self, vec![zero])?;
+        blocks.enter(self, vec![first])?;
         let cond = self.binary(BinaryOperator::Less, index, length, &types::bool_type())?;
         blocks.enter_body(self, cond)?;
         emit(self, index)?;
         blocks.enter_continuing(self)?;
-        let next = self.binary(BinaryOperator::Add, index, one, &uint)?;
+        let next = self.binary(BinaryOperator::Add, index, stride, &uint)?;
+        // A grid stride may wrap on the last iteration of a u32-sized domain.
+        let next = if stride == ValueRef::u32(1) {
+            next
+        } else {
+            let wrapped = self.binary(BinaryOperator::Less, next, index, &types::bool_type())?;
+            self.push_inst(crate::ssa::types::InstKind::select(next, length, wrapped), uint)?.into()
+        };
         blocks.finish(self, vec![next])?;
         Ok(())
     }

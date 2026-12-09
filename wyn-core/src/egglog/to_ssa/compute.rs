@@ -2,7 +2,7 @@
 use super::inputs::{bind_inputs, input};
 use super::values::ScalarScope;
 use crate::ast::Span;
-use crate::egglog::extract::{event_number, invalid, Decode};
+use crate::egglog::extract::{event_number, invalid, Decode, StageExecution};
 use crate::egglog::OptimizeError;
 use crate::flow::ExecutionModel;
 use crate::host::{
@@ -136,36 +136,56 @@ fn bind_results(
     Ok(builder.pack(values)?)
 }
 
-fn serial_stage(
-    name: &str,
-    owner: &str,
-    local_size: (u32, u32, u32),
-    grid: (u32, u32, u32),
-) -> ComputeStage {
-    ComputeStage {
-        entry_point: name.into(),
-        owner: owner.into(),
-        workgroup_size: local_size,
-        dispatch_size: DispatchSize::Fixed {
-            x: grid.0,
-            y: grid.1,
-            z: grid.2,
-            explicit: true,
-        },
-        dependencies: vec![],
-        uses: Default::default(),
+impl StageExecution {
+    fn lanes(self) -> Option<u32> {
+        match self {
+            Self::SingleInvocation => None,
+            Self::GridStride { lanes, .. } => Some(lanes),
+        }
+    }
+
+    fn stage(
+        self,
+        name: &str,
+        owner: &str,
+        count: impl FnOnce(TermId) -> Result<ScalarExpr, OptimizeError>,
+    ) -> Result<ComputeStage, OptimizeError> {
+        let dispatch_size = match self {
+            Self::SingleInvocation => DispatchSize::Fixed {
+                x: 1,
+                y: 1,
+                z: 1,
+                explicit: true,
+            },
+            Self::GridStride { width, lanes } => DispatchSize::linear(Expr::Scalar(count(width)?), lanes)
+                .map_err(|e| OptimizeError::Output(e.to_string()))?,
+        };
+        Ok(ComputeStage {
+            entry_point: name.into(),
+            owner: owner.into(),
+            workgroup_size: (self.lanes().unwrap_or(1), 1, 1),
+            dispatch_size,
+            dependencies: vec![],
+            uses: Default::default(),
+        })
     }
 }
 pub(super) fn empty(
     src: &Decode,
+    body: TermId,
     name: &str,
     id: EntryId,
     module: &mut ModulePublisher,
 ) -> Result<(), OptimizeError> {
     let mut builder = FuncBuilder::new(vec![], types::unit());
     builder.terminate(Terminator::Return(None))?;
-    let &(local_size, grid) = src.physical.geometry.get(name).ok_or_else(|| invalid("compute geometry"))?;
-    let stage = serial_stage(name, name, local_size, grid);
+    let stage =
+        src.physical
+            .stages
+            .get(&body)
+            .ok_or_else(|| invalid("empty stage"))?
+            .stage(name, name, |_| Err(invalid("empty stage extent")))?;
+    let local_size = stage.workgroup_size;
     let entry = EntryPoint {
         id,
         name: name.into(),
@@ -221,6 +241,7 @@ pub(super) fn lower(
     );
     builder.track_buffer_accesses();
     let (locals, mut accesses) = bind_inputs(src, &mut builder, &inputs, &params, region)?;
+    let execution = *src.physical.stages.get(&region).ok_or_else(|| invalid("stage execution"))?;
     let schedule = src.schedule(region)?;
     let mut scalars = ScalarScope::new(locals);
     let mut published = None;
@@ -308,6 +329,7 @@ pub(super) fn lower(
             &mut builder,
             destinations,
             &bindings,
+            execution.lanes(),
         )?;
         if returned {
             published = Some(results);
@@ -453,8 +475,10 @@ pub(super) fn lower(
     for target in &targets {
         accesses.entry(target.binding()?).or_insert(ResourceAccess::Write);
     }
-    let &(local_size, grid) = src.physical.geometry.get(name).ok_or_else(|| invalid("compute geometry"))?;
-    let stage = serial_stage(&shader_name, owner, local_size, grid);
+    let stage = execution.stage(&shader_name, owner, |width| {
+        extent::count(src, &params, &inputs, width)
+    })?;
+    let local_size = stage.workgroup_size;
     let entry = EntryPoint {
         id,
         name: shader_name.clone(),
