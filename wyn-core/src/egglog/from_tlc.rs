@@ -156,7 +156,9 @@ impl Import<'_, '_, '_> {
         if let Type::Constructed(name, args) = ty {
             if args.is_empty() {
                 if let Some((_, head)) = FUNDAMENTAL_TYPES.iter().find(|(primitive, _)| primitive == name) {
-                    return Ok(self.sink.add(head, RawValues(vec![]))?);
+                    let value = self.sink.add(head, RawValues(vec![]))?;
+                    self.sink.add("RegisterValueType", value)?;
+                    return Ok(value);
                 }
             }
         }
@@ -168,6 +170,9 @@ impl Import<'_, '_, '_> {
             self.sink.add("LocalArrayValueType", value)?;
         }
         let unwrapped = types::strip_existentials(ty);
+        if unwrapped.is_vec() || unwrapped.is_mat() {
+            self.sink.add("RegisterValueType", value)?;
+        }
         if unwrapped.is_array()
             || matches!(
                 unwrapped,
@@ -183,11 +188,17 @@ impl Import<'_, '_, '_> {
         if unwrapped.is_array() {
             self.sink.add("RegularArrayType", value)?;
         }
-        if let Type::Constructed(TypeName::Tuple(_), fields) = unwrapped {
+        if let Type::Constructed(name @ (TypeName::Tuple(_) | TypeName::Record(_)), fields) = unwrapped {
+            let mut members = Vec::with_capacity(fields.len());
             for (slot, field) in fields.iter().enumerate() {
                 let field = self.ty(field)?;
-                self.sink.add("TupleComponent", (value, slot as i64, field))?;
+                if matches!(name, TypeName::Tuple(_)) {
+                    self.sink.add("TupleComponent", (value, slot as i64, field))?;
+                }
+                members.push(field);
             }
+            let members = self.vector(members);
+            self.sink.set("ProductMembers", value, members)?;
         }
         if unwrapped.is_array() || types::as_soa_tuple(unwrapped).is_some() {
             self.sink.add("CollectionType", value)?;

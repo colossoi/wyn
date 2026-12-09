@@ -51,7 +51,6 @@
 (function ScratchWords (Operation i64 i64) i64 :no-merge)
 (function HostDimension (i64 i64 i64) Expr :merge old)
 (relation BranchDestination (Operation i64))
-(relation RegionWriter (Region Operation))
 (function AllocationDimension (i64 i64 i64) Expr :merge old)
 (relation InvariantAxis (i64 i64))
 (function LoopCapacity (i64 i64) Expr :merge old)

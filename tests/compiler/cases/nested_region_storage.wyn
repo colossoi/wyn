@@ -1,0 +1,26 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["spirv", "wgsl"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = [":source-name \"branch_temp\"", ":source-name \"pair_temp\"", ":source-name \"indexed_temp\""]
+
+entry branch_temp(xs:[]i32, ns:[]i32) []i32 =
+  map(|n| if n>0 then (let ys=map(|x| x+n,xs) in ys[0]) else n,ns)
+
+entry pair_temp(xs:[]i32, n:i32) (i32,i32) =
+  loop (a,b)=(0i32,0i32) for _step<n do
+    let ys=map(|x| x+a,xs) in (ys[0],b+1)
+
+entry indexed_temp(xs:[]i32, n:i32) i32 =
+  loop a=0i32 for _step<n do
+    let ys=scatter(xs,[0],[a+xs[0]]) in ys[0]
+
+def tuple_item(p:([]i32,i32)) i32 =
+  let (xs,i)=p in xs[i]
+def record_item(p:{items:[]i32,index:i32}) i32 = p.items[p.index]
+
+entry product_args(xs:[]i32,n:i32) i32 =
+  loop a=0i32 for _step<n do
+    let ys=map(|x| x+a,xs) in
+    tuple_item((ys,0))+record_item({items=ys,index=1})

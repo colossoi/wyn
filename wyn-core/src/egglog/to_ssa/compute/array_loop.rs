@@ -11,7 +11,7 @@ pub(super) fn lower(
     event: Event,
     scalars: &ScalarScope,
     b: &mut FuncBuilder,
-    bindings: &mut BindingAllocator<'_>,
+    bindings: &BindingAllocator<'_>,
 ) -> Result<ArrayView, OptimizeError> {
     let src = lowering.src;
     let ("ForRange", [acc, index, body]) = src.app(event.op)? else {

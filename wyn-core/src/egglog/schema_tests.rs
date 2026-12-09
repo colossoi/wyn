@@ -67,6 +67,11 @@ fn allocations_bound_device_choices_and_split_publications() {
 }
 
 #[test]
+fn nested_storage_obeys_result_lifetime_and_requires_every_axis() {
+    check_publication_facts(include_str!("tests/nested_storage.egg"));
+}
+
+#[test]
 fn workgroup_cost_counts_all_stored_axes() {
     check_publication_facts(include_str!("tests/scratch_words.egg"));
 }

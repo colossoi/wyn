@@ -11,6 +11,7 @@ use crate::ssa::layout::{storage_elem_stride, storage_value_type};
 use crate::ssa::types::ValueRef;
 use crate::types::{self, Type};
 use crate::BindingRef;
+use std::cell::{Cell, RefCell};
 
 pub(super) fn bytes(count: ScalarExpr, element: &Type) -> Result<BufferLen, OptimizeError> {
     let physical = storage_value_type(element);
@@ -39,30 +40,30 @@ pub(super) fn bytes(count: ScalarExpr, element: &Type) -> Result<BufferLen, Opti
 /// Assigns private storage slots for a compute stage and records their host ABI.
 pub(super) struct BindingAllocator<'a> {
     stage: &'a str,
-    next: &'a mut u32,
-    tasks: &'a mut Vec<ScalarTask>,
-    declarations: Vec<StorageBindingDecl>,
+    next: &'a Cell<u32>,
+    tasks: RefCell<Vec<ScalarTask>>,
+    declarations: RefCell<Vec<StorageBindingDecl>>,
 }
 
 impl<'a> BindingAllocator<'a> {
-    pub(super) fn new(stage: &'a str, next: &'a mut u32, tasks: &'a mut Vec<ScalarTask>) -> Self {
+    pub(super) fn new(stage: &'a str, next: &'a mut u32) -> Self {
         Self {
             stage,
-            next,
-            tasks,
-            declarations: Vec::new(),
+            next: Cell::from_mut(next),
+            tasks: RefCell::default(),
+            declarations: RefCell::default(),
         }
     }
 
     fn allocate(
-        &mut self,
+        &self,
         purpose: &str,
         element: &Type,
         length: BufferLen,
     ) -> Result<BindingRef, OptimizeError> {
-        let binding = BindingRef::new(AUTO_STORAGE_SET, *self.next);
-        *self.next = self.next.checked_add(1).ok_or_else(|| invalid("available storage binding"))?;
-        self.declarations.push(StorageBindingDecl {
+        let binding = BindingRef::new(AUTO_STORAGE_SET, self.next.get());
+        self.next.set(binding.binding.checked_add(1).ok_or_else(|| invalid("available storage binding"))?);
+        self.declarations.borrow_mut().push(StorageBindingDecl {
             binding,
             role: StorageRole::Intermediate,
             elem_ty: storage_value_type(element),
@@ -75,11 +76,7 @@ impl<'a> BindingAllocator<'a> {
         Ok(binding)
     }
 
-    pub(super) fn intermediate(
-        &mut self,
-        shape: &Shape,
-        element: &Type,
-    ) -> Result<BindingRef, OptimizeError> {
+    pub(super) fn intermediate(&self, shape: &Shape, element: &Type) -> Result<BindingRef, OptimizeError> {
         self.allocate(
             "intermediate",
             element,
@@ -88,7 +85,7 @@ impl<'a> BindingAllocator<'a> {
     }
 
     fn scalar_slot(
-        &mut self,
+        &self,
         b: &mut FuncBuilder,
         purpose: &str,
     ) -> Result<(ScalarSource, ValueRef), OptimizeError> {
@@ -105,7 +102,7 @@ impl<'a> BindingAllocator<'a> {
     }
 
     pub(super) fn dimension(
-        &mut self,
+        &self,
         b: &mut FuncBuilder,
         count: ScalarExpr,
     ) -> Result<Dimension, OptimizeError> {
@@ -114,7 +111,7 @@ impl<'a> BindingAllocator<'a> {
         }
         let (destination, table) = self.scalar_slot(b, "width")?;
         let device = b.read_element(table, ValueRef::u32(0), &types::u32())?;
-        self.tasks.push(ScalarTask {
+        self.tasks.borrow_mut().push(ScalarTask {
             stage: self.stage.into(),
             destination,
             offset: 0,
@@ -126,7 +123,7 @@ impl<'a> BindingAllocator<'a> {
     }
 
     pub(super) fn publish_count(
-        &mut self,
+        &self,
         b: &mut FuncBuilder,
         count: ValueRef,
     ) -> Result<ScalarExpr, OptimizeError> {
@@ -140,7 +137,7 @@ impl<'a> BindingAllocator<'a> {
         })
     }
 
-    pub(super) fn into_declarations(self) -> Vec<StorageBindingDecl> {
-        self.declarations
+    pub(super) fn finish(self) -> (Vec<StorageBindingDecl>, Vec<ScalarTask>) {
+        (self.declarations.into_inner(), self.tasks.into_inner())
     }
 }

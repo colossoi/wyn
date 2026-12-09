@@ -10,15 +10,19 @@ use crate::types::{self, Type, TypeExt, TypeName};
 use crate::{LookupMap, SymbolId};
 use egglog_engine::{ast::Literal, Term, TermId};
 
+type RegionEmitter<'a> =
+    dyn Fn(&mut ScalarScope, TermId, &mut FuncBuilder) -> Result<ValueRef, OptimizeError> + 'a;
+
 #[derive(Clone, Default)]
-pub(in crate::egglog) struct ScalarScope {
+pub(in crate::egglog) struct ScalarScope<'a> {
+    pub(super) emit_region: Option<&'a RegionEmitter<'a>>,
     pub(super) locals: LookupMap<SymbolId, ValueRef>,
     pub(super) arrays: LookupMap<ValueRef, super::compute::ArrayView>,
     pub(super) results: LookupMap<i64, ValueRef>,
     calls: Vec<TermId>,
 }
 
-impl ScalarScope {
+impl<'a> ScalarScope<'a> {
     pub(super) fn new(locals: LookupMap<SymbolId, ValueRef>) -> Self {
         Self {
             locals,
@@ -31,7 +35,7 @@ impl ScalarScope {
         b: &mut FuncBuilder,
         callback: TermId,
         args: &[ValueRef],
-    ) -> Result<(ScalarScope, TermId), OptimizeError> {
+    ) -> Result<(Self, TermId), OptimizeError> {
         let (formals, body) = src.callback_body(callback)?;
         if args.len() != formals.len() {
             return Err(invalid("callback arity"));
@@ -42,12 +46,7 @@ impl ScalarScope {
         }
         child.locals.clear();
         for ((sym, ty), value) in formals.into_iter().zip(args.iter().copied()) {
-            let value =
-                if ty == types::bool_type() || matches!(ty, Type::Constructed(TypeName::Tuple(_), _)) {
-                    b.storage_cast(value, &ty)?
-                } else {
-                    value
-                };
+            let value = if ty == types::bool_type() { b.storage_cast(value, &ty)? } else { value };
             child.locals.insert(sym, value);
         }
         Ok((child, body))
@@ -139,28 +138,26 @@ impl ScalarScope {
         region: TermId,
         builder: &mut FuncBuilder,
     ) -> Result<ValueRef, OptimizeError> {
-        self.region_with_result(src, region, builder, |scope, event, b| scope.event(src, event, b))
+        if let Some(emit) = self.emit_region {
+            return emit(self, region, builder);
+        }
+        self.region_with(src, region, builder, |scope, event, b| scope.event(src, event, b))
     }
 
-    pub(super) fn region_with_result(
+    pub(super) fn region_with(
         &mut self,
         src: &Decode<'_>,
         region: TermId,
         builder: &mut FuncBuilder,
-        mut emit_result: impl FnMut(&mut Self, Event, &mut FuncBuilder) -> Result<ValueRef, OptimizeError>,
+        mut emit: impl FnMut(&mut Self, Event, &mut FuncBuilder) -> Result<ValueRef, OptimizeError>,
     ) -> Result<ValueRef, OptimizeError> {
         let schedule = src.schedule(region)?;
-        let result_site = match src.app(schedule.result)? {
-            ("Result", [id, slot]) if src.number(*slot)? == 0 => Some(*id),
-            _ => None,
-        };
         for &event in &schedule.events {
             let site = event_number(src.dag, event.id)?;
             let value =
                 match src.physical.reused_partials.get(&site).and_then(|before| self.results.get(before)) {
                     Some(&value) => value,
-                    None if Some(event.id) == result_site => emit_result(self, event, builder)?,
-                    None => self.event(src, event, builder)?,
+                    None => emit(self, event, builder)?,
                 };
             self.results.insert(site, value);
         }
@@ -259,14 +256,14 @@ impl ScalarScope {
                 use super::compute::{Dimension, Shape};
                 use crate::egglog::extract::JoinAxis;
                 let axes = src.physical.branch_axes.get(&site);
-                let mut emit = |block, region| -> Result<_, OptimizeError> {
+                let mut emit = |block, arm| -> Result<_, OptimizeError> {
                     b.switch_to_block_unchecked(block);
                     let mut scope = self.clone();
-                    let value = scope.region(src, region, b)?;
+                    let value = scope.region(src, arm, b)?;
                     let shape = if axes
                         .is_some_and(|xs| xs.values().any(|x| matches!(x, JoinAxis::ArmLengthsMaxCapacity)))
                     {
-                        Shape::operand(src, &scope, b, src.schedule(region)?.result, value)?
+                        Shape::operand(src, &scope, b, src.schedule(arm)?.result, value)?
                     } else {
                         None
                     };
@@ -325,7 +322,7 @@ impl ScalarScope {
             ((op, _), _) => {
                 return Err(OptimizeError::Output(format!(
                     "unsupported scalar region operation {op}"
-                )))
+                )));
             }
         };
         Ok(b.push_evaluation(
@@ -543,14 +540,16 @@ fn scalar_value(
         ("TupleProj", [ty, tuple, i]) => {
             let base = scalar_value(src, *tuple, builder, scope)?;
             let index = src.u32(*i)?;
-            return if matches!(
+            let ty = src.ty(*ty)?;
+            let field = if matches!(
                 builder.func().value_ref_type(base),
                 Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)
             ) {
-                Ok(builder.field(base, index as usize)?)
+                builder.field(base, index as usize)?
             } else {
-                Ok(builder.project_field(base, index, &src.ty(*ty)?)?)
+                builder.project_field(base, index, &ty)?
             };
+            return Ok(if ty == types::bool_type() { builder.storage_cast(field, &ty)? } else { field });
         }
         ("Intrinsic", [ty, id, overload, args]) => {
             let Some(def) = catalog().defs().get(src.usize(*id)?) else {

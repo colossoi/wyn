@@ -34,3 +34,8 @@
           (MaxAxisCapacity (InitialAxisCapacity 0)
                            (MaxAxisCapacity (InitialAxisCapacity 0) (ViewAxisCapacity $ys 0)))))
 (fail (check (InvariantAxis 5 0)))
+
+(set (FixedAxisCapacity (vec-get $args 0) 0) 8)
+(run-schedule (saturate publication-planning))
+(check (= (FixedAxisCapacity $xs 0) 8))
+(fail (check (= (FixedAxisCapacity (Result (Ev 5) 0) 0) 8)))

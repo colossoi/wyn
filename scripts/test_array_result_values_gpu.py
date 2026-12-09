@@ -51,6 +51,14 @@ def main():
     scan_rows = [list(range(32)), list(range(-16, 16))]
     scans = [[sum(row[:i+1]) + sum(row) + 1 for i in range(32)] for row in scan_rows]
     fixtures = [
+        ("cases/nested_region_storage.wyn", [], {
+            "branch_temp": {"branch_temp": [-1, 5, 7]},
+            "pair_temp": {"result_0": 6, "result_1": 2},
+            "indexed_temp": {"indexed_temp": 6},
+            "product_args": {"product_args": 30},
+        }),
+        ("cases/region_collective_composition.wyn", [], {"in_loop": {"in_loop": 70}}),
+        ("cases/tuple_reduce_seeds.wyn", [], {"loop_seed": {"loop_seed": 24.0}}),
         ("cases/rectangular_carry_view.wyn", [], {
             "max_tile": {"max_tile": [[2, 5], [6, 7]]},
             "tile_and_sum": {"tile_and_sum": 14},
@@ -87,7 +95,15 @@ def main():
             return ["--input", f"{parameter or name}:{path}"]
 
         tiles_input = words("rectangular_carry", "i", [0, 0, 0, 0, 1, 2, 3, 4, 2, 5, 6, 7], "xs")
+        region_xs = words("region_items", "i", [3, 7], "xs")
+        region_loop = region_xs + ["--push-constant", "n:i32=2"]
         runtime_inputs = {
+            "branch_temp": region_xs + words("region_guards", "i", [-1, 2, 4], "ns"),
+            "pair_temp": region_loop,
+            "indexed_temp": region_loop,
+            "product_args": region_loop,
+            "in_loop": words("loop_items", "i", [1, 2, 3], "xs") + ["--push-constant", "n:i32=2"],
+            "loop_seed": words("seed_items", "f", [1, 2, 3], "xs"),
             "max_tile": tiles_input,
             "tile_and_sum": tiles_input,
             "main": words("scan_rows", "i", [x for row in scan_rows for x in row], "xs"),

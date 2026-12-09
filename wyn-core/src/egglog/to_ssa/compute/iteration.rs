@@ -23,7 +23,7 @@ use std::borrow::Cow;
 #[derive(Clone, Copy)]
 struct Scope<'a, 'db> {
     src: &'a Decode<'db>,
-    scalars: &'a ScalarScope,
+    scalars: &'a ScalarScope<'a>,
     bound: &'a LookupMap<TermId, ValueRef>,
     params: &'a [(SymbolId, Type)],
     inputs: &'a [EntryInput],
@@ -251,12 +251,16 @@ fn init_carries(
             return Err(invalid("state update"));
         };
         let value = scope.bound(*seed)?;
-        let place = if let Some(&storage) = src.physical.accumulator_storage.get(&state) {
-            let place = b.alloca(src.ty(storage)?)?;
-            store_private(b, place, value, |v| scope.scalars.arrays.get(&v))?;
-            place
-        } else {
-            b.variable(value)?
+        let storage =
+            src.physical.accumulator_storage.get(&state).ok_or_else(|| invalid("accumulator storage"))?;
+        let place = match src.app(*storage)? {
+            ("OwnedCarry", [ty]) => {
+                let place = b.alloca(src.ty(*ty)?)?;
+                store_private(b, place, value, |v| scope.scalars.arrays.get(&v))?;
+                place
+            }
+            ("SeedCarry", []) => b.variable(value)?,
+            _ => return Err(invalid("accumulator storage")),
         };
         let captures =
             src.vector(*captures)?.iter().map(|t| scope.bound(*t)).collect::<Result<Vec<_>, _>>()?;
@@ -613,7 +617,7 @@ fn result_tail(
     site: i64,
     field: usize,
     storage: &Type,
-    mut bindings: Option<&mut BindingAllocator<'_>>,
+    bindings: Option<&BindingAllocator<'_>>,
 ) -> Result<Vec<Dimension>, OptimizeError> {
     let rank = crate::types::rectangular_axes(storage).0.len().max(1);
     let tail = *scope.src.physical.allocation_tails.get(&(site, field, rank)).ok_or_else(|| {
@@ -633,8 +637,7 @@ fn result_tail(
             } else if let ("I32", [n]) = scope.src.app(operand)? {
                 Ok(Dimension::fixed(scope.src.u32(*n)?))
             } else {
-                let bindings =
-                    bindings.as_deref_mut().ok_or(OptimizeError::Unsupported("unbounded private array"))?;
+                let bindings = bindings.ok_or(OptimizeError::Unsupported("unbounded private array"))?;
                 bindings.dimension(b, scope.scalar_count(operand)?)
             }
         })
@@ -696,34 +699,63 @@ impl TraversalLowering<'_, '_> {
         scope: &mut ScalarScope,
         b: &mut FuncBuilder,
         dest: &ArrayView,
-        bindings: &mut BindingAllocator<'_>,
+        bindings: &BindingAllocator<'_>,
     ) -> Result<(), OptimizeError> {
+        let value = self.emit_region(body, scope, b, Some(dest), bindings)?;
+        dest.copy_from(b, value, scope.arrays.get(&value))
+    }
+
+    pub(super) fn emit_region(
+        &self,
+        body: TermId,
+        scope: &mut ScalarScope,
+        b: &mut FuncBuilder,
+        destination: Option<&ArrayView>,
+        bindings: &BindingAllocator<'_>,
+    ) -> Result<ValueRef, OptimizeError> {
         let src = self.src;
-        let value = scope.region_with_result(src, body, b, |scope, e, b| {
-            match src.app(e.op)? {
-                _ if src.physical.forward_calls.contains_key(&(body, e.op)) => {
-                    let f = src.physical.forward_calls[&(body, e.op)];
+        scope.region_with(src, body, b, |scope, e, b| {
+            let site = event_number(src.dag, e.id)?;
+            let key = (body, e.op, site, destination.is_some());
+            let Some(&action) = src.physical.region_actions.get(&key) else {
+                return scope.event(src, e, b);
+            };
+            let [ty] = src.vector(e.types)? else {
+                return Err(invalid("region result type"));
+            };
+            let ty = src.ty(*ty)?;
+            let targets = match (src.app(action)?, destination) {
+                (("ForwardDestination", [f]), Some(dest)) => {
                     let args = scope.operands(src, e.args, b)?;
-                    let (mut child, inner) = scope.bind_callback(src, b, f, &args)?;
+                    let (mut child, inner) = scope.bind_callback(src, b, *f, &args)?;
                     self.fill_region(inner, &mut child, b, dest, bindings)?;
+                    scope.arrays.insert(dest.data, dest.clone());
+                    return Ok(dest.data);
                 }
-                _ if src.physical.region_writers.contains(&(body, e.op)) => {
-                    let [ty] = src.vector(e.types)? else {
-                        return Err(invalid("array result type"));
-                    };
+                (("FillDestination", []), Some(row)) => {
                     let target = Target {
-                        ty: src.ty(*ty)?,
-                        destination: Destination::Row(dest),
+                        ty,
+                        destination: Destination::Row(row),
                         aliases: None,
                     };
-                    self.emit(e, scope, b, &[target], bindings)?;
+                    vec![target]
                 }
-                _ => return scope.event(src, e, b),
-            }
-            scope.arrays.insert(dest.data, dest.clone());
-            Ok(dest.data)
-        })?;
-        dest.copy_from(b, value, scope.arrays.get(&value))
+                (("AllocateBuffer", [fields]), _) => src
+                    .vector(*fields)?
+                    .iter()
+                    .map(|&t| {
+                        Ok(Target {
+                            ty: src.ty(t)?,
+                            destination: Destination::Scratch,
+                            aliases: None,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, OptimizeError>>()?,
+                _ => return Err(invalid("region storage action")),
+            };
+            let views = self.emit(e, scope, b, &targets, bindings)?;
+            super::bind_results(scope, b, &targets, views)
+        })
     }
 
     pub(super) fn emit(
@@ -732,7 +764,7 @@ impl TraversalLowering<'_, '_> {
         scalars: &ScalarScope,
         b: &mut FuncBuilder,
         targets: &[Target],
-        bindings: &mut BindingAllocator<'_>,
+        bindings: &BindingAllocator<'_>,
     ) -> Result<Vec<ArrayView>, OptimizeError> {
         let Self { src, params, inputs } = *self;
         let op = event.op;
@@ -1249,7 +1281,7 @@ impl Traversal<'_> {
         b: &mut FuncBuilder,
         op: TermId,
         row: Option<&ArrayView>,
-        bindings: Option<&mut BindingAllocator<'_>>,
+        bindings: Option<&BindingAllocator<'_>>,
     ) -> Result<Dimension, OptimizeError> {
         let plan = scope.src.physical;
         let mut d = match (&self.space, row) {
@@ -1473,7 +1505,7 @@ impl TraversalLowering<'_, '_> {
         b: &mut FuncBuilder,
         operand: TermId,
         value: ValueRef,
-        bindings: &mut BindingAllocator<'_>,
+        bindings: &BindingAllocator<'_>,
     ) -> Result<Shape, OptimizeError> {
         let Self { src, params, inputs } = *self;
         let &source =
@@ -1503,7 +1535,7 @@ impl TraversalLowering<'_, '_> {
         b: &mut FuncBuilder,
         value: ValueRef,
         targets: &[Target],
-        bindings: &mut BindingAllocator<'_>,
+        bindings: &BindingAllocator<'_>,
     ) -> Result<Vec<ArrayView>, OptimizeError> {
         let src = self.src;
         let mut results = Vec::new();

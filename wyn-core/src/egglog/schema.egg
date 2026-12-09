@@ -299,6 +299,8 @@
 (relation PartialLaneFunction (Expr))
 (relation TotalLaneValue (Expr))
 (relation LeafLane (Type))
+(function ProductMembers (Type) ResultTypes :no-merge)
+(relation RegisterValueType (Type))
 (relation SharedScalar (Type))
 (SharedScalar (TyBool))
 (SharedScalar (TyI32))

@@ -50,6 +50,7 @@ pub(super) struct PhysicalPlan {
     pub(super) side_extents: LookupMap<(TermId, usize), TermId>,
     pub(super) geometry: LookupMap<String, ((u32, u32, u32), (u32, u32, u32))>,
     pub(super) local_execution: LookupSet<(TermId, i64)>,
+    pub(super) region_actions: LookupMap<(TermId, TermId, i64, bool), TermId>,
     pub(super) loop_storage: LookupMap<(TermId, i64), TermId>,
     pub(super) intermediate: LookupMap<(TermId, i64, usize), Option<(u32, u32)>>,
     pub(super) input_axes: LookupMap<(TermId, usize), TermId>,
@@ -58,8 +59,6 @@ pub(super) struct PhysicalPlan {
     pub(super) returned_fields: LookupMap<TermId, std::collections::BTreeMap<usize, TermId>>,
     pub(super) direct_rows: LookupMap<(TermId, i64, usize), usize>,
     pub(super) branch_destinations: LookupMap<(TermId, i64), TermId>,
-    pub(super) forward_calls: LookupMap<(TermId, TermId), TermId>,
-    pub(super) region_writers: LookupSet<(TermId, TermId)>,
     pub(super) allocation_tails: LookupMap<(i64, usize, usize), TermId>,
     pub(super) reused_partials: LookupMap<i64, i64>,
     pub(super) loop_carry_fields: LookupMap<i64, Vec<(usize, usize)>>,
@@ -131,6 +130,8 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
             sort("PublishedAxis")?.clone(),
             sort("LaneSchedule")?.clone(),
             sort("PrivateAxes")?.clone(),
+            sort("CarryStorage")?.clone(),
+            sort("RegionAction")?.clone(),
             sort("SideExtent")?.clone(),
             sort("LoopStorage")?.clone(),
         ]),
@@ -176,7 +177,7 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
     for ([state], storage) in mappings(graph, "AccumulatorStorage")? {
         plan.accumulator_storage.insert(
             extract(state, sort("StateUpdate")?.clone())?,
-            extract(storage, sort("Type")?.clone())?,
+            extract(storage, sort("CarryStorage")?.clone())?,
         );
     }
     for ([op, s, f], layout) in mappings(graph, "PrivateLayout")? {
@@ -263,18 +264,9 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
             extract(axes, axes_sort.clone())?,
         );
     }
-    for ([r, op], f) in mappings(graph, "ForwardRowCall")? {
-        plan.forward_calls.insert(
-            (extract(r, region_sort.clone())?, extract(op, op_sort.clone())?),
-            extract(f, expr_sort.clone())?,
-        );
-    }
     let mut writer_ops = Vec::new();
     for [op, s] in facts(graph, "OutputWriter")? {
         writer_ops.push((extract(op, op_sort.clone())? as i64, num(s)));
-    }
-    for [body, op] in facts(graph, "RegionWriter")? {
-        plan.region_writers.insert((extract(body, region_sort.clone())?, extract(op, op_sort.clone())?));
     }
     let mut allocated_fields = LookupMap::default();
     for [s, op, f, rank] in facts(graph, "AllocatesSeries")? {
@@ -313,6 +305,24 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
     for [op, s] in facts(graph, "LocalExecution")? {
         plan.local_execution.insert((extract(op, op_sort.clone())?, num(s)));
     }
+    let mut uses = LookupMap::default();
+    for (name, destination) in [("IntoDestination", true), ("AsValue", false)] {
+        graph.constructor_enodes(name, |row| {
+            uses.insert(row.eclass, destination);
+        })?;
+    }
+    for ([region, op, s, usage], action) in mappings(graph, "RegionActionFor")? {
+        plan.region_actions.insert(
+            (
+                extract(region, region_sort.clone())?,
+                extract(op, op_sort.clone())?,
+                num(s),
+                uses[&usage],
+            ),
+            extract(action, sort("RegionAction")?.clone())?,
+        );
+    }
+
     let mut sizes = LookupMap::default();
     graph.constructor_enodes("Grid", |row| {
         if let [x, y, z] = row.children {

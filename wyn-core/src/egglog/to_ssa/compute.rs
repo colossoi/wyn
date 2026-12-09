@@ -87,7 +87,7 @@ impl Target<'_> {
         &self,
         b: &mut FuncBuilder,
         shape: Shape,
-        bindings: &mut BindingAllocator,
+        bindings: &BindingAllocator,
     ) -> Result<ArrayView, OptimizeError> {
         let element = self.storage_element();
         let binding = match self.destination {
@@ -110,6 +110,30 @@ impl Target<'_> {
         let ty = types::strip_existentials(&self.ty);
         ty.elem_type().filter(|_| ty.is_array()).unwrap_or(ty)
     }
+}
+
+fn bind_results(
+    scalars: &mut ScalarScope,
+    builder: &mut FuncBuilder,
+    destinations: &[Target],
+    results: Vec<ArrayView>,
+) -> Result<ValueRef, OptimizeError> {
+    if destinations.len() != results.len() {
+        return Err(invalid("output field count"));
+    }
+    let mut values = Vec::new();
+    for (target, view) in destinations.iter().zip(results) {
+        let elem = target.storage_element();
+        let array = view.data;
+        let value = if types::strip_existentials(&target.ty).is_array() {
+            scalars.arrays.insert(array, view);
+            array
+        } else {
+            builder.read_element(array, ValueRef::u32(0), elem)?
+        };
+        values.push(value);
+    }
+    Ok(builder.pack(values)?)
 }
 
 fn serial_stage(
@@ -200,8 +224,7 @@ pub(super) fn lower(
     let schedule = src.schedule(region)?;
     let mut scalars = ScalarScope::new(locals);
     let mut published = None;
-    let mut tasks = Vec::new();
-    let mut bindings = BindingAllocator::new(&shader_name, next, &mut tasks);
+    let bindings = BindingAllocator::new(&shader_name, next);
     for ((sym, _), axes) in params.iter().zip(input_axes) {
         if axes.is_empty() {
             continue;
@@ -217,11 +240,15 @@ pub(super) fn lower(
         params: &params,
         inputs: &inputs,
     };
+    let emit = |scope: &mut ScalarScope, body, builder: &mut FuncBuilder| {
+        lowering.emit_region(body, scope, builder, None, &bindings)
+    };
+    scalars.emit_region = Some(&emit);
     let returned = schedule.returned_writer;
     for &event in &schedule.events {
         let site = event_number(src.dag, event.id)?;
         if let Some(&buffers) = src.physical.loop_storage.get(&(event.op, site)) {
-            let view = array_loop::lower(&lowering, buffers, event, &scalars, &mut builder, &mut bindings)?;
+            let view = array_loop::lower(&lowering, buffers, event, &scalars, &mut builder, &bindings)?;
             let value = view.data;
             scalars.arrays.insert(value, view);
             scalars.results.insert(site, value);
@@ -280,25 +307,13 @@ pub(super) fn lower(
             &scalars,
             &mut builder,
             destinations,
-            &mut bindings,
+            &bindings,
         )?;
         if returned {
             published = Some(results);
             continue;
         }
-        let mut values = Vec::new();
-        for (target, view) in destinations.iter().zip(results) {
-            let elem = target.storage_element();
-            let array = view.data;
-            let value = if types::strip_existentials(&target.ty).is_array() {
-                scalars.arrays.insert(array, view);
-                array
-            } else {
-                builder.read_element(array, ValueRef::u32(0), elem)?
-            };
-            values.push(value);
-        }
-        let value = builder.pack(values)?;
+        let value = bind_results(&mut scalars, &mut builder, destinations, results)?;
         scalars.results.insert(site, value);
     }
     let published = if let Some(views) = published {
@@ -311,7 +326,7 @@ pub(super) fn lower(
             &mut builder,
             result,
             &targets,
-            &mut bindings,
+            &bindings,
         )?
     };
     let mut counts: LookupMap<ValueRef, ScalarExpr> = LookupMap::default();
@@ -430,7 +445,7 @@ pub(super) fn lower(
             },
         });
     }
-    let storage_bindings = bindings.into_declarations();
+    let (storage_bindings, tasks) = bindings.finish();
     builder.terminate(Terminator::Return(None))?;
     for (binding, access) in builder.take_buffer_accesses() {
         accesses.entry(binding).and_modify(|old| *old = old.merge(access)).or_insert(access);
