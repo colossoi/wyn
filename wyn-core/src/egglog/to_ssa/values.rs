@@ -412,6 +412,24 @@ impl<'a> ScalarScope<'a> {
                 };
             }
         }
+        let mut range_carry = false;
+        if let Some(paths) = src.physical.range_loops.get(&site) {
+            for path in paths {
+                let path = src.vector(*path)?;
+                let (mut dst, mut source) = (&mut ty, &init_ty);
+                for &field in path {
+                    let i = src.usize(field)?;
+                    let (Type::Constructed(_, fields), Type::Constructed(_, initial)) = (dst, source)
+                    else {
+                        return Err(invalid("range carry field"));
+                    };
+                    dst = fields.get_mut(i).ok_or_else(|| invalid("range carry field"))?;
+                    source = initial.get(i).ok_or_else(|| invalid("range seed field"))?;
+                }
+                *dst = source.clone();
+                range_carry |= path.is_empty();
+            }
+        }
         if planned_initial.is_some()
             && init_ty.array_variant().is_some_and(|v| {
                 types::is_array_variant_view(v)
@@ -445,7 +463,7 @@ impl<'a> ScalarScope<'a> {
         } else {
             None
         };
-        let carried = if let Some(initial_shape) = planned_initial {
+        let carried = if let Some(initial_shape) = planned_initial.filter(|_| !range_carry) {
             let view = initial_shape
                 .clone()
                 .map_axes(|axis, mut d| {

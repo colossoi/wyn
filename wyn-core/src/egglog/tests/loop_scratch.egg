@@ -45,6 +45,16 @@
                            (MaxAxisCapacity (InitialAxisCapacity 0) (ViewAxisCapacity $ys 0)))))
 (fail (check (InvariantAxis 5 0)))
 
+; A slice can shrink on each iteration. Only the capacity is inherited.
+(ViewSliceBuiltin 100)
+(let $slice (Eval (Ev 20) (Call (Builtin $t 100 0)) (vec-of $xs (I32 1) (AxisLength $xs 0)) (vec-of $t)))
+(let $window-loop (ForRange $carry $index (RegionDef (set-of $slice) (set-empty) (Result (Ev 20) 0))))
+(Eval (Ev 21) $window-loop $args (vec-of $t))
+(set (HostAxisBound (vec-get $args 0) 0) (I32 8))
+(run-schedule (saturate (seq value-types array-shapes publication-planning allocation-sources)))
+(check (= (HostAxisBound (Result (Ev 21) 0) 0) (I32 8)))
+(fail (check (InvariantAxis 21 0)))
+(fail (check (= (HostAxisBound (Result (Ev 5) 0) 0) (I32 8))))
 (set (FixedAxisCapacity (vec-get $args 0) 0) 8)
 (run-schedule (saturate publication-planning))
 (check (= (FixedAxisCapacity $xs 0) 8))

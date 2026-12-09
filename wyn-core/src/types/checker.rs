@@ -503,6 +503,93 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    fn loop_parameter_type(&mut self, mut ty: Type) -> Type {
+        match &mut ty {
+            Type::Constructed(TypeName::Array, args) => {
+                args[0] = self.loop_parameter_type(args[0].clone());
+                for slot in &mut args[1..] {
+                    *slot = self.context.new_variable();
+                }
+            }
+            Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) => {
+                for field in fields {
+                    *field = self.loop_parameter_type(field.clone());
+                }
+            }
+            _ => {}
+        }
+        ty
+    }
+
+    fn loop_result_type(&mut self, mut carry: Type, body: &Type, seed: &Type, span: Span) -> Result<Type> {
+        fn axes<'a>(
+            carry: &'a mut Type,
+            body: &'a Type,
+            seed: &'a Type,
+            out: &mut Vec<(&'a mut Type, &'a Type, &'a Type)>,
+        ) {
+            let (Type::Constructed(name, fields), Type::Constructed(b, back), Type::Constructed(s, init)) =
+                (carry, body, seed)
+            else {
+                return;
+            };
+            if name != b || name != s {
+                return;
+            }
+            match name {
+                TypeName::Array => {
+                    let (element, rest) = fields.split_at_mut(1);
+                    out.push((&mut rest[1], &back[2], &init[2]));
+                    axes(&mut element[0], &back[0], &init[0], out);
+                }
+                TypeName::Tuple(_) | TypeName::Record(_) => {
+                    for ((field, b), s) in fields.iter_mut().zip(back).zip(init) {
+                        axes(field, b, s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut dims = Vec::new();
+        axes(&mut carry, body, seed, &mut dims);
+        // A permutation of equally sized fields preserves the size unless a
+        // changing dimension feeds into it. Eliminate those dependencies to a fixed point.
+        let mut fixed = vec![true; dims.len()];
+        loop {
+            let mut changed = false;
+            for (i, (c, b, s)) in dims.iter().enumerate() {
+                if fixed[i]
+                    && **c != **b
+                    && *b != *s
+                    && matches!(**c, Type::Variable(_))
+                    && matches!(**b, Type::Variable(_))
+                    && !dims
+                        .iter()
+                        .enumerate()
+                        .any(|(j, (source, _, init))| fixed[j] && **source == **b && init == s)
+                {
+                    fixed[i] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for ((dimension, _, initial), fixed) in dims.into_iter().zip(fixed) {
+            if fixed {
+                self.context.unify(dimension, initial).map_err(|e| {
+                    err_type_at!(span, "Loop carry extent disagrees with its initializer: {:?}", e)
+                })?;
+            } else {
+                // The caller cannot choose the size produced by a varying loop.
+                *dimension = Type::Constructed(TypeName::Skolem(self.skolem_ids.next_id()), vec![]);
+            }
+        }
+        Ok(carry)
+    }
+
     /// Open an existential type: ?k. T becomes T[#n/k] where #n is a fresh skolem.
     /// This is called when binding an existential value to a variable.
     /// Skolems are rigid constants that only unify with themselves, enforcing opacity.
@@ -3301,23 +3388,11 @@ impl<'a> TypeChecker<'a> {
                 self.scope_stack.push_scope();
 
                 // Get or infer the type of the loop variable from init
-                let loop_var_type = if let Some(init) = &loop_expr.init {
-                    let initial = self.infer_expression(init)?.apply(&self.context);
-                    // Loop storage is selected independently of the initializer.
-                    // Preserve element/shape constraints without forcing a view
-                    // initializer to use the representation of a materialized backedge.
-                    if let Type::Constructed(TypeName::Array, mut args) = initial {
-                        args[1] = self.context.new_variable();
-                        args[3] = self.context.new_variable();
-                        Type::Constructed(TypeName::Array, args)
-                    } else {
-                        initial
-                    }
-                } else {
-                    // No init - create a fresh type variable
-                    self.context.new_variable()
+                let initial = loop_expr.init.as_ref().map(|init| self.infer_expression(init)).transpose()?;
+                let loop_var_type = match &initial {
+                    Some(ty) => self.loop_parameter_type(ty.apply(&self.context)),
+                    None => self.context.new_variable(),
                 };
-
                 // Futhark restriction: loop parameters cannot be functions
                 let resolved_loop_var = loop_var_type.apply(&self.context);
                 if as_arrow(&resolved_loop_var).is_some() {
@@ -3370,6 +3445,15 @@ impl<'a> TypeChecker<'a> {
 
                 // Type check the body - its type must match the loop variable type
                 let body_type = self.infer_expression(&loop_expr.body)?;
+                let result = match initial {
+                    Some(seed) => self.loop_result_type(
+                        loop_var_type.apply(&self.context),
+                        &body_type.apply(&self.context),
+                        &seed.apply(&self.context),
+                        loop_expr.body.h.span,
+                    )?,
+                    None => loop_var_type.clone(),
+                };
                 self.context.unify(&body_type, &loop_var_type).map_err(|e| {
                     err_type_at!(
                         loop_expr.body.h.span,
@@ -3382,7 +3466,7 @@ impl<'a> TypeChecker<'a> {
                 self.scope_stack.pop_scope();
 
                 // The loop returns the loop variable type
-                Ok(loop_var_type)
+                Ok(result)
             }
 
             ExprKind::Match(match_expr) => {

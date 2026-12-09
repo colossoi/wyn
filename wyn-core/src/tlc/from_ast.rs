@@ -1397,7 +1397,7 @@ impl<'a> Transformer<'a> {
             // No accumulator - use unit
             self.mk_term(Type::Constructed(TypeName::Unit, vec![]), span, TermKind::UnitLit)
         });
-        let acc_ty = ty.clone();
+        let acc_ty = Self::type_of(&loop_expr.pattern.h);
 
         // Build loop_var and init_bindings from the pattern
         let (loop_var, loop_var_ty, init_bindings) =

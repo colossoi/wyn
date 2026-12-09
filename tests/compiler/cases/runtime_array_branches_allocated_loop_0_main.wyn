@@ -10,6 +10,15 @@ entry allocated_loop_0_main(allocated_loop_0_n: i32) []i32 =
     let start = if length(out)>0 then 1 else 0
     in out[start..length(out)]
 
+entry stepped_window(trips:i32) []i32 =
+  loop a=3..5..=11 for _i<trips do a[1..length(a)]
+
 
 -- Compiler handoff: runtime-sized loop state allocated by replicate.
 -- For allocated_loop_1_n >= 0, expected allocated_loop_1_main(3) = [0,1,2] and allocated_loop_1_main(0) = [].
+
+entry choice(n:i32,b:bool) []i32 =
+  loop a=iota(n) for _i<2 do if b then a[1..length(a)] else a
+
+entry pair(n:i32,trips:i32) []i32 =
+  let (r,_) = loop (a,k)=(iota(n),0) for _i<trips do (a[1..length(a)],k+1) in r

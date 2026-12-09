@@ -1,0 +1,6 @@
+--! command = "check"
+--! exit = 1
+--! errors = ["Type error: Entry point 'wrong' return type mismatch"]
+
+entry wrong(trips:i32) [3]i32 =
+  loop a=iota(2) for _i<trips do a[1..length(a)]

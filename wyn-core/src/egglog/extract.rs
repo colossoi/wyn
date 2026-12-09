@@ -65,6 +65,7 @@ pub(super) struct PhysicalPlan {
     pub(super) branch_axes: LookupMap<i64, std::collections::BTreeMap<usize, JoinAxis>>,
     pub(super) loop_initial: LookupMap<i64, TermId>,
     pub(super) invariant_axes: LookupSet<(i64, usize)>,
+    pub(super) range_loops: LookupMap<i64, Vec<TermId>>,
     pub(super) loop_capacities: LookupMap<(i64, usize), TermId>,
     pub(super) spaces: LookupMap<TermId, TermId>,
     pub(super) output_width: LookupSet<TermId>,
@@ -126,6 +127,7 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
             region_sort.clone(),
             symbol_sort.clone(),
             domain_sort.clone(),
+            sort("Dimensions")?.clone(),
             sort("ShapeSource")?.clone(),
             sort("PublishedAxis")?.clone(),
             sort("LaneSchedule")?.clone(),
@@ -292,6 +294,9 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
     }
     for ([s], v) in mappings(graph, "LoopShapeInitial")? {
         plan.loop_initial.insert(num(s), extract(v, expr_sort.clone())?);
+    }
+    for [s, path] in facts(graph, "RangeLoop")? {
+        plan.range_loops.entry(num(s)).or_default().push(extract(path, sort("Dimensions")?.clone())?);
     }
     for [s, d] in facts(graph, "InvariantAxis")? {
         plan.invariant_axes.insert((num(s), index(d)?));

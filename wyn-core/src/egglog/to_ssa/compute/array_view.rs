@@ -107,6 +107,12 @@ impl Shape {
         mut scalar: impl FnMut(&mut FuncBuilder, TermId, Option<TermId>) -> Result<Dimension, OptimizeError>,
     ) -> Result<Self, OptimizeError> {
         let sources = match src.app(sources)? {
+            ("RangeLength", []) => {
+                return Self::from_axes(vec![Dimension {
+                    device: b.array_length(value)?,
+                    capacity: None,
+                }])
+            }
             ("BoundView", []) => {
                 return scope
                     .arrays
@@ -225,6 +231,20 @@ impl ArrayView {
         let shape = Shape::new(width, self.shape.inner().to_vec());
         let start = b.integer_cast(start, &types::u32())?;
         let ty = b.func().value_ref_type(self.data);
+        if ty.array_variant().is_some_and(types::is_array_variant_virtual) {
+            let elem = ty.elem_type().ok_or_else(|| invalid("range element"))?;
+            let first = b.read_item(self.data, start, elem)?;
+            let step = b.project_field(self.data, 1, elem)?;
+            let len = b.integer_cast(shape.outer().device, elem)?;
+            let value = b.push_inst(
+                crate::ssa::types::InstKind::Op {
+                    tag: crate::op::OpTag::ArrayRange { has_step: true },
+                    operands: vec![first, len, step],
+                },
+                ty,
+            )?;
+            return Ok(shape.view(value.into()));
+        }
         if !ty.array_variant().is_some_and(types::is_array_variant_view) {
             let elem = collection_element(&ty).ok_or_else(|| invalid("private slice element"))?;
             let Some(ScalarExpr::U32(cap)) = shape.outer().capacity else {

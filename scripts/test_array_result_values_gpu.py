@@ -51,6 +51,17 @@ def main():
     scan_rows = [list(range(32)), list(range(-16, 16))]
     scans = [[sum(row[:i+1]) + sum(row) + 1 for i in range(32)] for row in scan_rows]
     fixtures = [
+        ("cases/runtime_array_branches_allocated_loop_0_main.wyn", [], {
+            "allocated_loop_0_main": {"allocated_loop_0_main": [2, 3, 4, 5]},
+            "stepped_window": {"stepped_window": [8]},
+            "choice": {"choice": [2, 3, 4, 5]},
+            "pair": {"pair": [2, 3, 4, 5]},
+        }),
+        ("cases/runtime_array_round_trip.wyn", [], {
+            "length_queries_lower_without_materializing_array_elements_0_filtered_length": {
+                "length_queries_lower_without_materializing_array_elements_0_filtered_length": [6, 4, 10],
+            },
+        }),
         ("cases/memory_ir_updates.wyn", [], {
             "keep_original": {"result_0": [9, 7], "result_1": [3, 7]},
             "keep_intermediate": {"result_0": [9, 5], "result_1": [9, 7]},
@@ -111,6 +122,12 @@ def main():
         region_xs = words("region_items", "i", [3, 7], "xs")
         region_loop = region_xs + ["--push-constant", "n:i32=2"]
         runtime_inputs = {
+            "allocated_loop_0_main": ["--push-constant", "allocated_loop_0_n:i32=6"],
+            "stepped_window": ["--push-constant", "trips:i32=1"],
+            "choice": ["--push-constant", "n:i32=6", "--push-constant", "b:u32=1"],
+            "pair": ["--push-constant", "n:i32=6", "--push-constant", "trips:i32=2"],
+            "length_queries_lower_without_materializing_array_elements_0_filtered_length":
+                ["--input", f"xs:{data}"],
             "keep_original": region_xs,
             "keep_intermediate": region_xs,
             "helper_snapshots": region_xs,
