@@ -740,6 +740,12 @@ impl TraversalLowering<'_, '_> {
         let src = self.src;
         scope.region_with(src, body, b, |scope, e, b| {
             let site = event_number(src.dag, e.id)?;
+            if let Some(&buffers) = src.physical.loop_storage.get(&(e.op, site)) {
+                let view = super::array_loop::lower(self, buffers, e, scope, b, bindings)?;
+                let value = view.data;
+                scope.arrays.insert(value, view);
+                return Ok(value);
+            }
             let key = (body, e.op, site, destination.is_some());
             let Some(&action) = src.physical.region_actions.get(&key) else {
                 return scope.event(src, e, b);
@@ -881,9 +887,13 @@ impl TraversalLowering<'_, '_> {
         let write = if let Some((initial, action, roles)) = action {
             let operand = initial;
             let initial = scope.value(b, operand)?;
-            let base = self.allocated_shape(scalars, b, operand, initial, bindings)?;
-            let output_width = base.outer().device;
-            let destination = target.resolve(b, base, bindings)?;
+            let destination = if let Destination::Row(row) = target.destination {
+                row.clone()
+            } else {
+                let shape = self.allocated_shape(scalars, b, operand, initial, bindings)?;
+                target.resolve(b, shape, bindings)?
+            };
+            let output_width = destination.width();
             destination.copy_from(b, initial, scalars.arrays.get(&initial))?;
             let mut side_outputs = Vec::new();
             let aux = Aux::allocate(b, roles, extra.len(), output_width, |b, i| {

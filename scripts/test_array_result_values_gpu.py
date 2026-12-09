@@ -51,6 +51,13 @@ def main():
     scan_rows = [list(range(32)), list(range(-16, 16))]
     scans = [[sum(row[:i+1]) + sum(row) + 1 for i in range(32)] for row in scan_rows]
     fixtures = [
+        ("cases/memory_ir_updates.wyn", [], {
+            "keep_original": {"result_0": [9, 7], "result_1": [3, 7]},
+            "keep_intermediate": {"result_0": [9, 5], "result_1": [9, 7]},
+            "helper_snapshots": {"result_0": [5, 7], "result_1": [9, 7], "result_2": [3, 7]},
+            "row_snapshots": {"result_0": [9, 7], "result_1": [3, 7]},
+            "produced_snapshots": {"result_0": [9, 8], "result_1": [4, 8]},
+        }),
         ("cases/product_column_shape.wyn", [], {
             "product_column_shape": {"product_column_shape": 28},
             "product_and_scalar": {"result_0": [[-3, -2], [10, 11]], "result_1": 3},
@@ -104,6 +111,11 @@ def main():
         region_xs = words("region_items", "i", [3, 7], "xs")
         region_loop = region_xs + ["--push-constant", "n:i32=2"]
         runtime_inputs = {
+            "keep_original": region_xs,
+            "keep_intermediate": region_xs,
+            "helper_snapshots": region_xs,
+            "row_snapshots": region_xs,
+            "produced_snapshots": region_xs,
             "product_and_scalar": words("mixed_xs", "i", [-3, 10], "xs"),
             "product_column_shape": words("column_xs", "i", [-3, 10], "xs")
                                     + words("column_row", "i", [7, 8, 9], "row")

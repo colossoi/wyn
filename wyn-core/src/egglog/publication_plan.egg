@@ -238,11 +238,18 @@
 (rule ((ReturnedArrayEvent body (Result (Ev s) 0) op) (WritesWithinResult op)) ((set (RegionActionFor body op s (IntoDestination)) (FillDestination))) :ruleset publication-planning)
 (rule ((ReturnedArrayEvent body (Result (Ev s) 0) op) (= op (Choose a b))) ((set (RegionActionFor body op s (IntoDestination)) (FillDestination))) :ruleset publication-planning)
 
+; Loop capacities bound live cells throughout the loop, including zero trips.
+(relation LoopState (i64 Binder Region Expr Expr))
+(relation LoopBodyOf (Operation Binder Region))
+(rule ((= op (ForRange acc (Bind i (TyI32)) body))) ((LoopBodyOf op acc body)) :ruleset publication-planning)
+(rule ((= op (WhileLoop acc cond body))) ((LoopBodyOf op acc body)) :ruleset publication-planning)
+(rule ((= ev (Eval (Ev site) op args ts)) (LoopBodyOf op acc body) (= body (RegionDef es os r)))
+      ((LoopState site acc body (vec-get args 0) r)) :ruleset publication-planning)
 ; Scratch uses the initial capacity in every axis. WritesWithinResult bounds
 ; writes by the producer's live rectangle. Equal live axes therefore fit even
 ; when the initial array has unused capacity.
 (relation LoopResultTraversal (Operation i64 Operation Expr Expr Expr i64))
-(rule ((= e (Eval (Ev site) op args ts)) (= op (ForRange (Bind sym t) (Bind i (TyI32)) body))
+(rule ((= e (Eval (Ev site) op args ts)) (LoopBodyOf op (Bind sym t) body)
        (RegularArrayType t) (CollectionRank t rank) (= body (RegionDef es os result))
        (ReturnedArrayEvent body result producer) (WritesWithinResult producer) (= init (vec-get args 0)))
       ((LoopResultTraversal op site producer result init (Param sym t) rank)) :ruleset publication-planning)
@@ -253,19 +260,24 @@
 (rule ((LoopAxesPrefix op site producer d) (InvariantAxis site d))
       ((LoopAxesPrefix op site producer (+ d 1))) :ruleset publication-planning)
 (rule ((LoopResultTraversal op site producer r init acc rank) (LoopAxesPrefix op site producer rank))
-      ((ArrayLoopDestination op site producer)) :ruleset publication-planning)
+      ((ArrayLoopDestination op site producer) (WritesWithinResult op)
+       (ShapeSuffix (Result (Ev site) 0) 0 init 0)
+       (OuterExtentFrom (Result (Ev site) 0) init)) :ruleset publication-planning)
 ; Both buffers inherit the initial array's capacity, including zero trips.
 (datatype LoopBuffer (InitializedFrom Expr) (ScratchLike Expr))
-(datatype LoopStorage (CopyBack LoopBuffer LoopBuffer))
-(function LoopStorageFor (Operation i64 Operation) LoopStorage :no-merge)
+(datatype LoopStorage (CopyBack LoopBuffer LoopBuffer) (UpdateCarry LoopBuffer Expr))
+(function LoopStorageFor (Operation i64 Operation) LoopStorage :merge old)
+; The final write reads its scalar operands before storing. No pending lane
+; or later event can observe the former contents of the owned carry.
+(rule ((ArrayLoopDestination op site producer) (LoopResultTraversal op site producer r init acc rank)
+       (LoopBodyOf op binder body) (= r (Result id 0)) (TerminalOutput body id 0)
+       (= producer (ApplyWrites (LinearWidth (ExplicitWidth (I32 1))) (vec-empty) (vec-empty) acc
+                                (ReplaceAt (BoundValue key) (BoundValue item))))
+       (= t (TypeOf item)) (RegisterValueType t))
+      ((set (LoopStorageFor op site producer) (UpdateCarry (InitializedFrom init) acc))) :ruleset publication-planning)
+(ruleset copy-back-loops)
 (rule ((ArrayLoopDestination op site producer) (LoopResultTraversal op site producer r init acc rank))
-      ((set (LoopStorageFor op site producer) (CopyBack (InitializedFrom init) (ScratchLike init)))) :ruleset publication-planning)
-; Loop capacities bound live cells throughout the loop, including zero trips.
-(relation LoopState (i64 Binder Region Expr Expr))
-(rule ((= ev (Eval (Ev site) (ForRange acc i body) args ts)) (= body (RegionDef es os r)))
-      ((LoopState site acc body (vec-get args 0) r)) :ruleset publication-planning)
-(rule ((= ev (Eval (Ev site) (WhileLoop acc cond body) args ts)) (= body (RegionDef es os r)))
-      ((LoopState site acc body (vec-get args 0) r)) :ruleset publication-planning)
+      ((set (LoopStorageFor op site producer) (CopyBack (InitializedFrom init) (ScratchLike init)))) :ruleset copy-back-loops)
 ; The control-flow signature is fixed before either arm or backedge is emitted.
 (relation ConstantJoinAxis (i64 i64 i64))
 (relation JoinArmLengthsMaxCapacity (i64 i64))
@@ -350,7 +362,7 @@
       ((set (ArrayDimension p 0) (I32 n)) (set (FixedAxisCapacity p 0) n)) :ruleset publication-planning)
 (rule ((FixedCarryField site i n) (= p (TupleProj ft (Result (Ev site) 0) i)))
       ((set (ArrayDimension p 0) (I32 n))) :ruleset publication-planning)
-(run-schedule (saturate (seq value-types collection-semantics row-shapes array-shapes publication-planning)) (saturate ranked-domains) (saturate publication-planning))
+(run-schedule (run destination-boundaries) (saturate (seq value-types collection-semantics row-shapes array-shapes publication-planning)) (saturate ranked-domains) (saturate publication-planning))
 
 ; Export a complete extent vector, retaining common axes of structure-of-arrays values.
 (function AxisPrefix (Expr i64) Exprs :no-merge)
@@ -426,8 +438,8 @@
       ((CapacityView (Result id 0))) :ruleset allocation-sources)
 (rule ((= e (Eval id (Choose (RegionDef a b y) (RegionDef c d n)) args ts))
        (CapacityView y) (CapacityView n)) ((CapacityView (Result id 0))) :ruleset allocation-sources)
-(rule ((ArrayLoopDestination op s producer) (= init (LoopShapeInitial s)) (CapacityView init))
-      ((CapacityView (Result (Ev s) 0))) :ruleset allocation-sources)
+(rule ((ArrayLoopDestination op s producer) (LoopState s (Bind sym t) body init r) (CapacityView init))
+      ((CapacityView (Result (Ev s) 0)) (CapacityView (Param sym t)) (ProducedView (Param sym t))) :ruleset allocation-sources)
 (rule ((AllocatesSeries site op field rank) (= e (Eval (Ev site) op args ts))
        (RegularArrayType (vec-get ts 0))) ((ProducedView (Result (Ev site) 0))) :ruleset allocation-sources)
 (rule ((= p (TupleProj ft (Tuple t fields) i)) (< i (vec-length fields)) (CapacityView (vec-get fields i)))
@@ -661,3 +673,4 @@
        (= (BufferResult fields) (NestedStorageFor op site)))
       ((set (RegionActionFor r op site (AsValue)) (AllocateBuffer fields))) :ruleset buffer-results)
 (run-schedule (run private-results) (saturate buffer-results))
+(run copy-back-loops 1)

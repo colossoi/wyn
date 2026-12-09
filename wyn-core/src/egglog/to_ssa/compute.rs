@@ -15,7 +15,7 @@ use crate::interface::results::result_layout_with_storage;
 use crate::interface::{BindingExposure, EntryOutputKind};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::layout::storage_value_type;
-use crate::ssa::types::{ConstantValue, Terminator, ValueRef};
+use crate::ssa::types::{Terminator, ValueRef};
 use crate::types::rectangular_axes;
 use crate::types::{self, Type, TypeExt, TypeName};
 use crate::{BindingRef, EntryId, LookupMap, ResourceAccess};
@@ -248,7 +248,7 @@ pub(super) fn lower(
     for &event in &schedule.events {
         let site = event_number(src.dag, event.id)?;
         if let Some(&buffers) = src.physical.loop_storage.get(&(event.op, site)) {
-            let view = array_loop::lower(&lowering, buffers, event, &scalars, &mut builder, &bindings)?;
+            let view = array_loop::lower(&lowering, buffers, event, &mut scalars, &mut builder, &bindings)?;
             let value = view.data;
             scalars.arrays.insert(value, view);
             scalars.results.insert(site, value);

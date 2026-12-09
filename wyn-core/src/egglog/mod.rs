@@ -92,6 +92,7 @@ pub enum ScalarOptimization {
 }
 
 pub fn fuse(mut program: Program<Imported>) -> Result<Program<Fused>, OptimizeError> {
+    program.graph.parse_and_run_program(None, include_str!("input_updates.egg"))?;
     program.graph.parse_and_run_program(None, include_str!("loop_dependencies.egg"))?;
     program.graph.parse_and_run_program(None, include_str!("row_shapes.egg"))?;
     program.graph.parse_and_run_program(None, include_str!("array_shapes.egg"))?;

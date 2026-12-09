@@ -203,6 +203,7 @@
 
 (relation ViewSliceBuiltin (i64))
 (relation RecordUpdateBuiltin (i64))
+(relation ArrayUpdateBuiltin (i64))
 (relation TextureLoadBuiltin (i64))
 (relation LoopCarryBinder (SymbolId))
 (relation ArrayViewOf (Expr SymbolId))

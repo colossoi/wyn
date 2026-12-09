@@ -16,6 +16,7 @@ use crate::ast::{Span, TypeName};
 use crate::builtins;
 use crate::map_in_place;
 use crate::timing;
+use crate::types::{strip_existentials, TypeExt};
 use crate::{LookupMap, LookupSet};
 use crate::{SymbolId, SymbolTable};
 use polytype::Type;
@@ -207,15 +208,15 @@ fn collect_function_values(term: &Term, out: &mut LookupSet<SymbolId>) {
     }
 }
 
-/// True if `term` contains a SOAC, an explicit array producer, or a `length` / `#[scratch]`
-/// operation. All must be visible in the caller so egglog can build complete
-/// producer/use edges and derive dispatch extents without interprocedural
-/// summaries.
+/// Expose producers, array views, updates, and extent queries in the caller
+/// so egglog can see their storage and producer/use relationships.
 pub(super) fn contains_array_work<C: Payload, S: Payload>(term: &Term<C, S>) -> bool {
-    if matches!(&term.kind, TermKind::Soac(_) | TermKind::ArrayExpr(_)) {
+    if matches!(&term.kind, TermKind::Soac(_) | TermKind::ArrayExpr(_))
+        || (matches!(&term.kind, TermKind::Index { .. }) && strip_existentials(&term.ty).is_array())
+    {
         return true;
     }
-    if is_array_shape_intrinsic_call(term) {
+    if is_array_work_intrinsic_call(term) {
         return true;
     }
     let mut found = false;
@@ -227,17 +228,19 @@ pub(super) fn contains_array_work<C: Payload, S: Payload>(term: &Term<C, S>) -> 
     found
 }
 
-fn is_array_shape_intrinsic_call<C: Payload, S: Payload>(term: &Term<C, S>) -> bool {
+fn is_array_work_intrinsic_call<C: Payload, S: Payload>(term: &Term<C, S>) -> bool {
     let TermKind::App { func, args } = &term.kind else {
         return false;
     };
-    if args.len() != 1 {
-        return false;
-    }
     let TermKind::Var(super::VarRef::Builtin { id, .. }) = &func.kind else {
         return false;
     };
-    *id == builtins::catalog().known().length || *id == builtins::catalog().known().scratch_annotation
+    let known = builtins::catalog().known();
+    match args.len() {
+        1 => *id == known.length || *id == known.scratch_annotation,
+        3 => *id == known.array_with || *id == known.array_with_in_place || *id == known.slice,
+        _ => false,
+    }
 }
 
 /// Expose constant bodies before selecting helpers that contain array work.

@@ -760,7 +760,7 @@ fn specialized_hof_preserves_consuming_data_param_diet() {
 fn specialized_hof_preserves_diet_order_and_return_with_captures() {
     let program = crate::test_pipeline::compile_thru_static_index(
         "def apply(left:[4]i32,f:i32 -> i32,a:*[4]i32) *[4]i32 =
-         a with [0]=f(left[0])
+         loop acc=a for i<f(left[0]) do acc
          entry main(xs:*[4]i32,ys:[4]i32,bias:i32) [4]i32 =
          apply(ys,|x|x+bias,xs)",
     );

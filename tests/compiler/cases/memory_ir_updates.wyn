@@ -8,3 +8,18 @@
 entry updated_scalar(xs:[]i32,i:i32,v:i32) []i32 = xs with [i]=v
 entry updated_row(xs:[][2]i32,i:i32) [][2]i32 = xs with [i]=[7i32,9i32]
 entry updated_slice(xs:[]i32,i:i32) []i32 = xs[1..length(xs)] with [i]=42i32
+entry keep_original(xs:[]i32) ([]i32,[]i32) = (xs with [0]=9i32,xs)
+entry keep_intermediate(xs:[]i32) ([]i32,[]i32) =
+  let first = xs with [0]=9i32 in (first with [1]=5i32,first)
+
+def replace_first(xs:[]i32,v:i32) []i32 = xs with [0]=v
+def replace_again(xs:[]i32) []i32 = replace_first(xs,5i32)
+entry helper_snapshots(xs:[]i32) ([]i32,[]i32,[]i32) =
+  let first = replace_first(xs,9i32) in (replace_again(first),first,xs)
+
+def input_row(xs:[][2]i32,i:i32) [2]i32 = xs[i]
+entry row_snapshots(xs:[][2]i32) ([2]i32,[2]i32) =
+  let row = input_row(xs,0) in (replace_first(row,9i32),row)
+
+entry produced_snapshots(xs:[]i32) ([]i32,[]i32) =
+  let first = map(|x|x+1,xs) in (replace_first(first,9i32),first)

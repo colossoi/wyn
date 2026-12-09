@@ -310,14 +310,8 @@ impl<'a> ScalarScope<'a> {
                 b.switch_to_block(merge)?;
                 return Ok(result);
             }
-            (("ForRange", [acc, index, body]), [init, bound]) => {
-                let (symbol, ty) = src.binder(*index)?;
-                let cond = LoopCondition::Bound(symbol, ty, *bound);
-                return self.scalar_loop(src, b, site, *acc, *init, *body, cond);
-            }
-            (("WhileLoop", [acc, condition, body]), [init]) => {
-                let cond = LoopCondition::Region(*condition);
-                return self.scalar_loop(src, b, site, *acc, *init, *body, cond);
+            (("ForRange" | "WhileLoop", _), _) => {
+                return self.lower_loop(src, b, event, &args, |scope, body, b| scope.region(src, body, b));
             }
             ((op, _), _) => {
                 return Err(OptimizeError::Output(format!(
@@ -363,16 +357,25 @@ impl<'a> ScalarScope<'a> {
         }
     }
 
-    fn scalar_loop(
+    pub(super) fn lower_loop(
         &mut self,
         src: &Decode<'_>,
         b: &mut FuncBuilder,
-        site: i64,
-        binder: TermId,
-        init: ValueRef,
-        body: TermId,
-        condition: LoopCondition,
+        event: Event,
+        args: &[ValueRef],
+        step: impl FnOnce(&mut Self, TermId, &mut FuncBuilder) -> Result<ValueRef, OptimizeError>,
     ) -> Result<ValueRef, OptimizeError> {
+        let site = event_number(src.dag, event.id)?;
+        let (binder, init, body, condition) = match (src.app(event.op)?, args) {
+            (("ForRange", [acc, index, body]), [init, bound]) => {
+                let (symbol, ty) = src.binder(*index)?;
+                (*acc, *init, *body, LoopCondition::Bound(symbol, ty, *bound))
+            }
+            (("WhileLoop", [acc, predicate, body]), [init]) => {
+                (*acc, *init, *body, LoopCondition::Region(*predicate))
+            }
+            _ => return Err(invalid("loop operands")),
+        };
         let planned_initial = src
             .physical
             .loop_initial
@@ -479,7 +482,7 @@ impl<'a> ScalarScope<'a> {
             _ => return Err(invalid("scalar loop condition")),
         };
         blocks.enter_body(b, cond)?;
-        let next = scope.region(src, body, b)?;
+        let next = step(&mut scope, body, b)?;
         blocks.enter_continuing(b)?;
         let mut back = vec![next];
         if let Some(i) = index {
