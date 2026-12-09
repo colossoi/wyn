@@ -69,6 +69,7 @@ pub(super) struct PhysicalPlan {
     pub(super) live_shapes: LookupMap<TermId, TermId>,
     pub(super) published_axes: LookupMap<(TermId, usize), TermId>,
     pub(super) returned_fields: LookupMap<TermId, std::collections::BTreeMap<usize, TermId>>,
+    pub(super) column_paths: LookupMap<(TermId, usize), Vec<usize>>,
     pub(super) direct_rows: LookupMap<(TermId, i64, usize), usize>,
     pub(super) branch_destinations: LookupMap<(TermId, i64), TermId>,
     pub(super) allocation_tails: LookupMap<(i64, usize, usize), TermId>,
@@ -376,6 +377,17 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
             (num(s), index(f)?, index(rank)?),
             extract(axes, axes_sort.clone())?,
         );
+    }
+    for ([op, field], path) in mappings(graph, "ColumnPath")? {
+        let path = graph
+            .value_to_container::<egglog_engine::sort::VecContainer>(path)
+            .ok_or_else(|| invalid("column path"))?
+            .data
+            .iter()
+            .copied()
+            .map(index)
+            .collect::<Result<Vec<_>, _>>()?;
+        plan.column_paths.insert((extract(op, op_sort.clone())?, index(field)?), path);
     }
     for ([op, s, step], f) in mappings(graph, "DirectRowField")? {
         plan.direct_rows.insert((extract(op, op_sort.clone())?, num(s), index(f)?), index(step)?);

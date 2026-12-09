@@ -518,6 +518,29 @@ fn rectangular_results_keep_extents_in_axis_order() {
     }
 }
 #[test]
+fn empty_product_rows_publish_every_axis_in_order() {
+    for (middle, last) in [("0", "n"), ("n", "0")] {
+        let source = format!(
+            "entry main(xs:[5]i32,n:i32) ([][][][](i32,bool),[]i32) =
+               (map(|x|map(|i|if x>0
+                  then map(|j|map(|k|(x+i+j,k==j),iota({last})),iota({middle}))
+                  else map(|j|map(|k|(x-i-j,k==i),iota({last})),iota({middle})),iota(2)),xs),
+                iota(n))"
+        );
+        let artifact = compile(&source);
+        let [rows, width] = artifact.interface.source_results.as_slice() else {
+            panic!("two results")
+        };
+        let [n] = width.shape.expressions() else {
+            panic!("one runtime width")
+        };
+        let fixed = |n| Expr::Scalar(host::ScalarExpr::U32(n));
+        let (b, c) = if middle == "0" { (fixed(0), n.clone()) } else { (n.clone(), fixed(0)) };
+        assert_eq!(rows.shape.expressions(), &[fixed(5), fixed(2), b, c]);
+    }
+}
+
+#[test]
 fn forwarding_a_dynamic_rectangular_input_retains_each_supplied_axis() {
     let artifact = compile("entry main(xs:[][][]i32) [][][]i32=xs");
     let axes = artifact.interface.source_results[0].shape.expressions();

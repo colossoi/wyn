@@ -12,7 +12,7 @@
 (let $out (HostOutput $logical (InterleavedOutput (TypeRef 1) (Ev 1))))
 (let $input (RegionDef (set-empty) (set-empty) $value))
 (let $copy (HostOutput $input (InterleavedOutput (TypeRef 1) (Ev 2))))
-(run-schedule (saturate output-layout))
+(run-schedule (saturate output-layout) original-row-steps (saturate (seq output-layout value-reads)) choose-field-writers place-backed-fields copy-fields (saturate output-layout) copy-rows (saturate output-layout))
 (let $direct (Eval (Ev 1) (Screma $w $xs (vec-empty) (vec-empty) (vec-of $row)) (vec-empty) (vec-of (TypeRef 1))))
 (check (= $out (RegionDef (set-of $direct) (set-empty) (Result (Ev 1) 0))))
 (check (= (PlannedEntry $entry) (EntryDef "test" (KernelBody "test" (vec-empty) (vec-empty) $out))))

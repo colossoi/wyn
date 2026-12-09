@@ -9,3 +9,32 @@
 -- Public results must pack product elements inside nested array layouts.
 entry nested_products(xs:[]i32,n:i32) [][](i32,bool) =
   map(|x|map(|i|(x+i,i%2==0),iota(n)),xs)
+
+entry product_cube(xs:[]i32,m:i32,n:i32) [][][](i32,bool) =
+  map(|x|map(|j|map(|k|(100*x+10*j+k,k==j),iota(n)),iota(m)),xs)
+
+entry product_hypercube(xs:[]i32,l:i32,m:i32,n:i32) [][][][](i32,bool) =
+  map(|x|map(|i|map(|j|map(|k|(1000*x+100*i+10*j+k,k==j),iota(n)),iota(m)),iota(l)),xs)
+
+entry paired(xs:[]i32,m:i32,n:i32) ([][][](i32,bool),i32) =
+  (map(|x|map(|j|map(|k|(100*x+10*j+k,k==j),iota(n)),iota(m)),xs), reduce((+),0,xs))
+
+entry branch_rows(xs:[]i32,m:i32,n:i32) [][][](i32,bool) =
+  map(|x|if x>0
+         then map(|j|map(|k|(x,k==j),iota(n)),iota(m))
+         else map(|j|map(|k|(k,j==0),iota(n)),iota(m)),xs)
+
+entry shared_pairs(xs:[]i32) ([](i32,bool),[](i32,bool)) =
+  let pairs = map(|x|(x,x>0),xs) in (pairs,pairs)
+
+entry branched_product(xs:[]i32,a:i32,b:i32,c:i32) ([][][][](i32,bool),i32) =
+  (map(|x|map(|i|if x>0
+                then map(|j|map(|k|(x+i+j,k==j),iota(c)),iota(b))
+                else map(|j|map(|k|(x-i-j,k==i),iota(c)),iota(b)),iota(a)),xs),
+   reduce((+),0,xs))
+entry shared_cube(xs:[]i32,m:i32,n:i32) ([][][](i32,bool),i32) =
+ let cube = map(|x|map(|j|map(|k|(100*x+10*j+k,k==j),iota(n)),iota(m)),xs)
+ in (cube, cube[0][0][0].0)
+entry shared_nested(xs:[]i32,m:i32,n:i32) ([][][](i32,(bool,i32)),i32) =
+ let cube = map(|x|map(|j|map(|k|(100*x+10*j+k,(k==j,x-k)),iota(n)),iota(m)),xs)
+ in (cube, (cube[0][0][0].1).1)

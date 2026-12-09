@@ -672,7 +672,7 @@ enum Items {
         outer: Dimension,
         tail: Vec<Dimension>,
     },
-    Views(Vec<ArrayView>),
+    Views(Vec<ArrayView>, Vec<Vec<usize>>),
 }
 enum Publication<'a> {
     LocalFinal(PlaceId),
@@ -695,7 +695,7 @@ impl Publication<'_> {
         match self {
             Self::Each {
                 direct_step: Some(i),
-                items: Items::Views(views),
+                items: Items::Views(views, _),
                 ..
             } if *i == step => views.first(),
             _ => None,
@@ -882,7 +882,18 @@ impl TraversalLowering<'_, '_> {
                     };
                     views.push(view);
                 }
-                Ok(Items::Views(views))
+                let paths = (0..views.len())
+                    .map(|i| {
+                        src.physical.column_paths.get(&(op, i)).cloned().unwrap_or_else(|| {
+                            if views.len() == 1 {
+                                vec![]
+                            } else {
+                                vec![i]
+                            }
+                        })
+                    })
+                    .collect();
+                Ok(Items::Views(views, paths))
             })?);
         }
 
@@ -968,7 +979,7 @@ impl TraversalLowering<'_, '_> {
         for output in outputs {
             match output {
                 Publication::Each {
-                    items: Items::Views(views),
+                    items: Items::Views(views, _),
                     cursor,
                     ..
                 } => {
@@ -1467,7 +1478,7 @@ impl Traversal<'_> {
                             let target = WriteTarget::Local(*place).element(b, position, element)?;
                             store_value(b, target, value, |v| lane.scope.scalars.arrays.get(&v))?;
                         }
-                        Items::Views(views) => {
+                        Items::Views(views, paths) => {
                             if views.len() > 1 && b.func().value_ref_type(value).is_array() {
                                 let columns = views
                                     .iter()
@@ -1476,10 +1487,10 @@ impl Traversal<'_> {
                                             .ok_or_else(|| invalid("array field destination"))
                                     })
                                     .collect::<Result<Vec<_>, _>>()?;
-                                columns[0].shape.clone().view(value).split_rows(b, &columns)?;
+                                columns[0].shape.clone().view(value).split_rows(b, &columns, paths)?;
                             } else {
                                 for (i, view) in views.iter().enumerate() {
-                                    let item = if views.len() == 1 { value } else { b.field(value, i)? };
+                                    let item = b.field_path(value, &paths[i])?;
                                     view.write(b, position, item, |v| lane.scope.scalars.arrays.get(&v))?;
                                 }
                             }

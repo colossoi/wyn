@@ -149,7 +149,11 @@
 (sort OutputFieldLayouts (Vec OutputFieldLayout))
 (datatype OutputLayout (InterleavedOutput Type EventId) (ProductLayout Type OutputFieldLayouts))
 (relation EntryOutputLayout (String Region OutputLayout))
+(function ColumnPath (Operation i64) Dimensions :no-merge)
 (function PlannedEntry (Entry) Entry :no-merge)
+(function RowSite (Region) EventId :merge old)
+(function OutputRowType (Type) Type :no-merge)
+(relation ShapeCallbackBody (Expr Binders Region))
 (relation ColumnarSeries (Expr EventId Operation Publication))
 
 (sort AxisMappings (Vec Dimensions))

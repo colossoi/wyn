@@ -115,8 +115,17 @@ pub fn place_with_cost_model(
         program.graph.parse_and_run_program(None, "(GeneratedStages)")?;
     }
     if program.graph.get_size("EntryOutputLayout") != 0 {
-        program.graph.parse_and_run_program(None, concat!(include_str!("output_layout.egg"),
-            "(run-schedule (saturate output-layout) (saturate (seq value-types loop-dependencies active-dependencies)))"))?;
+        program.graph.parse_and_run_program(
+            None,
+            concat!(
+                include_str!("value_reads.egg"),
+                include_str!("output_layout.egg"),
+                "(run-schedule (saturate output-layout) original-row-steps
+                           (saturate (seq output-layout value-reads)) choose-field-writers place-backed-fields copy-fields
+                           (saturate output-layout) copy-rows (saturate output-layout)
+                           (saturate (seq value-types loop-dependencies active-dependencies)))"
+            ),
+        )?;
     }
     Ok(program.advance(|_| Placed))
 }

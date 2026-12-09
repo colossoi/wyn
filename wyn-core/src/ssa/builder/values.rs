@@ -115,6 +115,17 @@ impl FuncBuilder {
             .into())
     }
 
+    pub(crate) fn field_path(
+        &mut self,
+        mut value: ValueRef,
+        path: &[usize],
+    ) -> Result<ValueRef, BuilderError> {
+        for &index in path {
+            value = self.field(value, index)?;
+        }
+        Ok(value)
+    }
+
     pub(crate) fn field(&mut self, value: ValueRef, i: usize) -> Result<ValueRef, BuilderError> {
         let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) =
             self.func().value_ref_type(value)

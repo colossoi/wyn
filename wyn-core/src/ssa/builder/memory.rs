@@ -120,7 +120,14 @@ impl FuncBuilder {
                     })?;
                     storage.push((self.allocate_local(n, &elem)?, elem));
                 }
-                self.copy_product_rows(value, width, fields.len(), |b, j, i| {
+                if !matches!(collection_element(ty), Some(Type::Constructed(TypeName::Tuple(_), items)) if items.len() == fields.len())
+                {
+                    return Err(BuilderError::InvalidOperand(
+                        "expected matching product fields".into(),
+                    ));
+                }
+                let paths = (0..fields.len()).map(|i| vec![i]).collect::<Vec<_>>();
+                self.copy_product_rows(value, width, &paths, |b, j, i| {
                     let (place, elem) = &storage[i];
                     b.place_index(*place, j, elem)
                 })?;
@@ -168,21 +175,16 @@ impl FuncBuilder {
         &mut self,
         source: ValueRef,
         width: ValueRef,
-        columns: usize,
+        paths: &[Vec<usize>],
         mut destination: impl FnMut(&mut Self, ValueRef, usize) -> Result<PlaceId, BuilderError>,
     ) -> Result<(), BuilderError> {
         let row = collection_element(&self.func().value_ref_type(source))
             .ok_or_else(|| BuilderError::InvalidOperand("expected product array".into()))?;
-        if !matches!(&row, Type::Constructed(TypeName::Tuple(_), fields) if fields.len() == columns) {
-            return Err(BuilderError::InvalidOperand(
-                "expected matching product fields".into(),
-            ));
-        }
         self.serial_range(width, |b, j| {
             let item = b.read_item(source, j, &row)?;
-            for i in 0..columns {
+            for (i, path) in paths.iter().enumerate() {
                 let dest = destination(b, j, i)?;
-                let field = b.field(item, i)?;
+                let field = b.field_path(item, path)?;
                 b.store(dest, field)?;
             }
             Ok(())

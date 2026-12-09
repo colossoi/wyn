@@ -328,11 +328,12 @@ impl ArrayView {
         &self,
         b: &mut FuncBuilder,
         columns: &[ArrayView],
+        paths: &[Vec<usize>],
     ) -> Result<(), OptimizeError> {
         let ty = b.func().value_ref_type(self.data);
         if self.shape.rank() == 1 || ty.array_variant().is_some_and(types::is_array_variant_view) {
             let width = self.shape.cells(b)?;
-            return Ok(b.copy_product_rows(self.data, width, columns.len(), |b, j, i| {
+            return Ok(b.copy_product_rows(self.data, width, paths, |b, j, i| {
                 b.element_place(columns[i].data, j)
             })?);
         }
@@ -341,7 +342,7 @@ impl ArrayView {
                 .iter()
                 .map(|v| v.row(b, i)?.ok_or_else(|| invalid("product destination row")))
                 .collect::<Result<Vec<_>, _>>()?;
-            self.row(b, i)?.ok_or_else(|| invalid("product source row"))?.split_rows(b, &rows)
+            self.row(b, i)?.ok_or_else(|| invalid("product source row"))?.split_rows(b, &rows, paths)
         })
     }
 }

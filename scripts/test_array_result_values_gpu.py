@@ -59,9 +59,33 @@ def main():
         "row_extents": {"result_0": len(rows), "result_1": [len(row) for row in rows]},
     }
     dense = [i % 31 - 15 for i in range(257)]
+    shared_pairs = [[x, x > 0] for x in inputs]
+    cube = [[100*x + 10*j + k, k == j] for x in inputs for j in range(2) for k in range(3)]
+    hypercube = [[1000*x + 100*i + 10*j + k, k == j]
+                 for x in inputs for i in range(4) for j in range(2) for k in range(3)]
+    branch_shapes = [(2, 3, 4), (2, 0, 4), (2, 3, 0)]
+    branched = {
+        ("branched_product", (a, b, c)): {
+            "result_0": [[x+i+j, k == j] if x > 0 else [x-i-j, k == i]
+                         for x in inputs for i in range(a) for j in range(b) for k in range(c)],
+            "result_1": sum(inputs),
+        }
+        for a, b, c in branch_shapes
+    }
     fixtures = [
         ("cases/memory_ir_boundary_products.wyn", [], {
-            "nested_products": {"nested_products": [[x+i, i % 2 == 0] for x in inputs for i in range(3)]}}),
+            "nested_products": {"nested_products": [[x+i, i % 2 == 0] for x in inputs for i in range(3)]},
+            **branched,
+            "product_cube": {"product_cube": cube},
+            "shared_cube": {"result_0": cube, "result_1": 100 * inputs[0]},
+            "shared_nested": {"result_0": [[100*x+10*j+k, [k == j, x-k]]
+                                         for x in inputs for j in range(2) for k in range(3)],
+                              "result_1": inputs[0]},
+            "paired": {"result_0": cube, "result_1": sum(inputs)},
+            "shared_pairs": {"result_0": shared_pairs, "result_1": shared_pairs},
+            "branch_rows": {"branch_rows": [[x, k == j] if x > 0 else [k, j == 0]
+                                          for x in inputs for j in range(2) for k in range(3)]},
+            "product_hypercube": {"product_hypercube": hypercube}}),
         ("cases/memory_ir_scratch.wyn", [], {"fresh_scratch": {
             "result_0": inputs, "result_1": [x + 1 for x in inputs]}}),
         ("cases/memory_ir_scratch_sized_scratch.wyn", [], {
@@ -170,7 +194,15 @@ def main():
         row_input = words("transport_xs", "i", [10, 20, 30], "xs")
         dense_input = words("dense_input", "i", dense, "xs")
         choices = words("choice_xs", "i", [11, 12], "xs") + words("choice_ys", "i", [21, 22, 23], "ys")
+        cube_inputs = ["--input", f"xs:{data}", "--push-constant", "m:i32=2", "--push-constant", "n:i32=3"]
         runtime_inputs = {
+            "product_cube": cube_inputs,
+            "shared_cube": cube_inputs,
+            "shared_nested": cube_inputs,
+            ("cases/memory_ir_boundary_products.wyn", "paired"): cube_inputs,
+            "branch_rows": cube_inputs,
+            "shared_pairs": ["--input", f"xs:{data}"],
+            "product_hypercube": cube_inputs + ["--push-constant", "l:i32=4"],
             "nested_products": ["--input", f"xs:{data}", "--push-constant", "n:i32=3"],
             "pick": choices + words("choose_false", "i", [0], "c"),
             "first": choices + words("choose_true", "i", [1], "c"),
@@ -229,6 +261,11 @@ def main():
             "ranges": words("dest", "i", [-7]*6) + ["--push-constant", "bias:i32=10"],
             "filtered_packed": words("filtered_arena", "i", [0]*32, "arena") + ["--push-constant", "limit:i32=5"],
         }
+        for a, b, c in branch_shapes:
+            runtime_inputs["branched_product", (a, b, c)] = [
+                "--input", f"xs:{data}", "--push-constant", f"a:i32={a}",
+                "--push-constant", f"b:i32={b}", "--push-constant", f"c:i32={c}",
+            ]
         for target, suffix in (("spirv", "spv"), ("wgsl", "wgsl")):
             for fixture, flags, cases in fixtures:
                 shader = directory / f"array-values.{suffix}"
@@ -239,14 +276,15 @@ def main():
                 if target == "spirv":
                     subprocess.run(["spirv-val", "--target-env", "vulkan1.3", str(shader)],
                                    check=True, timeout=60)
-                for entry, expected_results in cases.items():
+                for case, expected_results in cases.items():
+                    entry = case[0] if isinstance(case, tuple) else case
                     command = [VIZ, "pipeline", str(shader), "--headless", "--no-config",
                                "--entry", entry]
                     for name in expected_results:
                         output = directory / f"{name}.json"
                         output.unlink(missing_ok=True)
                         command += ["--output", f"{name}:{output}"]
-                    command += runtime_inputs.get((fixture, entry), runtime_inputs.get(entry, []))
+                    command += runtime_inputs.get((fixture, case), runtime_inputs.get(case, []))
                     if entry == tuple_entry:
                         command += ["--input", f"projected_tuple_7_xs:{data}"]
                     if entry == scratch_entry:
@@ -256,12 +294,12 @@ def main():
                     run = subprocess.run(command, capture_output=True, text=True, timeout=60)
                     diagnostic = run.stdout + run.stderr
                     if run.returncode or "Validation Error" in diagnostic:
-                        raise RuntimeError(f"{target} {entry}:\n{diagnostic}")
+                        raise RuntimeError(f"{target} {case}:\n{diagnostic}")
                     for name, expected in expected_results.items():
                         result = json.loads((directory / f"{name}.json").read_text(encoding="utf-8"))
                         actual = result["backing_buffer"] if isinstance(result, dict) else result
-                        assert actual == expected, (target, entry, name, actual, expected)
-                    print(f"{target} {entry}: values match", flush=True)
+                        assert actual == expected, (target, case, name, actual, expected)
+                    print(f"{target} {case}: values match", flush=True)
 
 
 if __name__ == "__main__":

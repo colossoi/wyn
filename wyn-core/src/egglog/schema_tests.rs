@@ -4,6 +4,9 @@ use egglog_engine::EGraph;
 fn host_row_layout_only_changes_the_exported_region() {
     let program = concat!(
         include_str!("schema.egg"),
+        include_str!("collection_semantics.egg"),
+        include_str!("loop_dependencies.egg"),
+        include_str!("value_reads.egg"),
         include_str!("output_layout.egg"),
         include_str!("tests/output_layout.egg")
     );

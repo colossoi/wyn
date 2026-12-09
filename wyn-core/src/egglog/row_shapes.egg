@@ -7,7 +7,6 @@
 (relation RowExtentParam (Expr SymbolId))
 (relation PublishedCallback (Event Expr LaneRefs))
 (relation ShapeCallback (Expr))
-(relation ShapeCallbackBody (Expr Binders Region))
 (relation OuterExtentFrom (Expr Expr))
 (relation StaticExtentFrom (Expr Expr))
 (relation RowLiteralIndex (Exprs i64))

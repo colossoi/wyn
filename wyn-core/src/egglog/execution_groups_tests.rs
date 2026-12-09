@@ -7,6 +7,7 @@ fn group_placement_accounts_for_order_and_nested_value_inputs() {
         include_str!("schema.egg"),
         include_str!("loop_dependencies.egg"),
         include_str!("planning_bodies.egg"),
+        include_str!("value_reads.egg"),
         include_str!("execution_groups.egg"),
         r#"
         (let $fixture-op (ConvertTo (TyI32)))
@@ -53,7 +54,7 @@ fn group_placement_accounts_for_order_and_nested_value_inputs() {
         include_str!("active_dependencies.egg"),
         r#"
         (run-schedule (saturate active-dependencies) execution-group-demand (saturate planning-bodies)
-                      (saturate execution-group-legality) execution-group-selection)
+                      (saturate (seq execution-group-legality value-reads)) execution-group-selection)
         (check (= true (PlanningBodyConflict $fixture-prefix)))
         (check (CanPlaceGroupAt $fixture-legal $fixture-members (Ev 1)))
         "#,

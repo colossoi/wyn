@@ -820,6 +820,9 @@ impl Import<'_, '_, '_> {
             do_rebuild: true,
         });
         let region = self.sink.add("RegionDef", (events, orders, result.value))?;
+        let row = self.sink.add("Ev", self.next_event)?;
+        self.next_event += 1;
+        self.sink.set("RowSite", region, row)?;
         for event in child.events {
             self.sink.add("RegionMember", (region, event))?;
         }
@@ -1117,7 +1120,21 @@ impl Import<'_, '_, '_> {
             if let Some(span) = this.source_span(span)? {
                 this.sink.set("EventSpan", id, span)?;
             }
-            Ok((this.ty(target)?, id))
+            let ty = this.ty(target)?;
+            let mut parent = ty;
+            let mut row = types::strip_existentials(target).clone();
+            while let Type::Constructed(TypeName::Array, args) = &mut row {
+                // Array[elem, variant, outer, inner..., region].
+                if args.len() == 4 {
+                    row = args[0].clone();
+                } else {
+                    args.remove(2);
+                }
+                let child = this.ty(&row)?;
+                this.sink.set("OutputRowType", parent, child)?;
+                parent = child;
+            }
+            Ok((ty, id))
         };
         if let [target] = outputs {
             if interleaved(ty, target) {
