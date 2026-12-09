@@ -9,4 +9,4 @@
 --! entry = "score"
 --! result_min_bytes = [4]
 
-entry score(x: i32) i32 = (x * x) + 7
+entry score(xs: [1]i32) [1]i32 = map(|x| (x * x) + 7, xs)

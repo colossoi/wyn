@@ -55,14 +55,8 @@ pub(super) fn count(
         _ => Err(invalid("integer traversal extent")),
     }
 }
-fn apply(op: &str, ty: ScalarType, args: Vec<ScalarExpr>) -> ScalarExpr {
-    ScalarExpr::Apply {
-        op: op.into(),
-        ty,
-        args,
-    }
-}
-fn scalar(ty: &Type) -> Result<ScalarType, OptimizeError> {
+use super::host_scalar::apply;
+pub(super) fn scalar(ty: &Type) -> Result<ScalarType, OptimizeError> {
     match ty {
         Type::Constructed(TypeName::Bool, _) => Ok(ScalarType::Bool),
         Type::Constructed(TypeName::Int(32), _) => Ok(ScalarType::I32),
@@ -86,17 +80,21 @@ fn path(src: &Decode<'_>, mut base: TermId) -> Result<(SymbolId, Vec<usize>), Op
     path.reverse();
     Ok((sym, path))
 }
-fn value(
+pub(super) fn value(
     src: &Decode<'_>,
     params: &[(SymbolId, Type)],
     inputs: &[EntryInput],
     term: TermId,
 ) -> Result<(ScalarExpr, ScalarType), OptimizeError> {
-    let read = |t| value(src, params, inputs, t);
-    let bin = |op, a, b| {
-        let (a, ty) = read(a)?;
-        Ok((apply(op, ty, vec![a, read(b)?.0]), ty))
-    };
+    super::host_scalar::lower(src, &[], term, params, inputs)
+}
+
+pub(super) fn leaf(
+    src: &Decode<'_>,
+    params: &[(SymbolId, Type)],
+    inputs: &[EntryInput],
+    term: TermId,
+) -> Result<(ScalarExpr, ScalarType), OptimizeError> {
     match src.app(term)? {
         ("AxisLength", [array, axis]) => {
             let ("Param", [sym, _]) = src.app(*array)? else {
@@ -119,63 +117,8 @@ fn value(
             };
             Ok((ScalarExpr::Bool(*v), ScalarType::Bool))
         }
-        ("If", [c, a, b]) => {
-            let (a, ty) = read(*a)?;
-            let (b, other) = read(*b)?;
-            if ty != other {
-                return Err(invalid("matching dimension types"));
-            }
-            if a == b {
-                return Ok((a, ty));
-            }
-            let (condition, t) = read(*c)?;
-            if t != ScalarType::Bool {
-                return Err(invalid("boolean dimension predicate"));
-            }
-            Ok((
-                ScalarExpr::If {
-                    condition: Box::new(condition),
-                    yes: Box::new(a),
-                    no: Box::new(b),
-                },
-                ty,
-            ))
-        }
-        ("Eq", [_, a, b]) => Ok((bin("eq", *a, *b)?.0, ScalarType::Bool)),
         ("I32", [n]) => Ok((ScalarExpr::I32(src.number(*n)? as i32), ScalarType::I32)),
         ("F32", [n]) => Ok((ScalarExpr::F32(src.u32(*n)?), ScalarType::F32)),
-        ("Mul", [_, a, b]) => bin("mul", *a, *b),
-        ("Add", [_, a, b]) => bin("add", *a, *b),
-        ("Sub", [_, a, b]) => bin("sub", *a, *b),
-        ("CountCast", [t, x]) => {
-            let (v, from) = read(*x)?;
-            let to = scalar(&src.ty(*t)?)?;
-            let op = match to {
-                ScalarType::I32 => "to-i32",
-                ScalarType::U32 => "to-u32",
-                ScalarType::F32 => "to-f32",
-                _ => return Err(invalid("numeric extent conversion")),
-            };
-            Ok((apply(op, from, vec![v]), to))
-        }
-        ("BinaryValue", [result_ty, op, a, b]) => {
-            let ("Binary", [name]) = src.app(*op)? else {
-                return Err(invalid("extent operator"));
-            };
-            let op = match src.text(*name)? {
-                "/" => "div",
-                "%" => "rem",
-                ">" => "gt",
-                "<" => "lt",
-                ">=" => "ge",
-                "<=" => "le",
-                "!=" => "ne",
-                "==" => "eq",
-                _ => return Err(invalid("extent operator")),
-            };
-            let (v, _) = bin(op, *a, *b)?;
-            Ok((v, scalar(&src.ty(*result_ty)?)?))
-        }
         ("IntLit", [ty, n]) => {
             let ty = scalar(&src.ty(*ty)?)?;
             let n = src.text(*n)?;

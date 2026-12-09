@@ -133,3 +133,11 @@
 (rule ((WitnessLoopCandidate op site body producer buffers) (WitnessReturnedSlot body id 0)
        (WitnessMember body member id arity n) (WitnessSelectedOp member producer))
       ((WitnessCopyBack op site buffers)) :ruleset selected-storage)
+
+; The proof describes a concrete region. Only its selected final writer may
+; consume the host prefix, which uses the existing schedule's first len events.
+(relation WitnessHostCandidate (i64 i64 i64 i64))
+(relation WitnessHostPrefix (i64 i64 i64 i64))
+(rule ((WitnessHostCandidate r end export result) (WitnessReturnedWriter r site)
+       (WitnessMember r member site arity end) (= sites (WitnessSites r)))
+      ((WitnessHostPrefix r (- (set-length sites) 1) export result)) :ruleset selected-storage)

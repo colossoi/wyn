@@ -114,11 +114,11 @@ pub fn place_with_cost_model(
     if topology == PipelineTopologyPolicy::AllowGenerated {
         program.graph.parse_and_run_program(None, "(GeneratedStages)")?;
     }
+    program.graph.parse_and_run_program(None, include_str!("value_reads.egg"))?;
     if program.graph.get_size("EntryOutputLayout") != 0 {
         program.graph.parse_and_run_program(
             None,
             concat!(
-                include_str!("value_reads.egg"),
                 include_str!("output_layout.egg"),
                 "(run-schedule (saturate output-layout) original-row-steps
                            (saturate (seq output-layout value-reads)) choose-field-writers place-backed-fields copy-fields
@@ -189,6 +189,13 @@ pub fn prepare_interfaces(
         "(run-schedule (saturate private-layouts) (saturate private-bounds)
         fixed-capacities domain-capacities view-widths domain-fallback
         private-results (saturate buffer-results) copy-back-loops)",
+    )?;
+    program.graph.parse_and_run_program(
+        None,
+        concat!(
+            include_str!("host_scalar.egg"),
+            "(run-schedule (saturate (seq host-planning value-reads)) capture-defaults host-captures)"
+        ),
     )?;
     extract::plan_storage(&mut program.graph, &mut program.stage.0)?;
     Ok(program.advance(|stage| InterfacesPrepared(stage.0)))

@@ -77,6 +77,10 @@ pub(super) struct TileSchedule {
 #[derive(Default)]
 pub(super) struct PhysicalPlan {
     pub(super) compute_outputs: LookupMap<String, TermId>,
+    pub(super) host_captures: LookupMap<i64, Vec<(usize, TermId, TermId, TermId)>>,
+    pub(super) host_prefixes: LookupMap<TermId, (usize, i64, TermId)>,
+    pub(super) host_loop_bounds: LookupMap<(TermId, i64), (TermId, TermId)>,
+    pub(super) host_entries: LookupMap<String, LookupSet<TermId>>,
     pub(super) full_slices: LookupSet<i64>,
     pub(super) write_roles: LookupMap<TermId, WriteRoles>,
     pub(super) publications: LookupMap<TermId, Publication>,
@@ -327,6 +331,7 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     let expr_sort = sort("Expr")?;
     let extractor = Extractor::compute_costs_from_rootsorts(
         Some(vec![
+            sort("HostBody")?.clone(),
             op_sort.clone(),
             region_sort.clone(),
             symbol_sort.clone(),
@@ -352,6 +357,23 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     let num = |v| graph.value_to_base::<i64>(v);
     let index = |v| usize::try_from(num(v)).map_err(|_| invalid("plan index"));
     let size = |v| u32::try_from(num(v)).map_err(|_| invalid("plan size"));
+    for [region, site, term, ty] in facts(graph, "HostLoopBound")? {
+        plan.host_loop_bounds.insert(
+            (extract(region, region_sort.clone())?, num(site)),
+            (
+                extract(term, expr_sort.clone())?,
+                extract(ty, sort("Type")?.clone())?,
+            ),
+        );
+    }
+    for [site, step, term, actual, ty] in facts(graph, "HostCapture")? {
+        plan.host_captures.entry(num(site)).or_default().push((
+            index(step)?,
+            extract(term, expr_sort.clone())?,
+            extract(actual, expr_sort.clone())?,
+            extract(ty, sort("Type")?.clone())?,
+        ));
+    }
     for [site] in facts(graph, "FullSliceSite")? {
         plan.full_slices.insert(num(site));
     }
@@ -582,9 +604,39 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
             }
         }
     }
+    let host_body = |dag: &mut TermDag, body| -> Result<TermId, OptimizeError> {
+        let (_, proof) = extractor
+            .extract_best_with_sort(graph, dag, body, sort("HostBody")?.clone())
+            .ok_or_else(|| invalid("host body proof"))?;
+        let ("ProvenBody", parts) = app(dag, proof)? else {
+            return Err(invalid("host body proof"));
+        };
+        Ok(dag.app("RegionDef".into(), parts.to_vec()))
+    };
+    let mut host_prefixes = Vec::new();
+    for [body, consumer, export, result] in facts(graph, "HostPrefix")? {
+        let region = host_body(dag, body)?;
+        let (_, result) = extractor
+            .extract_best_with_sort(graph, dag, result, expr_sort.clone())
+            .ok_or_else(|| invalid("host prefix export"))?;
+        host_prefixes.push((region as i64, num(consumer), num(export), result as i64));
+    }
+    for [name, body] in facts(graph, "ExecuteOnHost")? {
+        let region = host_body(dag, body)?;
+        let (_, name) = extractor
+            .extract_best_with_sort(graph, dag, name, sort("String")?.clone())
+            .ok_or_else(|| invalid("host entry name"))?;
+        let Term::Lit(Literal::String(name)) = dag.get(name) else {
+            return Err(invalid("host entry name"));
+        };
+        plan.host_entries.entry(name.to_string()).or_default().insert(region);
+    }
     graph.update(|mut db| {
         use egglog_engine::Write;
         Ok((|| -> Result<(), OptimizeError> {
+            for prefix in host_prefixes {
+                db.add("WitnessHostCandidate", prefix)?;
+            }
             for w in words {
                 db.add("WitnessWords", w)?;
             }
@@ -622,6 +674,9 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     })??;
     graph.parse_and_run_program(None, super::phases::SELECT_STORAGE)?;
     let n = |v| graph.value_to_base::<i64>(v);
+    for [r, len, export, result] in facts(graph, "WitnessHostPrefix")? {
+        plan.host_prefixes.insert(n(r) as usize, (n(len) as usize, n(export), n(result) as usize));
+    }
     for [r, s, f] in facts(graph, "WitnessBuffer")? {
         plan.intermediate.insert((n(r) as usize, n(s), n(f) as usize), None);
     }

@@ -992,6 +992,17 @@ impl TraversalLowering<'_, '_> {
         if let (Some(StageExecution::OrderedTiles { lanes, .. }), Some(pass)) = (execution, pass) {
             traversal.ordered_tiles(&scope, b, width, &outputs, lanes, pass, bindings)?;
         } else {
+            let mut captures = std::collections::BTreeMap::<usize, LookupMap<TermId, ValueRef>>::new();
+            if execution.is_some() {
+                for &(step, term, actual, ty) in src.physical.host_captures.get(&site).into_iter().flatten()
+                {
+                    let value = super::extent::value(src, params, inputs, actual)?;
+                    captures
+                        .entry(step)
+                        .or_default()
+                        .insert(term, bindings.upload(b, &src.ty(ty)?, value)?);
+                }
+            }
             traversal.emit_lanes(
                 &scope,
                 b,
@@ -1008,6 +1019,11 @@ impl TraversalLowering<'_, '_> {
                         return Ok(Some(data));
                     }
 
+                    if let Some(substitutions) = captures.get(&i) {
+                        let (mut child, body) = values.bind_callback(src, b, f, args)?;
+                        child.substitutions.clone_from(substitutions);
+                        return Ok(Some(child.region(src, body, b)?));
+                    }
                     Ok(None)
                 },
                 |b, lane, index| {

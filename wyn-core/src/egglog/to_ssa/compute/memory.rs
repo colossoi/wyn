@@ -129,15 +129,15 @@ impl<'a> BindingAllocator<'a> {
         &self,
         b: &mut FuncBuilder,
         purpose: &str,
+        ty: &Type,
     ) -> Result<(ScalarSource, ValueRef), OptimizeError> {
-        let uint = types::u32();
         let binding = self.allocate(
             purpose,
-            &uint,
-            bytes(ScalarExpr::U32(1), &uint)?,
+            ty,
+            bytes(ScalarExpr::U32(1), ty)?,
             InitialContents::Zeroed,
         )?;
-        let table = b.storage_view(binding, &uint, ValueRef::u32(1))?;
+        let table = b.storage_view(binding, ty, ValueRef::u32(1))?;
         Ok((
             ScalarSource::Binding {
                 set: binding.set,
@@ -145,6 +145,24 @@ impl<'a> BindingAllocator<'a> {
             },
             table,
         ))
+    }
+
+    pub(super) fn upload(
+        &self,
+        b: &mut FuncBuilder,
+        ty: &Type,
+        (value, scalar): (ScalarExpr, ScalarType),
+    ) -> Result<ValueRef, OptimizeError> {
+        let (destination, table) = self.scalar_slot(b, "capture", ty)?;
+        self.tasks.borrow_mut().push(ScalarTask {
+            stage: self.stage.into(),
+            destination,
+            offset: 0,
+            ty: scalar,
+            value,
+            replaces_dispatch: false,
+        });
+        Ok(b.read_element(table, ValueRef::u32(0), ty)?)
     }
 
     pub(super) fn dimension(
@@ -165,7 +183,7 @@ impl<'a> BindingAllocator<'a> {
                 b.read_element(table, ValueRef::u32(0), &types::u32())?,
             ));
         }
-        let (destination, table) = self.scalar_slot(b, "width")?;
+        let (destination, table) = self.scalar_slot(b, "width", &types::u32())?;
         let decl = self.declarations.borrow().last().cloned().ok_or_else(|| invalid("allocated width"))?;
         self.dimensions.borrow_mut().push((count.clone(), decl));
         let device = b.read_element(table, ValueRef::u32(0), &types::u32())?;
@@ -185,7 +203,7 @@ impl<'a> BindingAllocator<'a> {
         b: &mut FuncBuilder,
         count: ValueRef,
     ) -> Result<ScalarExpr, OptimizeError> {
-        let (source, table) = self.scalar_slot(b, "count")?;
+        let (source, table) = self.scalar_slot(b, "count", &types::u32())?;
         let place = b.element_place(table, ValueRef::u32(0))?;
         b.store(place, count)?;
         Ok(ScalarExpr::Read {

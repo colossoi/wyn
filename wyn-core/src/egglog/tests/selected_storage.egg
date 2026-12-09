@@ -10,3 +10,15 @@
 (check (WitnessBuffer 1 11 0))
 (check (WitnessShared 1 12 0 0 6))
 (check (WitnessBuffer 1 13 0))
+
+; Only the candidate for the selected final writer of this exact body qualifies.
+(set (WitnessSites 80) (set-of 81 82))
+(WitnessMember 80 183 82 1 42)
+(WitnessReturnedWriter 80 82)
+(WitnessHostCandidate 80 42 30 5)
+(WitnessHostCandidate 80 41 30 6)
+(WitnessHostCandidate 79 42 30 7)
+(run selected-storage 1)
+(check (WitnessHostPrefix 80 1 30 5))
+(fail (check (WitnessHostPrefix 80 1 30 6)))
+(fail (check (WitnessHostPrefix 79 1 30 7)))

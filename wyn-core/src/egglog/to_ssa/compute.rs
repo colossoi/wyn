@@ -28,6 +28,7 @@ pub(super) use array_view::ArrayView;
 pub(super) use array_view::Dimension;
 pub(super) use array_view::Shape;
 mod extent;
+mod host_scalar;
 mod iteration;
 pub(super) use iteration::local as emit_private;
 mod memory;
@@ -319,8 +320,55 @@ pub(super) fn lower(
         };
         scalars.emit_region = Some(&emit);
         let returned = schedule.returned_writer;
-        for &event in &schedule.events {
+        let host_result =
+            if src.physical.host_entries.get(name).is_some_and(|regions| regions.contains(&region)) {
+                let [target] = targets.as_slice() else {
+                    return Err(invalid("host scalar target"));
+                };
+                let (value, ty) =
+                    host_scalar::lower(src, &schedule.events, schedule.result, &params, &inputs)?;
+                let binding = target.binding()?;
+                published = Some(vec![target.resolve(
+                    &mut builder,
+                    Shape::fixed(1),
+                    &bindings,
+                    crate::host::InitialContents::Uninitialized,
+                )?]);
+                Some(crate::host::ScalarTask {
+                    stage: shader_name.clone(),
+                    destination: ScalarSource::Binding {
+                        set: binding.set,
+                        binding: binding.binding,
+                    },
+                    offset: 0,
+                    value,
+                    ty,
+                    replaces_dispatch: true,
+                })
+            } else {
+                None
+            };
+        let mut events = schedule.events.as_slice();
+        if host_result.is_some() {
+            events = &[];
+        } else if let Some(&(length, export, result)) = src.physical.host_prefixes.get(&region) {
+            let (prefix, device) = events.split_at(length);
+            let value = host_scalar::lower(src, prefix, result, &params, &inputs)?;
+            let ty = match value.1 {
+                ScalarType::I32 => types::i32(),
+                ScalarType::U32 => types::u32(),
+                ScalarType::Bool => types::bool_type(),
+                ScalarType::F32 => types::f32(),
+            };
+            scalars.results.insert(export, bindings.upload(&mut builder, &ty, value)?);
+            events = device;
+        }
+        for &event in events {
             let site = event_number(src.dag, event.id)?;
+            if let Some(&(term, ty)) = src.physical.host_loop_bounds.get(&(region, site)) {
+                let value = extent::value(src, &params, &inputs, term)?;
+                scalars.substitutions.insert(term, bindings.upload(&mut builder, &src.ty(ty)?, value)?);
+            }
             if let Some(&buffers) = src.physical.loop_storage.get(&(event.op, site)) {
                 let view =
                     array_loop::lower(&lowering, buffers, event, &mut scalars, &mut builder, &bindings)?;
@@ -536,7 +584,8 @@ pub(super) fn lower(
                 },
             });
         }
-        let (storage_bindings, tasks) = bindings.finish();
+        let (storage_bindings, mut tasks) = bindings.finish();
+        tasks.extend(host_result);
         builder.terminate(Terminator::Return(None))?;
         for (binding, access) in builder.take_buffer_accesses() {
             accesses.entry(binding).and_modify(|old| *old = old.merge(access)).or_insert(access);

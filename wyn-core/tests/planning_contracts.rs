@@ -500,21 +500,19 @@ fn storage_root(
 #[test]
 fn rectangular_results_keep_extents_in_axis_order() {
     // A zero interior dimension must preserve the dimensions on either side.
-    let dynamic = compile("entry main(n:i32) []i32=map(|i|i+n,iota(n))");
-    let innermost = &dynamic.interface.source_results[0].shape.expressions()[0];
     for prefix in [&[0_u32][..], &[2], &[2, 0, 5], &[2, 3, 4, 5, 6]] {
         let mut expr = "map(|i|i+n,iota(n))".to_owned();
         for (axis, width) in prefix.iter().enumerate().rev() {
             expr = format!("map(|_x{axis}|{expr},iota({width}))");
         }
         let ty = "[]".repeat(prefix.len() + 1);
-        let output = compile(&format!("entry main(n:i32) {ty}i32={expr}"));
+        let output = compile(&format!("entry main(n:i32) ({ty}i32,[]i32)=({expr},iota(n))"));
+        let [rows, width] = output.interface.source_results.as_slice() else {
+            panic!("two results")
+        };
         let mut expected: Vec<_> = prefix.iter().map(|n| Expr::Scalar(host::ScalarExpr::U32(*n))).collect();
-        expected.push(innermost.clone());
-        assert_eq!(
-            output.interface.source_results[0].shape,
-            host::ResultShape::Rectangular(expected)
-        );
+        expected.extend_from_slice(width.shape.expressions());
+        assert_eq!(rows.shape, host::ResultShape::Rectangular(expected));
     }
 }
 #[test]

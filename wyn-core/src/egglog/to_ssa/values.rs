@@ -18,6 +18,7 @@ pub(in crate::egglog) struct ScalarScope<'a> {
     pub(super) emit_region: Option<&'a RegionEmitter<'a>>,
     pub(super) locals: LookupMap<SymbolId, ValueRef>,
     pub(super) arrays: LookupMap<ValueRef, super::compute::ArrayView>,
+    pub(super) substitutions: LookupMap<TermId, ValueRef>,
     input_choices: LookupMap<ValueRef, (ValueRef, [ValueRef; 2])>,
     pub(super) results: LookupMap<i64, ValueRef>,
     calls: Vec<TermId>,
@@ -45,6 +46,7 @@ impl<'a> ScalarScope<'a> {
         if let ("Var", [symbol, _]) = src.app(callback)? {
             child.enter_call(*symbol)?;
         }
+        child.substitutions.clear();
         child.locals.clear();
         for ((sym, ty), value) in formals.into_iter().zip(args.iter().copied()) {
             let value = if ty == types::bool_type() { b.storage_cast(value, &ty)? } else { value };
@@ -565,6 +567,9 @@ fn scalar_value(
     builder: &mut FuncBuilder,
     scope: &ScalarScope,
 ) -> Result<ValueRef, OptimizeError> {
+    if let Some(&v) = scope.substitutions.get(&id) {
+        return Ok(v);
+    }
     let (inst, ty) = match src.app(id)? {
         ("Param", [sym, _]) => {
             let Some(&value) = scope.locals.get(&src.symbol(*sym)?) else {

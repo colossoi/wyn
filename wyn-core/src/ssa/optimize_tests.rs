@@ -114,7 +114,7 @@ fn representation_lowering_makes_view_updates_explicit_without_selecting_local_r
 #[test]
 fn division_and_remainder_used_by_a_condition_are_reused_in_both_arms() {
     assert_case_operations(&[
-        "entry main(i:i32,width:i32) i32=let q=i/width let r=i%width in if q<r then q-r else q+r",
+        "entry main(xs:[]i32,width:i32) []i32=map(|i|let q=i/width let r=i%width in if q<r then q-r else q+r,xs)",
         "entry main(xs:[]i32,width:i32) []i32=map(|i|loop total=0 for j<3 do let q=(i+j)/width let r=(i+j)%width in total+(if q<r then q-r else q+r),xs)",
     ], &[OpTag::BinOp(BinaryOperator::Divide), OpTag::BinOp(BinaryOperator::Remainder)], 1);
 }

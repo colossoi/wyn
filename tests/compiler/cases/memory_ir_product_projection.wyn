@@ -1,5 +1,6 @@
 --! command = "build"
 --! exit = 0
+--! args = ["--direct"]
 --! targets = ["spirv", "wgsl"]
 --! [[artifacts]]
 --! path = "output.wynhost"

@@ -2,6 +2,7 @@
 --! exit = 0
 --! targets = ["spirv", "wgsl"]
 --! emit_mir = true
+--! args = ["--direct"]
 --! [[artifacts]]
 --! path = "output.wynhost"
 --! contains = [":source-name \"cancellation\"", ":source-name \"tiny_call\""]
