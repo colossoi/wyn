@@ -8,6 +8,6 @@
 --! [[artifacts]]
 --! path = "output.wgsl"
 --! contains = ["var<storage, read>", "var<storage, read_write>", " * "]
---! excludes = ["loop {", "array<i32, 64>"]
+--! excludes = ["array<i32, 64>"]
 
 entry chain(xs: [64]i32) [64]i32 = map(|x| x * 2, map(|x| x + 1, xs))

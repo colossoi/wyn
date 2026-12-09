@@ -59,6 +59,7 @@ fn shaders(program: Elaborated) {
 fn fixed(expression: &Expr) -> i64 {
     match expression {
         Expr::Integer(n) => *n,
+        Expr::Scalar(wyn_core::host::ScalarExpr::U32(n)) => i64::from(*n),
         Expr::Add(a, b) => fixed(a) + fixed(b),
         Expr::Subtract(a, b) => fixed(a) - fixed(b),
         Expr::Multiply(a, b) => fixed(a) * fixed(b),
