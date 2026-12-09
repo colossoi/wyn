@@ -484,7 +484,7 @@
 (rule ((MaterializesOutput op s) (= e (Eval (Ev s) op args ts)) (TupleComponent (vec-get ts 0) f ft)
        (RegularArrayType ft) (AllocatesSeries s op f rank) (= tail (TailPrefix s f rank)))
       ((CapacityView (TupleProj ft (Result (Ev s) 0) f))) :ruleset allocation-sources)
-(datatype ShapeSource (RangeLength) (BoundView) (EvaluateAxes Exprs) (LiveWithBounds Exprs))
+(datatype ShapeSource (ShapeOf Expr) (RangeLength) (BoundView) (EvaluateAxes Exprs) (LiveWithBounds Exprs))
 (function LiveShape (Expr) ShapeSource :merge old)
 (function AllocationShape (Expr) ShapeSource :merge old)
 (datatype PublishedAxis (HostAxis Expr) (DeviceAxis))
@@ -519,6 +519,9 @@
       ((set (BoundPrefix x 0) (vec-empty))) :ruleset allocation-sources)
 (rule ((= prefix (BoundPrefix x d)) (= bound (HostAxisBound x d)))
       ((set (BoundPrefix x (+ d 1)) (vec-push prefix bound))) :ruleset allocation-sources)
+(rule ((= a (Intrinsic t b ov args)) (FreshArrayBuiltin b) (CopiesExtentBuiltin b)
+       (= x (vec-get args 0)) (= source (AllocationShape x)))
+      ((set (AllocationShape a) (ShapeOf x))) :ruleset other-shape-source)
 (rule ((ProducedView a)) ((set (LiveShape a) (BoundView))) :ruleset preferred-shape-source)
 (rule ((AllocatableShape a) (= axes (ShapeAxes a))) ((set (AllocationShape a) (EvaluateAxes axes))) :ruleset preferred-shape-source)
 (rule ((ReturnedOperand a) (= n (ArrayDimension a d)) (= h (HostCount n)))
@@ -532,7 +535,7 @@
 (ruleset range-shapes)
 (rule ((CarryPart site path init acc r out) (RangeLoop site path))
       ((set (LiveShape acc) (RangeLength)) (set (LiveShape out) (RangeLength))) :ruleset range-shapes)
-(run-schedule (saturate allocation-sources) (run range-shapes) (run preferred-shape-source) (run other-shape-source))
+(run-schedule (saturate allocation-sources) (run range-shapes) (run preferred-shape-source) (saturate other-shape-source))
 (ruleset bounded-allocation)
 (rule ((= e (Eval (Ev site) (Choose (RegionDef es os a) (RegionDef fs ps b)) args ts))
        (= x (ArrayDimension a d)) (= y (ArrayDimension b d))
@@ -540,7 +543,7 @@
       ((set (BranchAxis site d) (ArmExtents yes no))) :ruleset bounded-allocation)
 (rule ((= source (LiveShape x)) (= t (TypeOf x)) (CollectionRank t rank) (= bounds (BoundPrefix x rank)))
       ((set (AllocationShape x) (LiveWithBounds bounds))) :ruleset bounded-allocation)
-(run-schedule (run bounded-allocation) (saturate publication-planning))
+(run-schedule (run bounded-allocation) (saturate other-shape-source) (saturate publication-planning))
 
 ; Select proven constants first. The remaining domains inherit their bound from
 ; the selected input view or explicit width in the enclosing activation.

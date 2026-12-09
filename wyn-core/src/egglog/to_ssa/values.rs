@@ -250,6 +250,10 @@ impl<'a> ScalarScope<'a> {
                 }
                 return Ok(b.read_item(*array, *index, &ty)?);
             }
+            (("ExtentValue", []), [value]) => {
+                let extent = b.extent_u32(*value)?;
+                return Ok(b.integer_cast(extent, &ty)?);
+            }
             (("ConvertTo", [_]), [value]) => return Ok(b.integer_cast(*value, &ty)?),
             (("Choose", [yes, no]), [cond]) => {
                 let (then_target, else_target, merge) = b.selection(*cond)?;
@@ -571,6 +575,23 @@ fn scalar_value(
                 builder.project_field(base, index, &ty)?
             };
             return Ok(if ty == types::bool_type() { builder.storage_cast(field, &ty)? } else { field });
+        }
+        ("Intrinsic", [ty, _, _, _]) if src.physical.fresh_lengths.contains_key(&id) => {
+            let logical = src.ty(*ty)?;
+            let mut ty = types::rectangular_axes(&logical).1.clone();
+            let source =
+                src.physical.live_shapes.get(&id).ok_or_else(|| invalid("private scratch shape"))?;
+            let ("EvaluateAxes", [axes]) = src.app(*source)? else {
+                return Err(invalid("private scratch axes"));
+            };
+            for &axis in src.vector(*axes)?.iter().rev() {
+                let ("I32", [n]) = src.app(axis)? else {
+                    return Err(invalid("fixed private scratch extent"));
+                };
+                ty = types::sized_array(src.usize(*n)?, ty);
+            }
+            let place = builder.alloca(ty)?;
+            return Ok(builder.load(place)?);
         }
         ("Intrinsic", [ty, id, overload, args]) => {
             let Some(def) = catalog().defs().get(src.usize(*id)?) else {

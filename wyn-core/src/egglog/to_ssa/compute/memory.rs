@@ -60,6 +60,7 @@ impl<'a> BindingAllocator<'a> {
         purpose: &str,
         element: &Type,
         length: BufferLen,
+        initial_contents: InitialContents,
     ) -> Result<BindingRef, OptimizeError> {
         let binding = BindingRef::new(AUTO_STORAGE_SET, self.next.get());
         self.next.set(binding.binding.checked_add(1).ok_or_else(|| invalid("available storage binding"))?);
@@ -68,7 +69,7 @@ impl<'a> BindingAllocator<'a> {
             role: StorageRole::Intermediate,
             elem_ty: storage_value_type(element),
             host: StorageHost {
-                initial_contents: InitialContents::Zeroed,
+                initial_contents,
                 logical_resource: format!("{}_{purpose}_{}", self.stage, binding.binding),
                 length,
             },
@@ -76,11 +77,17 @@ impl<'a> BindingAllocator<'a> {
         Ok(binding)
     }
 
-    pub(super) fn intermediate(&self, shape: &Shape, element: &Type) -> Result<BindingRef, OptimizeError> {
+    pub(super) fn intermediate(
+        &self,
+        shape: &Shape,
+        element: &Type,
+        contents: InitialContents,
+    ) -> Result<BindingRef, OptimizeError> {
         self.allocate(
             "intermediate",
             element,
             bytes(allocation_count(shape.leaf_capacity()?), element)?,
+            contents,
         )
     }
 
@@ -90,7 +97,12 @@ impl<'a> BindingAllocator<'a> {
         purpose: &str,
     ) -> Result<(ScalarSource, ValueRef), OptimizeError> {
         let uint = types::u32();
-        let binding = self.allocate(purpose, &uint, bytes(ScalarExpr::U32(1), &uint)?)?;
+        let binding = self.allocate(
+            purpose,
+            &uint,
+            bytes(ScalarExpr::U32(1), &uint)?,
+            InitialContents::Zeroed,
+        )?;
         let table = b.storage_view(binding, &uint, ValueRef::u32(1))?;
         Ok((
             ScalarSource::Binding {

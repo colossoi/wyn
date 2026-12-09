@@ -237,7 +237,7 @@ fn is_array_work_intrinsic_call<C: Payload, S: Payload>(term: &Term<C, S>) -> bo
     };
     let known = builtins::catalog().known();
     match args.len() {
-        1 => *id == known.length || *id == known.scratch_annotation,
+        1 => [known.length, known.scratch_annotation, known.scratch_alloc].contains(id),
         3 => *id == known.array_with || *id == known.array_with_in_place || *id == known.slice,
         _ => false,
     }

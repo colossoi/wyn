@@ -60,6 +60,15 @@ def main():
     }
     dense = [i % 31 - 15 for i in range(257)]
     fixtures = [
+        ("cases/memory_ir_scratch.wyn", [], {"fresh_scratch": {
+            "result_0": inputs, "result_1": [x + 1 for x in inputs]}}),
+        ("cases/memory_ir_scratch_sized_scratch.wyn", [], {
+            "sized_scratch": {"sized_scratch": inputs}, "scratch_length": {"scratch_length": 17},
+            "filtered_scratch": {"filtered_scratch": [x for x in inputs if x > 0]}}),
+        ("cases/memory_ir_scratch_local_scratch.wyn", [], {
+            "local_scratch": {"local_scratch": [2*x+1 for x in inputs]},
+            "local_scatter": {"local_scatter": [x+1 for x in inputs]}}),
+        ("cases/host_uninitialized_scratch.wyn", [], {"consume_scratch": {"consume_scratch": [x+1 for x in reversed(inputs)]}}),
         ("cases/parallel_dense_result.wyn", [], {
             "affine": {"affine": [3*x - 1 for x in dense]},
             "rows": {"rows": [[x, x+1] for x in dense]},
@@ -155,8 +164,11 @@ def main():
         row_input = words("transport_xs", "i", [10, 20, 30], "xs")
         dense_input = words("dense_input", "i", dense, "xs")
         runtime_inputs = {
+            **{entry: ["--input", f"xs:{data}"] for entry in
+               ("fresh_scratch", "sized_scratch", "local_scratch", "local_scatter", "filtered_scratch", "consume_scratch")},
             **{entry: dense_input for entry in ("affine", "rows", "paired")},
             "plus": ["--push-constant", "n:i32=2"],
+            "scratch_length": ["--push-constant", "n:i32=17"],
             "strict_predicate": ["--push-constant", "n:i32=2"],
             "filtered_totals": ["--input", f"xs:{data}"],
             "prefix_plus_total": key_input,

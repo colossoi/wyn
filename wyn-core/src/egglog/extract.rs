@@ -53,6 +53,7 @@ pub(super) enum StageExecution {
 pub(super) struct PhysicalPlan {
     pub(super) write_roles: LookupMap<TermId, WriteRoles>,
     pub(super) publications: LookupMap<TermId, Publication>,
+    pub(super) fresh_lengths: LookupMap<TermId, TermId>,
     pub(super) allocations: LookupMap<TermId, TermId>,
     pub(super) private_layouts: LookupMap<(TermId, i64, usize), TermId>,
     pub(super) accumulator_storage: LookupMap<TermId, TermId>,
@@ -184,6 +185,12 @@ pub(super) fn extract_program(graph: &mut EGraph) -> Result<Extracted, OptimizeE
         plan.write_roles.insert(extract(action, action_sort.clone())?, roles[&role]);
     }
     let axes_sort = sort("Exprs")?;
+    for ([array], length) in mappings(graph, "FreshArrayLength")? {
+        plan.fresh_lengths.insert(
+            extract(array, expr_sort.clone())?,
+            extract(length, expr_sort.clone())?,
+        );
+    }
     for ([state], storage) in mappings(graph, "AccumulatorStorage")? {
         plan.accumulator_storage.insert(
             extract(state, sort("StateUpdate")?.clone())?,

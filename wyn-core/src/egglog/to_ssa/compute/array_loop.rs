@@ -36,7 +36,7 @@ pub(super) fn lower(
         if *source != initial_operand {
             return Err(invalid("loop capacity source"));
         }
-        let binding = bindings.intermediate(&shape, element)?;
+        let binding = bindings.intermediate(&shape, element, crate::host::InitialContents::Zeroed)?;
         let buffer = shape.clone().view(b.storage_view(binding, element, length)?);
         match mode {
             "InitializedFrom" => buffer.copy_from(b, init, scalars.arrays.get(&init))?,

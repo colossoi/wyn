@@ -4,5 +4,11 @@
 --! [[artifacts]]
 --! path = "output.wynhost"
 --! contains = [":source-name \"local_scratch\""]
+--! [[spirv]]
+--! entry = "local_scatter"
+--! array_loads = 0
 
 entry local_scratch(xs:[]i32) []i32 = map(|x| let a = scratch(2) with [0]=x in let b=a with [1]=x+1 in b[0]+b[1],xs)
+
+entry local_scatter(xs:[]i32) []i32 =
+  map(|x|scatter(scratch(2),[0,1],[x,x+1])[1],xs)

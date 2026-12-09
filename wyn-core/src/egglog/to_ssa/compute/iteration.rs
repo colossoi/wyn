@@ -8,7 +8,7 @@ use crate::egglog::extract::Publication as PlannedPublication;
 use crate::egglog::extract::{invalid, Decode, WriteRoles};
 use crate::egglog::region::Event;
 use crate::egglog::OptimizeError;
-use crate::host::ScalarExpr;
+use crate::host::{InitialContents, ScalarExpr};
 use crate::interface::publish::EntryInput;
 use crate::op::BinaryOperator;
 use crate::ssa::builder::FuncBuilder;
@@ -493,32 +493,39 @@ pub(in crate::egglog::to_ssa) fn local(
     let domain = traversal.domain(&scope, b, op, None, None)?;
     let width = domain.device;
     let write = if let Some((initial, action, roles)) = action {
-        let initial = scope.value(b, initial)?;
-        let initial_shape = scalars.arrays.get(&initial).map(|v| v.shape.clone());
         let layout = PrivateLayout::for_field(src, op, site, 0)?;
         let (cap, bounded_dest) = layout.outer()?;
-        let actual = b.func().value_ref_type(initial);
-        let (_, leaf) = crate::types::rectangular_axes(&actual);
-        let initial_ty = layout.ty(0, leaf);
-        let initial = match scalars.arrays.get(&initial) {
-            Some(view) => private_array(b, view, &initial_ty)?,
-            None => b.storage_cast(initial, &initial_ty)?,
-        };
-        let elem = collection_element(&initial_ty).ok_or_else(|| invalid("local destination element"))?;
-        let backing = types::sized_array(cap, elem.clone());
-        let data = if bounded_dest {
-            b.project_field(initial, 0, &backing)?
-        } else {
-            b.storage_cast(initial, &backing)?
-        };
-        let n = b.array_length(initial)?;
-        let mut side = Vec::new();
-        let fields = match types::strip_existentials(ty) {
-            Type::Constructed(TypeName::Tuple(_), fs) => {
-                fs.get(1..).ok_or_else(|| invalid("write destination field"))?
+        let (result_ty, fields) = match types::strip_existentials(ty) {
+            Type::Constructed(TypeName::Tuple(_), fields) => {
+                fields.split_first().ok_or_else(|| invalid("write destination field"))?
             }
-            _ => &[],
+            t => (t, &[][..]),
         };
+        let leaf = types::rectangular_axes(result_ty).1;
+        let elem = layout.ty(1, leaf);
+        let (place, n, initial_shape) = if let Some(&length) = src.physical.fresh_lengths.get(&initial) {
+            let n = scope.value(b, length)?;
+            (b.allocate_local(cap, &elem)?, b.extent_u32(n)?, None)
+        } else {
+            let value = scope.value(b, initial)?;
+            let shape = scalars.arrays.get(&value);
+            let ty = layout.ty(0, leaf);
+            let data = match shape {
+                Some(view) => private_array(b, view, &ty)?,
+                None => b.storage_cast(value, &ty)?,
+            };
+            let backing = if bounded_dest {
+                b.project_field(data, 0, &types::sized_array(cap, elem.clone()))?
+            } else {
+                data
+            };
+            (
+                b.variable(backing)?,
+                b.array_length(data)?,
+                shape.map(|v| v.shape.clone()),
+            )
+        };
+        let mut side = Vec::new();
         let aux = Aux::allocate(b, roles, fields.len(), n, |b, i| {
             let ty = &fields[i];
             let len = side_extent(src, action, i + 1, &width, &n, ValueRef::u32(1))?;
@@ -534,16 +541,7 @@ pub(in crate::egglog::to_ssa) fn local(
             side.push((result, bounded.then_some(len)));
             Ok(data)
         })?;
-        Some((
-            b.variable(data)?,
-            n,
-            elem,
-            action,
-            aux,
-            side,
-            bounded_dest,
-            initial_shape,
-        ))
+        Some((place, n, elem, action, aux, side, bounded_dest, initial_shape))
     } else {
         None
     };
@@ -834,7 +832,7 @@ impl TraversalLowering<'_, '_> {
                         bindings.dimension(b, scope.scalar_count(axis)?)?
                     });
                 }
-                target.resolve(b, Shape::from_axes(dims)?, bindings)?
+                target.resolve(b, Shape::from_axes(dims)?, bindings, InitialContents::Zeroed)?
             };
             use crate::ssa::types::Terminator;
             let (a, z, merge) = b.selection(cond)?;
@@ -874,7 +872,12 @@ impl TraversalLowering<'_, '_> {
                         Destination::Row(v) => v.clone(),
                         _ => {
                             let tail = result_tail(&scope, b, site, field + i, &t.ty, Some(bindings))?;
-                            t.resolve(b, Shape::new(domain.clone(), tail), bindings)?
+                            t.resolve(
+                                b,
+                                Shape::new(domain.clone(), tail),
+                                bindings,
+                                InitialContents::Zeroed,
+                            )?
                         }
                     };
                     views.push(view);
@@ -884,16 +887,26 @@ impl TraversalLowering<'_, '_> {
         }
 
         let write = if let Some((initial, action, roles)) = action {
-            let operand = initial;
-            let initial = scope.value(b, operand)?;
+            let seed = if src.physical.fresh_lengths.contains_key(&initial) {
+                None
+            } else {
+                Some(scope.value(b, initial)?)
+            };
             let destination = if let Destination::Row(row) = target.destination {
                 row.clone()
             } else {
-                let shape = self.allocated_shape(scalars, b, operand, initial, bindings)?;
-                target.resolve(b, shape, bindings)?
+                let shape = self.allocated_shape(scalars, b, initial, seed, bindings)?;
+                target.resolve(
+                    b,
+                    shape,
+                    bindings,
+                    if seed.is_none() { InitialContents::Uninitialized } else { InitialContents::Zeroed },
+                )?
             };
             let output_width = destination.width();
-            destination.copy_from(b, initial, scalars.arrays.get(&initial))?;
+            if let Some(value) = seed {
+                destination.copy_from(b, value, scalars.arrays.get(&value))?;
+            }
             let mut side_outputs = Vec::new();
             let aux = Aux::allocate(b, roles, extra.len(), output_width, |b, i| {
                 let extent = side_extent(
@@ -904,7 +917,8 @@ impl TraversalLowering<'_, '_> {
                     destination.shape.outer(),
                     Dimension::fixed(1),
                 )?;
-                let view = extra[i].resolve(b, Shape::new(extent, vec![]), bindings)?;
+                let view =
+                    extra[i].resolve(b, Shape::new(extent, vec![]), bindings, InitialContents::Zeroed)?;
                 let data = SideArray::View(view.data);
                 side_outputs.push(view);
                 Ok(data)
@@ -1562,14 +1576,21 @@ impl TraversalLowering<'_, '_> {
         scalars: &ScalarScope,
         b: &mut FuncBuilder,
         operand: TermId,
-        value: ValueRef,
+        value: Option<ValueRef>,
         bindings: &BindingAllocator<'_>,
     ) -> Result<Shape, OptimizeError> {
         let Self { src, params, inputs } = *self;
         let &source =
             src.physical.allocations.get(&operand).ok_or_else(|| invalid("planned allocation source"))?;
+        if let ("ShapeOf", [array]) = src.app(source)? {
+            return self.allocated_shape(scalars, b, *array, None, bindings);
+        }
         if let ("LiveWithBounds", [bounds]) = src.app(source)? {
             let bounds = src.vector(*bounds)?;
+            let value = match value {
+                Some(v) => v,
+                None => scalars.value(src, operand, b)?,
+            };
             let shape = Shape::operand(src, scalars, b, operand, value)?
                 .ok_or_else(|| invalid("live allocation shape"))?;
             if shape.rank() != bounds.len() {
@@ -1604,10 +1625,10 @@ impl TraversalLowering<'_, '_> {
                 Shape::fixed(1)
             } else {
                 let operand = src.physical.field(result, i, targets.len())?;
-                self.allocated_shape(scalars, b, operand, value, bindings)?
+                self.allocated_shape(scalars, b, operand, Some(value), bindings)?
             };
             let source = shape.clone().view(value);
-            let dest = target.resolve(b, shape, bindings)?;
+            let dest = target.resolve(b, shape, bindings, InitialContents::Zeroed)?;
             if is_array {
                 dest.copy_from(b, value, Some(&source))?;
             } else {

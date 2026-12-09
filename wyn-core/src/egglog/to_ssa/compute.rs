@@ -88,6 +88,7 @@ impl Target<'_> {
         b: &mut FuncBuilder,
         shape: Shape,
         bindings: &BindingAllocator,
+        contents: crate::host::InitialContents,
     ) -> Result<ArrayView, OptimizeError> {
         let element = self.storage_element();
         let binding = match self.destination {
@@ -96,10 +97,13 @@ impl Target<'_> {
                 return Ok(shape.view(b.fixed_scratch(element, id, words)?))
             }
             Destination::Buffer(binding) => binding,
-            Destination::Scratch => bindings.intermediate(&shape, element)?,
+            Destination::Scratch => bindings.intermediate(&shape, element, contents)?,
         };
         let length = shape.cells(b)?;
-        Ok(shape.view(b.storage_view(binding, element, length)?))
+        Ok(ArrayView {
+            initial_contents: contents,
+            ..shape.view(b.storage_view(binding, element, length)?)
+        })
     }
 
     fn storage_element(&self) -> &Type {
@@ -458,6 +462,7 @@ pub(super) fn lower(
                 length: Some(bytes(capacity, element)?),
                 elements: Some(live),
                 result: Some(OutputResult {
+                    initial_contents: view.initial_contents,
                     layout,
                     element_axes,
                     shape,

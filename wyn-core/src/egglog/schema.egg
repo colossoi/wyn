@@ -58,6 +58,7 @@
     (Operation
         (Call Expr)
         (ApplyBinary BinaryOp)
+        (ExtentValue)
         (ConvertTo Type)
         (IndexAt)
         (Choose Region Region)

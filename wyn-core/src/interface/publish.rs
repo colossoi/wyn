@@ -41,6 +41,7 @@ pub(crate) struct OutputHost {
 /// Authored fields sharing one physical output and its storage layout.
 #[derive(Debug, Clone)]
 pub(crate) struct OutputResult {
+    pub initial_contents: host::InitialContents,
     pub layout: host::ResultLayout,
     pub element_axes: usize,
     pub shape: host::ResultShape,
@@ -290,7 +291,10 @@ fn pipeline_bindings(entries: &[&EntryPoint], owner: &str) -> Result<Vec<Binding
                 length: generated
                     .map(|decl| decl.host.length.clone())
                     .or_else(|| output.host.length.clone()),
-                initial_contents: generated.map(|decl| decl.host.initial_contents).unwrap_or_default(),
+                initial_contents: generated
+                    .map(|decl| decl.host.initial_contents)
+                    .or_else(|| output.host.result.as_ref().map(|r| r.initial_contents))
+                    .unwrap_or_default(),
                 members: Vec::new(),
             };
             if layout.reserve(&binding)? {

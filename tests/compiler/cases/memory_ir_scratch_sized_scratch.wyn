@@ -8,4 +8,13 @@
 --! entry = "sized_scratch"
 --! uninitialized_scratch = true
 
-entry sized_scratch(xs:[]i32) []i32 = scatter(scratch(length(xs)),iota(length(xs)),xs)
+def fresh(n:i32) []i32 = scratch(n)
+
+entry sized_scratch(xs:[]i32) []i32 = scatter(fresh(length(xs)),iota(length(xs)),xs)
+
+entry scratch_length(n:i32) i32 =
+  let a:[]i32 = fresh(n) in length(a)
+
+entry filtered_scratch(xs:[]i32) []i32 =
+  let kept = filter(|x|x>0,xs) in
+  scatter(duplicate_scratch(kept),iota(length(kept)),kept)

@@ -88,7 +88,7 @@ impl Shape {
         let Some(&sources) = src.physical.live_shapes.get(&term) else {
             return Ok(None);
         };
-        Self::bind_axes(src, scope, b, (term, sources), value, |b, source, _| {
+        Self::bind_axes(src, scope, b, (term, sources), Some(value), |b, source, _| {
             let n = scope.value(src, source, b)?;
             let device = b.extent_u32(n)?;
             Ok(Dimension {
@@ -103,20 +103,27 @@ impl Shape {
         scope: &ScalarScope,
         b: &mut FuncBuilder,
         (term, sources): (TermId, TermId),
-        value: ValueRef,
+        value: Option<ValueRef>,
         mut scalar: impl FnMut(&mut FuncBuilder, TermId, Option<TermId>) -> Result<Dimension, OptimizeError>,
     ) -> Result<Self, OptimizeError> {
+        let bound = |b: &mut FuncBuilder| match value {
+            Some(v) => Ok(v),
+            None => scope.value(src, term, b),
+        };
         let sources = match src.app(sources)? {
             ("RangeLength", []) => {
                 return Self::from_axes(vec![Dimension {
-                    device: b.array_length(value)?,
+                    device: {
+                        let value = bound(b)?;
+                        b.array_length(value)?
+                    },
                     capacity: None,
                 }])
             }
             ("BoundView", []) => {
                 return scope
                     .arrays
-                    .get(&value)
+                    .get(&bound(b)?)
                     .map(|v| v.shape.clone())
                     .ok_or_else(|| invalid("planned array view"))
             }
@@ -129,7 +136,10 @@ impl Shape {
             .map(|&n| match src.app(n)? {
                 ("I32", [size]) => Ok(Dimension::fixed(src.number(*size)?.max(0) as u32)),
                 ("AxisLength", [a, d]) => {
-                    let v = if *a == term { value } else { scope.value(src, *a, b)? };
+                    let v = match value {
+                        Some(value) if *a == term => value,
+                        _ => scope.value(src, *a, b)?,
+                    };
                     let axis = src.usize(*d)?;
                     scope
                         .arrays
@@ -187,12 +197,17 @@ impl Shape {
         cells(b, self.outer().device, self.inner())
     }
     pub(in crate::egglog::to_ssa) fn view(self, data: ValueRef) -> ArrayView {
-        ArrayView { data, shape: self }
+        ArrayView {
+            data,
+            shape: self,
+            initial_contents: Default::default(),
+        }
     }
 }
 
 #[derive(Clone)]
 pub(in crate::egglog::to_ssa) struct ArrayView {
+    pub(super) initial_contents: crate::host::InitialContents,
     pub(in crate::egglog::to_ssa) data: ValueRef,
     pub(in crate::egglog::to_ssa) shape: Shape,
 }

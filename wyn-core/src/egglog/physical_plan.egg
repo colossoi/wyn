@@ -1,5 +1,6 @@
 (function ArrayDimension (Expr i64) Expr :merge old)
 (relation CollectionType (Type))
+(relation FreshArrayBuiltin (i64))
 (relation SizedArrayBuiltin (i64))
 (relation CopiesExtentBuiltin (i64))
 (relation HostEntryParameter (SymbolId))

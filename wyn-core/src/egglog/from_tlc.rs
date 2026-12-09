@@ -250,6 +250,9 @@ impl Import<'_, '_, '_> {
         }
         self.sink.add("ViewSliceBuiltin", catalog().known().slice.as_index() as i64)?;
         let known = catalog().known();
+        for id in [known.scratch_alloc, known.scratch_annotation] {
+            self.sink.add("FreshArrayBuiltin", id.as_index() as i64)?;
+        }
         self.sink.add("SizedArrayBuiltin", known.scratch_alloc.as_index() as i64)?;
         self.sink.add("LengthBuiltin", known.length.as_index() as i64)?;
         self.sink.add("RecordUpdateBuiltin", known.record_with.as_index() as i64)?;
@@ -1322,24 +1325,17 @@ impl Import<'_, '_, '_> {
                     let op = self.sink.add("Unary", op.op.symbol())?;
                     self.sink.add("UnaryValue", (ty, op, arg.value))?
                 }
-                (TermKind::Var(VarRef::Builtin { id, overload_idx }), [arg])
-                    if *id == catalog().known().length
-                        && matches!(&arg.kind, TermKind::Var(VarRef::Symbol(symbol))
-                        if matches!(
-                            self.locals.get(symbol),
-                            Some(Binding::Parameter | Binding::ParameterProjection(_))
-                        )) =>
-                {
-                    // A parameter field has its own descriptor in the bound product.
-                    let args = self.terms(args)?;
-                    latest = args.latest;
-                    self.sink.add(
-                        "Intrinsic",
-                        (ty, id.as_index() as i64, *overload_idx as i64, args.value),
-                    )?
-                }
-                (TermKind::Var(VarRef::Builtin { id, overload_idx }), _)
-                    if by_id(*id).is_speculatable(*overload_idx) =>
+                (TermKind::Var(VarRef::Builtin { id, overload_idx }), args)
+                    if by_id(*id).is_speculatable(*overload_idx)
+                        || [
+                            catalog().known().scratch_alloc,
+                            catalog().known().scratch_annotation,
+                        ]
+                        .contains(id)
+                        || (*id == catalog().known().length
+                            && matches!(args, [arg] if matches!(
+                            &arg.kind, TermKind::Var(VarRef::Symbol(s)) if matches!(
+                                self.locals.get(s), Some(Binding::Parameter | Binding::ParameterProjection(_)))))) =>
                 {
                     let args = self.terms(args)?;
                     latest = args.latest;
