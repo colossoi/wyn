@@ -12,7 +12,7 @@ use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::Terminator;
 use crate::types;
 use crate::EntryId;
-use egglog_engine::{Core, Read, TermId};
+use egglog_engine::TermId;
 use spirv::BuiltIn;
 
 pub(super) struct GraphicsStage {
@@ -132,34 +132,22 @@ pub(super) fn lower(
 }
 
 fn draw_output(src: &Decode<'_>, entry: &str, slot: usize) -> Result<DrawBufferRef, OptimizeError> {
-    let (set, binding, has_later) = src.graph.read(|db| -> Result<_, OptimizeError> {
-        let Some(resource) = db.lookup("ComputeOutputBuffer", (entry, slot as i64))? else {
-            return Err(OptimizeError::Output(format!(
-                "draw producer {entry} has no buffer for output {slot}"
-            )));
-        };
-        let mut pair = None;
-        db.enodes_for_eclass("Resource", resource, |node| {
-            pair = Some((
-                db.value_to_base::<i64>(node.children[0]),
-                db.value_to_base::<i64>(node.children[1]),
-            ));
-        })?;
-        let Some((set, binding)) = pair else {
-            return Err(invalid("draw descriptor"));
-        };
-        Ok((
-            u32::try_from(set).map_err(|_| invalid("draw descriptor set"))?,
-            u32::try_from(binding).map_err(|_| invalid("draw descriptor binding"))?,
-            db.lookup("ComputeOutputBuffer", (entry, 1_i64))?.is_some(),
-        ))
-    })?;
-    let name = output_buffer_name(&format!("{entry}_compute"), slot, has_later);
+    let outputs =
+        src.physical.compute_outputs.get(entry).map(|&id| src.vector(id)).transpose()?.unwrap_or(&[]);
+    let Some(&output) = outputs.get(slot) else {
+        return Err(OptimizeError::Output(format!(
+            "draw producer {entry} has no buffer for output {slot}"
+        )));
+    };
+    let ("StorageOutput", [_, set, binding, _]) = src.app(output)? else {
+        return Err(invalid("draw descriptor"));
+    };
+    let name = output_buffer_name(&format!("{entry}_compute"), slot, outputs.len() > 1);
     Ok(DrawBufferRef {
         name: name.clone(),
         resource: Some(name),
-        set,
-        binding,
+        set: src.u32(*set)?,
+        binding: src.u32(*binding)?,
         elements: None,
     })
 }

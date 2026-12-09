@@ -77,6 +77,10 @@ def main():
             "strict_predicate": {"strict_predicate": [0, 1]},
         }),
         ("cases/egglog_constant_folding.wyn", [], {"main": {"main": 5}}),
+        ("cases/conditional_input_views.wyn", [], {
+            "pick": {"pick": [21, 22, 23]}, "first": {"first": 11}, "per_element": {"per_element": [21, 12]},
+            "shared_choice": {"shared_choice": [43, 23]},
+        }),
         ("cases/collective_consumers.wyn", [], {
             "filtered_totals": {"result_0": list(accumulate(inputs)), "result_1": 3, "result_2": 11},
             "prefix_plus_total": {"prefix_plus_total": [p + total for p in accumulate(keys)]},
@@ -163,7 +167,12 @@ def main():
         key_input = words("collective_keys", "i", keys, "xs")
         row_input = words("transport_xs", "i", [10, 20, 30], "xs")
         dense_input = words("dense_input", "i", dense, "xs")
+        choices = words("choice_xs", "i", [11, 12], "xs") + words("choice_ys", "i", [21, 22, 23], "ys")
         runtime_inputs = {
+            "pick": choices + words("choose_false", "i", [0], "c"),
+            "first": choices + words("choose_true", "i", [1], "c"),
+            "per_element": choices,
+            "shared_choice": choices,
             **{entry: ["--input", f"xs:{data}"] for entry in
                ("fresh_scratch", "sized_scratch", "local_scratch", "local_scatter", "filtered_scratch", "consume_scratch")},
             **{entry: dense_input for entry in ("affine", "rows", "paired")},

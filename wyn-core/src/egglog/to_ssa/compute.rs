@@ -19,7 +19,7 @@ use crate::ssa::types::{Terminator, ValueRef};
 use crate::types::rectangular_axes;
 use crate::types::{self, Type, TypeExt, TypeName};
 use crate::{BindingRef, EntryId, LookupMap, ResourceAccess};
-use egglog_engine::{Read, TermId};
+use egglog_engine::TermId;
 use memory::{bytes, BindingAllocator};
 
 mod array_loop;
@@ -216,9 +216,6 @@ pub(super) fn lower(
     module: &mut ModulePublisher,
     next: &mut u32,
 ) -> Result<(), OptimizeError> {
-    if !src.graph.read(|db| db.contains("AutomaticGrid", name))? {
-        return Err(OptimizeError::Unsupported("authored traversal grid"));
-    }
     let (params, region) = src.function_body(expr)?;
     let (inputs, input_axes): (Vec<EntryInput>, Vec<_>) = src
         .vector(inputs)?

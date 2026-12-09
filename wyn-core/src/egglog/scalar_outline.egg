@@ -28,5 +28,3 @@
 (rule ((OutlineCandidate sym binders) (I32BinderPrefix binders (vec-length binders))
        (= name (DefinitionName sym)))
       ((set (OutlinedDefinition sym) name)) :ruleset scalar-outline)
-
-(run-schedule (saturate scalar-outline))

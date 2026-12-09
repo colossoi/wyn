@@ -12,12 +12,12 @@
 (OutputArray 2 $op 0 $dynamic)
 (CollectionRank $dynamic 2)
 (DynamicCollectionAxis $dynamic 1)
-(run-schedule (saturate publication-planning))
+(run-schedule (saturate (seq publication-shapes execution-candidates)))
 (check (= (ScratchWords $op 1 0) 72))
 (fail (check (= (ScratchWords $op 2 0) 6)))
 
 ; The unresolved inner axis prevents an allocation plan, even when the outer width is fixed.
-(run-schedule (saturate shape-vectors))
+(run-schedule (saturate storage-facts) (saturate shape-vectors))
 (check (= (TailPrefix 1 0 3) (vec-of (I32 3) (I32 4))))
 (fail (check (= (TailPrefix 2 0 2) (vec-empty))))
 (set (AllocationDimension 2 0 1) (I32 7))
@@ -31,5 +31,5 @@
 (let $caller (CallerDimension $sym 1 (vec-of -1 -1) 4))
 (set (InputAxis $sym 1) $caller)
 (CountOperand $inner)
-(run-schedule (saturate (seq array-shapes publication-planning)))
+(run-schedule (saturate (seq array-shapes publication-shapes execution-candidates)))
 (check (= (HostCount $inner) $caller))

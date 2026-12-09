@@ -1,3 +1,16 @@
+(ruleset nested-activations)
+(relation NestedActivation (EventId Region))
+(relation WhileActivation (EventId Region Region))
+(rule ((= e (Eval owner (Choose yes no) args types)))
+      ((NestedActivation owner yes) (NestedActivation owner no)) :ruleset nested-activations)
+(rule ((= e (Eval owner (ForRange a i body) args types)))
+      ((NestedActivation owner body)) :ruleset nested-activations)
+(rule ((= e (Eval owner (ForEach a i body) args types)))
+      ((NestedActivation owner body)) :ruleset nested-activations)
+(rule ((= e (Eval owner (WhileLoop a condition body) args types)))
+      ((NestedActivation owner condition) (NestedActivation owner body)
+       (WhileActivation owner condition body)) :ruleset nested-activations)
+
 (ruleset partial-reuse)
 
 ; Keep event identities and their ordering edges. Only forward the result of
@@ -34,5 +47,3 @@
       ((PartialAtEntry a body) (PartialBefore a owner)) :ruleset partial-reuse)
 (rule ((RepeatedPartial a b) (PartialBefore a b) (= a (Ev before)) (= b (Ev after)))
       ((set (ReusedPartial after) before)) :ruleset partial-reuse)
-
-(run-schedule (saturate partial-reuse))

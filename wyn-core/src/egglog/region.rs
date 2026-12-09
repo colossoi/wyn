@@ -195,10 +195,7 @@ pub(super) fn plan_schedules(
     }
     let mut schedules =
         graph.update(|mut db| Ok(record_regions(&mut db, dag, roots.into_iter().collect())))??;
-    graph.parse_and_run_program(
-        None,
-        "(run-schedule (saturate selected-region-uses) (saturate selected-region-order))",
-    )?;
+    graph.parse_and_run_program(None, super::phases::ORDER_EVENTS)?;
     if graph.get_size("WitnessBadSlot") != 0 {
         return Err(invalid("event result slot"));
     }

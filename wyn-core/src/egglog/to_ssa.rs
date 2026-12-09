@@ -1,11 +1,11 @@
-//! Extract the selected entry regions and publish their shader and host interfaces.
-use super::extract::{extract_program, invalid, Decode};
+//! Emit SSA and publish shader and host interfaces from the prepared program.
+use super::extract::{invalid, Decode};
 use super::{HostPrepared, OptimizeError, Program};
 use crate::interface::publish::ModulePublisher;
 use crate::ssa::context::BackendGlobal;
 use crate::ssa::stage::Elaborated;
 use crate::CodegenTarget;
-use wyn_base::{timing, IdSource};
+use wyn_base::IdSource;
 
 mod compute;
 mod graphics;
@@ -14,18 +14,15 @@ mod values;
 #[cfg(test)]
 pub(super) use values::ScalarScope;
 
-pub fn to_ssa(
-    mut program: Program<HostPrepared>,
-    target: CodegenTarget,
-) -> Result<Elaborated, OptimizeError> {
-    let extracted = timing::time("egglog / extract entries", || extract_program(&mut program.graph))?;
+pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<Elaborated, OptimizeError> {
+    let HostPrepared(extracted) = program.stage;
+    drop(program.graph);
     if extracted.entries.is_empty() {
         return Err(invalid("program entry"));
     }
     let src = Decode {
         dag: &extracted.dag,
-        types: &program.types,
-        graph: &program.graph,
+        types: program.types.arena(),
         spans: &extracted.spans,
         definitions: &extracted.definitions,
         physical: &extracted.physical,
@@ -33,11 +30,7 @@ pub fn to_ssa(
     let mut module = ModulePublisher::default();
     let mut ids = IdSource::new();
     let mut graphics = Vec::new();
-    let mut next = 0;
-    program.graph.function_entries("FirstScratchBinding", |row| {
-        next = program.graph.value_to_base::<i64>(row.output)
-    })?;
-    let mut next = u32::try_from(next).map_err(|_| invalid("first scratch binding"))?;
+    let mut next = program.first_scratch_binding;
     for entry in extracted.entries {
         let ("EntryDef", [name, body]) = src.app(entry)? else {
             return Err(invalid("entry definition"));

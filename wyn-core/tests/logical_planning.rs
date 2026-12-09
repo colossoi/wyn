@@ -10,8 +10,7 @@ fn plan(source: &str) {
     let optimized = egglog::optimize(fused).expect("scalar optimization");
     let placed =
         egglog::place(optimized, PipelineTopologyPolicy::AllowGenerated).expect("logical placement");
-    // schedule validates that no physical array bindings or loads/stores were
-    // introduced, and every surviving parallel body has an execution strategy.
+    // Stop after selecting the execution strategy, before assigning intermediate storage.
     egglog::schedule(placed).expect("complete logical strategy selection");
 }
 

@@ -3,7 +3,6 @@
 (ruleset input-updates)
 (relation BufferUpdateSource (Expr))
 (relation CarrySource (EventId Expr Expr Expr))
-(run select-iteration 1)
 (rule ((ComputeEntryRegion name (RegionDef es orders result)) (= ev (Eval id op args ts))
        (set-contains es ev) (TraversalOperation op) (RegularArrayType (vec-get ts 0)))
       ((BufferUpdateSource (Result id 0))) :ruleset input-updates)
@@ -48,4 +47,3 @@
          (Eval id (ExtentValue) (vec-of n) ts)
          :when ((LengthBuiltin l) (= n (FreshArrayLength (vec-get args 0))))
          :ruleset input-updates :subsume)
-(run-schedule (saturate input-updates))

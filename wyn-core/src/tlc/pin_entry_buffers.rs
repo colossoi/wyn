@@ -218,11 +218,8 @@ fn collect_buffer_subst(
 /// If `view_ty`'s buffer slot is a free variable, record `var → Region(binding)`.
 /// A region already concrete (or absent — a non-array) is left untouched.
 ///
-/// A buffer variable shared by two params (because type inference unified
-/// them — e.g. `if c then xs else ys` forces both branches to one type) being
-/// pinned to two *distinct* buffers is the merge-over-distinct-descriptors
-/// case: there's no single static binding, so it's a type error rather than a
-/// silent wrong-buffer read.
+/// Every use of a shared buffer variable must resolve to the same descriptor.
+/// Conditional array results can have a separate buffer variable from either input.
 fn pin_resource_buffer(
     view_ty: &Type<TypeName>,
     binding: BindingRef,
@@ -244,10 +241,8 @@ fn pin_resource_buffer(
                 return Err(err_type_at!(
                     span,
                     "this resource merges two distinct descriptor bindings — \
-                     region(set={}, binding={}) and region(set={}, binding={}); \
-                     a view's descriptor must be a single compile-time constant, \
-                     so `if … then … else …` (or any merge) across different \
-                     resources cannot be lowered",
+                     region(set={}, binding={}) and region(set={}, binding={}). \
+                     A pinned view requires one static descriptor binding",
                     prev.set,
                     prev.binding,
                     binding.set,

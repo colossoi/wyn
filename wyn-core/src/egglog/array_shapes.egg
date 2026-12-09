@@ -199,4 +199,3 @@
       ((CommonDimension xs 1 d n)) :ruleset array-shapes)
 (rule ((= x (Tuple t xs)) (CollectionType t) (CommonDimension xs i d n) (= i (vec-length xs)))
       ((set (ArrayDimension x d) n)) :ruleset array-shapes)
-(run-schedule (saturate (seq array-shapes row-shapes)))

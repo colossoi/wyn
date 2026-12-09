@@ -17,5 +17,3 @@
 
 (rule ((ActiveRegionMember region ev) (TraversalInput ev p value))
       ((ActiveEventInput ev p value)) :ruleset active-dependencies)
-
-(run-schedule (saturate active-dependencies))

@@ -25,32 +25,10 @@ use crate::{BindingRef, LookupMap, SymbolId};
 use egglog_engine::sort::{SetContainer, VecContainer};
 use egglog_engine::{Core, EGraph, FullState, RawValues, Value, Write};
 use std::collections::BTreeSet;
-use std::marker::PhantomData;
 use std::mem;
 use wyn_base::timing;
 
 pub type TlcTerm = tlc::Term<ExplicitClosurePayload, ExplicitCapturesPayload>;
-
-// A private value owns its cells. A dynamic axis needs a separate capacity proof.
-fn fixed_value_storage(ty: &Type) -> Option<Type> {
-    let ty = types::strip_existentials(ty);
-    if ty.is_array() {
-        let (axes, leaf) = types::rectangular_axes(ty);
-        return axes.into_iter().rev().try_fold(fixed_value_storage(leaf)?, |elem, axis| {
-            let Type::Constructed(TypeName::Size(n), _) = axis else {
-                return None;
-            };
-            Some(types::sized_array(*n, elem))
-        });
-    }
-    if let Type::Constructed(name @ (TypeName::Tuple(_) | TypeName::Record(_)), fields) = ty {
-        return Some(Type::Constructed(
-            name.clone(),
-            fields.iter().map(fixed_value_storage).collect::<Option<_>>()?,
-        ));
-    }
-    Some(ty.clone())
-}
 
 // Linked arrays cross the shader ABI by value, with their declared dimensions.
 fn linked_value_type(ty: &Type) -> Type {
@@ -71,13 +49,12 @@ fn linked_value_type(ty: &Type) -> Type {
 pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, OptimizeError> {
     let mut graph = timing::time("egglog / initialize", || -> Result<_, OptimizeError> {
         let mut graph = EGraph::default();
-        graph.parse_and_run_program(Some("TLC schema".into()), include_str!("schema.egg"))?;
-        graph.parse_and_run_program(Some("physical plan".into()), include_str!("physical_plan.egg"))?;
+        graph.parse_and_run_program(Some("TLC schema".into()), super::phases::SCHEMA)?;
         Ok(graph)
     })?;
     let mut types = wyn_base::Interner::new();
     let mut draws = GraphicsDraws::default();
-    timing::time("egglog / import TLC", || {
+    let first_scratch_binding = timing::time("egglog / import TLC", || {
         graph.update(|sink| {
             Ok(Import {
                 sink,
@@ -102,13 +79,14 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
         }
     }
     timing::time("egglog / type queries", || {
-        graph.parse_and_run_program(None, "(run-schedule (saturate value-types))")
+        graph.parse_and_run_program(None, super::phases::IMPORT_TYPES)
     })?;
     Ok(Program {
         graph,
-        types: types.into_arena(),
+        types,
+        first_scratch_binding,
         draws,
-        stage: PhantomData,
+        stage: Imported,
     })
 }
 
@@ -173,18 +151,6 @@ impl Import<'_, '_, '_> {
         if unwrapped.is_vec() || unwrapped.is_mat() {
             self.sink.add("RegisterValueType", value)?;
         }
-        if unwrapped.is_array()
-            || matches!(
-                unwrapped,
-                Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)
-            )
-        {
-            if let Some(storage) = fixed_value_storage(unwrapped) {
-                let slot = self.types.intern(&storage);
-                let physical = self.sink.add("TypeRef", i64::from(slot))?;
-                self.sink.set("FixedValueStorage", value, physical)?;
-            }
-        }
         if unwrapped.is_array() {
             self.sink.add("RegularArrayType", value)?;
         }
@@ -233,7 +199,7 @@ impl Import<'_, '_, '_> {
         &mut self,
         source: &OwnershipApplied,
         draws: &mut GraphicsDraws,
-    ) -> Result<(), OptimizeError> {
+    ) -> Result<u32, OptimizeError> {
         let mut bindings = source.global_context.auto_storage_binding_ids.clone();
         let mut entries = 0;
         let mut last_symbol = None;
@@ -345,13 +311,7 @@ impl Import<'_, '_, '_> {
                     }
                 }
             }
-            let outputs = match &def.meta {
-                DefMeta::EntryPoint(entry) if entry.declaration.entry_kind == EntryKind::Compute => {
-                    entry.declaration.outputs.iter().map(|out| &out.ty).collect::<Vec<_>>()
-                }
-                _ => Vec::new(),
-            };
-            let (expr, result_region, has_events) = self.definition(&def.body, &split, &outputs)?;
+            let (expr, result_region, has_events) = self.definition(&def.body, &split)?;
             self.definition_symbol = None;
             self.sink.set("DefinitionBody", sym, expr)?;
             if let DefMeta::Function = &def.meta {
@@ -444,10 +404,6 @@ impl Import<'_, '_, '_> {
                             None => BindingRef::new(AUTO_STORAGE_SET, bindings.next_id()),
                             _ => return Err(OptimizeError::Unsupported("compute output decoration")),
                         };
-                        let resource = self
-                            .sink
-                            .add("Resource", (i64::from(binding.set), i64::from(binding.binding)))?;
-                        self.sink.set("ComputeOutputBuffer", (name, i as i64), resource)?;
                         let mut aliases = Vec::new();
                         if let Some(source) = &decl.source_entry {
                             for field in source
@@ -496,6 +452,10 @@ impl Import<'_, '_, '_> {
                         )?);
                     }
                     let outputs = self.vector(outputs);
+                    let declared: Vec<_> = decl.outputs.iter().map(|output| &output.ty).collect();
+                    if let Some(layout) = self.output_layout(&result.ty, &declared, result.span)? {
+                        self.sink.add("EntryOutputLayout", (name, result_region, layout))?;
+                    }
                     self.sink.add("KernelBody", (owner, inputs, outputs, expr))?
                 }
                 _ => return Err(OptimizeError::Unsupported("entry invocation")),
@@ -504,15 +464,10 @@ impl Import<'_, '_, '_> {
             self.sink.add("ProgramEntry", entry)?;
             self.sink.set("EntryOrder", entry, entries as i64)?;
         }
-        self.sink.set(
-            "FirstScratchBinding",
-            RawValues(vec![]),
-            i64::from(bindings.peek_id()),
-        )?;
         if entries == 0 {
             return Err(OptimizeError::Output("program has no entries".into()));
         }
-        Ok(())
+        Ok(bindings.peek_id())
     }
 
     fn graphics_interface(
@@ -764,7 +719,6 @@ impl Import<'_, '_, '_> {
         &mut self,
         mut term: &TlcTerm,
         split: &LookupMap<SymbolId, Vec<StorageParameterField>>,
-        outputs: &[&Type],
     ) -> Result<(Value, Value, bool), OptimizeError> {
         let mut layers = Vec::new();
         while let TermKind::Lambda(lambda) = &term.kind {
@@ -791,10 +745,7 @@ impl Import<'_, '_, '_> {
             layers.push((ty, binders, &lambda.params));
             term = &lambda.body;
         }
-        let (scope, result) = self.scoped_with(|this| {
-            let result = this.term(term)?;
-            this.host_result(result, &term.ty, outputs, term.span)
-        })?;
+        let (scope, result) = self.scoped(term)?;
         let has_events = !scope.events.is_empty();
         let mut full = self.finish_region(scope, result)?;
         let body = full.value;
@@ -925,6 +876,8 @@ impl Import<'_, '_, '_> {
         }
         self.region.events.insert(event);
         // A rewrite can erase a Result operand. Required source order survives on this edge.
+        // TODO: Emit MustPrecede only for required ordering. Fusion and output layout
+        // currently use this chain to establish adjacency.
         if let Some(prev) = self.region.last {
             let prev = self.sink.add("Ev", prev)?;
             self.region.orders.insert(self.sink.add("MustPrecede", (prev, id))?);
@@ -1146,57 +1099,58 @@ impl Import<'_, '_, '_> {
         Ok(result)
     }
 
-    fn host_result(
+    // Record the row layout required by the entry ABI. The producer and its consumers
+    // stay logical through fusion. Each row output gets an identity for placement.
+    fn output_layout(
         &mut self,
-        result: Operand,
         ty: &Type,
         outputs: &[&Type],
         span: Span,
-    ) -> Result<Operand, OptimizeError> {
-        let needs_pack = |logical: &Type, target: &Type| {
+    ) -> Result<Option<Value>, OptimizeError> {
+        let interleaved = |logical: &Type, target: &Type| {
             types::as_soa_tuple(types::strip_existentials(logical)).is_some()
                 && types::strip_existentials(target).is_array()
         };
-        let pack = |this: &mut Self, value: Value, target: &Type| {
-            let op = this.sink.add("PackColumns", value)?;
-            let args = this.vector(vec![]);
-            this.event(op, args, target, span)
+        let rows = |this: &mut Self, target: &Type| -> Result<_, OptimizeError> {
+            let id = this.sink.add("Ev", this.next_event)?;
+            this.next_event += 1;
+            if let Some(span) = this.source_span(span)? {
+                this.sink.set("EventSpan", id, span)?;
+            }
+            Ok((this.ty(target)?, id))
         };
-        if let [out] = outputs {
-            return if needs_pack(ty, out) { pack(self, result.value, out) } else { Ok(result) };
+        if let [target] = outputs {
+            if interleaved(ty, target) {
+                let row = rows(self, target)?;
+                return Ok(Some(self.sink.add("InterleavedOutput", row)?));
+            }
+            return Ok(None);
         }
         let Type::Constructed(name @ (TypeName::Tuple(_) | TypeName::Record(_)), fields) =
             types::strip_existentials(ty)
         else {
-            return Ok(result);
+            return Ok(None);
         };
-        if fields.len() != outputs.len()
-            || !fields.iter().zip(outputs).any(|(field, out)| needs_pack(field, out))
+        if fields.len() != outputs.len() || !fields.iter().zip(outputs).any(|(f, out)| interleaved(f, out))
         {
-            return Ok(result);
+            return Ok(None);
         }
-        let mut values = Vec::new();
+        let mut layouts = Vec::new();
         let mut types = Vec::new();
-        for (i, (field, out)) in fields.iter().zip(outputs).enumerate() {
-            let t = self.ty(field)?;
-            let value = self.sink.add("TupleProj", (t, result.value, i as i64))?;
-            if needs_pack(field, out) {
-                values.push(pack(self, value, out)?);
-                types.push((*out).clone());
+        for (field, target) in fields.iter().zip(outputs) {
+            let logical = self.ty(field)?;
+            if interleaved(field, target) {
+                let (ty, id) = rows(self, target)?;
+                layouts.push(self.sink.add("InterleavedField", (logical, ty, id))?);
+                types.push((*target).clone());
             } else {
-                values.push(Operand {
-                    value,
-                    latest: result.latest,
-                });
+                layouts.push(self.sink.add("NativeField", logical)?);
                 types.push(field.clone());
             }
         }
-        let t = self.ty(&Type::Constructed(name.clone(), types))?;
-        let items = self.operands(&values);
-        Ok(Operand {
-            value: self.sink.add("Tuple", (t, items.value))?,
-            latest: items.latest,
-        })
+        let ty = self.ty(&Type::Constructed(name.clone(), types))?;
+        let fields = self.vector(layouts);
+        Ok(Some(self.sink.add("ProductLayout", (ty, fields))?))
     }
 
     fn index_columns(

@@ -113,7 +113,6 @@
     (VertexBody StageInterface Region) (FragmentBody StageInterface Region))
 (datatype Entry (EntryDef String Body))
 (relation ProgramEntry (Entry))
-(function FirstScratchBinding () i64 :no-merge)
 (function EntryOrder (Entry) i64 :no-merge)
 (function DefinitionBody (SymbolId) Region :no-merge)
 (relation LinkedDefinition (SymbolId))
@@ -145,7 +144,12 @@
 
 (constructor Screma
     (TraversalWidth Exprs LaneSteps StateUpdates Publications) Operation)
-(constructor PackColumns (Expr) Operation :unextractable)
+; Entry-only output contracts are realized during placement. DefinitionBody stays logical.
+(datatype OutputFieldLayout (NativeField Type) (InterleavedField Type Type EventId))
+(sort OutputFieldLayouts (Vec OutputFieldLayout))
+(datatype OutputLayout (InterleavedOutput Type EventId) (ProductLayout Type OutputFieldLayouts))
+(relation EntryOutputLayout (String Region OutputLayout))
+(function PlannedEntry (Entry) Entry :no-merge)
 (relation ColumnarSeries (Expr EventId Operation Publication))
 
 (sort AxisMappings (Vec Dimensions))
@@ -164,7 +168,6 @@
 ; A destination belongs to an execution output. Scalar Exprs implicitly produce virtual values.
 (datatype DestId (SlotDestination EventId i64))
 (datatype ResourceId (Resource i64 i64)) ; descriptor set and binding
-(function ComputeOutputBuffer (String i64) ResourceId :no-merge)
 (datatype Destination
     (Virtual)
     (BufferView ResourceId i64 Dimensions Dimensions) ; element offset, shape, element strides
@@ -182,7 +185,6 @@
 (relation TerminalOutput (Region EventId i64))
 (relation FormalOutput (EventId i64))
 (relation StorageArrayType (Type))
-(function FixedValueStorage (Type) Type :no-merge)
 (relation LocalArrayValueType (Type))
 (relation StorageShaderParameter (SymbolId))
 (relation ConsumingShaderParameter (SymbolId))

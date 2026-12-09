@@ -18,6 +18,7 @@ pub(in crate::egglog) struct ScalarScope<'a> {
     pub(super) emit_region: Option<&'a RegionEmitter<'a>>,
     pub(super) locals: LookupMap<SymbolId, ValueRef>,
     pub(super) arrays: LookupMap<ValueRef, super::compute::ArrayView>,
+    input_choices: LookupMap<ValueRef, (ValueRef, [ValueRef; 2])>,
     pub(super) results: LookupMap<i64, ValueRef>,
     calls: Vec<TermId>,
 }
@@ -210,8 +211,7 @@ impl<'a> ScalarScope<'a> {
                         if let Some(shape) = super::compute::Shape::operand(src, self, b, base_term, *base)?
                         {
                             let view = shape.view(*base);
-                            use egglog_engine::Read;
-                            if src.graph.read(|db| db.contains("FullSliceSite", site))? {
+                            if src.physical.full_slices.contains(&site) {
                                 return Ok(*base);
                             }
                             let delta = b.binary(BinaryOperator::Subtract, *hi, *lo, &types::i32())?;
@@ -241,6 +241,19 @@ impl<'a> ScalarScope<'a> {
                 return super::compute::emit_private(src, self, b, event.op, site, &ty)
             }
             (("IndexAt", []), [array, index]) => {
+                if let Some(&(cond, inputs)) = self.input_choices.get(array).filter(|_| !ty.is_array()) {
+                    let (yes, no, merge) = b.selection(cond)?;
+                    for (block, input) in [yes, no].into_iter().zip(inputs) {
+                        b.switch_to_block_unchecked(block);
+                        let item = b.read_item(input, *index, &ty)?;
+                        b.terminate(Terminator::Branch {
+                            target: merge,
+                            args: vec![item],
+                        })?;
+                    }
+                    b.switch_to_block(merge)?;
+                    return Ok(b.add_block_param(merge, ty).into());
+                }
                 if let Some(view) = self.arrays.get(array) {
                     if let Some(row) = view.row(b, *index)? {
                         let data = row.data;
@@ -277,10 +290,22 @@ impl<'a> ScalarScope<'a> {
                 let (yes_exit, mut yes_args, yes_shape) = emit(then_target, *yes)?;
                 let (no_exit, mut no_args, no_shape) = emit(else_target, *no)?;
                 let yes_ty = b.func().value_ref_type(yes_args[0]);
-                if yes_ty == b.func().value_ref_type(no_args[0]) {
+                let no_ty = b.func().value_ref_type(no_args[0]);
+                let inputs = [yes_args[0], no_args[0]];
+                let different_inputs = types::array_view_buffer(&yes_ty)
+                    .zip(types::array_view_buffer(&no_ty))
+                    .is_some_and(|(yes, no)| yes != no)
+                    && inputs
+                        .iter()
+                        .all(|v| self.locals.values().chain(self.results.values()).any(|x| x == v));
+                if yes_ty == no_ty {
                     ty = yes_ty;
                 }
                 let result = b.add_block_param(merge, ty).into();
+                if different_inputs {
+                    // These inputs dominate the join. Keep each read in its selected descriptor's arm.
+                    self.input_choices.insert(result, (*cond, inputs));
+                }
                 if let Some(axes) = axes {
                     let mut dims = Vec::new();
                     for (&axis, recipe) in axes {

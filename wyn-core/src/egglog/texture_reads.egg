@@ -40,6 +40,3 @@
       ((set (TextureReadNeeded id) true)) :ruleset texture-read-demand)
 (rule ((= false (TextureReadNeeded id)))
       ((DiscardTextureRead id)) :ruleset texture-read-elision)
-
-(run-schedule texture-read-candidates texture-read-projections
-              (saturate texture-read-demand) texture-read-elision)

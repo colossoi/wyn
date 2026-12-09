@@ -1,0 +1,30 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["spirv", "wgsl"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = [":source-name \"pick\"", ":source-name \"first\"", ":source-name \"per_element\"", ":source-name \"shared_choice\""]
+--! [[host]]
+--! entry = "pick"
+--! inputs = { c = [1], xs = [11, 12], ys = [21, 22, 23] }
+--! result_bytes = 8
+--! [[host]]
+--! entry = "pick"
+--! inputs = { c = [0], xs = [11, 12], ys = [21, 22, 23] }
+--! result_bytes = 12
+--! [[host]]
+--! entry = "first"
+--! result_min_bytes = [4]
+--! [[host]]
+--! entry = "per_element"
+--! result_min_bytes = [8]
+--! [[host]]
+--! entry = "shared_choice"
+--! result_min_bytes = [8]
+
+entry pick(c: bool, xs: []i32, ys: []i32) []i32 = if c then xs else ys
+entry first(c: bool, xs: []i32, ys: []i32) i32 = (if c then xs else ys)[0]
+entry per_element(xs: []i32, ys: []i32) [2]i32 =
+  map(|i| (if i > 0 then xs else ys)[i], iota(2i32))
+entry shared_choice(xs: []i32, ys: []i32) [2]i32 =
+  map(|i| let chosen = if i > 0 then xs else ys in chosen[0] + chosen[1], iota(2i32))

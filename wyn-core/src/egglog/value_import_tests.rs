@@ -66,8 +66,7 @@ fn required_atomic_order_survives_erasure_of_the_value_dependency() {
     let amount = binary(&mut ids, BinaryOperator::Add, product, one);
     let b = atomic_add_amount(&mut ids, amount);
     let mut graph = EGraph::default();
-    graph.parse_and_run_program(None, include_str!("schema.egg")).unwrap();
-    graph.parse_and_run_program(None, include_str!("physical_plan.egg")).unwrap();
+    graph.parse_and_run_program(None, super::super::phases::SCHEMA).unwrap();
     let mut types = Interner::new();
     let root = graph
         .update(|sink| {
@@ -104,7 +103,6 @@ fn required_atomic_order_survives_erasure_of_the_value_dependency() {
         dag: &dag,
         spans: &Default::default(),
         types: &arena,
-        graph: &graph,
         definitions: &Default::default(),
         physical: &physical,
     };
@@ -151,8 +149,7 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
     let twice = TlcTerm::fresh(&mut ids, pair_ty, Span::generated(), TermKind::Tuple(calls));
 
     let mut graph = EGraph::default();
-    graph.parse_and_run_program(None, include_str!("schema.egg")).unwrap();
-    graph.parse_and_run_program(None, include_str!("physical_plan.egg")).unwrap();
+    graph.parse_and_run_program(None, super::super::phases::SCHEMA).unwrap();
     let mut types = Interner::new();
     let roots = graph
         .update(|sink| {
@@ -186,7 +183,6 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
             dag: &dag,
             spans: &Default::default(),
             types: &types,
-            graph: &graph,
             definitions: &Default::default(),
             physical: &physical,
         };
@@ -232,8 +228,7 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
 #[test]
 fn fundamental_types_round_trip_without_arena_slots() {
     let mut graph = EGraph::default();
-    graph.parse_and_run_program(None, include_str!("schema.egg")).unwrap();
-    graph.parse_and_run_program(None, include_str!("physical_plan.egg")).unwrap();
+    graph.parse_and_run_program(None, super::super::phases::SCHEMA).unwrap();
     let mut types = Interner::new();
     let values = graph
         .update(|sink| -> Result<_, egglog_engine::Error> {
@@ -264,7 +259,6 @@ fn fundamental_types_round_trip_without_arena_slots() {
             dag: &dag,
             spans: &Default::default(),
             types: &arena,
-            graph: &graph,
             definitions: &Default::default(),
             physical: &Default::default(),
         };
@@ -281,8 +275,7 @@ fn imported_scalar_literals_keep_integer_limits_and_float_bits() {
     use crate::types::TypeName;
 
     let mut graph = EGraph::default();
-    graph.parse_and_run_program(None, include_str!("schema.egg")).unwrap();
-    graph.parse_and_run_program(None, include_str!("physical_plan.egg")).unwrap();
+    graph.parse_and_run_program(None, super::super::phases::SCHEMA).unwrap();
     let mut types = Interner::new();
     let mut ids = TermIdSource::new();
     let uint = Type::Constructed(TypeName::UInt(32), vec![]);
@@ -336,7 +329,6 @@ fn imported_scalar_literals_keep_integer_limits_and_float_bits() {
             dag: &dag,
             spans: &Default::default(),
             types: &types,
-            graph: &graph,
             definitions: &Default::default(),
             physical: &physical,
         };

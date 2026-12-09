@@ -15,13 +15,13 @@ const RULES: &str = concat!(
     "(unstable-combined-ruleset loop-revisit value-types scalar-folding loop-local loop-equivalence loop-dependencies loop-liveness loop-candidates loop-fusion)"
 );
 
-pub(super) fn run(program: &mut Program<Fused>) -> Result<(), OptimizeError> {
+pub(super) fn run(program: &mut Program<Fused>, rules: &[&str]) -> Result<(), OptimizeError> {
     let graph = &mut program.graph;
     timing::time("egglog / register loop rules", || -> Result<(), OptimizeError> {
         graph.parse_and_run_program(None, RULES)?;
         // Vector types are opaque handles. Only the immutable arena knows their lane type.
         graph.update(|mut db| {
-            for (id, ty) in program.types.iter() {
+            for (id, ty) in program.types.arena().iter() {
                 if let Type::Constructed(TypeName::Vec, args) = ty {
                     if matches!(
                         args.first(),
@@ -36,18 +36,7 @@ pub(super) fn run(program: &mut Program<Fused>) -> Result<(), OptimizeError> {
         })?;
         Ok(())
     })?;
-    for rules in [
-        "loop-local",
-        "loop-equivalence",
-        "loop-dependencies",
-        "loop-liveness",
-        "loop-candidates",
-        "loop-fusion",
-        "loop-revisit",
-        "guarded-loop-demand",
-        "guarded-loop-check",
-        "guarded-loop-select",
-    ] {
+    for &rules in rules {
         timing::time(rules, || saturate(graph, rules))?;
     }
     if env::var_os("WYN_EGGLOG_PROFILE").is_some() {

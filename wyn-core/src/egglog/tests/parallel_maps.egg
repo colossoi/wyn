@@ -16,6 +16,6 @@
 (let $g (InvokeLane (FullDomain) (Var (Sym 2) $t) $actuals))
 (let $two (Screma (ExplicitWidth (I32 2)) (vec-empty) (vec-of $f $f) (vec-empty) $out))
 (let $mixed (Screma (ExplicitWidth (I32 2)) (vec-empty) (vec-of $f $g) (vec-empty) $out))
-(run-schedule (saturate callback-independence) (saturate lane-independence) (saturate select-iteration))
+(run-schedule (saturate callback-independence) (saturate lane-independence))
 (check (IndependentPrefix (vec-of $f $f) 2))
 (fail (check (IndependentPrefix (vec-of $f $g) 2)))

@@ -1,12 +1,21 @@
 use egglog_engine::EGraph;
 
 #[test]
+fn host_row_layout_only_changes_the_exported_region() {
+    let program = concat!(
+        include_str!("schema.egg"),
+        include_str!("output_layout.egg"),
+        include_str!("tests/output_layout.egg")
+    );
+    EGraph::default().parse_and_run_program(None, program).unwrap();
+}
+
+#[test]
 fn standalone_constant_folding() {
     use egglog_engine::CommandOutput;
     let mut graph = EGraph::default();
     let program = concat!(
         include_str!("schema.egg"),
-        "\n",
         include_str!("tests/constant_folding.egg")
     );
     let output = graph.parse_and_run_program(None, program).unwrap();
@@ -21,8 +30,8 @@ fn lane_independence_requires_every_callback() {
     let mut graph = EGraph::default();
     let program = concat!(
         include_str!("schema.egg"),
-        "\n",
-        include_str!("physical_plan.egg"),
+        include_str!("collection_semantics.egg"),
+        include_str!("lane_independence.egg"),
         include_str!("tests/parallel_maps.egg")
     );
     graph.parse_and_run_program(None, program).unwrap();
@@ -33,28 +42,34 @@ fn map_row_shape_can_depend_on_a_capture_but_not_a_second_indexed_input() {
     let mut graph = EGraph::default();
     let program = concat!(
         include_str!("schema.egg"),
-        "\n",
-        include_str!("physical_plan.egg"),
-        "\n",
+        include_str!("collection_semantics.egg"),
         include_str!("loop_dependencies.egg"),
         include_str!("row_shapes.egg"),
-        "\n",
         include_str!("tests/map_row_shape.egg")
     );
     graph.parse_and_run_program(None, program).unwrap();
+    assert!(graph.get_function("IterationSpace").is_none());
+    assert!(graph.get_function("FixedValueStorage").is_none());
 }
 
 fn check_publication_facts(fixture: &str) {
     let program = concat!(
         include_str!("schema.egg"),
-        include_str!("physical_plan.egg"),
+        include_str!("collection_semantics.egg"),
         include_str!("loop_dependencies.egg"),
         include_str!("row_shapes.egg"),
         include_str!("array_shapes.egg"),
-        include_str!("integer_bounds.egg"),
-        include_str!("publication_plan.egg")
+        include_str!("integer_bounds.egg")
     );
-    EGraph::default().parse_and_run_program(None, &format!("{program}\n{fixture}")).unwrap();
+    let mut graph = EGraph::default();
+    for source in [
+        program,
+        super::phases::CANDIDATES,
+        super::phases::STORAGE,
+        fixture,
+    ] {
+        graph.parse_and_run_program(None, source).unwrap();
+    }
 }
 
 #[test]
@@ -86,7 +101,6 @@ fn conditional_launch_requires_distinct_lengths_after_clamping() {
 fn selected_workgroup_budget_spills_only_fields_that_do_not_fit() {
     let program = concat!(
         include_str!("selected_regions.egg"),
-        "\n",
         include_str!("tests/selected_storage.egg")
     );
     EGraph::default().parse_and_run_program(None, program).unwrap();

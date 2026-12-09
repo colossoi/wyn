@@ -1,24 +1,6 @@
 ; Interleaving two traversals changes evaluation order. Start with callbacks
 ; whose complete bodies consist of total scalar expressions.
 (ruleset dense-fusion)
-; The host requires interleaved rows. Copy an existing value, or retarget the
-; immediately preceding producer when its whole result is returned packed.
-(rewrite (PackColumns x)
-         (Screma (OuterLength x) (vec-of x) (vec-empty) (vec-empty)
-                 (vec-of (WriteEach (FullDomain) (FromLane (IndexedElement 0))))) :ruleset dense-fusion)
-(relation PackedTail (Region Events Orders EventId EventId Event))
-(rule ((= r (RegionDef es os (Result b 0))) (RunsLast r b)
-       (= pack (Eval b (PackColumns x) args ts)) (set-contains es pack)
-       (ColumnarSeries x a op row) (= op (Screma w xs steps states outputs))
-       (= producer (Eval a op pa pts)) (set-contains es producer)
-       (= edge (MustPrecede a b)) (set-contains os edge))
-      ((PackedTail r (set-remove (set-remove es producer) pack) (set-remove os edge) a b
-                   (Eval b (Screma w xs steps states (vec-of row)) pa ts))) :ruleset dense-fusion)
-(rule ((PackedTail r es os a b writer) (= os (set-empty)))
-      ((RegionMember r writer) (union r (RegionDef (set-insert es writer) os (Result b 0)))) :ruleset dense-fusion)
-(rule ((PackedTail r es os a b writer) (= edge (MustPrecede prev a)) (set-contains os edge))
-      ((RegionMember r writer) (union r (RegionDef (set-insert es writer) (set-insert (set-remove os edge) (MustPrecede prev b))
-                          (Result b 0)))) :ruleset dense-fusion)
 ; Track the exact events and ordering edges covered by each candidate. Only a
 ; complete witness can replace the region and discard its intermediate arrays.
 (datatype TraversalChain (Through Region Events Orders EventId ResultTypes))
@@ -208,4 +190,3 @@
       ((let fused (Ev (- -1 n)))
        (union r (RegionDef (set-of (Eval fused (Screma w xs steps states pubs) (vec-empty) (vec-of ty)))
                            (set-empty) (Result fused 0)))) :ruleset dense-fusion)
-(run-schedule (saturate dense-fusion))

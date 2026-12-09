@@ -121,4 +121,3 @@
        (LoopInput result i x) (OuterExtentFrom x (TupleProj ft (Param sym ty) j))
        (= binder (Bind sym ty)))
       ((LoopCarryField body binder i j)) :ruleset row-shapes)
-(run-schedule (saturate loop-dependencies) (saturate row-shapes) (saturate collection-semantics) (saturate row-shapes))

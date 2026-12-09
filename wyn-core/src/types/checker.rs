@@ -4014,13 +4014,17 @@ impl<'a> TypeChecker<'a> {
                 if matches!(fields[2], Type::Variable(_)) {
                     fields[2] = self.context.new_variable();
                 }
+                // Each arm may read a different storage resource.
+                if let Some(region @ Type::Variable(_)) = fields.last_mut() {
+                    *region = self.context.new_variable();
+                }
                 Type::Constructed(TypeName::Array, fields)
             }
             _ => expected.clone(),
         }
     }
 
-    /// A runtime array extent in one arm cannot be inferred from the other arm.
+    /// A branch can select its own extent and backing resource.
     fn branch_result(&mut self, left: &Type, right: &Type, span: Span) -> Result<Type> {
         let left = left.apply(&self.context);
         let right = right.apply(&self.context);
@@ -4032,7 +4036,7 @@ impl<'a> TypeChecker<'a> {
                 let mut fields = Vec::with_capacity(xs.len());
                 for (i, (x, y)) in xs.iter().zip(ys).enumerate() {
                     if *name == TypeName::Array
-                        && i == 2
+                        && (i == 2 || i == xs.len() - 1)
                         && x != y
                         && (matches!(x, Type::Variable(_)) || matches!(y, Type::Variable(_)))
                     {

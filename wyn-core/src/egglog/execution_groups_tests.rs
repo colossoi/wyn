@@ -52,7 +52,7 @@ fn group_placement_accounts_for_order_and_nested_value_inputs() {
         "#,
         include_str!("active_dependencies.egg"),
         r#"
-        (run-schedule execution-group-demand (saturate planning-bodies)
+        (run-schedule (saturate active-dependencies) execution-group-demand (saturate planning-bodies)
                       (saturate execution-group-legality) execution-group-selection)
         (check (= true (PlanningBodyConflict $fixture-prefix)))
         (check (CanPlaceGroupAt $fixture-legal $fixture-members (Ev 1)))
