@@ -60,6 +60,8 @@ def main():
     }
     dense = [i % 31 - 15 for i in range(257)]
     fixtures = [
+        ("cases/memory_ir_boundary_products.wyn", [], {
+            "nested_products": {"nested_products": [[x+i, i % 2 == 0] for x in inputs for i in range(3)]}}),
         ("cases/memory_ir_scratch.wyn", [], {"fresh_scratch": {
             "result_0": inputs, "result_1": [x + 1 for x in inputs]}}),
         ("cases/memory_ir_scratch_sized_scratch.wyn", [], {
@@ -169,6 +171,7 @@ def main():
         dense_input = words("dense_input", "i", dense, "xs")
         choices = words("choice_xs", "i", [11, 12], "xs") + words("choice_ys", "i", [21, 22, 23], "ys")
         runtime_inputs = {
+            "nested_products": ["--input", f"xs:{data}", "--push-constant", "n:i32=3"],
             "pick": choices + words("choose_false", "i", [0], "c"),
             "first": choices + words("choose_true", "i", [1], "c"),
             "per_element": choices,

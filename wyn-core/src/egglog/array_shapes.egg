@@ -19,6 +19,7 @@
 (rule ((= x (TupleProj t (Result (Ev site) 0) field)) (= n (ArrayDimension x d)))
       ((set (ResultDimension site field d) n)) :ruleset array-shapes)
 (relation PublicationShape (Expr Operation Publication))
+(rule ((ColumnarSeries value id op row)) ((PublicationShape value op row)) :ruleset array-shapes)
 (relation PublicationField (EventId Operation i64 Expr))
 (rule ((= ev (Eval id op args ts)) (= op (Screma w arrays steps states outs))
        (= x (Result id 0)) (= 1 (vec-length outs)))
