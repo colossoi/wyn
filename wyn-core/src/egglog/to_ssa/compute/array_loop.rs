@@ -28,46 +28,67 @@ pub(super) fn lower(
     };
     let ty = src.ty(*ty)?;
     let (_, element) = rectangular_axes(&ty);
-    let length = shape.cells(b)?;
-    let mut allocate = |term| -> Result<ArrayView, OptimizeError> {
-        let (mode, [source]) = src.app(term)? else {
-            return Err(invalid("loop buffer"));
-        };
-        if *source != initial_operand {
-            return Err(invalid("loop capacity source"));
-        }
-        let binding = bindings.intermediate(&shape, element, crate::host::InitialContents::Zeroed)?;
-        let buffer = shape.clone().view(b.storage_view(binding, element, length)?);
-        match mode {
-            "InitializedFrom" => buffer.copy_from(b, init, scalars.arrays.get(&init))?,
-            "ScratchLike" => {}
-            _ => return Err(invalid("loop buffer initialization")),
-        }
-        Ok(buffer)
-    };
-    enum BodyTarget {
-        Scratch(ArrayView),
-        Carry(TermId),
-    }
-    let (carry, target) = match src.app(buffers)? {
-        ("CopyBack", [carry, scratch]) => (allocate(*carry)?, BodyTarget::Scratch(allocate(*scratch)?)),
-        ("UpdateCarry", [carry, binder]) => (allocate(*carry)?, BodyTarget::Carry(*binder)),
+    let recipe = src.app(buffers)?;
+    let bounds = match recipe {
+        ("CopyBack", [rect]) => match src.app(*rect)? {
+            ("SeedRectangle", []) => None,
+            ("ReservedRectangle", [bounds]) => Some(*bounds),
+            _ => return Err(invalid("loop rectangle")),
+        },
+        ("UpdateCarry", [_]) => None,
         _ => return Err(invalid("loop storage plan")),
+    };
+    let shape = if let Some(bounds) = bounds {
+        let bounds = src.vector(bounds)?;
+        if shape.rank() != bounds.len() {
+            return Err(invalid("loop axis plan"));
+        }
+        shape.map_axes(|axis, mut dim| {
+            dim.capacity = Some(extent::count(
+                src,
+                lowering.params,
+                lowering.inputs,
+                bounds[axis],
+            )?);
+            Ok(dim)
+        })?
+    } else {
+        shape
+    };
+    let length = shape.cells(b)?;
+    let allocate = || bindings.intermediate(&shape, element, crate::host::InitialContents::Zeroed);
+    let carry = shape.clone().view(b.storage_view(allocate()?, element, length)?);
+    carry.copy_from(b, init, scalars.arrays.get(&init))?;
+    enum BodyTarget {
+        Row(ArrayView),
+        Buffer(BindingRef),
+        Update(TermId),
+    }
+    let target = match recipe {
+        ("UpdateCarry", [binder]) => BodyTarget::Update(*binder),
+        _ if bounds.is_some() => BodyTarget::Buffer(allocate()?),
+        _ => BodyTarget::Row(shape.clone().view(b.storage_view(allocate()?, element, length)?)),
     };
     scalars.arrays.insert(carry.data, carry.clone());
     args[0] = carry.data;
-    scalars.lower_loop(src, b, event, &args, |scope, body, b| {
-        match target {
-            BodyTarget::Scratch(scratch) => {
-                lowering.fill_region(body, scope, b, &scratch, bindings)?;
-                carry.copy_from(b, scratch.data, Some(&scratch))?;
-            }
-            BodyTarget::Carry(binder) => {
-                let row = shape.clone().view(scope.value(src, binder, b)?);
+    let result = scalars.lower_loop(src, b, event, &args, Some(&shape), |scope, body, b| {
+        let destination = match &target {
+            BodyTarget::Row(view) => Destination::Row(view),
+            BodyTarget::Buffer(binding) => Destination::Buffer(*binding),
+            BodyTarget::Update(binder) => {
+                let row = shape.clone().view(scope.value(src, *binder, b)?);
                 lowering.fill_region(body, scope, b, &row, bindings)?;
+                return Ok(carry.data);
             }
-        }
-        Ok(carry.data)
+        };
+        let value = lowering.emit_region(body, scope, b, Some(destination), bindings)?;
+        let produced = scope.arrays.get(&value).ok_or_else(|| invalid("loop body array view"))?;
+        let cells = produced.shape.cells(b)?;
+        let next = produced.shape.clone().view(b.subview(carry.data, ValueRef::u32(0), cells)?);
+        next.copy_from(b, value, Some(produced))?;
+        let value = next.data;
+        scope.arrays.insert(value, next);
+        Ok(value)
     })?;
-    Ok(carry)
+    scalars.arrays.get(&result).cloned().ok_or_else(|| invalid("loop exit view"))
 }

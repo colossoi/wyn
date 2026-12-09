@@ -27,6 +27,7 @@
         (InitialAxisCapacity i64)
         (ViewAxisCapacity Expr i64)
         (MaxAxisCapacity Expr Expr)
+        (GrowingAxisCapacity Expr Expr i64)
         (ArmExtents Expr Expr)
         (Var SymbolId Type)
         (Builtin Type i64 i64)
@@ -159,7 +160,7 @@
 (sort AxisMappings (Vec Dimensions))
 (datatype AxisSource (OperandAxis i64 i64))
 (sort AxisSources (Vec AxisSource))
-(datatype WriteDomain (LinearWidth TraversalWidth) (RankedDomain i64 AxisMappings) (AxisDomain AxisSources AxisMappings))
+(datatype WriteDomain (HostSizedWidth Expr) (LinearWidth TraversalWidth) (RankedDomain i64 AxisMappings) (AxisDomain AxisSources AxisMappings))
 (datatype WriteAction
     (ReplaceAt LaneValueRef LaneValueRef)
     (AccumulateAt LaneValueRef LaneValueRef Expr Expr Exprs)

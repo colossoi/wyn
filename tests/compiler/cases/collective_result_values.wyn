@@ -29,3 +29,14 @@ entry branch_loop(xs: []i32, ys: []i32, n: i32) []i32 =
     let a = if length(xs) > 2 then map(|x| x+1,xs) else map(|y| y*2,ys) in
     loop a = a for k < n do
         map(|i| if i < length(a) then a[i]+1 else k, iota(length(a)+1))
+
+entry shrinking(xs: []i32, n: i32) []i32 =
+    loop ys = filter(|x| x >= 0, xs) for i < n do filter(|x| x > i, ys)
+
+entry grew_length(xs: []i32, n: i32) i32 =
+    let a = loop ys = xs for _i < n do map(|j| j, iota(length(ys)+1))
+    in length(a)
+
+entry grew_rows(xs: [][2]i32, n: i32) [][]i32 =
+    loop ys = xs for i < n do
+        map(|j| if j < length(ys) then ys[j] else [i, i+1], iota(length(ys)+2))

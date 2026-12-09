@@ -318,6 +318,7 @@ impl Carry {
 enum Space {
     Input(TermId),
     Count(TermId),
+    HostCount(TermId),
     Axes {
         bounds: Vec<ValueRef>,
         axes: Vec<Vec<usize>>,
@@ -337,6 +338,7 @@ impl<'a> Traversal<'a> {
     fn prepare(
         src: &'a Decode<'_>,
         op: TermId,
+        domain: Option<&TermId>,
         scope: &Scope<'_, '_>,
         b: &mut FuncBuilder,
     ) -> Result<Self, OptimizeError> {
@@ -359,13 +361,14 @@ impl<'a> Traversal<'a> {
         };
         let operands = src.vector(indexed)?;
         let indexed = operands.iter().map(|&v| scope.value(b, v)).collect::<Result<Vec<_>, _>>()?;
-        let &domain = src.physical.spaces.get(&op).ok_or_else(|| invalid("selected iteration space"))?;
+        let &domain = domain.ok_or_else(|| invalid("selected iteration space"))?;
         let space = match src.app(domain)? {
             ("LinearWidth", [w]) => match src.app(*w)? {
                 ("OuterLength", [a]) => Space::Input(*a),
                 ("ExplicitWidth", [n]) => Space::Count(*n),
                 _ => return Err(invalid("linear domain")),
             },
+            ("HostSizedWidth", [host]) => Space::HostCount(*host),
             ("AxisDomain", [bounds, mappings]) => {
                 let mut widths = Vec::new();
                 for &bound in src.vector(*bounds)? {
@@ -504,7 +507,7 @@ pub(in crate::egglog::to_ssa) fn local(
         params: &[],
         inputs: &[],
     };
-    let traversal = Traversal::prepare(src, op, &scope, b)?;
+    let traversal = Traversal::prepare(src, op, src.physical.shader_spaces.get(&op), &scope, b)?;
     let outputs = traversal.publications;
     let action = traversal.write;
     let domain = traversal.domain(&scope, b, op, None, None)?;
@@ -771,7 +774,7 @@ impl TraversalLowering<'_, '_> {
         dest: &ArrayView,
         bindings: &BindingAllocator<'_>,
     ) -> Result<(), OptimizeError> {
-        let value = self.emit_region(body, scope, b, Some(dest), bindings)?;
+        let value = self.emit_region(body, scope, b, Some(Destination::Row(dest)), bindings)?;
         dest.copy_from(b, value, scope.arrays.get(&value))
     }
 
@@ -780,7 +783,7 @@ impl TraversalLowering<'_, '_> {
         body: TermId,
         scope: &mut ScalarScope,
         b: &mut FuncBuilder,
-        destination: Option<&ArrayView>,
+        destination: Option<Destination<'_>>,
         bindings: &BindingAllocator<'_>,
     ) -> Result<ValueRef, OptimizeError> {
         let src = self.src;
@@ -801,17 +804,17 @@ impl TraversalLowering<'_, '_> {
             };
             let ty = src.ty(*ty)?;
             let targets = match (src.app(action)?, destination) {
-                (("ForwardDestination", [f]), Some(dest)) => {
+                (("ForwardDestination", [f]), Some(Destination::Row(dest))) => {
                     let args = scope.operands(src, e.args, b)?;
                     let (mut child, inner) = scope.bind_callback(src, b, *f, &args)?;
                     self.fill_region(inner, &mut child, b, dest, bindings)?;
                     scope.arrays.insert(dest.data, dest.clone());
                     return Ok(dest.data);
                 }
-                (("FillDestination", []), Some(row)) => {
+                (("FillDestination", []), Some(destination)) => {
                     let target = Target {
                         ty,
-                        destination: Destination::Row(row),
+                        destination,
                         aliases: None,
                     };
                     vec![target]
@@ -899,7 +902,7 @@ impl TraversalLowering<'_, '_> {
             return Ok(vec![v]);
         }
         let element = target.element();
-        let traversal = Traversal::prepare(src, op, &scope, b)?;
+        let traversal = Traversal::prepare(src, op, src.physical.spaces.get(&op), &scope, b)?;
         let publications = traversal.publications;
         let action = traversal.write;
         let row = match target.destination {
@@ -1423,19 +1426,16 @@ impl Traversal<'_> {
             (Space::Input(a), _) => {
                 scope.prior(b, *a)?.ok_or_else(|| invalid("iteration input shape"))?.outer().clone()
             }
+            (Space::HostCount(h), _) => bindings
+                .ok_or_else(|| invalid("missing host width binding"))?
+                .dimension(b, scope.scalar_count(*h)?)?,
             (Space::Count(n), _) => match scope.src.app(*n)? {
                 ("I32", [k]) => Dimension::fixed(scope.src.number(*k)?.max(0) as u32),
                 _ => {
-                    if let Some(bindings) = bindings {
-                        let host =
-                            *plan.host_counts.get(n).ok_or_else(|| invalid("host traversal width"))?;
-                        bindings.dimension(b, scope.scalar_count(host)?)?
-                    } else {
-                        let value = scope.value(b, *n)?;
-                        Dimension {
-                            device: b.extent_u32(value)?,
-                            capacity: None,
-                        }
+                    let value = scope.value(b, *n)?;
+                    Dimension {
+                        device: b.extent_u32(value)?,
+                        capacity: None,
                     }
                 }
             },

@@ -11,6 +11,21 @@ pub(super) fn count(
     inputs: &[EntryInput],
     term: TermId,
 ) -> Result<ScalarExpr, OptimizeError> {
+    if let ("GrowingAxisCapacity", [seed, trips, stride]) = src.app(term)? {
+        let growth = apply(
+            "checked-mul",
+            ScalarType::U32,
+            vec![
+                count(src, params, inputs, *trips)?,
+                ScalarExpr::U32(src.u32(*stride)?),
+            ],
+        );
+        return Ok(apply(
+            "checked-add",
+            ScalarType::U32,
+            vec![count(src, params, inputs, *seed)?, growth],
+        ));
+    }
     if let ("MaxAxisCapacity", [a, b]) = src.app(term)? {
         return Ok(super::max_capacity(
             count(src, params, inputs, *a)?,

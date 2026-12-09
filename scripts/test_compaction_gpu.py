@@ -61,6 +61,11 @@ def check_collective_results(directory, shader):
             for k in range(n):
                 result = [x + 1 for x in result] + [k]
             check('branch_loop', {'xs': xs, 'ys': ys}, {'n': n}, [result])
+            check('shrinking', {'xs': xs}, {'n': n}, [[x for x in xs if x >= n]])
+            check('grew_length', {'xs': xs}, {'n': n}, [[len(xs) + n]])
+    for n in (0, 2):
+        rows = [[4, 9]] + [[i, i+1] for i in range(n) for _ in range(2)]
+        check('grew_rows', {'xs': [4, 9]}, {'n': n}, [rows])
     for i in (0, 1):
         xs = list(range(17, 154))
         check('selected', {'xs': xs}, {'i': i}, [[xs[0] + i + 1]])

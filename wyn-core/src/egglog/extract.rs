@@ -110,6 +110,7 @@ pub(super) struct PhysicalPlan {
     pub(super) invariant_axes: LookupSet<(i64, usize)>,
     pub(super) range_loops: LookupMap<i64, Vec<TermId>>,
     pub(super) loop_capacities: LookupMap<(i64, usize), TermId>,
+    pub(super) shader_spaces: LookupMap<TermId, TermId>,
     pub(super) spaces: LookupMap<TermId, TermId>,
     pub(super) output_width: LookupSet<TermId>,
     pub(super) host_counts: LookupMap<TermId, TermId>,
@@ -460,6 +461,9 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     }
     for ([site], n) in mappings(graph, "SliceCapacity")? {
         plan.slice_capacities.insert(num(site), bound(n)?);
+    }
+    for ([op], d) in mappings(graph, "ShaderDomain")? {
+        plan.shader_spaces.insert(extract(op, op_sort.clone())?, extract(d, domain_sort.clone())?);
     }
     for ([op], d) in mappings(graph, "SelectedDomain")? {
         plan.spaces.insert(extract(op, op_sort.clone())?, extract(d, domain_sort.clone())?);

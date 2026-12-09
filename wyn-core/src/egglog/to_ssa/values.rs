@@ -342,7 +342,9 @@ impl<'a> ScalarScope<'a> {
                 return Ok(result);
             }
             (("ForRange" | "WhileLoop", _), _) => {
-                return self.lower_loop(src, b, event, &args, |scope, body, b| scope.region(src, body, b));
+                return self.lower_loop(src, b, event, &args, None, |scope, body, b| {
+                    scope.region(src, body, b)
+                });
             }
             ((op, _), _) => {
                 return Err(OptimizeError::Output(format!(
@@ -394,6 +396,7 @@ impl<'a> ScalarScope<'a> {
         b: &mut FuncBuilder,
         event: Event,
         args: &[ValueRef],
+        reserved: Option<&super::compute::Shape>,
         step: impl FnOnce(&mut Self, TermId, &mut FuncBuilder) -> Result<ValueRef, OptimizeError>,
     ) -> Result<ValueRef, OptimizeError> {
         let site = event_number(src.dag, event.id)?;
@@ -407,15 +410,18 @@ impl<'a> ScalarScope<'a> {
             }
             _ => return Err(invalid("loop operands")),
         };
-        let planned_initial = src
-            .physical
-            .loop_initial
-            .get(&site)
-            .map(|&operand| {
-                super::compute::Shape::operand(src, self, b, operand, init)?
-                    .ok_or_else(|| invalid("planned initial loop shape"))
-            })
-            .transpose()?;
+        let planned_initial = if let Some(shape) = reserved {
+            Some(shape.clone())
+        } else {
+            src.physical
+                .loop_initial
+                .get(&site)
+                .map(|&operand| {
+                    super::compute::Shape::operand(src, self, b, operand, init)?
+                        .ok_or_else(|| invalid("planned initial loop shape"))
+                })
+                .transpose()?
+        };
         if matches!(condition,LoopCondition::Bound(_,_,ValueRef::Const(ConstantValue::I32(n))) if n<=0) {
             if let Some(shape) = planned_initial {
                 self.arrays.insert(init, shape.view(init));
@@ -501,12 +507,14 @@ impl<'a> ScalarScope<'a> {
                     if src.physical.invariant_axes.contains(&(site, axis)) {
                         return Ok(d);
                     }
-                    let &bound = src
-                        .physical
-                        .loop_capacities
-                        .get(&(site, axis))
-                        .ok_or(OptimizeError::Unsupported("unbounded loop-carried axis"))?;
-                    d.capacity = Some(self.loop_capacity(src, b, &initial_shape, bound)?);
+                    if reserved.is_none() {
+                        let &bound = src
+                            .physical
+                            .loop_capacities
+                            .get(&(site, axis))
+                            .ok_or(OptimizeError::Unsupported("unbounded loop-carried axis"))?;
+                        d.capacity = Some(self.loop_capacity(src, b, &initial_shape, bound)?);
+                    }
                     initial.push(d.device);
                     d.device = b.add_block_param(blocks.header, types::u32()).into();
                     Ok(d)
@@ -542,9 +550,12 @@ impl<'a> ScalarScope<'a> {
             let changing =
                 (0..v.shape.rank()).filter(|&axis| !src.physical.invariant_axes.contains(&(site, axis)));
             if changing.clone().next().is_some() {
-                let shape =
+                let shape = if reserved.is_some() {
+                    scope.arrays.get(&next).map(|view| view.shape.clone())
+                } else {
                     super::compute::Shape::operand(src, &scope, b, src.schedule(body)?.result, next)?
-                        .ok_or_else(|| invalid("loop result view"))?;
+                }
+                .ok_or_else(|| invalid("loop result view"))?;
                 for axis in changing {
                     back.push(shape.axes().get(axis).ok_or_else(|| invalid("planned loop axis"))?.device);
                 }

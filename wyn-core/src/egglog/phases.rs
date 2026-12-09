@@ -187,8 +187,8 @@ pub fn prepare_interfaces(
     program.graph.parse_and_run_program(
         None,
         "(run-schedule (saturate private-layouts) (saturate private-bounds)
-        fixed-capacities domain-capacities view-widths domain-fallback
-        private-results (saturate buffer-results) copy-back-loops)",
+        fixed-capacities domain-capacities view-widths shader-widths host-widths domain-fallback
+        private-results (saturate buffer-results) (saturate copy-back-loops))",
     )?;
     program.graph.parse_and_run_program(
         None,

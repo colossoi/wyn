@@ -144,6 +144,12 @@
 ; These publications write only inside the live result rectangle. Dense writes
 ; visit each coordinate once, final values copy its cells, and indexed updates
 ; check against their destination. A compacting traversal needs its input bound.
+(relation BoundFromAxis (Expr i64 Expr i64))
+(relation SeriesWriter (Operation))
+(rule ((= op (Screma w xs steps states pubs)) (= 1 (vec-length pubs))
+       (= (WriteEach gate v) (vec-get pubs 0))) ((SeriesWriter op)) :ruleset publication-shapes)
+(rule ((= e (Eval id op args ts)) (SeriesWriter op) (= op (Screma (OuterLength a) xs steps states pubs)))
+      ((BoundFromAxis (Result id 0) 0 a 0)) :ruleset publication-shapes)
 (relation WritesWithinResult (Operation))
 (rule ((= op (Screma w xs steps states pubs)) (= 1 (vec-length pubs))
        (= (WriteEach (FullDomain) v) (vec-get pubs 0))) ((WritesWithinResult op)) :ruleset publication-shapes)
@@ -201,7 +207,6 @@
        (LoopInput init i seed) (= init (Tuple it iv)) (LoopInput r i back) (= r (Tuple rt rv))
        (= ot (TypeOf out)) (TupleComponent ot i of))
       ((CarryPart site (vec-push path i) seed (TupleProj ft acc i) back (TupleProj of out i))) :ruleset publication-shapes)
-(relation BoundFromAxis (Expr i64 Expr i64))
 (rule ((CarryPart site path init acc r out) (= n (ArrayDimension init d)))
       ((CountOperand n)) :ruleset publication-shapes)
 (relation SliceBase (Expr Expr))
@@ -220,6 +225,21 @@
       ((CarryAxis site (Param s t) init r d)) :ruleset publication-shapes)
 (rule ((LoopState site (Bind s t) body init r) (RegularArrayType t) (FixedCollectionAxis t d n))
       ((InvariantAxis site d)) :ruleset publication-shapes)
+; Under the induction hypothesis the incoming axis equals the seed.
+; A conditional preserves it when every possible result has that same extent.
+(relation SeedExtentCase (i64 i64 Expr))
+(relation PreservesSeedExtent (i64 i64 Expr))
+(rule ((CarryAxis site acc seed back d) (PendingDimension back d ctx n))
+      ((SeedExtentCase site d n)) :ruleset publication-shapes)
+(rule ((SeedExtentCase site d (If c a b))) ((SeedExtentCase site d a) (SeedExtentCase site d b)) :ruleset publication-shapes)
+(rule ((SeedExtentCase site d n) (CarryAxis site acc seed back d) (= n (ArrayDimension seed d)))
+      ((PreservesSeedExtent site d n)) :ruleset publication-shapes)
+(rule ((SeedExtentCase site d n) (CarryAxis site acc seed back d) (= n (AxisLength acc d)))
+      ((PreservesSeedExtent site d n)) :ruleset publication-shapes)
+(rule ((SeedExtentCase site d n) (= n (If c a b)) (PreservesSeedExtent site d a) (PreservesSeedExtent site d b))
+      ((PreservesSeedExtent site d n)) :ruleset publication-shapes)
+(rule ((CarryAxis site acc seed back d) (PendingDimension back d ctx n) (PreservesSeedExtent site d n))
+      ((InvariantAxis site d) (set (ArrayDimension back d) (AxisLength acc d))) :ruleset publication-shapes)
 (rule ((CarryAxis site acc init acc d)) ((InvariantAxis site d)) :ruleset publication-shapes)
 (rule ((CarryAxis site acc init r d) (= n (ArrayDimension r d)) (= n (ArrayDimension acc d)))
       ((InvariantAxis site d)) :ruleset publication-shapes)
@@ -298,3 +318,17 @@
        (= x (ArrayDimension a d)) (= y (ArrayDimension b d))
        (= yes (HostCount x)) (= no (HostCount y)) (EagerExtent yes) (EagerExtent no))
       ((set (BranchAxis site d) (ArmExtents yes no))) :ruleset branch-bounds)
+
+; A positive, constant increment bounds a counted recurrence even when the
+; source's signed length addition wraps. The allocation bound is not a live extent.
+(relation CarryLength (Expr Expr i64))
+(rule ((CarryAxis site acc init back d) (= x (AxisLength acc d)))
+      ((CarryLength x acc d)) :ruleset publication-shapes)
+(rule ((CollectionLength x acc)) ((CarryLength x acc 0)) :ruleset publication-shapes)
+(relation LengthIncrement (Expr Expr i64))
+(rule ((= x (Add (TyI32) len (I32 k))) (> k 0)) ((LengthIncrement x len k)) :ruleset publication-shapes)
+(rule ((= x (Add (TyI32) (I32 k) len)) (> k 0)) ((LengthIncrement x len k)) :ruleset publication-shapes)
+(relation GrowingAxis (i64 i64 Expr i64))
+(rule ((CarryAxis site acc init back d) (= x (ArrayDimension back d)) (LengthIncrement x len k)
+       (CarryLength len acc d) (= e (Eval (Ev site) (ForRange binder index body) args ts)) (= trips (vec-get args 1)))
+      ((GrowingAxis site d trips k) (CountOperand trips)) :ruleset publication-shapes)

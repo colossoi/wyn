@@ -66,3 +66,9 @@
 (run-schedule (saturate array-shapes))
 (check (= (ArrayDimension $inner 0) $n))
 (check (= (ArrayDimension $outer 1) $n))
+
+(set (IterationSpace $columns) (LinearWidth (ExplicitWidth $n)))
+(set (HostCount $n) $n)
+(run-schedule view-widths shader-widths host-widths domain-fallback)
+(check (= (ShaderDomain $columns) (LinearWidth (ExplicitWidth $n))))
+(check (= (SelectedDomain $columns) (HostSizedWidth $n)))

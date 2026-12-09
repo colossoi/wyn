@@ -23,9 +23,10 @@
       ((set (RegionActionFor body op s (IntoDestination)) (ForwardDestination f))) :ruleset storage-facts)
 (rule ((ReturnedArrayEvent body (Result (Ev s) 0) op) (WritesWithinResult op)) ((set (RegionActionFor body op s (IntoDestination)) (FillDestination))) :ruleset storage-facts)
 (rule ((ReturnedArrayEvent body (Result (Ev s) 0) op) (= op (Choose a b))) ((set (RegionActionFor body op s (IntoDestination)) (FillDestination))) :ruleset storage-facts)
-; Both buffers inherit the initial array's capacity, including zero trips.
-(datatype LoopBuffer (InitializedFrom Expr) (ScratchLike Expr))
-(datatype LoopStorage (CopyBack LoopBuffer LoopBuffer) (UpdateCarry LoopBuffer Expr))
+(rule ((LoopBodyOf loop binder body) (ReturnedArrayEvent body (Result (Ev s) 0) op) (SeriesWriter op))
+      ((set (RegionActionFor body op s (IntoDestination)) (FillDestination))) :ruleset storage-facts)
+(datatype LoopRectangle (SeedRectangle) (ReservedRectangle Exprs))
+(datatype LoopStorage (CopyBack LoopRectangle) (UpdateCarry Expr))
 (function LoopStorageFor (Operation i64 Operation) LoopStorage :merge old)
 ; The final write reads its scalar operands before storing. No pending lane
 ; or later event can observe the former contents of the owned carry.
@@ -34,10 +35,10 @@
        (= producer (ApplyWrites (LinearWidth (ExplicitWidth (I32 1))) (vec-empty) (vec-empty) acc
                                 (ReplaceAt (BoundValue key) (BoundValue item))))
        (= t (TypeOf item)) (RegisterValueType t))
-      ((set (LoopStorageFor op site producer) (UpdateCarry (InitializedFrom init) acc))) :ruleset storage-facts)
+      ((set (LoopStorageFor op site producer) (UpdateCarry acc))) :ruleset storage-facts)
 (ruleset copy-back-loops)
 (rule ((ArrayLoopDestination op site producer) (LoopResultTraversal op site producer r init acc rank))
-      ((set (LoopStorageFor op site producer) (CopyBack (InitializedFrom init) (ScratchLike init)))) :ruleset copy-back-loops)
+      ((set (LoopStorageFor op site producer) (CopyBack (SeedRectangle)))) :ruleset copy-back-loops)
 ; A region that copies its result into a caller-owned destination can reuse
 ; its temporaries on the next invocation. A scalar result has the same lifetime.
 (datatype NestedStorage (PrivateResult) (BufferResult ResultTypes))
@@ -104,3 +105,16 @@
        (= e (Eval (Ev site) op args ts)) (set-contains es e)
        (= (BufferResult fields) (NestedStorageFor op site)))
       ((set (RegionActionFor r op site (AsValue)) (AllocateBuffer fields))) :ruleset buffer-results)
+
+; Every buffer must cover the seed and all backedges on every axis.
+(relation ReservedAxes (i64 i64))
+(rule ((LoopState site binder body init back)) ((ReservedAxes site 0)) :ruleset copy-back-loops)
+(rule ((ReservedAxes site d) (InvariantAxis site d)) ((ReservedAxes site (+ d 1))) :ruleset copy-back-loops)
+(rule ((ReservedAxes site d) (GrowingAxis site d trips k)) ((ReservedAxes site (+ d 1))) :ruleset copy-back-loops)
+(rule ((ReservedAxes site d) (CarryAxis site acc init back d) (= (InitialAxisCapacity d) (AxisBound site d back d)))
+      ((ReservedAxes site (+ d 1))) :ruleset copy-back-loops)
+(rule ((= e (Eval (Ev site) op args ts)) (LoopBodyOf op (Bind sym t) body) (CollectionRank t rank)
+       (ReturnedArrayEvent body back writer) (SeriesWriter writer) (ReservedAxes site rank)
+       (= bounds (BoundPrefix (Result (Ev site) 0) rank)))
+      ((set (LoopStorageFor op site writer) (CopyBack (ReservedRectangle bounds))))
+      :ruleset copy-back-loops)
