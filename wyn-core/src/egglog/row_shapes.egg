@@ -35,6 +35,8 @@
 (rule ((= x (If c a b))) ((RowChoice x c a b)) :ruleset row-shapes)
 (rule ((RowChoice x c a b) (RowExtent a d e)) ((RowExtent x d e)) :ruleset row-shapes)
 (rule ((RowChoice x c a b) (RowExtent b d e)) ((RowExtent x d e)) :ruleset row-shapes)
+(rule ((RowChoice x c a b) (ShapeOperand a e)) ((ShapeOperand x e)) :ruleset row-shapes)
+(rule ((RowChoice x c a b) (ShapeOperand b e)) ((ShapeOperand x e)) :ruleset row-shapes)
 (rule ((RowChoice x c a b) (RowExtent a d ea) (RowExtent b d eb) (!= ea eb))
       ((ShapeOperand x c)) :ruleset row-shapes)
 
@@ -46,6 +48,12 @@
 (rule ((LoopInput e i child)) ((set (ReadsOperandData e) true)) :ruleset collection-semantics)
 (rule ((LoopEventArgs id args) (= e (Result id slot))) ((set (ReadsOperandData e) true)) :ruleset collection-semantics)
 (rule ((CollectionLength e array)) ((set (ReadsOperandData e) false)) :ruleset collection-semantics)
+; A named call with a body exposes which arguments its result reads.
+(rule ((= ev (Eval id (Call f) args ts)) (= f (Var sym ft)))
+      ((ShapeCallback f)) :ruleset row-shapes)
+(rule ((= ev (Eval id (Call f) args ts)) (= f (Var sym ft))
+       (ShapeCallbackBody f ps body) (= (vec-length ps) (vec-length args)))
+      ((set (ReadsOperandData (Result id 0)) false)) :ruleset collection-semantics)
 (rule ((ShapeOperand x e) (= true (ReadsOperandData e)) (LoopInput e i child))
       ((ShapeOperand x child)) :ruleset row-shapes)
 (rule ((ShapeOperand x e) (= true (ReadsOperandData e)) (= e (Result id slot)) (LoopEventInput id i child))
@@ -73,7 +81,7 @@
       ((VaryingRows f)) :ruleset row-shapes)
 
 (rule ((= x (ArrayLit ty fields)))
-      ((StaticExtent x 0 (vec-length fields))) :ruleset row-shapes)
+      ((StaticExtent x 0 (vec-length fields)) (RowExtent x 0 (I32 (vec-length fields)))) :ruleset row-shapes)
 ; A literal has one extent per axis, shared by every row.
 (relation LiteralRowExtent (Exprs i64 i64))
 (relation UnequalRowExtents ())
@@ -113,4 +121,4 @@
        (LoopInput result i x) (OuterExtentFrom x (TupleProj ft (Param sym ty) j))
        (= binder (Bind sym ty)))
       ((LoopCarryField body binder i j)) :ruleset row-shapes)
-(run-schedule (saturate loop-dependencies) (saturate collection-semantics) (saturate row-shapes))
+(run-schedule (saturate loop-dependencies) (saturate row-shapes) (saturate collection-semantics) (saturate row-shapes))

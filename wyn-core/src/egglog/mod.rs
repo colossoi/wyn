@@ -95,9 +95,14 @@ pub fn fuse(mut program: Program<Imported>) -> Result<Program<Fused>, OptimizeEr
     program.graph.parse_and_run_program(None, include_str!("loop_dependencies.egg"))?;
     program.graph.parse_and_run_program(None, include_str!("row_shapes.egg"))?;
     program.graph.parse_and_run_program(None, include_str!("array_shapes.egg"))?;
-    if program.graph.get_size("UnequalRowExtents") != 0 || program.graph.get_size("VaryingRows") != 0 {
+    if program.graph.get_size("UnequalRowExtents") != 0 {
         return Err(OptimizeError::Output(
-            "array rows must have the same shape".into(),
+            "array literal rows must have the same shape".into(),
+        ));
+    }
+    if program.graph.get_size("VaryingRows") != 0 {
+        return Err(OptimizeError::Output(
+            "map callback results must have the same array shape".into(),
         ));
     }
     program.graph.parse_and_run_program(None, include_str!("dense_fusion.egg"))?;

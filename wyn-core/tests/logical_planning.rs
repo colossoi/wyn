@@ -54,6 +54,30 @@ fn filtered_row_shape_depends_on_predicate_arguments() {
             "entry main(ns:[][3]i32) [][]i32=map(|row|filter(|_|true,row),ns)",
             false,
         ),
+        (
+            "def positive(x:i32,_unused:i32) bool=x>0\nentry main(ns:[]i32) [][]i32=map(|n|filter(|x|positive(x,n),[1,2,3]),ns)",
+            false,
+        ),
+        (
+            "def below(x:i32,n:i32) bool=x<n\nentry main(ns:[]i32) [][]i32=map(|n|filter(|x|below(x,n),[1,2,3]),ns)",
+            true,
+        ),
+        (
+            "entry main(ns:[]i32) [][]i32=map(|n|map(|x|x+1,filter(|x|x<n,[1,2,3])),ns)",
+            true,
+        ),
+        (
+            "entry main(ns:[]i32) [][]i32=map(|n|filter(|_|true,filter(|x|x<n,[1,2,3])),ns)",
+            true,
+        ),
+        (
+            "entry main(ns:[]i32) [][]i32=map(|n|if n>0 then filter(|x|x>1,[1,2,3]) else filter(|x|x>2,[1,2,3]),ns)",
+            true,
+        ),
+        (
+            "entry main(ns:[]i32) [][]i32=let a=filter(|x|x>1,[1,2,3]) in map(|n|if n>0 then map(|x|x+1,a) else map(|x|x+2,a),ns)",
+            false,
+        ),
     ] {
         let imported = egglog::from_tlc(&pipeline::source(source)).expect("logical import");
         match egglog::fuse(imported) {
