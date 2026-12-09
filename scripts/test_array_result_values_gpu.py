@@ -51,6 +51,12 @@ def main():
     scan_rows = [list(range(32)), list(range(-16, 16))]
     scans = [[sum(row[:i+1]) + sum(row) + 1 for i in range(32)] for row in scan_rows]
     fixtures = [
+        ("cases/product_column_shape.wyn", [], {
+            "product_column_shape": {"product_column_shape": 28},
+            "product_and_scalar": {"result_0": [[-3, -2], [10, 11]], "result_1": 3},
+        }),
+        ("cases/tuple_array_operations_tuple_index_3.wyn", ["--graphics"],
+         {"tuple_index_3_main": {"result_0": 20, "result_1": [21, 22]}}),
         ("cases/nested_region_storage.wyn", [], {
             "branch_temp": {"branch_temp": [-1, 5, 7]},
             "pair_temp": {"result_0": 6, "result_1": 2},
@@ -98,6 +104,12 @@ def main():
         region_xs = words("region_items", "i", [3, 7], "xs")
         region_loop = region_xs + ["--push-constant", "n:i32=2"]
         runtime_inputs = {
+            "product_and_scalar": words("mixed_xs", "i", [-3, 10], "xs"),
+            "product_column_shape": words("column_xs", "i", [-3, 10], "xs")
+                                    + words("column_row", "i", [7, 8, 9], "row")
+                                    + ["--push-constant", "i:i32=1"],
+            "tuple_index_3_main": words("tuple_index_3_xs", "i", [-3, 10, -7, 20])
+                                  + ["--push-constant", "i:i32=1"],
             "branch_temp": region_xs + words("region_guards", "i", [-1, 2, 4], "ns"),
             "pair_temp": region_loop,
             "indexed_temp": region_loop,

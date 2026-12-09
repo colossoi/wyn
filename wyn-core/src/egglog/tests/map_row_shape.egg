@@ -24,3 +24,10 @@
 (check (TraversalInput $a (UseField (Argument 1) 0) $domain))
 (check (TraversalInput $a (UseField (Argument 1) 1) $domain))
 (check (StrictLaneOperand (Screma $width $inputs (vec-of (InvokeLane (FullDomain) $varying $refs)) (vec-empty) $out) (I32 3)))
+
+(let $bound-product (Tuple (TypeRef 3) (vec-of (I32 1) (I32 2))))
+(let $projected-op (Screma $width (vec-empty) (vec-empty) (vec-empty)
+     (vec-of (WriteEach (FullDomain) (SeriesField (FromLane (BoundValue $bound-product)) 1)))))
+(Eval (Ev 44) $projected-op (vec-empty) (vec-of $array))
+(run-schedule (saturate loop-dependencies))
+(check (StrictLaneOperand $projected-op $bound-product))

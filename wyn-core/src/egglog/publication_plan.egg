@@ -59,7 +59,7 @@
 (rule ((ShapeSuffix a i base j) (= n (FixedAxisCapacity base k)) (>= k j)
        (= t (TypeOf a)) (CollectionRank t rank) (< (+ i (- k j)) rank))
       ((set (FixedAxisCapacity a (+ i (- k j))) n)) :ruleset publication-planning)
-(rule ((PublicationShape a (OuterLength base) xs steps states (WriteEach gate v))
+(rule ((PublicationShape a op (WriteEach gate v)) (= op (Screma (OuterLength base) xs steps states outputs))
        (= n (FixedAxisCapacity base 0)))
       ((set (FixedAxisCapacity a 0) n)) :ruleset publication-planning)
 (function FixedDomainBound (Operation) i64 :merge (min old new))

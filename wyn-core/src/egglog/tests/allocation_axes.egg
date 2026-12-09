@@ -29,3 +29,16 @@
 (check (= (ArrayDimension $choice 0) (If $cond (I32 2) (AxisLength $xs 0))))
 (check (= (HostDimension 73 1 1) $rows))
 (check (= (TailPrefix 73 1 2) (vec-of (AllocationDimension 73 1 1))))
+
+; Two alternatives bind indexed operand zero differently. Only the first publishes it.
+(let $other (Param (Sym 74) $matrix))
+(let $w (OuterLength $xs))
+(let $g (FullDomain))
+(let $ev1 (Eval (Ev 74) (Screma $w (vec-of $xs) (vec-empty) (vec-empty)
+                (vec-of (WriteEach $g (FromLane (IndexedElement 0))))) (vec-empty) (vec-of $matrix)))
+(let $ev2 (Eval (Ev 74) (Screma $w (vec-of $other) (vec-empty) (vec-empty)
+                (vec-of (WriteEach $g (FromLane (BoundValue $xs))))) (vec-empty) (vec-of $matrix)))
+(let $r (Result (Ev 74) 0))
+(run-schedule (saturate array-shapes))
+(check (ShapeSuffix $r 1 $xs 1))
+(fail (check (ShapeSuffix $r 1 $other 1)))

@@ -138,12 +138,14 @@
 
 (datatype StateUpdate (CarryStep LaneGate Expr Expr Exprs LaneValueRef))
 (sort StateUpdates (Vec StateUpdate))
-(datatype SeriesValue (FromLane LaneValueRef) (InclusiveState i64) (ApplySeries Expr SeriesValue))
+(datatype SeriesValue (FromLane LaneValueRef) (InclusiveState i64) (ApplySeries Expr SeriesValue) (SeriesField SeriesValue i64))
 (datatype Publication (WriteEach LaneGate SeriesValue) (FinalValue i64))
 (sort Publications (Vec Publication))
 
 (constructor Screma
     (TraversalWidth Exprs LaneSteps StateUpdates Publications) Operation)
+(constructor PackColumns (Expr) Operation :unextractable)
+(relation ColumnarSeries (Expr EventId Operation Publication))
 
 (sort AxisMappings (Vec Dimensions))
 (datatype AxisSource (OperandAxis i64 i64))

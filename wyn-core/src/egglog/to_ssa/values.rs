@@ -663,7 +663,7 @@ fn scalar_value(
         }
         ("Tuple", [ty, fields]) => {
             let operands: Vec<_> = scope.operands(src, *fields, builder)?;
-            let mut ty = src.ty(*ty)?;
+            let mut ty = types::strip_existentials(&src.ty(*ty)?).clone();
             if let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) = &mut ty {
                 *fields = operands.iter().map(|v| builder.func().value_ref_type(*v)).collect();
             }

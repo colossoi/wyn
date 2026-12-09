@@ -143,6 +143,10 @@ impl Lane<'_, '_, '_> {
     ) -> Result<ValueRef, OptimizeError> {
         match self.scope.src.app(source)? {
             ("FromLane", [item]) => self.value(b, *item),
+            ("SeriesField", [base, i]) => {
+                let value = self.published(b, *base, carries)?;
+                Ok(b.field(value, self.scope.src.usize(*i)?)?)
+            }
             ("InclusiveState", [i]) => Ok(b.load(
                 carries.get(self.scope.src.usize(*i)?).ok_or_else(|| invalid("state index"))?.place,
             )?),
@@ -221,7 +225,7 @@ impl Lane<'_, '_, '_> {
                 let place = b.alloca(result_ty)?;
                 self.gated(b, *gate, |b| {
                     let value = invoke(b)?;
-                    store_private(b, place, value, |v| self.scope.scalars.arrays.get(&v))
+                    store_value(b, place, value, |v| self.scope.scalars.arrays.get(&v))
                 })?;
                 StepResult::Guarded(place)
             };
@@ -256,7 +260,7 @@ fn init_carries(
         let place = match src.app(*storage)? {
             ("OwnedCarry", [ty]) => {
                 let place = b.alloca(src.ty(*ty)?)?;
-                store_private(b, place, value, |v| scope.scalars.arrays.get(&v))?;
+                store_value(b, place, value, |v| scope.scalars.arrays.get(&v))?;
                 place
             }
             ("SeedCarry", []) => b.variable(value)?,
@@ -289,7 +293,7 @@ fn advance(lane: &Lane<'_, '_, '_>, b: &mut FuncBuilder, carries: &[Carry]) -> R
             let mut args = vec![b.load(*place)?, lane.value(b, *item)?];
             args.extend(captures);
             let (value, views) = lane.scope.callback_result(b, *f, args)?;
-            store_private(b, *place, value, |item| views.iter().find(|v| v.data == item))
+            store_value(b, *place, value, |item| views.iter().find(|v| v.data == item))
         })?;
     }
     Ok(())
@@ -308,6 +312,8 @@ struct Traversal<'a> {
     steps: TermId,
     carries: Vec<Carry>,
     publications: &'a [TermId],
+    // Columns with one gate share a position. Advance it after the last column writes.
+    cursors: LookupMap<TermId, (PlaceId, usize)>,
     write: Option<(TermId, TermId, WriteRoles)>,
 }
 impl<'a> Traversal<'a> {
@@ -378,12 +384,30 @@ impl<'a> Traversal<'a> {
         if matches!(&space, Space::Axes { axes, .. } if axes.len() != indexed.len()) {
             return Err(invalid("ranked operand mappings"));
         }
+        let mut cursors = LookupMap::default();
+        for (field, output) in publications.iter().enumerate() {
+            if let Some(PlannedPublication::Each {
+                gate, compact: true, ..
+            }) = src.physical.publications.get(output)
+            {
+                match cursors.entry(*gate) {
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        let (_, last) = entry.get_mut();
+                        *last = field;
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert((b.variable(ValueRef::u32(0))?, field));
+                    }
+                }
+            }
+        }
         Ok(Self {
             space,
             indexed,
             steps,
             carries: init_carries(scope, b, states)?,
             publications,
+            cursors,
             write,
         })
     }
@@ -1058,10 +1082,14 @@ impl Lane<'_, '_, '_> {
                             None => b.read_item(row, j, element)?,
                         };
                         match dest {
-                            WriteTarget::Storage(view) => view.write(b, at, value, sub.as_ref()),
+                            WriteTarget::Storage(view) => view.write(b, at, value, |item| {
+                                sub.as_ref()
+                                    .filter(|row| row.data == item)
+                                    .or_else(|| self.scope.scalars.arrays.get(&item))
+                            }),
                             WriteTarget::Local(_) => {
                                 let p = dest.element(b, at, element)?;
-                                store_private(b, p, value, |v| sub.as_ref().filter(|row| row.data == v))
+                                store_value(b, p, value, |v| sub.as_ref().filter(|row| row.data == v))
                             }
                         }
                     })
@@ -1096,7 +1124,7 @@ impl Lane<'_, '_, '_> {
                             let row = view.row(b, key)?.ok_or_else(|| invalid("bucket row shape"))?;
                             bounded(b, offset, row.width(), *flag, |b| {
                                 let value = self.value(b, *item)?;
-                                row.write(b, offset, value, self.scope.scalars.arrays.get(&value))
+                                row.write(b, offset, value, |item| self.scope.scalars.arrays.get(&item))
                             })
                         }
                         WriteTarget::Local(_) => {
@@ -1119,7 +1147,7 @@ impl Lane<'_, '_, '_> {
                                 };
                                 let p = WriteTarget::Local(target).element(b, offset, &elem)?;
                                 let v = self.value(b, *item)?;
-                                store_private(b, p, v, |v| self.scope.scalars.arrays.get(&v))?;
+                                store_value(b, p, v, |v| self.scope.scalars.arrays.get(&v))?;
                                 if is_bounded {
                                     let result = b.local_value(target, Some(width))?;
                                     b.store(row, result)?;
@@ -1161,7 +1189,7 @@ impl SideArray {
     }
 }
 
-fn store_private<'a>(
+pub(super) fn store_value<'a>(
     b: &mut FuncBuilder,
     place: PlaceId,
     value: ValueRef,
@@ -1324,16 +1352,12 @@ impl Traversal<'_> {
         allocate: impl FnOnce(&mut FuncBuilder) -> Result<Items, OptimizeError>,
     ) -> Result<Publication<'a>, OptimizeError> {
         match src.physical.publications.get(&output).ok_or_else(|| invalid("publication plan"))? {
-            PlannedPublication::Each {
-                gate,
-                source,
-                compact,
-            } => Ok(Publication::Each {
+            PlannedPublication::Each { gate, source, .. } => Ok(Publication::Each {
                 gate: *gate,
                 source: *source,
                 direct_step,
                 items: allocate(b)?,
-                cursor: compact.then(|| b.variable(ValueRef::u32(0))).transpose()?,
+                cursor: self.cursors.get(gate).map(|&(place, _)| place),
             }),
             PlannedPublication::Final(i) => {
                 let c = self.carries.get(*i).ok_or_else(|| invalid("final state"))?;
@@ -1399,7 +1423,7 @@ impl Traversal<'_> {
                 ..lane
             };
             advance(&lane, b, carries)?;
-            for output in outputs {
+            for (field, output) in outputs.iter().enumerate() {
                 let Publication::Each {
                     gate,
                     source,
@@ -1416,7 +1440,7 @@ impl Traversal<'_> {
                     match items {
                         Items::Local { place, element, .. } => {
                             let target = WriteTarget::Local(*place).element(b, position, element)?;
-                            store_private(b, target, value, |v| lane.scope.scalars.arrays.get(&v))?;
+                            store_value(b, target, value, |v| lane.scope.scalars.arrays.get(&v))?;
                         }
                         Items::Views(views) => {
                             if views.len() > 1 && b.func().value_ref_type(value).is_array() {
@@ -1431,12 +1455,12 @@ impl Traversal<'_> {
                             } else {
                                 for (i, view) in views.iter().enumerate() {
                                     let item = if views.len() == 1 { value } else { b.field(value, i)? };
-                                    view.write(b, position, item, lane.scope.scalars.arrays.get(&item))?;
+                                    view.write(b, position, item, |v| lane.scope.scalars.arrays.get(&v))?;
                                 }
                             }
                         }
                     }
-                    if let Some(p) = cursor {
+                    if let Some((p, _)) = self.cursors.get(gate).filter(|(_, last)| *last == field) {
                         let next =
                             b.binary(BinaryOperator::Add, position, ValueRef::u32(1), &types::u32())?;
                         b.store(*p, next)?;

@@ -238,18 +238,18 @@ impl ArrayView {
         }
         self.subview(b, start, shape)
     }
-    pub(super) fn write(
+    pub(super) fn write<'a>(
         &self,
         b: &mut FuncBuilder,
         i: ValueRef,
         value: ValueRef,
-        source: Option<&ArrayView>,
+        view: impl Fn(ValueRef) -> Option<&'a ArrayView>,
     ) -> Result<(), OptimizeError> {
         if let Some(row) = self.row(b, i)? {
-            return row.copy_from(b, value, source);
+            return row.copy_from(b, value, view(value));
         }
         let p = b.element_place(self.data, i)?;
-        Ok(b.store(p, value)?)
+        super::iteration::store_value(b, p, value, view)
     }
     pub(super) fn copy_from(
         &self,
@@ -285,7 +285,7 @@ impl ArrayView {
                 Some(inner) => inner.data,
                 None => b.read_item(value, i, &elem)?,
             };
-            self.write(b, i, v, sub.as_ref())
+            self.write(b, i, v, |item| sub.as_ref().filter(|row| row.data == item))
         })
     }
 

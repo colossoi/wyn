@@ -339,7 +339,13 @@ impl Import<'_, '_, '_> {
                     }
                 }
             }
-            let (expr, result_region, has_events) = self.definition(&def.body, &split)?;
+            let outputs = match &def.meta {
+                DefMeta::EntryPoint(entry) if entry.declaration.entry_kind == EntryKind::Compute => {
+                    entry.declaration.outputs.iter().map(|out| &out.ty).collect::<Vec<_>>()
+                }
+                _ => Vec::new(),
+            };
+            let (expr, result_region, has_events) = self.definition(&def.body, &split, &outputs)?;
             self.definition_symbol = None;
             self.sink.set("DefinitionBody", sym, expr)?;
             if let DefMeta::Function = &def.meta {
@@ -752,6 +758,7 @@ impl Import<'_, '_, '_> {
         &mut self,
         mut term: &TlcTerm,
         split: &LookupMap<SymbolId, Vec<StorageParameterField>>,
+        outputs: &[&Type],
     ) -> Result<(Value, Value, bool), OptimizeError> {
         let mut layers = Vec::new();
         while let TermKind::Lambda(lambda) = &term.kind {
@@ -778,7 +785,10 @@ impl Import<'_, '_, '_> {
             layers.push((ty, binders, &lambda.params));
             term = &lambda.body;
         }
-        let (scope, result) = self.scoped(term)?;
+        let (scope, result) = self.scoped_with(|this| {
+            let result = this.term(term)?;
+            this.host_result(result, &term.ty, outputs, term.span)
+        })?;
         let has_events = !scope.events.is_empty();
         let mut full = self.finish_region(scope, result)?;
         let body = full.value;
@@ -815,6 +825,13 @@ impl Import<'_, '_, '_> {
     }
 
     fn scoped(&mut self, term: &TlcTerm) -> Result<(OpenRegion, Operand), OptimizeError> {
+        self.scoped_with(|this| this.term(term))
+    }
+
+    fn scoped_with(
+        &mut self,
+        build: impl FnOnce(&mut Self) -> Result<Operand, OptimizeError>,
+    ) -> Result<(OpenRegion, Operand), OptimizeError> {
         let parent = mem::replace(
             &mut self.region,
             OpenRegion {
@@ -822,7 +839,7 @@ impl Import<'_, '_, '_> {
                 ..OpenRegion::default()
             },
         );
-        let result = self.term(term);
+        let result = build(self);
         let child = mem::replace(&mut self.region, parent);
         self.capture(child.capture);
         Ok((child, result?))
@@ -1041,6 +1058,165 @@ impl Import<'_, '_, '_> {
         self.event(op, args, &term.ty, term.span)
     }
 
+    // Both publication and indexing follow the same leaf order. The source is a
+    // series in one case and an array expression in the other.
+    fn map_columns(
+        &mut self,
+        value: Value,
+        columns: &Type,
+        result: &Type,
+        project: fn(&mut Self, Value, usize, &Type) -> Result<Value, OptimizeError>,
+        leaf: &mut impl FnMut(&mut Self, Value, &Type, &Type) -> Result<Operand, OptimizeError>,
+    ) -> Result<Operand, OptimizeError> {
+        let Some(columns) = types::as_soa_tuple(types::strip_existentials(columns)) else {
+            return leaf(self, value, columns, result);
+        };
+        let Type::Constructed(TypeName::Tuple(_), fields) = types::strip_existentials(result) else {
+            return Err(OptimizeError::Unsupported("product row type"));
+        };
+        if columns.len() != fields.len() {
+            return Err(OptimizeError::Unsupported("product row arity"));
+        }
+        let mut items = Vec::with_capacity(fields.len());
+        for (i, (column, field)) in columns.iter().zip(fields).enumerate() {
+            let child = project(self, value, i, column)?;
+            items.push(self.map_columns(child, column, field, project, leaf)?);
+        }
+        let items = self.operands(&items);
+        let ty = self.ty(result)?;
+        Ok(Operand {
+            value: self.sink.add("Tuple", (ty, items.value))?,
+            latest: items.latest,
+        })
+    }
+
+    fn series_event(
+        &mut self,
+        term: &TlcTerm,
+        width: Value,
+        inputs: Value,
+        steps: Value,
+        states: Value,
+        gate: Value,
+        source: Value,
+    ) -> Result<Operand, OptimizeError> {
+        let row = self.sink.add("WriteEach", (gate, source))?;
+        let args = self.vector(vec![]);
+        if types::as_soa_tuple(types::strip_existentials(&term.ty)).is_none() {
+            let outputs = self.vector(vec![row]);
+            let op = self.sink.add("Screma", (width, inputs, steps, states, outputs))?;
+            return self.event(op, args, &term.ty, term.span);
+        }
+        let id = self.sink.add("Ev", self.next_event)?;
+        let flat_result = self.sink.add("Result", (id, 0_i64))?;
+        let mut columns = Vec::new();
+        let mut outputs = Vec::new();
+        let logical = self.map_columns(
+            source,
+            &term.ty,
+            &term.ty,
+            |this, base, i, _| Ok(this.sink.add("SeriesField", (base, i as i64))?),
+            &mut |this, source, column, _| {
+                let t = this.ty(column)?;
+                let value = this.sink.add("TupleProj", (t, flat_result, columns.len() as i64))?;
+                columns.push(column.clone());
+                outputs.push(this.sink.add("WriteEach", (gate, source))?);
+                Ok(Operand { value, latest: None })
+            },
+        )?;
+        let mut flat = term.ty.clone();
+        let mut body = &mut flat;
+        while let Type::Constructed(TypeName::Existential(_), args) = body {
+            body = &mut args[0];
+        }
+        *body = types::tuple(columns);
+        let outputs = self.vector(outputs);
+        let op = self.sink.add("Screma", (width, inputs, steps, states, outputs))?;
+        let mut result = self.event(op, args, &flat, term.span)?;
+        if flat != term.ty {
+            result.value = logical.value;
+        }
+        self.sink.add("ColumnarSeries", (result.value, id, op, row))?;
+        Ok(result)
+    }
+
+    fn host_result(
+        &mut self,
+        result: Operand,
+        ty: &Type,
+        outputs: &[&Type],
+        span: Span,
+    ) -> Result<Operand, OptimizeError> {
+        let needs_pack = |logical: &Type, target: &Type| {
+            types::as_soa_tuple(types::strip_existentials(logical)).is_some()
+                && types::strip_existentials(target).is_array()
+        };
+        let pack = |this: &mut Self, value: Value, target: &Type| {
+            let op = this.sink.add("PackColumns", value)?;
+            let args = this.vector(vec![]);
+            this.event(op, args, target, span)
+        };
+        if let [out] = outputs {
+            return if needs_pack(ty, out) { pack(self, result.value, out) } else { Ok(result) };
+        }
+        let Type::Constructed(name @ (TypeName::Tuple(_) | TypeName::Record(_)), fields) =
+            types::strip_existentials(ty)
+        else {
+            return Ok(result);
+        };
+        if fields.len() != outputs.len()
+            || !fields.iter().zip(outputs).any(|(field, out)| needs_pack(field, out))
+        {
+            return Ok(result);
+        }
+        let mut values = Vec::new();
+        let mut types = Vec::new();
+        for (i, (field, out)) in fields.iter().zip(outputs).enumerate() {
+            let t = self.ty(field)?;
+            let value = self.sink.add("TupleProj", (t, result.value, i as i64))?;
+            if needs_pack(field, out) {
+                values.push(pack(self, value, out)?);
+                types.push((*out).clone());
+            } else {
+                values.push(Operand {
+                    value,
+                    latest: result.latest,
+                });
+                types.push(field.clone());
+            }
+        }
+        let t = self.ty(&Type::Constructed(name.clone(), types))?;
+        let items = self.operands(&values);
+        Ok(Operand {
+            value: self.sink.add("Tuple", (t, items.value))?,
+            latest: items.latest,
+        })
+    }
+
+    fn index_columns(
+        &mut self,
+        array: Value,
+        array_ty: &Type,
+        index: Value,
+        row_ty: &Type,
+        span: Span,
+    ) -> Result<Operand, OptimizeError> {
+        self.map_columns(
+            array,
+            array_ty,
+            row_ty,
+            |this, base, i, ty| {
+                let t = this.ty(ty)?;
+                Ok(this.sink.add("TupleProj", (t, base, i as i64))?)
+            },
+            &mut |this, column, _, ty| {
+                let op = this.sink.add("IndexAt", RawValues(vec![]))?;
+                let args = this.vector(vec![column, index]);
+                this.event(op, args, ty, span)
+            },
+        )
+    }
+
     fn variable(&mut self, sym: SymbolId, ty: Value) -> Result<Operand, OptimizeError> {
         let head = match self.locals.get(&sym).copied() {
             Some(Binding::Local(v) | Binding::ParameterProjection(v)) => {
@@ -1246,11 +1422,10 @@ impl Import<'_, '_, '_> {
                 return self.event(op, args, &term.ty, term.span);
             }
             TermKind::Index { array, index } => {
+                let array_ty = &array.ty;
                 let array = self.term(array)?;
                 let index = self.term(index)?;
-                let op = self.sink.add("IndexAt", RawValues(vec![]))?;
-                let args = self.vector(vec![array.value, index.value]);
-                return self.event(op, args, &term.ty, term.span);
+                return self.index_columns(array.value, array_ty, index.value, &term.ty, term.span);
             }
             TermKind::Extern(name) => {
                 let signature = self.ty(&linked_value_type(&term.ty))?;
@@ -1324,14 +1499,10 @@ impl Import<'_, '_, '_> {
                 let step = self.lane_call(full, callback, lam, lane_args)?;
                 let result = self.sink.add("StepValue", 0_i64)?;
                 let value = self.sink.add("FromLane", result)?;
-                let output = self.sink.add("WriteEach", (full, value))?;
                 let indexed = self.vector(indexed);
                 let steps = self.vector(vec![step]);
                 let states = self.vector(vec![]);
-                let outputs = self.vector(vec![output]);
-                let op = self.sink.add("Screma", (width, indexed, steps, states, outputs))?;
-                let args = self.vector(vec![]);
-                return self.event(op, args, &term.ty, term.span);
+                return self.series_event(term, width, indexed, steps, states, full, value);
             }
             TermKind::Soac(SoacOp::Reduce { op, ne, input } | SoacOp::Scan { op, ne, input }) => {
                 let seed = self.traversal_operand(ne)?;
@@ -1344,15 +1515,14 @@ impl Import<'_, '_, '_> {
                 let width = self.sink.add("OuterLength", input)?;
                 let item = self.sink.add("IndexedElement", 0_i64)?;
                 let state = self.sink.add("CarryStep", (full, seed, callback, captures, item))?;
-                let output = if matches!(term.kind, TermKind::Soac(SoacOp::Scan { .. })) {
-                    let value = self.sink.add("InclusiveState", 0_i64)?;
-                    self.sink.add("WriteEach", (full, value))?
-                } else {
-                    self.sink.add("FinalValue", 0_i64)?
-                };
                 let inputs = self.vector(vec![input]);
                 let steps = self.vector(vec![]);
                 let states = self.vector(vec![state]);
+                if matches!(term.kind, TermKind::Soac(SoacOp::Scan { .. })) {
+                    let value = self.sink.add("InclusiveState", 0_i64)?;
+                    return self.series_event(term, width, inputs, steps, states, full, value);
+                }
+                let output = self.sink.add("FinalValue", 0_i64)?;
                 let outputs = self.vector(vec![output]);
                 let traversal = self.sink.add("Screma", (width, inputs, steps, states, outputs))?;
                 let args = self.vector(vec![]);
@@ -1370,14 +1540,10 @@ impl Import<'_, '_, '_> {
                 let predicate = self.sink.add("StepValue", 0_i64)?;
                 let gate = self.sink.add("WhereTrue", (full, predicate))?;
                 let value = self.sink.add("FromLane", item)?;
-                let output = self.sink.add("WriteEach", (gate, value))?;
                 let inputs = self.vector(vec![arg]);
                 let steps = self.vector(vec![step]);
                 let states = self.vector(vec![]);
-                let outputs = self.vector(vec![output]);
-                let traversal = self.sink.add("Screma", (width, inputs, steps, states, outputs))?;
-                let args = self.vector(vec![]);
-                return self.event(traversal, args, &term.ty, term.span);
+                return self.series_event(term, width, inputs, steps, states, gate, value);
             }
             TermKind::Soac(SoacOp::ReduceByIndex {
                 dest,
