@@ -10,7 +10,8 @@ use wyn_base::timing;
 
 pub(super) const SCHEMA: &str = concat!(
     include_str!("schema.egg"),
-    include_str!("collection_semantics.egg")
+    include_str!("collection_semantics.egg"),
+    include_str!("loop_parameters.egg")
 );
 pub(super) const IMPORT_TYPES: &str = "(run-schedule (saturate value-types))";
 

@@ -104,11 +104,10 @@ pub(super) struct PhysicalPlan {
     pub(super) branch_destinations: LookupMap<(TermId, i64), TermId>,
     pub(super) allocation_tails: LookupMap<(i64, usize, usize), TermId>,
     pub(super) reused_partials: LookupMap<i64, i64>,
-    pub(super) loop_carry_fields: LookupMap<i64, Vec<(usize, usize)>>,
+    pub(super) loop_fields: LookupMap<i64, Vec<(TermId, TermId)>>,
     pub(super) branch_axes: LookupMap<i64, std::collections::BTreeMap<usize, JoinAxis>>,
     pub(super) loop_initial: LookupMap<i64, TermId>,
     pub(super) invariant_axes: LookupSet<(i64, usize)>,
-    pub(super) range_loops: LookupMap<i64, Vec<TermId>>,
     pub(super) loop_capacities: LookupMap<(i64, usize), TermId>,
     pub(super) shader_spaces: LookupMap<TermId, TermId>,
     pub(super) spaces: LookupMap<TermId, TermId>,
@@ -345,6 +344,7 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
             sort("RegionAction")?.clone(),
             sort("SideExtent")?.clone(),
             sort("LoopStorage")?.clone(),
+            sort("LoopFieldStorage")?.clone(),
         ]),
         graph,
         TreeAdditiveCostModel::default(),
@@ -513,8 +513,11 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
             .or_default()
             .push(extract(term, expr_sort.clone())?);
     }
-    for [s, f, n] in facts(graph, "FixedCarryField")? {
-        plan.loop_carry_fields.entry(num(s)).or_default().push((index(f)?, index(n)?));
+    for ([s, path], layout) in mappings(graph, "LoopFieldLayout")? {
+        plan.loop_fields.entry(num(s)).or_default().push((
+            extract(path, sort("Dimensions")?.clone())?,
+            extract(layout, sort("LoopFieldStorage")?.clone())?,
+        ));
     }
     for [s, d, n] in facts(graph, "ConstantJoinAxis")? {
         plan.branch_axes.entry(num(s)).or_default().insert(index(d)?, JoinAxis::Constant(size(n)?));
@@ -524,9 +527,6 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     }
     for ([s], v) in mappings(graph, "LoopShapeInitial")? {
         plan.loop_initial.insert(num(s), extract(v, expr_sort.clone())?);
-    }
-    for [s, path] in facts(graph, "RangeLoop")? {
-        plan.range_loops.entry(num(s)).or_default().push(extract(path, sort("Dimensions")?.clone())?);
     }
     for [s, d] in facts(graph, "InvariantAxis")? {
         plan.invariant_axes.insert((num(s), index(d)?));

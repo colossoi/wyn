@@ -67,6 +67,7 @@ fn check_publication_facts(fixture: &str) {
     let mut graph = EGraph::default();
     for source in [
         program,
+        include_str!("loop_parameters.egg"),
         super::phases::CANDIDATES,
         super::phases::STORAGE,
         fixture,
@@ -126,4 +127,12 @@ fn cooperative_schedule_selects_complete_pass_sequences() {
     "#
     );
     EGraph::default().parse_and_run_program(None, program).unwrap();
+}
+
+#[test]
+fn loop_merge_operands_precede_storage_planning() {
+    let mut graph = EGraph::default();
+    graph.parse_and_run_program(None, super::phases::SCHEMA).unwrap();
+    graph.parse_and_run_program(None, include_str!("tests/merge_parameters.egg")).unwrap();
+    assert!(graph.get_function("LoopStorageFor").is_none());
 }

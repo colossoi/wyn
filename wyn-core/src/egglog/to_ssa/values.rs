@@ -431,40 +431,37 @@ impl<'a> ScalarScope<'a> {
         let blocks = b.create_loop();
         let (acc, mut ty) = src.binder(binder)?;
         let init_ty = b.func().value_ref_type(init);
-        if let (
-            Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields),
-            Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), initial),
-            Some(indices),
-        ) = (&mut ty, &init_ty, src.physical.loop_carry_fields.get(&site))
-        {
-            for &(i, n) in indices {
-                let field = fields.get_mut(i).ok_or_else(|| invalid("loop carry field"))?;
-                let actual = initial.get(i).ok_or_else(|| invalid("initial carry field"))?;
-                let element = crate::types::collection_element(actual)
-                    .ok_or_else(|| invalid("array carry element"))?;
-                *field = if actual.array_variant().is_some_and(types::is_array_variant_composite) {
-                    actual.clone()
-                } else {
-                    types::sized_array(n, element)
-                };
-            }
-        }
         let mut range_carry = false;
-        if let Some(paths) = src.physical.range_loops.get(&site) {
-            for path in paths {
-                let path = src.vector(*path)?;
-                let (mut dst, mut source) = (&mut ty, &init_ty);
+        let mut fixed_fields = false;
+        if let Some(fields) = src.physical.loop_fields.get(&site) {
+            for &(path, layout) in fields {
+                let path = src.vector(path)?;
+                let (mut dst, mut seed) = (&mut ty, &init_ty);
                 for &field in path {
                     let i = src.usize(field)?;
-                    let (Type::Constructed(_, fields), Type::Constructed(_, initial)) = (dst, source)
-                    else {
-                        return Err(invalid("range carry field"));
+                    let (Type::Constructed(_, fields), Type::Constructed(_, initial)) = (dst, seed) else {
+                        return Err(invalid("loop parameter path"));
                     };
-                    dst = fields.get_mut(i).ok_or_else(|| invalid("range carry field"))?;
-                    source = initial.get(i).ok_or_else(|| invalid("range seed field"))?;
+                    dst = fields.get_mut(i).ok_or_else(|| invalid("loop parameter field"))?;
+                    seed = initial.get(i).ok_or_else(|| invalid("loop seed field"))?;
                 }
-                *dst = source.clone();
-                range_carry |= path.is_empty();
+                *dst = match src.app(layout)? {
+                    ("SeedStorage", []) => {
+                        range_carry |= path.is_empty();
+                        seed.clone()
+                    }
+                    ("FixedWidth", [n]) => {
+                        fixed_fields = true;
+                        if seed.array_variant().is_some_and(types::is_array_variant_composite) {
+                            seed.clone()
+                        } else {
+                            let element = types::collection_element(seed)
+                                .ok_or_else(|| invalid("loop array element"))?;
+                            types::sized_array(src.usize(*n)?, element)
+                        }
+                    }
+                    _ => return Err(invalid("loop field layout")),
+                };
             }
         }
         if planned_initial.is_some()
@@ -477,14 +474,12 @@ impl<'a> ScalarScope<'a> {
         {
             ty = init_ty.clone();
         }
-        let init = if matches!(&ty, Type::Constructed(TypeName::Tuple(_), _))
-            && init_ty != ty
-            && src.physical.loop_carry_fields.contains_key(&site)
-        {
-            b.storage_cast(init, &ty)?
-        } else {
-            init
-        };
+        let init =
+            if matches!(&ty, Type::Constructed(TypeName::Tuple(_), _)) && init_ty != ty && fixed_fields {
+                b.storage_cast(init, &ty)?
+            } else {
+                init
+            };
         let state = b.add_block_param(blocks.header, ty).into();
         let mut scope = self.clone();
         scope.locals.insert(acc, state);
