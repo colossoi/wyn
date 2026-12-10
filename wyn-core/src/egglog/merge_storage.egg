@@ -195,7 +195,7 @@
 (function ProductPrefix (i64 Expr i64) Exprs :no-merge)
 (rule ((MemoryField site seed p back out t) (= members (ProductMembers t)))
       ((set (ProductPrefix site p 0) (vec-empty))) :ruleset rewrite-memory-loops)
-(rule ((= prefix (ProductPrefix site p i)) (= t (TypeOf p)) (TupleComponent t i ft)
+(rule ((= prefix (ProductPrefix site p i)) (= t (TypeOf p)) (ProductComponent t i ft)
        (= child (LayoutValue site (TupleProj ft p i))))
       ((set (ProductPrefix site p (+ i 1)) (vec-push prefix child))) :ruleset rewrite-memory-loops)
 (rule ((MemoryField site seed p back out t) (= members (ProductMembers t))

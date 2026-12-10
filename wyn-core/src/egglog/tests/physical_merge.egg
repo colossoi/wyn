@@ -1,7 +1,6 @@
 (let $t (TypeRef 0))
 (let $pair (TypeRef 1))
-(TupleComponent $pair 0 $t)
-(TupleComponent $pair 1 $t)
+; Physical reconstruction uses ordered product fields, including records.
 (set (ProductMembers $pair) (vec-of $t $t))
 (RegularArrayType $t)
 (RectangularLeaf $t (TyI32))

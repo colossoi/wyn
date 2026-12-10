@@ -80,6 +80,12 @@ def main():
     carry_rows = [[(i*i + j) % 31 for j in range(4)] for i in range(519)]
     row_prefixes = list(zip(*(accumulate(column) for column in zip(*carry_rows))))
     fixtures = [
+        ("cases/record_loop_array_production.wyn", [], {
+            ("advance_arrays", n): {
+                "result_0": [1, 2] if n == 0 else [10+n-1, 20+n-1, 30+n-1],
+                "result_1": [10+n, 20+n, 30+n],
+            } for n in (0, 1, 3)
+        }),
         ("cases/record_update_preserves_bool_array.wyn", [], {
             "increment_counts": {"increment_counts": [
                 dict(bits=[False, True], count=8), dict(bits=[True, False], count=-1),
@@ -237,6 +243,10 @@ def main():
         cube_inputs = ["--input", f"xs:{data}", "--push-constant", "m:i32=2", "--push-constant", "n:i32=3"]
         permutation = words("permutation", "i", [1, 0, 3, 2], "xs")
         runtime_inputs = {
+            **{("advance_arrays", n):
+                words("record_loop_xs", "i", [1, 2], "xs")
+                + words("record_loop_ys", "i", [10, 20, 30], "ys")
+                + ["--push-constant", f"n:i32={n}"] for n in (0, 1, 3)},
             "increment_counts": words("bool_array_records", "i", [0, 1, 7, 1, 0, -2], "xs"),
             "nested_counts": words("nested_bool_records", "i", [0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 7], "xs"),
             "empty_counts": words("empty_bool_records", "i", [0, 7], "xs"),
