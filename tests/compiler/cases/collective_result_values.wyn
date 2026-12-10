@@ -40,3 +40,37 @@ entry grew_length(xs: []i32, n: i32) i32 =
 entry grew_rows(xs: [][2]i32, n: i32) [][]i32 =
     loop ys = xs for i < n do
         map(|j| if j < length(ys) then ys[j] else [i, i+1], iota(length(ys)+2))
+
+entry previous(xs:[]i32, ys:[]i32, trips:i32) ([]i32, []i32) =
+    loop (_a,b)=(xs,ys) for _i<trips do (b,map(|x|x+1,b))
+
+entry previous_count(xs:[]i32, ys:[]i32, trips:i32) ([]i32, []i32, i32) =
+    let ((a, b), count) = loop ((_a, b), k) = ((xs, ys), 0) for _i < trips do
+                            ((b, map(|x| x+1, b)), k+1)
+    in (a, b, count)
+
+entry previous_twice(xs:[]i32, ys:[]i32, trips:i32) ([]i32, []i32, []i32) =
+    loop (_a, b, _c) = (xs, ys, xs) for _i < trips do (b, map(|x| x+1, b), b)
+
+entry exchange_lengths(xs:[]i32, flags:[]bool, trips:i32) ([]i32, []bool) =
+    loop (a,b) = (xs,flags) for _i < trips do
+        (map(|flag| if flag then 2 else 1, b), map(|x| x > 0, a))
+
+entry from_flags(xs:[]i32, flags:[]bool, trips:i32) ([]i32, i32) =
+    loop (_a,k) = (xs,0) for _i < trips do (map(|flag| if flag then k else -k, flags), k+1)
+
+entry captured_slice(xs:[]i32, flags:[]bool, n:i32, m:i32) ([]i32,i32) =
+    let before=flags[0..m] in
+    loop (_a,k)=(xs,0) for _i<n do (map(|flag| if flag then k else -k, before),k+1)
+
+entry pair_rows(xs:[][2]i32, flags:[]bool, n:i32) ([][]i32,i32) =
+    loop (_a,k)=(xs,0) for _i<n do (map(|flag| if flag then [k,1] else [k,2],flags),k+1)
+
+entry mixed_axes(xs:[][2]i32, flags:[]bool, row:[]i32, n:i32) ([][]i32,i32,i32) =
+    let (a, _k) = loop (_a,k)=(xs,0) for _i<n do
+        (map(|flag|map(|x| if flag then x+k else x-k, row), flags), k+1)
+    in (a, length(a), if length(a)>0 then length(a[0]) else 0)
+
+entry consecutive(xs:[]i32,ys:[]i32,n:i32,m:i32) ([]i32,[]i32) =
+    let (u,v)=loop (_a,b)=(xs,ys) for _i<n do (b,map(|x|x+1,b))
+    in loop (_c,d)=(u,v) for _j<m do (d,map(|x|x-2,d))

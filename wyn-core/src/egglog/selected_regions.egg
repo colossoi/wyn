@@ -3,6 +3,7 @@
 ; (its operation and operands) or a RegionDef (its return value).
 (sort WitnessSitesSet (Set i64))
 (function WitnessSites (i64) WitnessSitesSet :no-merge)
+(relation WitnessRegionResult (i64 i64))
 (relation WitnessMember (i64 i64 i64 i64 i64))
 (relation WitnessOwner (i64 i64))
 (relation WitnessRead (i64 i64 i64))

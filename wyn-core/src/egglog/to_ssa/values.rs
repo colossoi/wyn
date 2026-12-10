@@ -342,7 +342,7 @@ impl<'a> ScalarScope<'a> {
                 return Ok(result);
             }
             (("ForRange" | "WhileLoop", _), _) => {
-                return self.lower_loop(src, b, event, &args, None, |scope, body, b| {
+                return self.lower_loop(src, b, event, &args, None, None, |scope, body, b| {
                     scope.region(src, body, b)
                 });
             }
@@ -360,11 +360,11 @@ impl<'a> ScalarScope<'a> {
         .into())
     }
 
-    fn loop_capacity(
+    pub(super) fn loop_capacity(
         &self,
         src: &Decode<'_>,
         b: &mut FuncBuilder,
-        initial: &super::compute::Shape,
+        initial: Option<&super::compute::Shape>,
         term: TermId,
     ) -> Result<crate::host::ScalarExpr, OptimizeError> {
         use crate::host::ScalarExpr;
@@ -375,7 +375,30 @@ impl<'a> ScalarScope<'a> {
                 .ok_or_else(|| invalid("loop axis capacity"))
         };
         match src.app(term)? {
-            ("InitialAxisCapacity", [d]) => capacity(initial, src.usize(*d)?),
+            ("InitialAxisCapacity", [d]) => capacity(
+                initial.ok_or_else(|| invalid("initial loop shape"))?,
+                src.usize(*d)?,
+            ),
+            ("CapacityProduct", [axes]) => {
+                let mut bounds = src
+                    .vector(*axes)?
+                    .iter()
+                    .map(|&n| self.loop_capacity(src, b, initial, n))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter();
+                Ok(super::compute::product(
+                    bounds.next().ok_or_else(|| invalid("array rank"))?,
+                    bounds,
+                ))
+            }
+            ("ViewCellsCapacity", [a]) => {
+                let value = self.value(src, *a, b)?;
+                self.arrays
+                    .get(&value)
+                    .ok_or_else(|| invalid("loop allocation input"))?
+                    .shape
+                    .leaf_capacity()
+            }
             ("ViewAxisCapacity", [a, d]) => {
                 let value = self.value(src, *a, b)?;
                 let view = self.arrays.get(&value).ok_or_else(|| invalid("loop capacity input"))?;
@@ -397,6 +420,7 @@ impl<'a> ScalarScope<'a> {
         event: Event,
         args: &[ValueRef],
         reserved: Option<&super::compute::Shape>,
+        unpack: Option<&dyn Fn(&mut Self, &mut FuncBuilder, ValueRef) -> Result<ValueRef, OptimizeError>>,
         step: impl FnOnce(&mut Self, TermId, &mut FuncBuilder) -> Result<ValueRef, OptimizeError>,
     ) -> Result<ValueRef, OptimizeError> {
         let site = event_number(src.dag, event.id)?;
@@ -410,7 +434,9 @@ impl<'a> ScalarScope<'a> {
             }
             _ => return Err(invalid("loop operands")),
         };
-        let planned_initial = if let Some(shape) = reserved {
+        let planned_initial = if unpack.is_some() {
+            None
+        } else if let Some(shape) = reserved {
             Some(shape.clone())
         } else {
             src.physical
@@ -426,14 +452,19 @@ impl<'a> ScalarScope<'a> {
             if let Some(shape) = planned_initial {
                 self.arrays.insert(init, shape.view(init));
             }
-            return Ok(init);
+            return match unpack {
+                Some(f) => f(self, b, init),
+                None => Ok(init),
+            };
         }
         let blocks = b.create_loop();
         let (acc, mut ty) = src.binder(binder)?;
         let init_ty = b.func().value_ref_type(init);
         let mut range_carry = false;
         let mut fixed_fields = false;
-        if let Some(fields) = src.physical.loop_fields.get(&site) {
+        if unpack.is_some() {
+            ty = init_ty.clone();
+        } else if let Some(fields) = src.physical.loop_fields.get(&site) {
             for &(path, layout) in fields {
                 let path = src.vector(path)?;
                 let (mut dst, mut seed) = (&mut ty, &init_ty);
@@ -508,7 +539,7 @@ impl<'a> ScalarScope<'a> {
                             .loop_capacities
                             .get(&(site, axis))
                             .ok_or(OptimizeError::Unsupported("unbounded loop-carried axis"))?;
-                        d.capacity = Some(self.loop_capacity(src, b, &initial_shape, bound)?);
+                        d.capacity = Some(self.loop_capacity(src, b, Some(&initial_shape), bound)?);
                     }
                     initial.push(d.device);
                     d.device = b.add_block_param(blocks.header, types::u32()).into();
@@ -521,6 +552,10 @@ impl<'a> ScalarScope<'a> {
             None
         };
         blocks.enter(b, initial)?;
+        if let Some(f) = unpack {
+            let logical = f(&mut scope, b, state)?;
+            scope.locals.insert(acc, logical);
+        }
         let cond = match (condition, index) {
             (LoopCondition::Bound(_, _, bound), Some(i)) => {
                 b.binary(BinaryOperator::Less, i, bound, &types::bool_type())?
@@ -558,7 +593,15 @@ impl<'a> ScalarScope<'a> {
             self.arrays.insert(state, v);
         }
         blocks.finish(b, back)?;
-        Ok(state)
+        match unpack {
+            Some(f) => {
+                let outer = self.substitutions.clone();
+                let value = f(self, b, state);
+                self.substitutions = outer;
+                value
+            }
+            None => Ok(state),
+        }
     }
 }
 

@@ -11,7 +11,7 @@ pub(super) fn lower(
     scalars: &mut ScalarScope,
     b: &mut FuncBuilder,
     bindings: &BindingAllocator<'_>,
-) -> Result<ArrayView, OptimizeError> {
+) -> Result<ValueRef, OptimizeError> {
     let src = lowering.src;
     let operands = src.vector(event.args)?;
     let initial_operand = *operands.first().ok_or_else(|| invalid("array loop seed"))?;
@@ -21,7 +21,8 @@ pub(super) fn lower(
         .ok_or_else(|| invalid("initial loop shape"))?;
     if matches!(args.as_slice(), [_, ValueRef::Const(crate::ssa::types::ConstantValue::I32(n))] if *n <= 0)
     {
-        return Ok(shape.view(init));
+        scalars.arrays.insert(init, shape.view(init));
+        return Ok(init);
     }
     let [ty] = src.vector(event.types)? else {
         return Err(invalid("array loop result"));
@@ -71,7 +72,7 @@ pub(super) fn lower(
     };
     scalars.arrays.insert(carry.data, carry.clone());
     args[0] = carry.data;
-    let result = scalars.lower_loop(src, b, event, &args, Some(&shape), |scope, body, b| {
+    scalars.lower_loop(src, b, event, &args, Some(&shape), None, |scope, body, b| {
         let destination = match &target {
             BodyTarget::Row(view) => Destination::Row(view),
             BodyTarget::Buffer(binding) => Destination::Buffer(*binding),
@@ -89,6 +90,5 @@ pub(super) fn lower(
         let value = next.data;
         scope.arrays.insert(value, next);
         Ok(value)
-    })?;
-    scalars.arrays.get(&result).cloned().ok_or_else(|| invalid("loop exit view"))
+    })
 }

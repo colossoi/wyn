@@ -141,7 +141,7 @@ pub(super) const ORDER_EVENTS: &str =
     "(run-schedule (saturate selected-region-uses) (saturate selected-region-order))";
 pub(super) const SELECT_LAUNCH: &str = concat!(
     include_str!("launch_witnesses.egg"),
-    "(run-schedule selected-writer-ranks selected-writer-numbers selected-writers (saturate selected-launches) (saturate serial-stages))");
+    "(run-schedule selected-writer-ranks selected-writer-numbers selected-writers (saturate selected-launches) (saturate serial-stages) (saturate selected-loop-bodies))");
 
 pub fn schedule(program: Program<Placed>) -> Result<Program<Scheduled>, OptimizeError> {
     schedule_with_cost_model(program, false, cost::CostModel::default())
@@ -170,7 +170,8 @@ pub fn schedule_with_cost_model(
 pub(super) const STORAGE: &str = concat!(
     include_str!("allocation_shapes.egg"),
     include_str!("private_layouts.egg"),
-    include_str!("region_storage.egg")
+    include_str!("region_storage.egg"),
+    include_str!("merge_storage.egg")
 );
 pub(super) const SELECT_STORAGE: &str =
     "(run-schedule storage-costs zero-costs (saturate selected-storage))";
@@ -182,6 +183,8 @@ pub fn prepare_interfaces(
     program.graph.parse_and_run_program(
         None,
         "(run-schedule (saturate storage-facts) (saturate shape-vectors) complete-shapes
+        (saturate allocation-sources) (saturate loop-memory) fixed-loop-axes (saturate number-loop-members)
+        (saturate loop-transfers) (saturate rewrite-memory-loops) (saturate loop-allocation) (saturate (seq size-loop-slots rewrite-memory-loops)) (saturate (seq publish-memory-loops allocation-sources))
         (saturate allocation-sources) range-shapes preferred-shape-source (saturate other-shape-source)
         bounded-allocation (saturate other-shape-source))",
     )?;

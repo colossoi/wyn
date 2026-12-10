@@ -106,3 +106,18 @@
 (rule ((OutputWriter op site)) ((LaunchOperation op)) :ruleset lane-independence)
 (function OperationId (Operation) i64 :no-merge)
 (function WidthId (Expr) i64 :no-merge)
+
+; Typed identities let late storage rules refer to the selected event and result.
+(relation LoopEvent (Event))
+(relation LoopRegion (Region))
+(relation LoopBodyResult (Expr))
+(function LoopEventId (Event) i64 :no-merge)
+(function LoopRegionId (Region) i64 :no-merge)
+(function LoopReturnId (Expr) i64 :no-merge)
+(relation ScheduledLoop (i64 i64 Operation Expr Expr))
+(relation LoopCapture (i64 Expr))
+(relation ScheduledWriter (Region i64 Operation))
+(rule ((= e (Eval id op args ts)) (LoopBodyOf op (Bind s t) body) (= members (ProductMembers t))
+       (= body (RegionDef es os ret)))
+      ((LoopEvent e) (LoopRegion body) (LoopBodyResult ret)) :ruleset lane-independence)
+(rule ((SeriesWriter op)) ((LaunchOperation op)) :ruleset lane-independence)

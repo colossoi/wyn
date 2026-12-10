@@ -14,12 +14,7 @@ WYN = os.environ.get('WYN', str(ROOT / f'target/release/wyn{EXE}'))
 VIZ = os.environ.get('VIZ', str(ROOT / f'extra/viz/target/release/viz{EXE}'))
 
 
-def check_collective_results(directory, shader):
-    source = ROOT / 'tests/compiler/cases/collective_result_values.wyn'
-    target = 'wgsl' if shader.suffix == '.wgsl' else 'spirv'
-    subprocess.run([WYN, 'build', str(source), '-t', target, '-o', str(shader)],
-                   check=True, timeout=120)
-
+def shader_check(directory, shader):
     def check(entry, buffers, scalars, outputs):
         command = [VIZ, 'pipeline', str(shader), '--entry', entry, '--headless', '--no-config']
         for name, values in buffers.items():
@@ -36,15 +31,65 @@ def check_collective_results(directory, shader):
             command.extend(['--output', f'{name}:{path}'])
             paths.append(path)
         run = subprocess.run(command, capture_output=True, text=True, timeout=60)
-        assert run.returncode == 0, (target, entry, buffers, scalars, run.stderr)
+        assert run.returncode == 0, (shader.suffix, entry, buffers, scalars, run.stderr)
         for path, expected in zip(paths, outputs):
             actual = json.loads(path.read_text())
             if isinstance(actual, dict) and 'backing_buffer' in actual:
                 actual = actual['backing_buffer']
             if not isinstance(actual, list):
                 actual = [actual]
-            assert actual == expected, (target, entry, buffers, scalars, actual, expected)
+            assert actual == expected, (shader.suffix, entry, buffers, scalars, actual, expected)
 
+    return check
+
+
+def check_loop_results(check):
+    for xs, ys in (([13], [2, -4, 8]), ([1, 2, 3], [])):
+        for trips in (0, 1, 4):
+            a, b = xs, ys
+            for _ in range(trips):
+                a, b = b, [x + 1 for x in b]
+            buffers, scalars = {'xs': xs, 'ys': ys}, {'trips': trips}
+            check('previous', buffers, scalars, [a, b])
+            check('previous_count', buffers, scalars, [a, b, [trips]])
+            check('previous_twice', buffers, scalars, [a, b, a])
+    for xs, flags in (([-7], [True, False, True]), ([3, -2, 1], [])):
+        for trips in (0, 1, 2, 5):
+            ints, bools = xs, flags
+            for _ in range(trips):
+                ints, bools = [2 if flag else 1 for flag in bools], [x > 0 for x in ints]
+            inputs, counts = {'xs': xs, 'flags': flags}, {'trips': trips}
+            check('exchange_lengths', inputs, counts, [ints, bools])
+            signed = [trips-1 if flag else 1-trips for flag in flags] if trips else xs
+            check('from_flags', inputs, counts, [signed, [trips]])
+            limit = min(2, len(flags))
+            check('captured_slice', inputs, {'n': trips, 'm': limit}, [signed[:limit] if trips else xs, [trips]])
+    for flags in ([True, False, True], []):
+        rows = [3, 5]
+        for n in (0, 2):
+            pairs = [[n-1, 1 if flag else 2] for flag in flags] if n else [rows]
+            check('pair_rows', {'xs': rows, 'flags': flags}, {'n': n}, [pairs, [n]])
+            row = [10, 20, 30]
+            expected = [[x + (n-1 if flag else 1-n) for x in row] for flag in flags] if n else [rows]
+            check('mixed_axes', {'xs': rows, 'flags': flags, 'row': row}, {'n': n}, [[x for r in expected for x in r], [len(expected)], [len(expected[0]) if expected else 0]])
+    for n, m in ((0, 0), (0, 2), (1, 0), (2, 3)):
+        xs, ys = [9], [4, 5, 6]
+        a, b = xs, ys
+        for _ in range(n):
+            a, b = b, [x + 1 for x in b]
+        for _ in range(m):
+            a, b = b, [x - 2 for x in b]
+        check('consecutive', {'xs': xs, 'ys': ys}, {'n': n, 'm': m}, [a, b])
+
+
+def check_collective_results(directory, shader):
+    source = ROOT / 'tests/compiler/cases/collective_result_values.wyn'
+    target = 'wgsl' if shader.suffix == '.wgsl' else 'spirv'
+    subprocess.run([WYN, 'build', str(source), '-t', target, '-o', str(shader)],
+                   check=True, timeout=120)
+
+    check = shader_check(directory, shader)
+    check_loop_results(check)
     for xs in ([], [0, -2], [0, 4, -2, 1, 3, 2, 7]):
         live = [x for x in xs if x > 0]
         check('postmap', {'xs': xs}, {}, [[x + 3 for x in live]])

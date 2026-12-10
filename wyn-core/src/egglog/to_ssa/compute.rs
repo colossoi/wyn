@@ -24,6 +24,7 @@ use memory::{bytes, BindingAllocator};
 
 mod array_loop;
 mod array_view;
+pub(super) use array_view::product;
 pub(super) use array_view::ArrayView;
 pub(super) use array_view::Dimension;
 pub(super) use array_view::Shape;
@@ -32,6 +33,7 @@ mod host_scalar;
 mod iteration;
 pub(super) use iteration::local as emit_private;
 mod memory;
+mod memory_loop;
 use iteration::TraversalLowering;
 
 pub(super) fn max_capacity(a: ScalarExpr, b: ScalarExpr) -> ScalarExpr {
@@ -369,11 +371,15 @@ pub(super) fn lower(
                 let value = extent::value(src, &params, &inputs, term)?;
                 scalars.substitutions.insert(term, bindings.upload(&mut builder, &src.ty(ty)?, value)?);
             }
+            if let Some(&plan) = src.physical.memory_loops.get(&(region, site)) {
+                let value =
+                    memory_loop::emit(&lowering, plan, event, &mut scalars, &mut builder, &bindings)?;
+                scalars.results.insert(site, value);
+                continue;
+            }
             if let Some(&buffers) = src.physical.loop_storage.get(&(event.op, site)) {
-                let view =
+                let value =
                     array_loop::lower(&lowering, buffers, event, &mut scalars, &mut builder, &bindings)?;
-                let value = view.data;
-                scalars.arrays.insert(value, view);
                 scalars.results.insert(site, value);
                 continue;
             }

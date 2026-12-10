@@ -5,3 +5,16 @@
 (rule ((CooperativeCarry op n w series words) (= id (OperationId op)) (= width (WidthId w))
        (= lanes (WorkgroupLanes words)) (= limit (MaxCarryGroups op)))
       ((WitnessCarry id n width series lanes limit)) :ruleset selected-launches)
+
+(ruleset selected-loop-bodies)
+(rule ((WitnessSingleInvocation root) (WitnessStageRoot root) (WitnessMember root member eid arity site)
+       (= member (LoopEventId e)) (= e (Eval id op args ts)) (LoopBodyOf op binder body)
+       (= rid (LoopRegionId body)) (WitnessRegionResult rid result) (= result (LoopReturnId ret)))
+      ((ScheduledLoop root site op (vec-get args 0) ret)) :ruleset selected-loop-bodies)
+(rule ((ScheduledLoop root site op seed ret) (LoopBodyOf op binder body) (= rid (LoopRegionId body))
+       (WitnessMember rid member id arity w) (WitnessSelectedOp member number) (= number (OperationId writer)))
+      ((ScheduledWriter body w writer)) :ruleset selected-loop-bodies)
+
+(rule ((ScheduledLoop root site op seed ret) (LoopBodyOf op binder body) (= rid (LoopRegionId body))
+       (WitnessCapture rid id slot) (WitnessMember root member id arity number))
+      ((LoopCapture site (Result (Ev number) slot))) :ruleset selected-loop-bodies)

@@ -28,7 +28,10 @@ impl Dimension {
     }
 }
 
-pub(super) fn product(outer: ScalarExpr, tail: impl Iterator<Item = ScalarExpr>) -> ScalarExpr {
+pub(in crate::egglog::to_ssa) fn product(
+    outer: ScalarExpr,
+    tail: impl Iterator<Item = ScalarExpr>,
+) -> ScalarExpr {
     let mut cells = outer;
     let mut late_axes = Vec::new();
     for (i, n) in tail.enumerate() {
@@ -67,16 +70,25 @@ fn cells(b: &mut FuncBuilder, mut n: ValueRef, tail: &[Dimension]) -> Result<Val
 
 /// Nonempty dimensions in outermost-first order.
 #[derive(Clone)]
-pub(in crate::egglog::to_ssa) struct Shape(Vec<Dimension>);
+pub(in crate::egglog::to_ssa) struct Shape {
+    axes: Vec<Dimension>,
+    cell_bound: Option<ScalarExpr>,
+}
 impl Shape {
     pub(super) fn new(outer: Dimension, inner: Vec<Dimension>) -> Self {
-        Self(std::iter::once(outer).chain(inner).collect())
+        Self {
+            axes: std::iter::once(outer).chain(inner).collect(),
+            cell_bound: None,
+        }
     }
     pub(in crate::egglog::to_ssa) fn from_axes(axes: Vec<Dimension>) -> Result<Self, OptimizeError> {
         if axes.is_empty() {
             return Err(invalid("array axis"));
         }
-        Ok(Self(axes))
+        Ok(Self {
+            axes,
+            cell_bound: None,
+        })
     }
     pub(in crate::egglog::to_ssa) fn operand(
         src: &Decode<'_>,
@@ -154,29 +166,35 @@ impl Shape {
         Self::from_axes(axes)
     }
     pub(super) fn fixed(n: u32) -> Self {
-        Self(vec![Dimension::fixed(n)])
+        Self::new(Dimension::fixed(n), vec![])
     }
     pub(in crate::egglog::to_ssa) fn axes(&self) -> &[Dimension] {
-        &self.0
+        &self.axes
     }
     pub(in crate::egglog::to_ssa) fn outer(&self) -> &Dimension {
-        &self.0[0]
+        &self.axes[0]
     }
     pub(super) fn inner(&self) -> &[Dimension] {
-        &self.0[1..]
+        &self.axes[1..]
     }
     pub(in crate::egglog::to_ssa) fn rank(&self) -> usize {
-        self.0.len()
+        self.axes.len()
     }
     pub(in crate::egglog::to_ssa) fn map_axes(
         self,
         mut f: impl FnMut(usize, Dimension) -> Result<Dimension, OptimizeError>,
     ) -> Result<Self, OptimizeError> {
-        Ok(Self(
-            self.0.into_iter().enumerate().map(|(i, d)| f(i, d)).collect::<Result<_, _>>()?,
-        ))
+        Self::from_axes(self.axes.into_iter().enumerate().map(|(i, d)| f(i, d)).collect::<Result<_, _>>()?)
     }
-    pub(super) fn leaf_capacity(&self) -> Result<ScalarExpr, OptimizeError> {
+    pub(super) fn with_cell_bound(mut self, bound: ScalarExpr) -> Self {
+        self.cell_bound = Some(bound);
+        self
+    }
+
+    pub(in crate::egglog::to_ssa) fn leaf_capacity(&self) -> Result<ScalarExpr, OptimizeError> {
+        if let Some(bound) = &self.cell_bound {
+            return Ok(bound.clone());
+        }
         let mut axes = self
             .axes()
             .iter()
@@ -190,7 +208,10 @@ impl Shape {
         ))
     }
     fn row(&self) -> Option<Self> {
-        (self.rank() > 1).then(|| Self(self.inner().to_vec()))
+        (self.rank() > 1).then(|| Self {
+            axes: self.inner().to_vec(),
+            cell_bound: None,
+        })
     }
 
     pub(super) fn cells(&self, b: &mut FuncBuilder) -> Result<ValueRef, OptimizeError> {

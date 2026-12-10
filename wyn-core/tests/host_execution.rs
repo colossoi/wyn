@@ -97,6 +97,28 @@ fn uniform_sized_launches_allocate_capacity_and_clamp_the_grid() {
 }
 
 #[test]
+fn loop_results_keep_the_whole_array_capacity() {
+    let program = generated(
+        "entry main(xs:[][]i32, ys:[][]i32, n:i32) ([][]i32,[][]i32) =
+        loop (a,b)=(xs,ys) for _i<n do (b,map(|row|map(|x|x+1,row),a))",
+    );
+    let mut backend = Trace::default();
+    // Either rectangle fits in 65,536 cells. Multiplying the independent axis maxima overflows u32.
+    let mut matrix = |shape: [u32; 2]| {
+        Value::List(vec![
+            backend.input(vec![0; 65536 * 4]),
+            Value::List(shape.into_iter().map(|n| Value::Number(Number::U32(n))).collect()),
+        ])
+    };
+    let args = [
+        matrix([65536, 1]),
+        matrix([1, 65536]),
+        backend.input(1_i32.to_le_bytes().to_vec()),
+    ];
+    program.run("main", &args, &mut backend).unwrap();
+}
+
+#[test]
 fn counted_loop_results_survive_releasing_temporary_buffers() {
     let program = generated(
         "entry counted(limit:i32) ([4]i32,[4]i32,i32) =

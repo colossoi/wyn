@@ -36,6 +36,9 @@ fn region_parts(dag: &TermDag, id: TermId) -> Result<(&[TermId], &[TermId], Term
 }
 
 impl<'a> Decode<'a> {
+    pub(super) fn set(&self, id: TermId) -> Result<&[TermId], OptimizeError> {
+        set(self.dag, id)
+    }
     pub(super) fn region_parts(&self, id: TermId) -> Result<(&[TermId], &[TermId], TermId), OptimizeError> {
         region_parts(self.dag, id)
     }
@@ -160,6 +163,7 @@ fn record_regions(
             do_rebuild: false,
         });
         db.set("WitnessSites", region as i64, sites)?;
+        db.add("WitnessRegionResult", (region as i64, result as i64))?;
         if let ("Result", [id, slot]) = app(dag, result)? {
             db.add(
                 "WitnessReturnedSlot",

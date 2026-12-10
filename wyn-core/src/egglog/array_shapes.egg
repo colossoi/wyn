@@ -200,3 +200,17 @@
       ((CommonDimension xs 1 d n)) :ruleset array-shapes)
 (rule ((= x (Tuple t xs)) (CollectionType t) (CommonDimension xs i d n) (= i (vec-length xs)))
       ((set (ArrayDimension x d) n)) :ruleset array-shapes)
+
+; An inherited axis identifies its source even when the source's scalar length
+; cannot be evaluated until entry to a loop.
+(relation InheritedAxis (Expr i64 Expr i64))
+(rule ((OuterExtentFrom x a)) ((InheritedAxis x 0 a 0)) :ruleset array-shapes)
+(rule ((ShapeSuffix x i a j) (= t (TypeOf x)) (CollectionRank t rank) (< i rank))
+      ((InheritedAxis x i a j)) :ruleset array-shapes)
+(rule ((ShapeSuffix x i a j) (InheritedAxis x d a k) (>= d i) (= k (+ j (- d i)))
+       (= t (TypeOf x)) (CollectionRank t rank) (< (+ d 1) rank))
+      ((InheritedAxis x (+ d 1) a (+ k 1))) :ruleset array-shapes)
+(rule ((PendingDimension x d ctx (AxisLength p k)) (= ctx (ShapeArguments ps arrays refs))
+       (ShapeArgument ctx p (IndexedElement i)))
+      ((InheritedAxis x d (vec-get arrays i) (+ k 1))) :ruleset array-shapes)
+(rule ((= (AxisLength a k) (ArrayDimension x d))) ((InheritedAxis x d a k)) :ruleset array-shapes)

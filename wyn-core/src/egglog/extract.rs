@@ -93,6 +93,7 @@ pub(super) struct PhysicalPlan {
     pub(super) stages: LookupMap<TermId, StageExecution>,
     pub(super) local_execution: LookupSet<(TermId, i64)>,
     pub(super) region_actions: LookupMap<(TermId, TermId, i64, bool), TermId>,
+    pub(super) memory_loops: LookupMap<(TermId, i64), TermId>,
     pub(super) loop_storage: LookupMap<(TermId, i64), TermId>,
     pub(super) intermediate: LookupMap<(TermId, i64, usize), Option<(u32, u32)>>,
     pub(super) input_axes: LookupMap<(TermId, usize), TermId>,
@@ -197,6 +198,9 @@ pub(super) fn select_schedule(
     for (relation, table, sort) in [
         ("LaunchOperation", "OperationId", op_sort),
         ("LaunchWidth", "WidthId", expr_sort),
+        ("LoopEvent", "LoopEventId", sort("Event")?),
+        ("LoopRegion", "LoopRegionId", region_sort),
+        ("LoopBodyResult", "LoopReturnId", expr_sort),
     ] {
         for [term] in facts(graph, relation)? {
             term_ids.push((table, term, extract(term, sort.clone())? as i64));
@@ -344,6 +348,7 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
             sort("RegionAction")?.clone(),
             sort("SideExtent")?.clone(),
             sort("LoopStorage")?.clone(),
+            sort("PhysicalLoop")?.clone(),
             sort("LoopFieldStorage")?.clone(),
         ]),
         graph,
@@ -564,6 +569,12 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     let mut words = Vec::new();
     for ([op, s, f], n) in mappings(graph, "ScratchWords")? {
         words.push((extract(op, op_sort.clone())? as i64, num(s), num(f), num(n)));
+    }
+    for ([root, site], layout) in mappings(graph, "PhysicalLoopFor")? {
+        plan.memory_loops.insert(
+            (index(root)?, num(site)),
+            extract(layout, sort("PhysicalLoop")?.clone())?,
+        );
     }
     let mut loops = Vec::new();
     for ([op, s, producer], buffers) in mappings(graph, "LoopStorageFor")? {

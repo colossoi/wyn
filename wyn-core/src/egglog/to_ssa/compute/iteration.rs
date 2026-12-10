@@ -786,55 +786,75 @@ impl TraversalLowering<'_, '_> {
         destination: Option<Destination<'_>>,
         bindings: &BindingAllocator<'_>,
     ) -> Result<ValueRef, OptimizeError> {
-        let src = self.src;
-        scope.region_with(src, body, b, |scope, e, b| {
-            let site = event_number(src.dag, e.id)?;
-            if let Some(&buffers) = src.physical.loop_storage.get(&(e.op, site)) {
-                let view = super::array_loop::lower(self, buffers, e, scope, b, bindings)?;
-                let value = view.data;
-                scope.arrays.insert(value, view);
-                return Ok(value);
-            }
-            let key = (body, e.op, site, destination.is_some());
-            let Some(&action) = src.physical.region_actions.get(&key) else {
-                return scope.event(src, e, b);
-            };
-            let [ty] = src.vector(e.types)? else {
-                return Err(invalid("region result type"));
-            };
-            let ty = src.ty(*ty)?;
-            let targets = match (src.app(action)?, destination) {
-                (("ForwardDestination", [f]), Some(Destination::Row(dest))) => {
-                    let args = scope.operands(src, e.args, b)?;
-                    let (mut child, inner) = scope.bind_callback(src, b, *f, &args)?;
-                    self.fill_region(inner, &mut child, b, dest, bindings)?;
-                    scope.arrays.insert(dest.data, dest.clone());
-                    return Ok(dest.data);
-                }
-                (("FillDestination", []), Some(destination)) => {
-                    let target = Target {
-                        ty,
-                        destination,
-                        aliases: None,
-                    };
-                    vec![target]
-                }
-                (("AllocateBuffer", [fields]), _) => src
-                    .vector(*fields)?
-                    .iter()
-                    .map(|&t| {
-                        Ok(Target {
-                            ty: src.ty(t)?,
-                            destination: Destination::Scratch,
-                            aliases: None,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, OptimizeError>>()?,
-                _ => return Err(invalid("region storage action")),
-            };
-            let views = self.emit(e, scope, b, &targets, bindings, None, None)?;
-            super::bind_results(scope, b, &targets, views)
+        scope.region_with(self.src, body, b, |scope, e, b| {
+            self.region_event(body, scope, e, b, destination, bindings)
         })
+    }
+
+    pub(super) fn region_event(
+        &self,
+        body: TermId,
+        scope: &mut ScalarScope,
+        e: Event,
+        b: &mut FuncBuilder,
+        destination: Option<Destination<'_>>,
+        bindings: &BindingAllocator<'_>,
+    ) -> Result<ValueRef, OptimizeError> {
+        let src = self.src;
+        let site = event_number(src.dag, e.id)?;
+        if let Some(&buffers) = src.physical.loop_storage.get(&(e.op, site)) {
+            return super::array_loop::lower(self, buffers, e, scope, b, bindings);
+        }
+        let key = (body, e.op, site, destination.is_some());
+        let Some(&action) = src.physical.region_actions.get(&key) else {
+            return scope.event(src, e, b);
+        };
+        let targets = match (src.app(action)?, destination) {
+            (("ForwardDestination", [f]), Some(Destination::Row(dest))) => {
+                let args = scope.operands(src, e.args, b)?;
+                let (mut child, inner) = scope.bind_callback(src, b, *f, &args)?;
+                self.fill_region(inner, &mut child, b, dest, bindings)?;
+                scope.arrays.insert(dest.data, dest.clone());
+                return Ok(dest.data);
+            }
+            (("FillDestination", []), Some(destination)) => {
+                return self.write_event(scope, b, e, destination, bindings);
+            }
+            (("AllocateBuffer", [fields]), _) => src
+                .vector(*fields)?
+                .iter()
+                .map(|&t| {
+                    Ok(Target {
+                        ty: src.ty(t)?,
+                        destination: Destination::Scratch,
+                        aliases: None,
+                    })
+                })
+                .collect::<Result<Vec<_>, OptimizeError>>()?,
+            _ => return Err(invalid("region storage action")),
+        };
+        let views = self.emit(e, scope, b, &targets, bindings, None, None)?;
+        super::bind_results(scope, b, &targets, views)
+    }
+
+    pub(super) fn write_event(
+        &self,
+        scope: &mut ScalarScope,
+        b: &mut FuncBuilder,
+        event: Event,
+        destination: Destination<'_>,
+        bindings: &BindingAllocator<'_>,
+    ) -> Result<ValueRef, OptimizeError> {
+        let [ty] = self.src.vector(event.types)? else {
+            return Err(invalid("writer result type"));
+        };
+        let targets = [Target {
+            ty: self.src.ty(*ty)?,
+            destination,
+            aliases: None,
+        }];
+        let views = self.emit(event, scope, b, &targets, bindings, None, None)?;
+        super::bind_results(scope, b, &targets, views)
     }
 
     pub(super) fn emit(
@@ -1796,7 +1816,7 @@ fn ranked(
 }
 
 impl TraversalLowering<'_, '_> {
-    fn allocated_shape(
+    pub(super) fn allocated_shape(
         &self,
         scalars: &ScalarScope,
         b: &mut FuncBuilder,
