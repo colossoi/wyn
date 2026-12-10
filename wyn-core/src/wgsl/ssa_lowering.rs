@@ -2586,38 +2586,28 @@ impl<'a, 'b> BodyLowerCtx<'a, 'b> {
                             })?;
                             let result_ty = self.body.get_value_type(result_id);
                             let ty = self.ctx.type_emitter.type_to_wgsl(result_ty)?;
-                            if self.body.value_ref_type(record) != *result_ty {
-                                let PolyType::Constructed(TypeName::Tuple(_), fields) = result_ty else {
-                                    return Err(err_wgsl_at!(
-                                        self.blame_span(),
-                                        "record update requires a record"
-                                    ));
-                                };
-                                let fields: Vec<_> = (0..fields.len())
-                                    .map(|i| {
-                                        if i == index as usize {
-                                            replacement.clone()
-                                        } else {
-                                            format!("{original}.{}", tuple_field(i))
-                                        }
-                                    })
-                                    .collect();
-                                self.emit_ssa_binding(
-                                    output,
-                                    result_id,
-                                    &ty,
-                                    &format!("{ty}({})", fields.join(", ")),
-                                )?;
-                                continue;
-                            }
-                            let result = self.emit_mutable_binding(output, result_id, &ty, &original)?;
-                            writeln!(
+                            let PolyType::Constructed(TypeName::Tuple(_), fields) = result_ty else {
+                                return Err(err_wgsl_at!(
+                                    self.blame_span(),
+                                    "record update requires a record"
+                                ));
+                            };
+                            let base = format!("{}_base", wgsl_var(result_id));
+                            writeln!(output, "{}let {base} = {original};", self.ctx.indent_str())?;
+                            let fields: Vec<_> = (0..fields.len())
+                                .map(|i| {
+                                    if i == index as usize {
+                                        replacement.clone()
+                                    } else {
+                                        format!("{base}.{}", tuple_field(i))
+                                    }
+                                })
+                                .collect();
+                            self.emit_ssa_binding(
                                 output,
-                                "{}{}.{} = {};",
-                                self.ctx.indent_str(),
-                                result,
-                                tuple_field(index as usize),
-                                replacement
+                                result_id,
+                                &ty,
+                                &format!("{ty}({})", fields.join(", ")),
                             )?;
                             continue;
                         }

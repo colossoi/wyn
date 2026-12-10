@@ -53,6 +53,21 @@ impl FuncBuilder {
         Ok(())
     }
 
+    /// Decode a stored value when binding it to a logical type. Array views can
+    /// have a more specific representation than the source type.
+    pub(crate) fn decode_storage(
+        &mut self,
+        value: ValueRef,
+        logical: &Type,
+    ) -> Result<ValueRef, BuilderError> {
+        let actual = self.func().value_ref_type(value);
+        if &actual != logical && actual == storage_value_type(logical) {
+            self.storage_cast(value, logical)
+        } else {
+            Ok(value)
+        }
+    }
+
     pub(crate) fn storage_cast(
         &mut self,
         value: ValueRef,

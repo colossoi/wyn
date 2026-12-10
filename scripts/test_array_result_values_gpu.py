@@ -23,6 +23,7 @@ def main():
     }
     tuple_entry = "projected_tuple_7_kept"
     inputs = [3, -2, 1, 0, 7]
+    count_entry = "projected_tuple_1_kept"
     expected_tuple = [[x, [x > 1, x + 1]] for x in inputs if x > 0]
     tiles = {
         7: [0, 1, 2, 3, 1, 2, 3, 4, 4, 5, 6, -1, 5, 6, 7, -1],
@@ -79,6 +80,12 @@ def main():
     carry_rows = [[(i*i + j) % 31 for j in range(4)] for i in range(519)]
     row_prefixes = list(zip(*(accumulate(column) for column in zip(*carry_rows))))
     fixtures = [
+        ("cases/tuple_array_operations_projected_tuple_1.wyn", ["--graphics"],
+         {count_entry: {count_entry: sum(x > 0 for x in inputs)}}),
+        ("cases/record_update_backend.wyn", ["-O"], {"check": {"check": [
+            dict(x=0, low=1, high=3, flow=1, fhigh=3, previous=3, fprevious=3, seed=2, error=-1, valid=False),
+            dict(x=2.25, low=2, high=3, flow=-1, fhigh=3, previous=3, fprevious=3, seed=2, error=-1, valid=True),
+        ]}}),
         ("cases/entry_result_backing.wyn", [], {
             "views": {"result_0": [1, 0, 3, 2], "result_1": [1, 0]},
             "bump": {"bump": [2, 1, 4, 3]},
@@ -201,6 +208,8 @@ def main():
         directory = Path(temporary)
         data = directory / "tuple-input.bin"
         data.write_bytes(struct.pack(f"<{len(inputs)}i", *inputs))
+        records = directory / "records.bin"
+        records.write_bytes(b"".join(struct.pack("<9fI", 3, 1, 4, 1, 2, 0, 0, 2, -1, valid) for valid in (0, 1)))
         rows = directory / "rows.bin"
         rows.write_bytes(struct.pack("<8i", 1, 2, 3, 4, 11, 12, 13, 14))
         def words(name, code, values, parameter=None):
@@ -218,6 +227,8 @@ def main():
         cube_inputs = ["--input", f"xs:{data}", "--push-constant", "m:i32=2", "--push-constant", "n:i32=3"]
         permutation = words("permutation", "i", [1, 0, 3, 2], "xs")
         runtime_inputs = {
+            count_entry: ["--input", f"projected_tuple_1_xs:{data}"],
+            ("cases/record_update_backend.wyn", "check"): ["--input", f"xs:{records}"],
             **{("cases/entry_result_backing.wyn", entry): permutation
                for entry in ("views", "bump", "observed", "captured", "both", "prefix", "add_length", "first_and_all", "later", "repeated")},
             "doubled": words("doubled_inputs", "I", affine_inputs, "xs"),

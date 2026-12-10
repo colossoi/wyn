@@ -49,8 +49,7 @@ impl<'a> ScalarScope<'a> {
         child.substitutions.clear();
         child.locals.clear();
         for ((sym, ty), value) in formals.into_iter().zip(args.iter().copied()) {
-            let value = if ty == types::bool_type() { b.storage_cast(value, &ty)? } else { value };
-            child.locals.insert(sym, value);
+            child.locals.insert(sym, b.decode_storage(value, &ty)?);
         }
         Ok((child, body))
     }
@@ -93,8 +92,12 @@ impl<'a> ScalarScope<'a> {
     ) -> Result<Option<ValueRef>, OptimizeError> {
         let known = catalog().known();
         match args {
-            [v] if id == known.length && self.arrays.contains_key(v) => {
-                Ok(Some(b.integer_cast(self.arrays[v].width(), &types::i32())?))
+            [v] if id == known.length => {
+                let length = match self.arrays.get(v) {
+                    Some(view) => view.width(),
+                    None => b.array_length(*v)?,
+                };
+                Ok(Some(b.integer_cast(length, ty)?))
             }
             [v] if id == known.scratch_annotation
                 && b.func()
@@ -653,7 +656,7 @@ fn scalar_value(
             } else {
                 builder.project_field(base, index, &ty)?
             };
-            return Ok(if ty == types::bool_type() { builder.storage_cast(field, &ty)? } else { field });
+            return Ok(builder.decode_storage(field, &ty)?);
         }
         ("Intrinsic", [ty, _, _, _]) if src.physical.fresh_lengths.contains_key(&id) => {
             let logical = src.ty(*ty)?;
