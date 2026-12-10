@@ -375,11 +375,14 @@ fn analyze(body: &FuncBody) -> Result<Analysis> {
             for (index, (target, args)) in block.term.edges().into_iter().enumerate() {
                 let edge = control_edges[&(b, index)];
                 for (&param, arg) in body.inner.blocks[target].params.iter().zip(args) {
-                    if let Some(&param) = indices.get(&param) {
-                        if let Some(&arg) = arg.as_ssa().and_then(|v| indices.get(&v)) {
+                    let arg = arg.as_ssa().and_then(|v| indices.get(&v));
+                    match (indices.get(&param), arg) {
+                        (Some(&param), Some(&arg)) => {
                             sink.add("FlowArgument", (edge, param as i64, arg as i64))?;
                             sink.add("Link", (param as i64, arg as i64))?;
-                        } else { sink.add("Escape", (param as i64,))?; }
+                        }
+                        (Some(&v), None) | (None, Some(&v)) => { sink.add("Escape", (v as i64,))?; }
+                        (None, None) => {}
                     }
                 }
             }

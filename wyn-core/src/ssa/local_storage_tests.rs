@@ -3,8 +3,46 @@
 use super::*;
 use crate::op::BinaryOperator;
 use crate::ssa::builder::FuncBuilder;
-use crate::types::{i32, sized_array};
+use crate::types::{self, i32, sized_array};
 use egglog_engine::EGraph;
+
+#[test]
+fn array_passed_to_an_untracked_block_parameter_stays_a_value() {
+    let mut body = FuncBuilder::new(vec![], i32()).finish_unchecked();
+    let entry = body.inner.entry;
+    let middle = body.inner.create_block();
+    let exit = body.inner.create_block();
+    let fixed = sized_array(1, i32());
+    let init = op(
+        &mut body,
+        entry,
+        OpTag::ArrayLit,
+        vec![ValueRef::Const(ConstantValue::I32(7))],
+        fixed.clone(),
+    );
+    let carry = body.inner.add_block_param(middle, fixed);
+    let unknown = types::unsized_array(i32(), types::array_variant_composite(), types::no_buffer());
+    let result = body.inner.add_block_param(exit, unknown);
+    body.inner.blocks[entry].term = Terminator::Branch {
+        target: middle,
+        args: vec![init],
+    };
+    body.inner.blocks[middle].term = Terminator::Branch {
+        target: exit,
+        args: vec![carry.into()],
+    };
+    let item = op(
+        &mut body,
+        exit,
+        OpTag::Index,
+        vec![result.into(), ValueRef::Const(ConstantValue::I32(0))],
+        i32(),
+    );
+    body.inner.blocks[exit].term = Terminator::Return(Some(item));
+
+    let analysis = analyze(&body).unwrap();
+    assert!(!analysis.candidates.contains(&analysis.roots[&carry]));
+}
 
 #[test]
 fn unused_array_snapshots_do_not_keep_their_allocation() {
