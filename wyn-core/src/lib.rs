@@ -387,7 +387,7 @@ fn adapt_host_interface_for_wgsl(
         let Pipeline::Compute(compute) = pipeline else {
             continue;
         };
-        let blocks = parameter_blocks
+        let mut blocks = parameter_blocks
             .iter()
             .filter(|block| compute.stages.iter().any(|stage| stage.entry_point == block.entry_point))
             .collect::<Vec<_>>();
@@ -400,6 +400,43 @@ fn adapt_host_interface_for_wgsl(
                 _ => None,
             })
             .collect::<Vec<_>>();
+        // A stage-free entry reads its parameters on the CPU. Preserve their
+        // public packed ABI without requiring the shader emitter to declare it.
+        let host_block;
+        if compute.stages.is_empty() && !push_constants.is_empty() {
+            let owner = &descriptor
+                .source_results
+                .iter()
+                .find(|r| r.pipeline_index == pipeline_index)
+                .ok_or_else(|| err_wgsl!("host parameter block without an entry"))?
+                .entry;
+            let (size, offsets) = descriptor
+                .host_parameter_layouts
+                .get(&pipeline_index)
+                .ok_or_else(|| err_wgsl!("missing host parameter layout"))?;
+            let binding = (0..)
+                .find(|&i| compute.bindings.iter().all(|b| b.slot() != Some((1, i))))
+                .ok_or_else(|| err_wgsl!("host parameter binding overflow"))?;
+            host_block = wgsl::ssa_lowering::ParameterBlock {
+                entry_point: format!("{owner}_compute"),
+                set: 1,
+                binding,
+                size: *size,
+                members: push_constants
+                    .iter()
+                    .zip(offsets)
+                    .map(
+                        |((base, size, name), offset)| wgsl::ssa_lowering::ParameterMember {
+                            name: name.clone(),
+                            push_constant_offset: *base,
+                            offset: *offset,
+                            size: *size,
+                        },
+                    )
+                    .collect(),
+            };
+            blocks.push(&host_block);
+        }
         for (offset, size, name) in &push_constants {
             if !blocks.iter().any(|block| {
                 block.members.iter().any(|member| {

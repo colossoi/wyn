@@ -107,6 +107,16 @@ fn conditional_launch_requires_distinct_lengths_after_clamping() {
 }
 
 #[test]
+fn forwarding_an_entry_view_can_elide_only_its_own_dispatch() {
+    check_publication_facts(concat!(
+        include_str!("value_reads.egg"),
+        include_str!("selected_regions.egg"),
+        include_str!("entry_backing.egg"),
+        include_str!("tests/entry_backing.egg")
+    ));
+}
+
+#[test]
 fn selected_workgroup_budget_spills_only_fields_that_do_not_fit() {
     let program = concat!(
         include_str!("selected_regions.egg"),

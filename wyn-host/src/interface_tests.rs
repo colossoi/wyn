@@ -189,6 +189,7 @@ fn frame_graph_aliases_storage_texture_views_and_orders_consumers() {
         ],
         source_results: Vec::new(),
         frame_graph: FrameGraph::default(),
+        host_parameter_layouts: Default::default(),
     };
 
     descriptor.frame_graph =
@@ -286,6 +287,7 @@ fn frame_graph_fragment_target_write_orders_downstream_reader() {
         ],
         source_results: Vec::new(),
         frame_graph: FrameGraph::default(),
+        host_parameter_layouts: Default::default(),
     };
 
     descriptor.frame_graph =
@@ -358,6 +360,7 @@ fn producer_consumer_descriptor(producer_first: bool) -> ModuleInterface {
         pipelines,
         source_results: Vec::new(),
         frame_graph: FrameGraph::default(),
+        host_parameter_layouts: Default::default(),
     };
     descriptor.frame_graph = FrameGraph::from_selected_pipelines(
         &descriptor.pipelines,
@@ -552,6 +555,7 @@ fn frame_graph_target_write_merges_with_storage_read_view() {
         ],
         source_results: Vec::new(),
         frame_graph: FrameGraph::default(),
+        host_parameter_layouts: Default::default(),
     };
 
     descriptor.frame_graph =

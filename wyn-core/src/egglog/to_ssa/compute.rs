@@ -2,7 +2,9 @@
 use super::inputs::{bind_inputs, input};
 use super::values::ScalarScope;
 use crate::ast::Span;
-use crate::egglog::extract::{event_number, invalid, Decode, StageExecution, TileGrid, TilePass};
+use crate::egglog::extract::{
+    event_number, invalid, Decode, IntermediateStorage, StageExecution, TileGrid, TilePass,
+};
 use crate::egglog::OptimizeError;
 use crate::flow::ExecutionModel;
 use crate::host::{
@@ -65,6 +67,7 @@ enum Destination<'a> {
     Row(&'a ArrayView),
     Scratch,
     Buffer(BindingRef),
+    Input(BindingRef),
     Workgroup {
         id: u32,
         words: u32,
@@ -79,7 +82,7 @@ struct Target<'a> {
 impl Target<'_> {
     fn binding(&self) -> Result<BindingRef, OptimizeError> {
         match self.destination {
-            Destination::Buffer(binding) => Ok(binding),
+            Destination::Buffer(binding) | Destination::Input(binding) => Ok(binding),
             Destination::Scratch | Destination::Workgroup { .. } | Destination::Row(_) => {
                 Err(invalid("external result binding"))
             }
@@ -99,7 +102,7 @@ impl Target<'_> {
             Destination::Workgroup { id, words } => {
                 return Ok(shape.view(b.fixed_scratch(element, id, words)?))
             }
-            Destination::Buffer(binding) => binding,
+            Destination::Buffer(binding) | Destination::Input(binding) => binding,
             Destination::Scratch => bindings.intermediate(&shape, element, contents)?,
         };
         let length = shape.cells(b)?;
@@ -226,6 +229,130 @@ pub(super) fn empty(
     Ok(module.add_compute(stage, entry, vec![])?)
 }
 
+fn entry_output(
+    src: &Decode<'_>,
+    params: &[(crate::SymbolId, Type)],
+    inputs: &[EntryInput],
+    operand: TermId,
+    target: &Target<'_>,
+    view: Option<&ArrayView>,
+    mut device_count: impl FnMut(ValueRef) -> Result<ScalarExpr, OptimizeError>,
+) -> Result<EntryOutput, OptimizeError> {
+    let binding = target.binding()?;
+    let logical = types::strip_existentials(&target.ty);
+    let element = target.storage_element();
+    let rank = view.map_or_else(|| rectangular_axes(logical).0.len(), |v| v.shape.rank());
+    let mut dimensions = Vec::with_capacity(rank);
+
+    for axis in 0..rank {
+        let host = if logical.is_array() {
+            let &recipe = src
+                .physical
+                .published_axes
+                .get(&(operand, axis))
+                .ok_or_else(|| invalid("published result axis"))?;
+            match src.app(recipe)? {
+                ("HostAxis", [n]) => extent::count(src, params, inputs, *n)?,
+                ("DeviceAxis", []) => {
+                    let dim = &view.ok_or_else(|| invalid("device result axis"))?.shape.axes()[axis];
+                    device_count(dim.device)?
+                }
+                _ => return Err(invalid("axis publication")),
+            }
+        } else {
+            ScalarExpr::U32(1)
+        };
+        dimensions.push(host);
+    }
+    let live = Expr::Scalar(array_view::product(
+        dimensions[0].clone(),
+        dimensions.iter().skip(1).cloned(),
+    ));
+    let length = match view {
+        Some(v) if !matches!(target.destination, Destination::Input(_)) => {
+            Some(bytes(allocation_count(v.shape.leaf_capacity()?), element)?)
+        }
+        _ => None,
+    };
+    let shape = if logical.is_array() {
+        ResultShape::Rectangular(dimensions.into_iter().map(Expr::Scalar).collect())
+    } else {
+        ResultShape::default()
+    };
+    let storage_ty = storage_value_type(element);
+    let mut layout = result_layout_with_storage(element, &storage_ty);
+    let mut element_axes = 0;
+    if logical.is_array() {
+        let mut stride = crate::ssa::layout::storage_elem_stride(&storage_ty)
+            .ok_or_else(|| invalid("rectangular leaf stride"))?;
+        let dims = shape.expressions();
+        for dim in dims[1..].iter().rev() {
+            let Expr::Scalar(ScalarExpr::U32(count)) = dim else {
+                break;
+            };
+            layout = crate::host::ResultLayout::Sequence {
+                element: Box::new(layout),
+                count: *count,
+                stride,
+            };
+            stride = stride.checked_mul(*count).ok_or_else(|| invalid("rectangular row stride"))?;
+            element_axes += 1;
+        }
+        let length = match dims[..dims.len() - element_axes] {
+            [Expr::Scalar(ScalarExpr::U32(n))] => Some(n),
+            _ => None,
+        };
+        layout = crate::host::ResultLayout::Array {
+            element: Box::new(layout),
+            length,
+            stride,
+        };
+    }
+    let Some(aliases) = target.aliases else {
+        return Err(invalid("entry result aliases"));
+    };
+    let mut fields = Vec::new();
+    for &alias in src.vector(aliases)? {
+        let ("SourceField", [ordinal, label, kind]) = src.app(alias)? else {
+            return Err(invalid("source result"));
+        };
+        let kind = match src.text(*kind)? {
+            "tuple" => ResultKind::TupleField,
+            "record" => ResultKind::RecordField,
+            "value" => ResultKind::Value,
+            _ => return Err(invalid("source result kind")),
+        };
+        fields.push((src.usize(*ordinal)?, src.text(*label)?.into(), kind));
+    }
+    Ok(EntryOutput {
+        ty: if logical.is_array() {
+            types::make_array1(
+                storage_ty.clone(),
+                types::array_variant_composite(),
+                Type::Constructed(TypeName::SizePlaceholder, vec![]),
+                types::no_buffer(),
+            )
+        } else {
+            storage_ty.clone()
+        },
+        kind: EntryOutputKind::Storage {
+            exposure: BindingExposure::Host(binding),
+        },
+        host: OutputHost {
+            length,
+            elements: Some(live),
+            result: Some(OutputResult {
+                initial_contents: view.map(|v| v.initial_contents).unwrap_or_default(),
+                layout,
+                element_axes,
+                shape,
+                aliases: fields,
+            }),
+            target: None,
+        },
+    })
+}
+
 pub(super) fn lower(
     src: &Decode<'_>,
     name: &str,
@@ -247,14 +374,33 @@ pub(super) fn lower(
         .unzip();
     let mut targets = Vec::new();
     for &out in src.vector(outputs)? {
-        let ("StorageOutput", [ty, set, slot, aliases]) = src.app(out)? else {
+        let (kind, [ty, set, slot, aliases]) = src.app(out)? else {
             return Err(invalid("storage output"));
         };
+        let binding = BindingRef::new(src.u32(*set)?, src.u32(*slot)?);
         targets.push(Target {
             ty: src.ty(*ty)?,
-            destination: Destination::Buffer(BindingRef::new(src.u32(*set)?, src.u32(*slot)?)),
+            destination: match kind {
+                "InputBackedOutput" => Destination::Input(binding),
+                "StorageOutput" => Destination::Buffer(binding),
+                _ => return Err(invalid("entry result backing")),
+            },
             aliases: Some(*aliases),
         });
+    }
+    let schedule = src.schedule(region)?;
+    if src.physical.view_entries.contains(name) {
+        let outputs = targets
+            .iter()
+            .enumerate()
+            .map(|(slot, target)| {
+                let operand = src.physical.field(schedule.result, slot, targets.len())?;
+                entry_output(src, &params, &inputs, operand, target, None, |_| {
+                    Err(invalid("host view has a device axis"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(module.add_host_views(owner, &inputs, outputs)?);
     }
     let execution = *src.physical.stages.get(&region).ok_or_else(|| invalid("stage execution"))?;
     let count = |w| extent::count(src, &params, &inputs, w);
@@ -295,7 +441,6 @@ pub(super) fn lower(
                 }
             }
         }
-        let schedule = src.schedule(region)?;
         let mut scalars = ScalarScope::new(locals);
         let mut published = None;
         let bindings = BindingAllocator::new(&shader_name, next, &dimensions, partials);
@@ -431,8 +576,11 @@ pub(super) fn lower(
                             .get(&(region, site, field))
                             .ok_or_else(|| invalid("intermediate placement"))?;
                         let destination = match *placement {
-                            Some((id, words)) => Destination::Workgroup { id, words },
-                            None => Destination::Scratch,
+                            IntermediateStorage::Workgroup { id, words } => {
+                                Destination::Workgroup { id, words }
+                            }
+                            IntermediateStorage::Scratch => Destination::Scratch,
+                            IntermediateStorage::Input(binding) => Destination::Input(binding),
                         };
                         Ok(Target {
                             ty,
@@ -478,117 +626,26 @@ pub(super) fn lower(
             return Err(invalid("result extents"));
         }
         let mut outputs = Vec::new();
-        for (slot, (target, view)) in targets.iter().zip(published).enumerate().filter(|_| last) {
-            let shape = &view.shape;
-            let binding = target.binding()?;
-            let logical = types::strip_existentials(&target.ty);
-            let element = target.storage_element();
-            let mut dimensions = Vec::with_capacity(shape.rank());
-            let operand = src.physical.field(schedule.result, slot, targets.len())?;
-            for (axis, dim) in shape.axes().iter().enumerate() {
-                let host = if logical.is_array() {
-                    let &recipe = src
-                        .physical
-                        .published_axes
-                        .get(&(operand, axis))
-                        .ok_or_else(|| invalid("published result axis"))?;
-                    match src.app(recipe)? {
-                        ("HostAxis", [n]) => extent::count(src, &params, &inputs, *n)?,
-                        ("DeviceAxis", []) => match counts.entry(dim.device) {
-                            std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
-                            std::collections::hash_map::Entry::Vacant(e) => {
-                                e.insert(bindings.publish_count(&mut builder, dim.device)?).clone()
-                            }
-                        },
-                        _ => return Err(invalid("axis publication")),
-                    }
-                } else {
-                    ScalarExpr::U32(1)
-                };
-                dimensions.push(host);
+        if last {
+            for (slot, (target, view)) in targets.iter().zip(&published).enumerate() {
+                let operand = src.physical.field(schedule.result, slot, targets.len())?;
+                outputs.push(entry_output(
+                    src,
+                    &params,
+                    &inputs,
+                    operand,
+                    target,
+                    Some(view),
+                    |v| {
+                        if let Some(count) = counts.get(&v) {
+                            return Ok(count.clone());
+                        }
+                        let count = bindings.publish_count(&mut builder, v)?;
+                        counts.insert(v, count.clone());
+                        Ok(count)
+                    },
+                )?);
             }
-            let live = Expr::Scalar(array_view::product(
-                dimensions[0].clone(),
-                dimensions.iter().skip(1).cloned(),
-            ));
-            let capacity = allocation_count(shape.leaf_capacity()?);
-            let shape = if logical.is_array() {
-                ResultShape::Rectangular(dimensions.into_iter().map(Expr::Scalar).collect())
-            } else {
-                ResultShape::default()
-            };
-            let storage_ty = storage_value_type(element);
-            let mut layout = result_layout_with_storage(element, &storage_ty);
-            let mut element_axes = 0;
-            if logical.is_array() {
-                let mut stride = crate::ssa::layout::storage_elem_stride(&storage_ty)
-                    .ok_or_else(|| invalid("rectangular leaf stride"))?;
-                let dims = shape.expressions();
-                for dim in dims[1..].iter().rev() {
-                    let Expr::Scalar(ScalarExpr::U32(count)) = dim else {
-                        break;
-                    };
-                    layout = crate::host::ResultLayout::Sequence {
-                        element: Box::new(layout),
-                        count: *count,
-                        stride,
-                    };
-                    stride = stride.checked_mul(*count).ok_or_else(|| invalid("rectangular row stride"))?;
-                    element_axes += 1;
-                }
-                let length = match dims[..dims.len() - element_axes] {
-                    [Expr::Scalar(ScalarExpr::U32(n))] => Some(n),
-                    _ => None,
-                };
-                layout = crate::host::ResultLayout::Array {
-                    element: Box::new(layout),
-                    length,
-                    stride,
-                };
-            }
-            let Some(aliases) = target.aliases else {
-                return Err(invalid("entry result aliases"));
-            };
-            let mut fields = Vec::new();
-            for &alias in src.vector(aliases)? {
-                let ("SourceField", [ordinal, label, kind]) = src.app(alias)? else {
-                    return Err(invalid("source result"));
-                };
-                let kind = match src.text(*kind)? {
-                    "tuple" => ResultKind::TupleField,
-                    "record" => ResultKind::RecordField,
-                    "value" => ResultKind::Value,
-                    _ => return Err(invalid("source result kind")),
-                };
-                fields.push((src.usize(*ordinal)?, src.text(*label)?.into(), kind));
-            }
-            outputs.push(EntryOutput {
-                ty: if logical.is_array() {
-                    types::make_array1(
-                        storage_ty.clone(),
-                        types::array_variant_composite(),
-                        Type::Constructed(TypeName::SizePlaceholder, vec![]),
-                        types::no_buffer(),
-                    )
-                } else {
-                    storage_ty.clone()
-                },
-                kind: EntryOutputKind::Storage {
-                    exposure: BindingExposure::Host(binding),
-                },
-                host: OutputHost {
-                    length: Some(bytes(capacity, element)?),
-                    elements: Some(live),
-                    result: Some(OutputResult {
-                        initial_contents: view.initial_contents,
-                        layout,
-                        element_axes,
-                        shape,
-                        aliases: fields,
-                    }),
-                    target: None,
-                },
-            });
         }
         let (storage_bindings, mut tasks) = bindings.finish();
         tasks.extend(host_result);

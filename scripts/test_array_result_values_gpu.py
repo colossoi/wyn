@@ -79,6 +79,18 @@ def main():
     carry_rows = [[(i*i + j) % 31 for j in range(4)] for i in range(519)]
     row_prefixes = list(zip(*(accumulate(column) for column in zip(*carry_rows))))
     fixtures = [
+        ("cases/entry_result_backing.wyn", [], {
+            "views": {"result_0": [1, 0, 3, 2], "result_1": [1, 0]},
+            "bump": {"bump": [2, 1, 4, 3]},
+            "observed": {"result_0": [1, 0, 3, 2], "result_1": [2, 1, 4, 3]},
+            "captured": {"captured": [0, 1, 2, 3]},
+            "both": {"result_0": [2, 1, 4, 3], "result_1": [2, 1]},
+            "prefix": {"prefix": [2, 1]},
+            "add_length": {"add_length": [5, 4, 7, 6]},
+            "first_and_all": {"result_0": 1, "result_1": [2, 1, 4, 3]},
+            "later": {"result_0": [2, 1, 4, 3], "result_1": 1},
+            "repeated": {"repeated": [2, 0, 6, 4]},
+        }),
         ("cases/ordered_carry.wyn", [], {"prefixes": {"prefixes": ordered}, "doubled": {"doubled": list(accumulate(2*x for x in affine_inputs))}}),
         ("cases/local_collective_storage_scan_rows.wyn", [],
          {"scan_rows": {"scan_rows": [list(row) for row in row_prefixes]}}),
@@ -204,7 +216,10 @@ def main():
         dense_input = words("dense_input", "i", dense, "xs")
         choices = words("choice_xs", "i", [11, 12], "xs") + words("choice_ys", "i", [21, 22, 23], "ys")
         cube_inputs = ["--input", f"xs:{data}", "--push-constant", "m:i32=2", "--push-constant", "n:i32=3"]
+        permutation = words("permutation", "i", [1, 0, 3, 2], "xs")
         runtime_inputs = {
+            **{("cases/entry_result_backing.wyn", entry): permutation
+               for entry in ("views", "bump", "observed", "captured", "both", "prefix", "add_length", "first_and_all", "later", "repeated")},
             "doubled": words("doubled_inputs", "I", affine_inputs, "xs"),
             "prefixes": words("affine_inputs", "I", affine_inputs, "xs"),
             "scan_rows": words("carry_rows", "i", [x for row in carry_rows for x in row], "xs"),

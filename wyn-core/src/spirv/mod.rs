@@ -418,6 +418,15 @@ pub fn lower_ssa_program(program: &ssa::stage::SpirvReady) -> Result<Vec<u32>> {
 
 fn lower_ssa_program_impl(program: &ssa::stage::SpirvReady) -> Result<Vec<u32>> {
     let mut constructor = Constructor::new();
+    // A Vulkan shader artifact requires an entry point even for a host-only
+    // program. This format placeholder has no host kernel or dispatch.
+    if program.entry_points.is_empty() {
+        let (id, _, _) = constructor.begin_function(None, &[], constructor.void_type)?;
+        constructor.builder.ret()?;
+        constructor.end_function()?;
+        constructor.builder.entry_point(spirv::ExecutionModel::GLCompute, id, "unused", []);
+        constructor.builder.execution_mode(id, spirv::ExecutionMode::LocalSize, [1, 1, 1]);
+    }
     let function_variants = StorageFunctionVariants::for_spirv(program);
 
     // Collect entry point info for later

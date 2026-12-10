@@ -76,6 +76,7 @@ pub(super) struct TileSchedule {
 }
 #[derive(Default)]
 pub(super) struct PhysicalPlan {
+    pub(super) view_entries: LookupSet<String>,
     pub(super) compute_outputs: LookupMap<String, TermId>,
     pub(super) host_captures: LookupMap<i64, Vec<(usize, TermId, TermId, TermId)>>,
     pub(super) host_prefixes: LookupMap<TermId, (usize, i64, TermId)>,
@@ -95,7 +96,7 @@ pub(super) struct PhysicalPlan {
     pub(super) region_actions: LookupMap<(TermId, TermId, i64, bool), TermId>,
     pub(super) memory_loops: LookupMap<(TermId, i64), TermId>,
     pub(super) loop_storage: LookupMap<(TermId, i64), TermId>,
-    pub(super) intermediate: LookupMap<(TermId, i64, usize), Option<(u32, u32)>>,
+    pub(super) intermediate: LookupMap<(TermId, i64, usize), IntermediateStorage>,
     pub(super) input_axes: LookupMap<(TermId, usize), TermId>,
     pub(super) live_shapes: LookupMap<TermId, TermId>,
     pub(super) published_axes: LookupMap<(TermId, usize), TermId>,
@@ -118,6 +119,16 @@ pub(super) struct PhysicalPlan {
     pub(super) slice_capacities: LookupMap<i64, CapacityBasis>,
     pub(super) strict_operands: LookupMap<TermId, Vec<TermId>>,
     pub(super) schedules: LookupMap<TermId, Schedule>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum IntermediateStorage {
+    Scratch,
+    Workgroup {
+        id: u32,
+        words: u32,
+    },
+    Input(crate::BindingRef),
 }
 
 impl PhysicalPlan {
@@ -336,6 +347,7 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     let extractor = Extractor::compute_costs_from_rootsorts(
         Some(vec![
             sort("HostBody")?.clone(),
+            sort("StorageResults")?.clone(),
             op_sort.clone(),
             region_sort.clone(),
             symbol_sort.clone(),
@@ -363,6 +375,15 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     let num = |v| graph.value_to_base::<i64>(v);
     let index = |v| usize::try_from(num(v)).map_err(|_| invalid("plan index"));
     let size = |v| u32::try_from(num(v)).map_err(|_| invalid("plan size"));
+    for [entry] in facts(graph, "EntryViewsOnly")? {
+        plan.view_entries.insert(graph.value_to_base::<egglog_engine::sort::S>(entry).to_string());
+    }
+    for ([entry], outs) in mappings(graph, "EntryResultStorage")? {
+        plan.compute_outputs.insert(
+            graph.value_to_base::<egglog_engine::sort::S>(entry).to_string(),
+            extract(outs, sort("StorageResults")?.clone())?,
+        );
+    }
     for [region, site, term, ty] in facts(graph, "HostLoopBound")? {
         plan.host_loop_bounds.insert(
             (extract(region, region_sort.clone())?, num(site)),
@@ -693,12 +714,25 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
         plan.host_prefixes.insert(n(r) as usize, (n(len) as usize, n(export), n(result) as usize));
     }
     for [r, s, f] in facts(graph, "WitnessBuffer")? {
-        plan.intermediate.insert((n(r) as usize, n(s), n(f) as usize), None);
+        plan.intermediate.insert((n(r) as usize, n(s), n(f) as usize), IntermediateStorage::Scratch);
+    }
+    for [r, s, f, set, slot] in facts(graph, "WitnessInputPlacement")? {
+        let binding = crate::BindingRef::new(
+            u32::try_from(n(set)).map_err(|_| invalid("storage set"))?,
+            u32::try_from(n(slot)).map_err(|_| invalid("storage binding"))?,
+        );
+        plan.intermediate.insert(
+            (n(r) as usize, n(s), n(f) as usize),
+            IntermediateStorage::Input(binding),
+        );
     }
     for [r, s, f, id, w] in facts(graph, "WitnessShared")? {
         plan.intermediate.insert(
             (n(r) as usize, n(s), n(f) as usize),
-            Some((n(id) as u32, n(w) as u32)),
+            IntermediateStorage::Workgroup {
+                id: n(id) as u32,
+                words: n(w) as u32,
+            },
         );
     }
     for [op, s, buffers] in facts(graph, "WitnessCopyBack")? {
@@ -708,14 +742,13 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
         let ("EntryDef", [name, body]) = app(dag, entry)? else {
             return Err(invalid("entry"));
         };
-        if let ("KernelBody", [_, _, outputs, root]) = app(dag, *body)? {
+        if let ("KernelBody", [_, _, _, root]) = app(dag, *body)? {
             let Term::Lit(Literal::String(entry_name)) = dag.get(*name) else {
                 return Err(invalid("entry name"));
             };
             if !graph.read(|db| db.contains("AutomaticGrid", entry_name.as_str()))? {
                 return Err(OptimizeError::Unsupported("authored traversal grid"));
             }
-            plan.compute_outputs.insert(entry_name.to_string(), *outputs);
             let mut region = *root;
             loop {
                 let schedule = plan.schedules.get(&region).ok_or_else(|| invalid("kernel region"))?;
@@ -724,10 +757,16 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
                     continue;
                 }
                 if schedule.returned_writer.is_none() {
-                    let outputs = vector(dag, *outputs)?;
+                    let outputs = vector(
+                        dag,
+                        *plan
+                            .compute_outputs
+                            .get(entry_name.as_str())
+                            .ok_or_else(|| invalid("entry result storage"))?,
+                    )?;
                     for (i, &out) in outputs.iter().enumerate() {
                         let ("StorageOutput", [t, ..]) = app(dag, out)? else {
-                            return Err(invalid("storage output"));
+                            continue;
                         };
                         if !array_types.contains(t) {
                             continue;

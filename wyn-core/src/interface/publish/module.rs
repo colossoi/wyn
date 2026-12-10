@@ -1,7 +1,7 @@
 //! Publish complete physical pipelines together with their shader entries.
 use super::{
     append_fragment_outputs, append_vertex_inputs, pipeline_bindings, reconcile_storage_binding_access,
-    DescriptorError, DescriptorLayout, EntryPoint,
+    BindingInterface, DescriptorError, DescriptorLayout, EntryInput, EntryOutput, EntryPoint,
 };
 use crate::host::{
     Access, Binding, BufferUsage, ComputePipeline, ComputeStage, Expr, FrameGraph, GraphicsInvocation,
@@ -35,7 +35,7 @@ impl ModulePublisher {
     ) -> Result<(), DescriptorError> {
         let (last, _, _) = phases.last().ok_or_else(|| DescriptorError("empty compute pipeline".into()))?;
         let owner = last.owner.clone();
-        let entries = phases.iter().rev().map(|(_, entry, _)| entry).collect::<Vec<_>>();
+        let entries = phases.iter().rev().map(|(_, entry, _)| entry.into()).collect::<Vec<_>>();
         let mut bindings = pipeline_bindings(&entries, &owner)?;
         let index = self.module.pipelines.len();
         for (ordinal, (stage, entry, _)) in phases.iter_mut().enumerate() {
@@ -63,30 +63,7 @@ impl ModulePublisher {
         }
         reconcile_storage_binding_access(&mut bindings, phases.iter().map(|(stage, _, _)| &stage.uses));
         let (stage, entry, _) = phases.last_mut().unwrap();
-        for output in &mut entry.outputs {
-            let Some(binding) = output.storage_binding() else {
-                continue;
-            };
-            if let Some(length) = output.host.elements.take() {
-                self.lengths.insert(binding, (index, length));
-            }
-            if let Some(result) = output.host.result.take() {
-                for (ordinal, name, kind) in result.aliases {
-                    self.module.source_results.push(SourceResultBinding {
-                        entry: stage.owner.clone(),
-                        name,
-                        kind,
-                        result: ordinal,
-                        layout: result.layout.clone(),
-                        element_axes: result.element_axes,
-                        shape: result.shape.clone(),
-                        pipeline_index: index,
-                        set: binding.set,
-                        binding: binding.binding,
-                    });
-                }
-            }
-        }
+        self.publish_results(index, &owner, &mut entry.outputs);
         let (x, y, z) = stage.workgroup_size;
         let mut stages = Vec::with_capacity(phases.len());
         for (stage, mut entry, tasks) in phases {
@@ -103,6 +80,60 @@ impl ModulePublisher {
         Ok(())
     }
 
+    pub(crate) fn add_host_views(
+        &mut self,
+        owner: &str,
+        inputs: &[EntryInput],
+        mut outputs: Vec<EntryOutput>,
+    ) -> Result<(), DescriptorError> {
+        let interface = BindingInterface {
+            name: owner,
+            inputs,
+            outputs: &outputs,
+            storage_bindings: &[],
+        };
+        let bindings = pipeline_bindings(&[interface], owner)?;
+        let index = self.module.pipelines.len();
+        let fields: Vec<_> = inputs.iter().filter(|i| i.push_constant().is_some()).map(|i| &i.ty).collect();
+        if let Some(layout) = crate::ssa::layout::std430_struct_layout(&fields) {
+            self.module.host_parameter_layouts.insert(index, (layout.size, layout.member_offsets));
+        }
+        self.publish_results(index, owner, &mut outputs);
+        self.module.pipelines.push(Pipeline::Compute(ComputePipeline {
+            stages: vec![],
+            bindings,
+            default_total_threads: None,
+        }));
+        Ok(())
+    }
+
+    fn publish_results(&mut self, index: usize, owner: &str, outputs: &mut [EntryOutput]) {
+        for output in outputs {
+            let Some(binding) = output.storage_binding() else {
+                continue;
+            };
+            if let Some(length) = output.host.elements.take() {
+                self.lengths.insert(binding, (index, length));
+            }
+            if let Some(result) = output.host.result.take() {
+                for (ordinal, name, kind) in result.aliases {
+                    self.module.source_results.push(SourceResultBinding {
+                        entry: owner.into(),
+                        name,
+                        kind,
+                        result: ordinal,
+                        layout: result.layout.clone(),
+                        element_axes: result.element_axes,
+                        shape: result.shape.clone(),
+                        pipeline_index: index,
+                        set: binding.set,
+                        binding: binding.binding,
+                    });
+                }
+            }
+        }
+    }
+
     pub(crate) fn add_draw(
         &mut self,
         owner: String,
@@ -111,7 +142,7 @@ impl ModulePublisher {
         mut vertex: EntryPoint,
         mut fragment: EntryPoint,
     ) -> Result<(), DescriptorError> {
-        let bindings = pipeline_bindings(&[&vertex, &fragment], &owner)?;
+        let bindings = pipeline_bindings(&[(&vertex).into(), (&fragment).into()], &owner)?;
         let mut accesses = vertex.stage_descriptor_storage_accesses.clone();
         for (&binding, &access) in &fragment.stage_descriptor_storage_accesses {
             accesses.entry(binding).and_modify(|old| *old = old.merge(access)).or_insert(access);
@@ -173,6 +204,7 @@ fn connect_stage_buffers(pipeline: &mut ModuleInterface) -> Result<(), Descripto
     let mut producers = LookupMap::default();
     for stage in &mut pipeline.pipelines {
         let (owner, bindings) = match stage {
+            Pipeline::Compute(p) if p.stages.is_empty() => continue,
             Pipeline::Compute(p) => (p.stages[0].owner.as_str(), &mut p.bindings),
             Pipeline::Graphics(p) => (p.stages[0].owner.as_str(), &mut p.bindings),
         };

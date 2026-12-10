@@ -133,7 +133,28 @@ pub(crate) fn output_buffer_name(entry: &str, slot: usize, multiple_outputs: boo
     }
 }
 
-fn pipeline_bindings(entries: &[&EntryPoint], owner: &str) -> Result<Vec<Binding>, DescriptorError> {
+struct BindingInterface<'a> {
+    name: &'a str,
+    inputs: &'a [EntryInput],
+    outputs: &'a [EntryOutput],
+    storage_bindings: &'a [StorageBindingDecl],
+}
+
+impl<'a> From<&'a EntryPoint> for BindingInterface<'a> {
+    fn from(e: &'a EntryPoint) -> Self {
+        Self {
+            name: &e.name,
+            inputs: &e.inputs,
+            outputs: &e.outputs,
+            storage_bindings: &e.storage_bindings,
+        }
+    }
+}
+
+fn pipeline_bindings(
+    entries: &[BindingInterface<'_>],
+    owner: &str,
+) -> Result<Vec<Binding>, DescriptorError> {
     let mut layout = DescriptorLayout::default();
     let mut bindings = Vec::new();
     for entry in entries {
@@ -149,7 +170,7 @@ fn pipeline_bindings(entries: &[&EntryPoint], owner: &str) -> Result<Vec<Binding
             let mut selected: Option<&StorageBindingDecl> = None;
             for declaration in entries
                 .iter()
-                .flat_map(|entry| &entry.storage_bindings)
+                .flat_map(|entry| entry.storage_bindings)
                 .filter(|declaration| declaration.binding == slot)
             {
                 if let Some(previous) = selected {
@@ -165,7 +186,7 @@ fn pipeline_bindings(entries: &[&EntryPoint], owner: &str) -> Result<Vec<Binding
             Ok(selected)
         };
 
-        for input in &entry.inputs {
+        for input in entry.inputs {
             let binding = if let Some(br) = input.uniform_binding() {
                 let (size, members) = uniform_block_members(&input.ty);
                 Binding::Uniform {
@@ -246,7 +267,7 @@ fn pipeline_bindings(entries: &[&EntryPoint], owner: &str) -> Result<Vec<Binding
         // also claim it as a host-read `Output`. The producer declares it
         // Output (it writes) and the consumer Input (it reads); both surface
         // as a compiler-managed `Intermediate`, with access from the role.
-        for decl in &entry.storage_bindings {
+        for decl in entry.storage_bindings {
             storage(decl.binding)?;
             let access = Access::from(StorageAccess::from(decl.role));
             let binding = Binding::StorageBuffer {
@@ -279,7 +300,7 @@ fn pipeline_bindings(entries: &[&EntryPoint], owner: &str) -> Result<Vec<Binding
                 .host
                 .target
                 .clone()
-                .unwrap_or_else(|| output_buffer_name(&entry.name, i, entry.outputs.len() > 1));
+                .unwrap_or_else(|| output_buffer_name(entry.name, i, entry.outputs.len() > 1));
             let generated = storage(br)?;
             let binding = Binding::StorageBuffer {
                 set: br.set,

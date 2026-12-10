@@ -4,6 +4,14 @@
 --! targets = ["spirv", "wgsl"]
 --! [[artifacts]]
 --! path = "output.wynhost"
---! contains = ["gpu-buffer-size","gpu-write-scalar"]
+--! contains = ["gpu-buffer-size"]
+--! excludes = ["(define-gpu-kernel "]
+--! [[host]]
+--! entry = "main"
+--! inputs = {xs = [9,3,-2]}
+--! result_aliases = ["input-xs"]
+--! result_bytes = 12
+--! dispatches = 0
+--! allocations = []
 
 entry main(xs: []i32) []i32 = xs

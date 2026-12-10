@@ -174,7 +174,7 @@ pub(super) const STORAGE: &str = concat!(
     include_str!("merge_storage.egg")
 );
 pub(super) const SELECT_STORAGE: &str =
-    "(run-schedule storage-costs zero-costs (saturate selected-storage))";
+    "(run-schedule input-slots storage-costs zero-costs (saturate selected-storage))";
 
 pub fn prepare_interfaces(
     mut program: Program<Scheduled>,
@@ -199,6 +199,13 @@ pub fn prepare_interfaces(
         concat!(
             include_str!("host_scalar.egg"),
             "(run-schedule (saturate (seq host-planning value-reads)) capture-defaults host-captures)"
+        ),
+    )?;
+    program.graph.parse_and_run_program(
+        None,
+        concat!(
+            include_str!("entry_backing.egg"),
+            "(run-schedule (saturate metadata-reads) (saturate (seq entry-storage value-reads)) entry-interference (saturate backing-candidates) (saturate assign-entry-storage) (saturate preserve-entry-outputs))"
         ),
     )?;
     extract::plan_storage(&mut program.graph, &mut program.stage.0)?;

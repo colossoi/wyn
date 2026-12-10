@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, VecDeque};
 /// Published shader declarations and physical resource interfaces for one module.
 #[derive(Debug, Clone, Default)]
 pub struct ModuleInterface {
+    /// Packed byte size and member offsets for host-only argument blocks.
+    pub host_parameter_layouts: BTreeMap<usize, (u32, Vec<u32>)>,
     /// Scalar evaluations ordered at their consuming or replaced dispatch sites.
     pub scalar_tasks: Vec<ScalarTask>,
     pub dispatch_loops: Vec<DispatchLoop>,

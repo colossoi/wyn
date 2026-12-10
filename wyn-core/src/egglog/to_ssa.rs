@@ -41,14 +41,17 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                 graphics::publish(std::mem::take(&mut graphics), &mut module)?;
                 compute::empty(&src, *body, name, ids.next_id(), &mut module)?;
             }
-            ("KernelBody", [owner, inputs, outputs, expr]) => {
+            ("KernelBody", [owner, inputs, _, expr]) => {
                 graphics::publish(std::mem::take(&mut graphics), &mut module)?;
                 compute::lower(
                     &src,
                     name,
                     src.text(*owner)?,
                     *inputs,
-                    *outputs,
+                    *src.physical
+                        .compute_outputs
+                        .get(name)
+                        .ok_or_else(|| invalid("entry result storage"))?,
                     *expr,
                     &mut ids,
                     &mut module,

@@ -121,3 +121,8 @@
        (= body (RegionDef es os ret)))
       ((LoopEvent e) (LoopRegion body) (LoopBodyResult ret)) :ruleset lane-independence)
 (rule ((SeriesWriter op)) ((LaunchOperation op)) :ruleset lane-independence)
+; Entry storage planning uses these identities to follow only the selected body.
+(rule ((ComputeEntryRegion name r) (= r (RegionDef es os ret)))
+      ((LoopRegion r) (LoopBodyResult ret)) :ruleset lane-independence)
+(rule ((ComputeEntryRegion name r) (ActiveRegionMember r e))
+      ((LoopEvent e)) :ruleset lane-independence)

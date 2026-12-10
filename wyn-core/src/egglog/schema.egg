@@ -107,7 +107,7 @@
 (datatype StageInterface (StageDef String i64 i64 Parameters ShaderOutputs))
 (datatype SourceSlot (SourceField i64 String String))
 (sort SourceSlots (Vec SourceSlot))
-(datatype StorageResult (StorageOutput Type i64 i64 SourceSlots))
+(datatype StorageResult (StorageOutput Type i64 i64 SourceSlots) (InputBackedOutput Type i64 i64 SourceSlots))
 (sort StorageResults (Vec StorageResult))
 (function InputAxis (SymbolId i64) Expr :no-merge)
 (datatype Body (KernelBody String Parameters StorageResults Region) (EmptyBody)
@@ -192,6 +192,7 @@
 (relation StorageArrayType (Type))
 (relation LocalArrayValueType (Type))
 (relation StorageShaderParameter (SymbolId))
+(relation InputStorageSlot (SymbolId i64 i64))
 (relation ConsumingShaderParameter (SymbolId))
 (relation IntegerMaxBuiltin (i64 i64))
 (ruleset destination-boundaries)
@@ -321,6 +322,7 @@
 
 (function TypeOf (Expr) Type :no-merge)
 (ruleset value-types)
+(rule ((InputStorageSlot s set slot)) ((StorageShaderParameter s)) :ruleset value-types)
 
 (rule ((= e (Result id slot)) (= ev (Eval id op args ts)))
       ((set (TypeOf e) (vec-get ts slot))) :ruleset value-types)

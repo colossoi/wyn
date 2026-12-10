@@ -556,7 +556,14 @@ impl Import<'_, '_, '_> {
                     let name = format!("{}_{index}", param.name);
                     let ty = self.ty(&field.ty)?;
                     let sym = self.symbol(field.symbol)?;
-                    self.sink.add("StorageShaderParameter", sym)?;
+                    self.sink.add(
+                        "InputStorageSlot",
+                        (
+                            sym,
+                            i64::from(field.binding.set),
+                            i64::from(field.binding.binding),
+                        ),
+                    )?;
                     let storage = self.sink.add(
                         "StorageInput",
                         (i64::from(field.binding.set), i64::from(field.binding.binding)),
@@ -597,7 +604,10 @@ impl Import<'_, '_, '_> {
                 if let Some((kind, binding)) = binding {
                     if kind == "StorageInput" && ty.is_array() {
                         let sym = self.symbol(*sym)?;
-                        self.sink.add("StorageShaderParameter", sym)?;
+                        self.sink.add(
+                            "InputStorageSlot",
+                            (sym, i64::from(binding.set), i64::from(binding.binding)),
+                        )?;
                     }
                     if kind == "UniformInput" {
                         let sym = self.symbol(*sym)?;

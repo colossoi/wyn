@@ -989,7 +989,7 @@ impl TraversalLowering<'_, '_> {
                 )?
             };
             let output_width = destination.width();
-            if let Some(value) = seed {
+            if let Some(value) = seed.filter(|_| !matches!(target.destination, Destination::Input(_))) {
                 destination.copy_from(b, value, scalars.arrays.get(&value))?;
             }
             let mut side_outputs = Vec::new();
@@ -1871,6 +1871,13 @@ impl TraversalLowering<'_, '_> {
                 Shape::fixed(1)
             } else {
                 let operand = src.physical.field(result, i, targets.len())?;
+                if matches!(target.destination, Destination::Input(_)) {
+                    let Some(shape) = Shape::operand(src, scalars, b, operand, value)? else {
+                        return Err(invalid("returned input shape"));
+                    };
+                    results.push(shape.view(value));
+                    continue;
+                }
                 self.allocated_shape(scalars, b, operand, Some(value), bindings)?
             };
             let source = shape.clone().view(value);
