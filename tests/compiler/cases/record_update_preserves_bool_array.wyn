@@ -1,0 +1,21 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["spirv", "wgsl"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = [":source-name \"increment_counts\"", ":source-name \"nested_counts\"", ":source-name \"empty_counts\""]
+
+type item = { bits: [2]bool, count: i32 }
+
+entry increment_counts(xs: []item) []item =
+  map(|s| s with count = s.count + 1, xs)
+
+type nested_item = { bits: [2][3][2]bool, count: i32 }
+
+entry nested_counts(xs: []nested_item) []nested_item =
+  map(|s| s with count = s.count + 1, xs)
+
+type empty_item = { bits: [0]bool, count: i32 }
+
+entry empty_counts(xs: []empty_item) []empty_item =
+  map(|s| s with count = s.count + 1, xs)

@@ -80,6 +80,16 @@ def main():
     carry_rows = [[(i*i + j) % 31 for j in range(4)] for i in range(519)]
     row_prefixes = list(zip(*(accumulate(column) for column in zip(*carry_rows))))
     fixtures = [
+        ("cases/record_update_preserves_bool_array.wyn", [], {
+            "increment_counts": {"increment_counts": [
+                dict(bits=[False, True], count=8), dict(bits=[True, False], count=-1),
+            ]},
+            "nested_counts": {"nested_counts": [
+                dict(bits=[[[False, True], [True, False], [False, True]],
+                           [[True, False], [False, True], [True, False]]], count=8),
+            ]},
+            "empty_counts": {"empty_counts": [dict(bits=[], count=8)]},
+        }),
         ("cases/tuple_array_operations_projected_tuple_1.wyn", ["--graphics"],
          {count_entry: {count_entry: sum(x > 0 for x in inputs)}}),
         ("cases/record_update_backend.wyn", ["-O"], {"check": {"check": [
@@ -227,6 +237,9 @@ def main():
         cube_inputs = ["--input", f"xs:{data}", "--push-constant", "m:i32=2", "--push-constant", "n:i32=3"]
         permutation = words("permutation", "i", [1, 0, 3, 2], "xs")
         runtime_inputs = {
+            "increment_counts": words("bool_array_records", "i", [0, 1, 7, 1, 0, -2], "xs"),
+            "nested_counts": words("nested_bool_records", "i", [0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 7], "xs"),
+            "empty_counts": words("empty_bool_records", "i", [0, 7], "xs"),
             count_entry: ["--input", f"projected_tuple_1_xs:{data}"],
             ("cases/record_update_backend.wyn", "check"): ["--input", f"xs:{records}"],
             **{("cases/entry_result_backing.wyn", entry): permutation

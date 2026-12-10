@@ -89,7 +89,10 @@ impl FuncBuilder {
         if let Some(owned) = materialize(self, value, target)? {
             return Ok(self.storage_cast(owned, target)?);
         }
-        if target.is_array() && ty == storage_value_type(target) {
+        if target.is_array()
+            && !target.array_variant().is_some_and(types::is_array_variant_composite)
+            && ty == storage_value_type(target)
+        {
             return Ok(value);
         }
         if let (
@@ -155,21 +158,42 @@ impl FuncBuilder {
             }
         }
         if target.array_variant().is_some_and(types::is_array_variant_composite)
-            && ty
-                .array_variant()
-                .is_some_and(|v| types::is_array_variant_virtual(v) || types::is_array_variant_view(v))
+            && ty.array_variant().is_some_and(|v| {
+                types::is_array_variant_virtual(v)
+                    || types::is_array_variant_view(v)
+                    || types::is_array_variant_composite(v)
+            })
             && ty.array_size() == target.array_size()
         {
             if let Some(n) = fixed_collection_size(target) {
                 let elem = collection_element(target).ok_or_else(|| {
                     BuilderError::InvalidOperand("expected materialized array element".into())
                 })?;
+                let source_elem = collection_element(ty)
+                    .ok_or_else(|| BuilderError::InvalidOperand("expected source array element".into()))?;
                 let width = u32::try_from(n).map_err(|_| {
                     BuilderError::InvalidOperand("expected materialized array length".into())
                 })?;
-                return self.build_private(n, &elem, ValueRef::u32(width), false, |b, i| {
-                    b.read_item(value, i, &elem)
-                });
+                if !ty.array_variant().is_some_and(types::is_array_variant_composite) {
+                    return self.build_private(n, &elem, ValueRef::u32(width), false, |b, i| {
+                        let item = b.read_item(value, i, &source_elem)?;
+                        b.storage_cast(item, &elem)
+                    });
+                }
+                let mut values = Vec::with_capacity(n);
+                for i in 0..width {
+                    let item = self.read_item(value, ValueRef::u32(i), &source_elem)?;
+                    values.push(self.storage_cast(item, &elem)?);
+                }
+                return Ok(self
+                    .push_inst(
+                        InstKind::Op {
+                            tag: OpTag::ArrayLit,
+                            operands: values,
+                        },
+                        target.clone(),
+                    )?
+                    .into());
             }
         }
         let bool_ty = types::bool_type();
