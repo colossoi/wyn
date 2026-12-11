@@ -97,6 +97,11 @@ impl Shape {
         term: TermId,
         value: ValueRef,
     ) -> Result<Option<Self>, OptimizeError> {
+        if scope.substitutions.get(&term) == Some(&value) {
+            if let Some(view) = scope.arrays.get(&value) {
+                return Ok(Some(view.shape.clone()));
+            }
+        }
         let Some(&sources) = src.physical.live_shapes.get(&term) else {
             return Ok(None);
         };

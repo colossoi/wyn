@@ -56,6 +56,7 @@ fn allocation_count(count: ScalarExpr) -> ScalarExpr {
 #[derive(Clone, Copy)]
 enum Destination<'a> {
     Row(&'a ArrayView),
+    Block(ValueRef),
     Scratch,
     Buffer(BindingRef),
     Input(BindingRef),
@@ -74,9 +75,10 @@ impl Target<'_> {
     fn binding(&self) -> Result<BindingRef, OptimizeError> {
         match self.destination {
             Destination::Buffer(binding) | Destination::Input(binding) => Ok(binding),
-            Destination::Scratch | Destination::Workgroup { .. } | Destination::Row(_) => {
-                Err(invalid("external result binding"))
-            }
+            Destination::Scratch
+            | Destination::Workgroup { .. }
+            | Destination::Row(_)
+            | Destination::Block(_) => Err(invalid("external result binding")),
         }
     }
 
@@ -90,6 +92,10 @@ impl Target<'_> {
         let element = self.storage_element();
         let binding = match self.destination {
             Destination::Row(row) => return Ok(shape.view(row.data)),
+            Destination::Block(data) => {
+                let cells = shape.cells(b)?;
+                return Ok(shape.view(b.subview(data, ValueRef::u32(0), cells)?));
+            }
             Destination::Workgroup { id, words } => {
                 return Ok(shape.view(b.fixed_scratch(element, id, words)?))
             }
@@ -586,11 +592,6 @@ pub(super) fn lower(
             if let Some(&plan) = src.physical.memory_loops.get(&(region, site)) {
                 let value =
                     memory_loop::emit(&lowering, plan, event, &mut scalars, builder, &bindings, None)?;
-                scalars.results.insert(site, value);
-                continue;
-            }
-            if let Some(&buffers) = src.physical.loop_storage.get(&(event.op, site)) {
-                let value = array_loop::lower(&lowering, buffers, event, &mut scalars, builder, &bindings)?;
                 scalars.results.insert(site, value);
                 continue;
             }

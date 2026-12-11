@@ -787,7 +787,7 @@ impl TraversalLowering<'_, '_> {
         bindings: &BindingAllocator<'_>,
     ) -> Result<ValueRef, OptimizeError> {
         scope.region_with(self.src, body, b, |scope, e, b| {
-            self.region_event(body, scope, e, b, destination, None, bindings)
+            self.region_event(body, scope, e, b, destination, None, bindings, None)
         })
     }
 
@@ -800,11 +800,12 @@ impl TraversalLowering<'_, '_> {
         destination: Option<Destination<'_>>,
         allocation: Option<i64>,
         bindings: &BindingAllocator<'_>,
+        lane: Option<(&Dimension, ValueRef)>,
     ) -> Result<ValueRef, OptimizeError> {
         let src = self.src;
         let site = event_number(src.dag, e.id)?;
-        if let Some(&buffers) = src.physical.loop_storage.get(&(e.op, site)) {
-            return super::array_loop::lower(self, buffers, e, scope, b, bindings);
+        if let Some(&plan) = src.physical.memory_loops.get(&(body, site)) {
+            return super::memory_loop::emit(self, plan, e, scope, b, bindings, lane);
         }
         let key = (body, e.op, site, destination.is_some() || allocation.is_some());
         let Some(&action) = src.physical.region_actions.get(&key) else {
@@ -1046,18 +1047,6 @@ impl TraversalLowering<'_, '_> {
                         let row = dest.row(b, index)?.ok_or_else(|| invalid("row destination"))?;
                         let (mut child, body) = values.bind_callback(src, b, f, args)?;
                         let result = child.region_with(src, body, b, |scope, e, b| {
-                            let inner = event_number(src.dag, e.id)?;
-                            if let Some(&plan) = src.physical.memory_loops.get(&(body, inner)) {
-                                return super::memory_loop::emit(
-                                    self,
-                                    plan,
-                                    e,
-                                    scope,
-                                    b,
-                                    bindings,
-                                    Some((&domain, index)),
-                                );
-                            }
                             self.region_event(
                                 body,
                                 scope,
@@ -1066,6 +1055,7 @@ impl TraversalLowering<'_, '_> {
                                 Some(Destination::Row(&row)),
                                 None,
                                 bindings,
+                                Some((&domain, index)),
                             )
                         })?;
                         row.copy_from(b, result, child.arrays.get(&result))?;

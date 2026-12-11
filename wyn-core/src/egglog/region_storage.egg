@@ -39,7 +39,6 @@
 (constructor BlockOf (Expr) Expr)
 (constructor CapacityProduct (Exprs) Expr)
 (constructor ViewCellsCapacity (Expr) Expr)
-(datatype LoopStorage (CopyBack Region i64 Expr) (UpdateCarry Expr))
 (relation TerminalUpdate (Operation i64 Operation Expr))
 ; The final write reads its scalar operands before storing. No pending lane
 ; or later event can observe the former contents of the owned carry.

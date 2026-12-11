@@ -78,7 +78,10 @@ fn check_publication_facts(fixture: &str) {
 
 #[test]
 fn physical_loop_edges_use_the_selected_writer() {
-    check_publication_facts(include_str!("tests/physical_merge.egg"));
+    check_publication_facts(concat!(
+        include_str!("double_buffer.egg"),
+        include_str!("tests/physical_merge.egg")
+    ));
 }
 
 #[test]
@@ -140,7 +143,7 @@ fn row_loop_storage_is_selected_before_ssa() {
         .parse_and_run_program(
             None,
             r#"
-        (check (DeviceRowLoop root n) (MemoryBackedge n body p incoming seed back rank)
+        (check (ScheduledDeviceLoop root n) (MemoryBackedge n body p incoming seed back rank)
                (DeviceAllocation n body block cap) (ResultView n back (ViewAt block (SlotNumber 0) dims)))
         (check (ArrayField n p seed forwarded out arena) (ArrayField n forwarded s b o arena)
                (ResultView n forwarded (ViewAt arena (BlockOf forwarded) dims)))
@@ -156,12 +159,26 @@ fn row_loop_storage_is_selected_before_ssa() {
             None,
             concat!(
                 include_str!("double_buffer.egg"),
-                "(run-schedule inspect-loop-views double-buffer apply-double-buffer)"
+                "(run-schedule inspect-loop-views (saturate double-buffer) (saturate pack-hoisted-blocks) apply-double-buffer)"
             ),
         )
         .unwrap();
     extract::plan_storage(&mut scheduled.graph, &mut scheduled.stage.0).unwrap();
     let mut planned = scheduled;
+    for name in ["step_rows", "step_rows_index", "step_rows_map"] {
+        let check = format!(
+            r#"(check (SelectedEntryResult "{name}" entry rv outs)
+            (WitnessMember entry m id arity site) (WitnessSelectedOp m (OperationId (Screma w xs steps states pubs)))
+            (= (InvokeLane gate f args) (vec-get steps 0)) (ShapeCallbackBody f ps body)
+            (ActiveRegionMember body ev) (= ev (Eval (Ev n) op operands ts))
+            (WitnessMember root (LoopEventId ev) eid arity n) (MemoryBackedge n inner p current seed result 1)
+            (= (MemoryLoop p pools initial merges views writers copies commits) (PhysicalLoopFor root n))
+            (= merges (set-of (Merge current (SlotNumber 0) spare) (Merge spare (SlotNumber 1) current)))
+            (= commits (set-empty)))"#
+        );
+        planned.graph.parse_and_run_program(None, &check).unwrap();
+    }
+
     assert_eq!(planned.graph.get_size("PhysicalLoopFor"), baseline);
     planned
         .graph
@@ -169,13 +186,22 @@ fn row_loop_storage_is_selected_before_ssa() {
             None,
             r#"
         (check (SelectedEntryResult "step_both" root rv outs)
-               (= (MemoryLoop tree pools entry fixed views writers copies before) (BaselineLoopFor root n))
+               (= (MemoryLoop tree original entry fixed views writers copies before) (BaselineLoopFor root n))
                (= (MemoryLoop tree pools entry merges views writers copies after) (PhysicalLoopFor root n))
                (= 2 (set-length before)) (= after (set-empty)))
+        (check (SelectedEntryResult "grow_row" root rv outs)
+               (= plan (BaselineLoopFor root n)) (= plan (PhysicalLoopFor root n))
+               (= plan (MemoryLoop p pools entry merges views (set-of (WriteBlock w arena spare)) copies
+                                   (set-of (CopyView (ResultDescriptor back) (ViewAt arena current axes)))))
+               (MemoryBackedge n body p current seed back 1)
+               (set-contains merges (Merge (AxisLength p 0) (AxisLength seed 0) (AxisLength back 0))))
         (check (SelectedEntryResult "read_after_writer" root rv outs)
-               (= (MemoryLoop tree pools entry fixed views writers copies before) (BaselineLoopFor root n))
+               (= (MemoryLoop tree original entry fixed views writers copies before) (BaselineLoopFor root n))
                (= (MemoryLoop tree pools entry merges views writers copies after) (PhysicalLoopFor root n))
-               (= 2 (set-length before)) (= 1 (set-length after))
+               (= 2 (set-length before)) (= after (set-empty)) (= 1 (set-length copies))
+               (set-contains original (BlockArray arena leaf 2 stride bounds))
+               (set-contains original (BlockArray (BodyBlock arena spare) leaf 1 stride bounds))
+               (= pools (set-of (BlockArray arena leaf 4 stride bounds)))
                (MergeParameter n (vec-of 1) seed p back out) (= cur (BlockOf p))
                (set-contains fixed (Merge cur init cur)) (set-contains merges (Merge cur init spare))
                (set-contains merges (Merge spare other cur)))
@@ -193,7 +219,7 @@ fn row_loop_storage_is_selected_before_ssa() {
                (= back (Result (Ev slice) 0)) (FullSliceSite slice) (!= slice w))
         (check (= (MemoryLoop p pools entry merges views (set-of (WriteInto w dest)) copies commits) (PhysicalLoopFor root n)) (AllocatedAt reg block w action)
                (= rid (LoopRegionId reg)) (WitnessMember rid m id 1 w) (WitnessSelectedOp m (OperationId (Choose yes no))))
-        (check (= (MemoryLoop p pools entry merges views (set-of (WriteInto w dest)) copies commits) (PhysicalLoopFor root n)) (DeviceRowLoop root n)
+        (check (= (MemoryLoop p pools entry merges views (set-of (WriteInto w dest)) copies commits) (PhysicalLoopFor root n)) (ScheduledDeviceLoop root n)
                (= commits (set-empty)) (= pools (set-of (BlockArray arena leaf 2 stride axes))) (= dest (ViewAt arena spare axes))
                (= entry (set-of (CopyInto seed (ViewAt arena (SlotNumber 0) axes))))
                (= merges (set-of (Merge incoming (SlotNumber 0) spare) (Merge spare (SlotNumber 1) incoming)))
@@ -278,5 +304,5 @@ fn loop_merge_operands_precede_storage_planning() {
     let mut graph = EGraph::default();
     graph.parse_and_run_program(None, super::phases::SCHEMA).unwrap();
     graph.parse_and_run_program(None, include_str!("tests/merge_parameters.egg")).unwrap();
-    assert!(graph.get_function("SelectedLoopStorage").is_none());
+    assert!(graph.get_function("PhysicalLoopFor").is_none());
 }

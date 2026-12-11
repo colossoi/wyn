@@ -226,7 +226,7 @@ pub fn prepare_interfaces(
         None,
         concat!(
             include_str!("double_buffer.egg"),
-            "(run-schedule inspect-loop-views double-buffer apply-double-buffer)"
+            "(run-schedule inspect-loop-views (saturate double-buffer) (saturate pack-hoisted-blocks) apply-double-buffer)"
         ),
     )?;
     extract::plan_storage(&mut program.graph, &mut program.stage.0)?;

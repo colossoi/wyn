@@ -103,7 +103,6 @@ pub(super) struct PhysicalPlan {
     pub(super) local_execution: LookupSet<(TermId, i64)>,
     pub(super) region_actions: LookupMap<(TermId, TermId, i64, bool), TermId>,
     pub(super) memory_loops: LookupMap<(TermId, i64), TermId>,
-    pub(super) loop_storage: LookupMap<(TermId, i64), TermId>,
     pub(super) intermediate: LookupMap<(TermId, i64, usize), IntermediateStorage>,
     pub(super) input_axes: LookupMap<(TermId, usize), TermId>,
     pub(super) live_shapes: LookupMap<TermId, TermId>,
@@ -400,7 +399,6 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
             sort("CarryStorage")?.clone(),
             sort("RegionAction")?.clone(),
             sort("SideExtent")?.clone(),
-            sort("LoopStorage")?.clone(),
             sort("PhysicalLoop")?.clone(),
             sort("LoopFieldStorage")?.clone(),
         ]),
@@ -636,12 +634,6 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
         plan.memory_loops.insert(
             (index(root)?, num(site)),
             extract(layout, sort("PhysicalLoop")?.clone())?,
-        );
-    }
-    for ([op, site], storage) in mappings(graph, "SelectedLoopStorage")? {
-        plan.loop_storage.insert(
-            (extract(op, op_sort.clone())?, num(site)),
-            extract(storage, sort("LoopStorage")?.clone())?,
         );
     }
     let mut type_fields = LookupMap::default();

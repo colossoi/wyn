@@ -34,6 +34,27 @@ entry alternate(xs:[]i32, ys:[]i32, trips:i32) ([]i32,[]i32) =
 entry step_rows(xs:[][3]i32, trips:i32) [][3]i32 =
     map(|row| loop a = row for _i < trips do map(|x| x + a[0], a), xs)
 
+entry step_rows_index(xs:[][3]i32, trips:i32) []i32 =
+    map(|row| let a = loop a = row for _i < trips do map(|x| x + a[0], a) in a[1], xs)
+
+entry step_rows_map(xs:[][3]i32, trips:i32) [][3]i32 =
+    map(|row| let a = loop a = row for _i < trips do map(|x| x + a[0], a)
+              in map(|x| x-1, a), xs)
+
+entry grow_row(xs:[]i32, trips:i32) ([]i32, i32) =
+    let row = loop a = xs for i < trips do
+        map(|j| if j < length(a) then a[j]+1 else i, iota(length(a)+1))
+    in (row, length(row))
+
+entry row_edges(xs:[][3]i32, trips:i32) [][3]i32 =
+    map(|row| let a = loop a = row for i < trips do
+                 map(|j| if j < length(a) then a[j]+1 else i, iota(length(a)+1))
+              in [a[0], a[length(a)-1], length(a)], xs)
+
+entry keep_field(xs:[]i32, ys:[]i32, trips:i32) ([]i32, []i32, i32) =
+    loop (a,b,last) = (xs,ys,0) for _i < trips do
+        (map(|x| x+1,a), b, if length(a)>0 then a[0] else last)
+
 entry step_rows_branch(xs:[][3]i32, trips:i32) [][3]i32 =
     map(|row| loop a = row for i < trips do
         if i % 2 == 0 then map(|x| x + a[0], a) else map(|x| x - a[0], a), xs)
