@@ -492,12 +492,7 @@ The runner treats Git, URL, and registry sources in a functional fixture as a
 test-definition error. The package manager therefore receives no opportunity
 to contact a network service during this suite.
 
-The convenience scripts `scripts/test_local_packages.sh` and
-`scripts/test_local_packages.ps1` run:
-
-```text
-cargo test -p wyn --test package_manager_functional -- --nocapture
-```
+Run the functional cases with `cargo integration --filter package_manager_functional`.
 
 The first functional cases should cover a single local dependency, a local
 chain, a diamond, identical relative paths in different packages, aliases with

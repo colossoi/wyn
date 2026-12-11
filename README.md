@@ -240,10 +240,9 @@ compiled in 23.33 seconds on a workload that previously hit the ten-minute
 cutoff. The run performed one initial proof solve and ten updates, each limited
 to a subset of the live functions. See the [migration plan and results](docs/plans/mixed-rust-egglog.md).
 
-For a quick compile-only check, run `./scripts/smoke_egglog.ps1`. It builds the
-compiler and compiles the [smoke program](testfiles/egglog_smoke.wyn) with `-O` to
-WGSL, checking that a compute entry was emitted. This does not execute shaders or
-replace correctness gates for other language features and targets.
+Run `cargo integration --filter egglog_smoke` to compile the
+[smoke fixture](tests/compiler/cases/egglog_smoke.wyn) with `-O` and check that
+it emits a WGSL compute entry.
 
 #### Scalar optimization and computation placement
 
@@ -434,9 +433,9 @@ from the repository root:
 ```bash
 cargo build --workspace --all-targets
 python scripts/test_units_test.py
-python scripts/test_integrations_test.py
+cargo test -p wyn-integration --test runner
 python scripts/test_units.py
-python scripts/test_integrations.py
+cargo integration
 cargo test --workspace --doc
 ```
 
@@ -469,20 +468,21 @@ This Bash example cleans up after a standalone `viz` build and test.
 )
 ```
 
-Run `scripts/validate_testfiles.ps1` for SPIR-V testfile validation and add
-`-Wgsl` for WGSL. SPIR-V validation requires `spirv-val` on `PATH`; WGSL
-validation builds and uses `extra/viz`. Add `-TrackedOnly` to the PowerShell
-script to skip local, untracked experiments, and `-Release` to use release
-binaries. The Bash and Nushell variants accept `--wgsl` and `--release`.
-The Bash script uses Cargo metadata to locate both binaries, respecting
-`CARGO_TARGET_DIR` and Cargo configuration; it requires Python 3 to read that metadata.
+Run `cargo integration --sweep spirv --keep-going` or
+`cargo integration --sweep wgsl --keep-going` to validate the standalone
+shader examples. SPIR-V validation requires `spirv-val` on `PATH`. The WGSL
+sweep builds `viz`. Use `--tracked-only` to exclude local experiments,
+`--release` to build release binaries, and `--out-dir DIR` to keep the shaders.
+Run `cargo integration --packages` for the library smoke programs and
+`cargo integration --run-packages` to execute their generated host programs
+with `viz` on a local adapter.
+See the [GPU fixtures](tests/gpu/README.md) for numerical and generated-host tests.
 
 `wyn-wasm` has its own lockfile. Run its native tests with
-`cargo test --manifest-path wyn-wasm/Cargo.toml`. It also needs a separate browser-target check.
-Install `wasm32-unknown-unknown`, then run `bash scripts/check_wasm.sh` or
-`./scripts/check_wasm.ps1`. These use `--locked` and accept additional Cargo
-arguments. The browser dependency enables Web Crypto for egglog's random-number
-dependency.
+`cargo test --manifest-path wyn-wasm/Cargo.toml`. With `wasm32-unknown-unknown`
+installed, run `cargo check --manifest-path wyn-wasm/Cargo.toml --target wasm32-unknown-unknown --locked`
+to check the browser target. The browser dependency enables Web Crypto for
+egglog’s random-number dependency.
 
 ## Language Overview
 

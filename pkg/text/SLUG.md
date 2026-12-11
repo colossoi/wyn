@@ -146,7 +146,7 @@ form `s*s / (sqrt(u*u+v*v) - s*t)` to avoid subtracting nearly equal squares.
 ```powershell
 python -m pip install -r pkg/text/tools/slug-requirements.txt
 python pkg/text/tools/generate-slug.py
-node pkg/text/test/check-slug.mjs
+cargo integration --gpu --filter text_slug
 node pkg/text/tools/demo.mjs
 ```
 

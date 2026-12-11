@@ -3,7 +3,7 @@
 -- All remaining particles are culled; compute publishes instance_count = 2 and IDs 0,1.
 -- Indices use a let binding as requested while repro_indexed_literal.wyn
 -- retains the inline-array graphics-planning failure.
--- Regression check: python3 fluid-simulation/test/check_renderer_path.py
+-- Regression check: cargo integration --gpu --filter fluid_renderer_path
 -- Verified on SPIR-V after the 2026-10-07 indirect-draw compiler fix.
 -- Build: wyn build fluid-simulation/test/renderer_path.wyn --graphics -o /tmp/renderer-path.spv
 -- Run: extra/viz/target/release/viz pipeline /tmp/renderer-path.spv --headless --size 64x64 --max-frames 1 --uniform shift:f32=0 --uniform particle_count:i32=3

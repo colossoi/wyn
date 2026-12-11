@@ -1,0 +1,145 @@
+{
+  "runtime_array_branch": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "testfiles/regressions/triangulation_runtime_array_branch.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "runtime_array_branch",
+    "sizes": [3, 0, 1, 10, 11, 65],
+    "both_optimization_modes": true
+  },
+  "runtime_array_branches_allocated_loop_0_main": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "tests/compiler/cases/runtime_array_branches_allocated_loop_0_main.wyn",
+    "targets": ["spirv", "wgsl"],
+    "cases": [
+      {
+        "entry": "allocated_loop_0_main",
+        "constants": ["allocated_loop_0_n:i32=6"],
+        "expected": {"allocated_loop_0_main": [2, 3, 4, 5]}
+      },
+      {
+        "entry": "stepped_window",
+        "constants": ["trips:i32=1"],
+        "expected": {"stepped_window": [8]}
+      },
+      {
+        "entry": "choice",
+        "constants": ["n:i32=6", "b:u32=1"],
+        "expected": {"choice": [2, 3, 4, 5]}
+      },
+      {
+        "entry": "pair",
+        "constants": ["n:i32=6", "trips:i32=2"],
+        "expected": {"pair": [2, 3, 4, 5]}
+      }
+    ]
+  },
+  "runtime_array_four_inputs": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "testfiles/regressions/runtime_array_four_inputs.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "runtime_array_four_inputs",
+    "sizes": [3, 0, 1, 10, 11, 65],
+    "both_optimization_modes": true
+  },
+  "runtime_array_joins_wait_for_producers_in_branch_arms_additional": {
+    "source": "tests/compiler/library/runtime_array_joins_wait_for_producers_in_branch_arms_additional.wyn",
+    "targets": ["wgsl", "spirv"],
+    "args": [],
+    "wrap_scalar": true,
+    "cases": [
+      {"entry": "main", "inputs": {"xs": [9, 10, 11]}, "expected": {"main": [9, 10, 11]}},
+      {
+        "entry": "main",
+        "inputs": {"xs": [9, 10, 11, 12, 13, 14, 15]},
+        "expected": {"main": [9, 9]}
+      },
+      {
+        "entry": "main",
+        "inputs": {"xs": [9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]},
+        "expected": {"main": []}
+      }
+    ]
+  },
+  "runtime_array_loop": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "testfiles/regressions/triangulation_runtime_array_loop.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "runtime_array_loop",
+    "sizes": [3, 0, 1, 10, 11, 65],
+    "both_optimization_modes": true
+  },
+  "runtime_array_rectangular_slice": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "testfiles/regressions/runtime_array_rectangular_slice.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "runtime_array_rectangular_slice",
+    "sizes": [3, 0, 1, 10, 11, 65],
+    "both_optimization_modes": true
+  },
+  "runtime_array_return_alias": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "testfiles/regressions/triangulation_runtime_array_return_alias.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "runtime_array_return_alias",
+    "sizes": [3, 0, 1, 10, 11, 65],
+    "both_optimization_modes": true
+  },
+  "runtime_array_round_trip": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "tests/compiler/cases/runtime_array_round_trip.wyn",
+    "targets": ["spirv", "wgsl"],
+    "cases": [
+      {
+        "entry": "length_queries_lower_without_materializing_array_elements_0_filtered_length",
+        "inputs": {"xs": [3, -2, 1, 0, 7]},
+        "expected": {
+          "length_queries_lower_without_materializing_array_elements_0_filtered_length": [6, 4, 10]
+        }
+      }
+    ]
+  },
+  "runtime_array_shrinking_loop": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "testfiles/regressions/runtime_array_shrinking_loop.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "runtime_array_shrinking_loop",
+    "sizes": [3, 0, 1, 10, 11, 65],
+    "both_optimization_modes": true
+  },
+  "runtime_array_three_outputs": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "testfiles/regressions/runtime_array_three_outputs.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "runtime_array_three_outputs",
+    "sizes": [3, 0, 1, 10, 11, 65],
+    "both_optimization_modes": true
+  },
+  "runtime_array_updated_slice": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "testfiles/regressions/runtime_array_updated_slice.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "runtime_array_updated_slice",
+    "sizes": [3, 0, 1, 10, 11, 65],
+    "both_optimization_modes": true
+  },
+  "runtime_array_zip_map": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "testfiles/regressions/triangulation_runtime_array_zip_map.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "runtime_array_zip_map",
+    "sizes": [3, 0, 1, 10, 11, 65],
+    "both_optimization_modes": true
+  }
+}

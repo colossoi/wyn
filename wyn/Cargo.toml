@@ -21,6 +21,10 @@ env_logger.workspace = true
 toml = "0.8"
 
 [dev-dependencies]
+png = "0.18"
+sha2 = "0.10"
+serde_json = "1"
+tempfile = "3"
 serde = { version = "1.0", features = ["derive"] }
 naga = { version = "30.0", features = ["wgsl-in", "spv-in", "spv-out"] }
 spirv-tools = "0.13.3"

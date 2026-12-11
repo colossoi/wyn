@@ -1,0 +1,16 @@
+{
+  "scan_fusion": {
+    "source": "tests/gpu/sources/runtime_scan_fusion.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "scan_fusion",
+    "sizes": [0, 1, 17, 31, 32, 33, 255, 256, 257, 8193],
+    "args": ["--subgroups", "-O"]
+  },
+  "scan_fusion_fixed": {
+    "source": "tests/compiler/cases/repeated_read_fusion.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "scan_fusion_fixed",
+    "sizes": [8193],
+    "args": ["--subgroups", "-O"]
+  }
+}

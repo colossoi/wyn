@@ -1,0 +1,29 @@
+{
+  "captured_read": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "tests/compiler/cases/projected_index_reads.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "captured_read",
+    "sizes": [0, 4, 60, 64, 68, 100000],
+    "both_optimization_modes": true
+  },
+  "snapshot_read": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "tests/compiler/cases/projected_index_reads.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "snapshot_read",
+    "sizes": [0, 1, 63, 64, 65, 100000],
+    "both_optimization_modes": true
+  },
+  "tuple_read": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "tests/compiler/cases/projected_index_reads.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "tuple_read",
+    "sizes": [0, 1, 63, 64, 65, 100000],
+    "both_optimization_modes": true
+  }
+}

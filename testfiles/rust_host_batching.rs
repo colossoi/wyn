@@ -22,7 +22,7 @@ mod sharing_spv;
 #[allow(dead_code, non_snake_case, unused_imports, unused_variables)]
 #[path = "sharing_wgsl.rs"]
 mod sharing_wgsl;
-// Copied beside compiler-generated modules by scripts/test_rust_host_gpu.ps1.
+// Copied beside compiler-generated modules by cargo integration --generated-hosts.
 #[allow(dead_code, non_snake_case, unused_imports, unused_variables)]
 #[path = "capture_spv.rs"]
 mod capture_spv;
@@ -199,7 +199,7 @@ mod tests {
                                     for z in 0..n { sum += x+y+z; expected.push(if scan {sum} else {x+y+z}); }
                                 }
                             }
-                            let $module::output::OutputResource::Buffer {buffer,layout,range} = &output.values[0].resource else {panic!("buffer result required")};
+                            let $module::output::OutputResource::Buffer {buffer,layout,range,..} = &output.values[0].resource else {panic!("buffer result required")};
                             assert_eq!(&read(&device,&queue,buffer)[..expected.len()], expected, "rows={rows}, n={n}, scan={scan}, cube={cube}");
                             assert_eq!(layout.byte_size(), Some(expected.len() as u32*4));
                             assert_eq!(*range, $module::output::BufferRange::Bytes {offset:0,size:expected.len() as u64*4});
@@ -459,9 +459,9 @@ mod tests {
         check_collectives!(collectives_spv, |context, xs, n: i32| {
             collectives_spv::host_ordered(context, &queue, xs, &n.to_le_bytes())
         });
-        check_collectives!(collectives_wgsl, |context, xs, n| {
-            let n = input(&device, &[n]);
-            collectives_wgsl::host_ordered(context, &queue, xs, &n, &n, &n)
+        check_collectives!(collectives_wgsl, |context, xs, n: i32| {
+            let n = collectives_wgsl::ParameterBuffer::new(&device, &n.to_le_bytes()).unwrap();
+            collectives_wgsl::host_ordered(context, &queue, xs, &n)
         });
         let mut setup_spv_context = setup_spv::HostContext::new(&device).unwrap();
         let mut setup_wgsl_context = setup_wgsl::HostContext::new(&device).unwrap();
@@ -547,7 +547,7 @@ mod tests {
             let expected: Vec<_> = [5, 2, 9].into_iter().map(|x| x + 5 + 3 * (0..n).sum::<i32>()).collect();
             let output = spv::host_grouped(&mut spv, &queue, &xs, &n.to_le_bytes()).unwrap();
             assert_eq!(read(&device, &queue, buffer!(spv, output)), expected);
-            let output = wgsl::host_grouped(&mut wgsl, &queue, &xs, &scalar, &scalar).unwrap();
+            let output = wgsl::host_grouped(&mut wgsl, &queue, &xs, &scalar).unwrap();
             assert_eq!(read(&device, &queue, buffer!(wgsl, output)), expected);
         }
         // Host expressions retain the CPU values used for WGSL parameter blocks.
@@ -595,8 +595,6 @@ mod tests {
                         &mut attached_wgsl,
                         &queue,
                         &xs,
-                        &parameters,
-                        &parameters,
                         &parameters,
                     )
                     .unwrap();
@@ -730,7 +728,7 @@ mod tests {
                     &read(&device, &queue, buffer!(filter_command_spv, output, 1))[..expected.len()],
                     expected
                 );
-                let scalar = filter_command_wgsl::ParameterBuffer::new(&device, &n.to_le_bytes()).unwrap();
+                let scalar = input(&device, &[n]);
                 let output = filter_command_wgsl::host_command(
                     &mut command_wgsl,
                     &queue,

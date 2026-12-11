@@ -1,0 +1,21 @@
+assertions = "testfiles/rust_host_batching.rs"
+targets = ["spirv","wgsl"]
+release = false
+tests = [
+  "tests::recorded_uploads_scratch_reuse_gpu_captures_and_readback_boundaries",
+  "tests::resolution_sizes_use_cpu_values_across_recorded_calls",
+  "tests::segmented_collectives_preserve_rows_tiles_and_operand_order",
+]
+sources = [
+  { name = "batching", path = "testfiles/rust_host_batching.wyn" },
+  { name = "filter", path = "testfiles/rust_host_filter.wyn" },
+  { name = "filter_post", path = "testfiles/rust_host_filter_post.wyn" },
+  { name = "filter_command", path = "testfiles/rust_host_filter_command.wyn" },
+  { name = "epilogues", path = "testfiles/scalar_epilogues.wyn" },
+  { name = "capture", path = "testfiles/tinyporto_capture_handoff.wyn" },
+  { name = "setup", path = "testfiles/scalar_setup.wyn" },
+  { name = "collectives", path = "testfiles/rust_host_collectives.wyn" },
+  { name = "sharing", path = "testfiles/rust_host_sharing.wyn" },
+  { name = "resolution_sizes", path = "testfiles/rust_host_resolution_sizes.wyn", graphics = true },
+  { name = "segmented", path = "testfiles/rust_host_segmented.wyn" },
+]

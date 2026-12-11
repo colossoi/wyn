@@ -2,7 +2,7 @@ import "../src/lib"
 
 -- Smoke test for the texture-free half of `wyn/gtao`. Each slot is an
 -- invariant that should hold analytically; see the expectations in
--- scripts/run_tests.sh.
+-- cargo integration --run-packages --filter gtao_smoke.
 --
 -- Slots:
 --   0: hilbert_index(6, 0, 0)                        -> 0

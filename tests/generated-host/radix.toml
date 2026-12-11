@@ -1,0 +1,14 @@
+assertions = "pkg/sort/test/radix_gpu.rs"
+targets = ["wgsl"]
+release = true
+tests = [
+  "tests::radix_variants_preserve_values_and_stable_payload_order",
+  "tests::scan_outputs_observe_completed_totals_in_each_execution_scope",
+  "tests::tuple_loop_outputs_follow_zero_odd_and_even_iterations",
+]
+sources = [
+  { name = "radix", path = "pkg/sort/test/radix_gpu.wyn" },
+  { name = "tuples", path = "testfiles/regressions/local_tuple_collectives.wyn" },
+  { name = "nested", path = "testfiles/regressions/nested_tuple_loop_state.wyn" },
+  { name = "completed", path = "testfiles/regressions/scan_completed_totals.wyn" },
+]

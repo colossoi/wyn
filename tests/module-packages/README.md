@@ -24,17 +24,4 @@ through the CLI without making a network request.
 to `cases/<case-name>/`, edit its package trees, and record the expected result
 in `case.toml`.
 
-The convenience entry points are:
-
-```text
-scripts/test_local_packages.sh
-scripts/test_local_packages.ps1
-```
-
-Both invoke:
-
-```text
-cargo test -p wyn --test package_manager_functional -- --nocapture
-```
-
-Both scripts invoke the Cargo test binary directly.
+Run these cases through the workspace supervisor with `cargo integration --filter package_manager_functional`.

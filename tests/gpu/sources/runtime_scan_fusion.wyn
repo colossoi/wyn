@@ -1,0 +1,22 @@
+def value(x:i32) i32=x*2+1
+entry same(keys:[]i32,ids:[]i32) ([]i32,i32) =
+ let a=map(|i|value(keys[i]),ids) in
+ let b=reduce((+),0,map(|i|value(keys[i]),ids)) in
+ (scan((+),0,a),b)
+entry different(keys:[]i32,ids:[]i32) ([]i32,i32) =
+ let a=map(|i|value(keys[i]),ids) in
+ let b=reduce((+),0,map(|i|value(keys[i+1]),ids)) in
+ (scan((+),0,a),b)
+
+entry routed(keys:[]i32,ids:[]i32) []i32 =
+ let prefix=scan((+),0,map(|i|keys[i],ids)) in
+ scatter(duplicate_scratch(ids),map(|x|x-1,prefix),ids)
+entry initialized(keys:[]i32,ids:[]i32) []i32 =
+ let prefix=scan((+),0,map(|i|keys[i],ids)) in
+ scatter(replicate(length(ids),-1),map(|x|x-1,prefix),ids)
+entry small(keys:[]i32,ids:[]i32) []i32 =
+ let prefix=scan((+),0,map(|i|keys[i],ids)) in
+ scatter(duplicate_scratch(ids),map(|x|x-1,prefix),ids)
+entry retained(keys:[]i32,ids:[]i32) ([]i32,[]i32) =
+ let prefix=scan((+),0,map(|i|keys[i],ids)) in
+ (prefix,scatter(duplicate_scratch(ids),map(|x|x-1,prefix),ids))

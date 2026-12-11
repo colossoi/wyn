@@ -1,0 +1,10 @@
+{
+  "select": {
+    "validate_spirv": true,
+    "source": "testfiles/select_lowering.wyn",
+    "targets": ["spirv", "wgsl"],
+    "both_optimization_modes": true,
+    "reference": "select",
+    "sizes": [0, 1, 63, 64, 65, 257]
+  }
+}

@@ -10,7 +10,7 @@
 -- No loop iteration may introduce a barrier reached by only some group lanes.
 -- CWD: /home/jonah/wyn
 -- wyn build fluid-simulation/test/batched_traversal.wyn -o /tmp/batched-traversal.spv
--- python3 fluid-simulation/test/check_batched_traversal.py
+-- cargo integration --gpu --filter fluid_batched_traversal
 entry traverse(intersections: [][73]i32) [][65]i32 =
   map(|hits|
     let initial = replicate(64,-1i32) with [0] = 0i32 in

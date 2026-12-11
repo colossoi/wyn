@@ -118,7 +118,32 @@ fn assert_diagnostics(stderr: &str, kind: &str, expected: &[String]) {
     }
 }
 
-fn run_fixture(path: &Path, compiler: &Path) {
+struct FixtureOutput {
+    code: Option<i32>,
+    stderr: String,
+}
+
+fn invoke(command: &mut Command, in_process: bool) -> FixtureOutput {
+    if in_process {
+        let mut stderr = Vec::new();
+        let code = wyn::run_in_process(
+            command.get_args(),
+            command.get_current_dir().expect("fixture output directory"),
+            &mut stderr,
+        );
+        return FixtureOutput {
+            code: Some(i32::from(code)),
+            stderr: String::from_utf8(stderr).expect("UTF-8 compiler diagnostics"),
+        };
+    }
+    let output = command.output().expect("run Wyn CLI");
+    FixtureOutput {
+        code: output.status.code(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+fn run_fixture(path: &Path, compiler: &Path, in_process: bool) {
     let source = fs::read_to_string(path).expect("read fixture");
     let header = source
         .lines()
@@ -200,6 +225,8 @@ fn run_fixture(path: &Path, compiler: &Path) {
         }
     }
     let name = path.file_stem().unwrap().to_str().unwrap();
+    // CLI contracts and determinism across fresh processes need the executable.
+    let in_process = in_process && !name.starts_with("cli_") && expected.repeat_builds.is_none();
     let directory = OutputDirectory::new(&format!("wyn_fixture_{name}"));
     for target in targets {
         let directory = OutputDirectory(directory.0.join(if target.is_empty() { "check" } else { target }));
@@ -240,18 +267,13 @@ fn run_fixture(path: &Path, compiler: &Path) {
         if expected.emit_mir {
             command.arg("--output-mir").arg(directory.0.join("output.ssa"));
         }
-        let output = command.args(&expected.args).output().expect("run Wyn CLI");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        eprintln!("fixture {name} {target}: {}", output.status);
-        assert_eq!(
-            output.status.code(),
-            Some(expected.exit),
-            "{name} {target}:\n{stderr}\n{}",
-            String::from_utf8_lossy(&output.stdout)
-        );
-        assert_diagnostics(&stderr, "error", &expected.errors);
+        let output = invoke(command.args(&expected.args), in_process);
+        let stderr = &output.stderr;
+        eprintln!("fixture {name} {target}: {:?}", output.code);
+        assert_eq!(output.code, Some(expected.exit), "{name} {target}:\n{stderr}");
+        assert_diagnostics(stderr, "error", &expected.errors);
         if let Some(warnings) = &expected.warnings {
-            assert_diagnostics(&stderr, "warning", warnings);
+            assert_diagnostics(stderr, "warning", warnings);
         }
         for text in &expected.contains {
             assert!(stderr.contains(text), "missing {text:?}:\n{stderr}");
@@ -314,7 +336,7 @@ fn run_fixture(path: &Path, compiler: &Path) {
                 };
                 assert_eq!(
                     diagnostic_lines(&String::from_utf8_lossy(&repeated.stderr)),
-                    diagnostic_lines(&stderr),
+                    diagnostic_lines(stderr),
                     "repeated build diagnostics differ"
                 );
                 let actual = fs::read(&artifact).expect("repeated shader");
@@ -343,10 +365,9 @@ fn run_fixture(path: &Path, compiler: &Path) {
             fs::remove_file(&artifact).expect("remove reference shader before comparison");
             fs::remove_file(directory.0.join("output.wynhost"))
                 .expect("remove reference host before comparison");
-            let output = comparison.output().expect("compile comparison source");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(output.status.success(), "comparison failed: {stderr}");
-            assert_diagnostics(&stderr, "error", &[]);
+            let output = invoke(&mut comparison, in_process);
+            assert_eq!(output.code, Some(0), "comparison failed: {}", output.stderr);
+            assert_diagnostics(&output.stderr, "error", &[]);
             support::validate_shader(&artifact, target);
             assert_eq!(
                 fs::read(directory.0.join("output.wynhost")).unwrap(),
@@ -358,11 +379,12 @@ fn run_fixture(path: &Path, compiler: &Path) {
         }
         if expected.rust_host {
             fs::remove_file(&artifact).expect("remove shader before Rust-host build");
-            let output = command.args(["--target-double", "rust-wgpu"]).output().expect("emit Rust host");
-            assert!(
-                output.status.success(),
+            let output = invoke(command.args(["--target-double", "rust-wgpu"]), in_process);
+            assert_eq!(
+                output.code,
+                Some(0),
                 "Rust host emission failed: {}",
-                String::from_utf8_lossy(&output.stderr)
+                output.stderr
             );
             support::validate_shader(&artifact, target);
             let rust = fs::read_to_string(directory.0.join("output.rs")).expect("Rust host artifact");
@@ -458,9 +480,17 @@ fn compiler_fixtures() {
     };
     let filter = std::env::var("WYN_TEST_FILTER").unwrap_or_default();
     paths.retain(|path| path.file_stem().unwrap().to_string_lossy().contains(&filter));
+    if let Ok(filter) = std::env::var("WYN_TEST_CASE_FILTER") {
+        paths.retain(|path| {
+            let path = path.strip_prefix(&root).unwrap_or(path);
+            let label = format!("compiler_fixtures::{}", path.to_string_lossy().replace('\\', "/"));
+            label.contains(&filter)
+        });
+    }
     paths.sort();
     assert!(!paths.is_empty(), "no compiler fixtures discovered");
-    // Bound concurrency: each fixture starts a compiler process.
+    let in_process = std::env::var_os("WYN_TEST_IN_PROCESS").is_some();
+    // Compiler invocations are expensive, even when sharing a process.
     let worker_count = std::thread::available_parallelism().map_or(1, usize::from).min(4).min(paths.len());
     let pending = std::sync::Mutex::new(paths.iter());
     let failures = std::thread::scope(|scope| {
@@ -471,7 +501,7 @@ fn compiler_fixtures() {
                     loop {
                         let path = pending.lock().unwrap().next();
                         let Some(path) = path else { break };
-                        if std::panic::catch_unwind(|| run_fixture(path, &compiler)).is_err() {
+                        if std::panic::catch_unwind(|| run_fixture(path, &compiler, in_process)).is_err() {
                             failures.push(path.display().to_string());
                         }
                     }

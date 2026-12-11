@@ -1,0 +1,110 @@
+{
+  "sort_radix_bounded_loop": {
+    "exact_outputs": true,
+    "source": "pkg/sort/test/radix_bounded_loop.wyn",
+    "targets": ["spirv", "wgsl"],
+    "cases": [
+      {"entry": "main", "flat": true, "inputs": {"needle": [0]}, "expected": {"main": []}},
+      {
+        "entry": "main",
+        "flat": true,
+        "inputs": {"needle": [16]},
+        "expected": {
+          "main": [
+            1, 17, 2, 16, 3, 15, 4, 14, 5, 13, 6, 12, 7, 11, 8, 10, 9, 9, 10, 8, 11, 7, 12, 6,
+            13, 5, 14, 4, 15, 3, 16, 2, 17, 1, 18, 0
+          ]
+        }
+      }
+    ]
+  },
+  "sort_radix_four_bit": {
+    "exact_outputs": true,
+    "source": "pkg/sort/test/radix_four_bit.wyn",
+    "targets": ["spirv", "wgsl"],
+    "cases": [{"entry": "main", "flat": true, "expected": {"main": [0, 3, 1, 1, 1, 2, 4294967295, 0]}}]
+  },
+  "sort_radix_four_bit_edges": {
+    "exact_outputs": true,
+    "source": "pkg/sort/test/radix_four_bit_edges.wyn",
+    "targets": ["spirv", "wgsl"],
+    "cases": [
+      {
+        "entry": "main",
+        "flat": true,
+        "expected": {"result_0": [0], "result_1": [4294967295, 42]}
+      }
+    ]
+  },
+  "sort_radix_four_bit_generic": {
+    "exact_outputs": true,
+    "source": "pkg/sort/test/radix_four_bit_generic.wyn",
+    "targets": ["spirv", "wgsl"],
+    "cases": [
+      {
+        "entry": "main",
+        "flat": true,
+        "expected": {
+          "result_0": [40, 20, 10, 30],
+          "result_1": [-2, -1, 0, 3],
+          "result_2": [-2.0, -1.25, 0.0, 3.5],
+          "result_3": [32, 33, 1, 2],
+          "result_4": [3, 1, 2]
+        }
+      }
+    ]
+  },
+  "sort_radix_four_bit_keys": {
+    "exact_outputs": true,
+    "source": "pkg/sort/test/radix_four_bit_keys.wyn",
+    "targets": ["spirv", "wgsl"],
+    "cases": [
+      {
+        "entry": "main",
+        "flat": true,
+        "expected": {"result_0": [20, 40, 10, 30], "result_1": [3212836865, 3212836867, 4, 1065353218]}
+      }
+    ]
+  },
+  "sort_radix_four_bit_large": {
+    "exact_outputs": true,
+    "source": "pkg/sort/test/radix_four_bit_large.wyn",
+    "targets": ["spirv", "wgsl"],
+    "reference": "radix_four_bit_large"
+  },
+  "sort_scratch_allocators": {
+    "exact_outputs": true,
+    "source": "pkg/sort/test/scratch_allocators.wyn",
+    "targets": ["spirv", "wgsl"],
+    "cases": [
+      {
+        "entry": "main",
+        "flat": true,
+        "expected": {
+          "result_0": [5, 4, 3, 2, 1],
+          "result_1": [5, 4, 3, 2, 1],
+          "result_2": [1, 2, 3, 4, 5],
+          "result_3": [0]
+        }
+      }
+    ]
+  },
+  "sort_small_local_arrays": {
+    "exact_outputs": true,
+    "source": "pkg/sort/test/small_local_arrays.wyn",
+    "targets": ["spirv", "wgsl"],
+    "cases": [
+      {
+        "entry": "main",
+        "flat": true,
+        "expected": {"result_0": [180, 261], "result_1": [0, 1, 2, 3, 4, 6, 8, 10, 12, 15, 18, 21]}
+      }
+    ]
+  },
+  "sort_wide_scan_order": {
+    "exact_outputs": true,
+    "source": "pkg/sort/test/wide_scan_order.wyn",
+    "targets": ["spirv", "wgsl"],
+    "reference": "wide_scan_order"
+  }
+}

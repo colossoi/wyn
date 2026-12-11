@@ -1,0 +1,33 @@
+{
+  "tinyporto_filter": {
+    "validate_spirv": true,
+    "source": "testfiles/tinyporto_filter_scan.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "tinyporto_filter",
+    "sizes": [0, 1, 63, 64, 65, 255, 256, 257, 4096, 39592]
+  },
+  "tinyporto_handoff": {
+    "validate_spirv": true,
+    "source": "testfiles/tinyporto_capture_handoff.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "tinyporto_handoff"
+  },
+  "tinyporto_last": {
+    "validate_spirv": true,
+    "source": "tests/gpu/sources/tinyporto_last.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "tinyporto_last"
+  },
+  "tinyporto_prior": {
+    "validate_spirv": true,
+    "source": "tests/gpu/sources/tinyporto_prior.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "tinyporto_prior"
+  },
+  "tinyporto_scalar": {
+    "validate_spirv": true,
+    "source": "testfiles/tinyporto_dead_array_state.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "tinyporto_scalar"
+  }
+}
