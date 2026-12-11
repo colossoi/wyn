@@ -1,4 +1,4 @@
-// Copied beside the generated Rust/WGPU module by scripts/test_radix_gpu.ps1.
+// Copied beside the generated Rust/WGPU module by cargo integration --generated-hosts.
 #[allow(dead_code, non_snake_case, unused_imports, unused_variables, unused_mut)]
 mod completed;
 #[allow(dead_code, non_snake_case, unused_imports, unused_variables, unused_mut)]

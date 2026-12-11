@@ -53,19 +53,27 @@ Existing exceptions still need follow-up; the current suite is not yet compliant
 
 ## Test locations
 
-Run `python scripts/test_integrations.py` for the workspace integration gate.
+Run `cargo integration` for the workspace integration gate.
 It gives each Rust integration test and each source fixture a hard five-minute
 execution deadline, with 16 MiB stacks and four workers. A fixture's deadline
 covers all its shader targets. Compilation of the Rust harnesses is excluded.
 On a timeout or failure, the gate stops immediately and terminates active test
-process trees, including compiler children. Timeouts are failures, never retries
-or allowed timing exceptions. `--filter TEXT` selects case labels for debugging.
+process trees, including compiler children. `--keep-going` collects ordinary
+failures and still stops on the first timeout. `--filter TEXT` selects case labels,
+and `--list` displays the selected inventory.
 
 Each case runs in its own process so even a stuck in-process compiler can be
 terminated. Prelude reuse within a test's source-example loop is preserved;
 process-local caches do not carry between separate test cases. The CLI fixtures
 share one compiler snapshot per gate run. Direct `cargo test` remains useful for
 debugging but does not enforce this deadline.
+
+Use `cargo integration --in-process --filter TEXT` for a faster compiler-fixture
+iteration loop. The fixtures share one harness process and reuse the compiler's
+pre-elaborated AST cache. The harness still checks diagnostics and artifacts.
+Fixtures named `cli_*` and repeated-build determinism checks invoke the CLI.
+The in-process batch has no per-fixture deadline. Use
+`cargo integration` for the isolated gate.
 
 | Kind | Location and runner | What belongs here |
 | --- | --- | --- |
@@ -77,9 +85,9 @@ debugging but does not enforce this deadline.
 | Emitted artifacts | Artifact expectations in those fixtures; dedicated Rust integration code only when the data format cannot express the assertion. | Host entry names, required/forbidden generated operations, sidecar files, target-specific output, and path handling. Example: `cli_graphics_paths.wyn`. Successful validation alone does not establish these properties. |
 | Packages/filesystems | `tests/module-packages/cases/*/case.toml` plus package trees; `wyn/tests/package_manager_functional.rs` and `local_modules_cli.rs`. | Dependency resolution, imports, filesystem layout, source attribution, and CLI package behavior. Use temporary directories. See [package fixtures](tests/module-packages/README.md). |
 | Host execution | `wyn-host-interp/src/interp_tests.rs`, its test backend, and source-driven `wyn-core/tests/host_execution.rs`. | Actual host-program values, shapes, control flow, and backend events. Compiler-success assertions are insufficient. CLI `[[host]]` fixtures also execute emitted WHL with a tracing backend for allocation and draw-order contracts; they do not execute shaders. |
-| GPU execution | `wyn-host-interp/src/gpu/tests.rs`, `extra/tephra`, and `scripts/test_*_gpu.ps1`. | Shader numerical results, resource usage, or synchronization requiring a GPU. Requires the appropriate adapter/backend; preserve documented opt-in/ignored status and prerequisites. |
+| GPU execution | `wyn-host-interp/src/gpu/tests.rs`, `extra/tephra`, and [GPU fixtures](tests/gpu/README.md). | Shader numerical results, resource usage, or synchronization requiring a GPU. Requires the appropriate adapter/backend; preserve documented opt-in/ignored status and prerequisites. |
 | Product/protocol tests | Their owning crates and tools: `wyn-analyzer` (LSP), `wyn-wasm` (compiler API/browser target), `extra/wyn-doc` and `extra/mdbook-wyn-highlight` (documentation processing), `extra/treereduce-wyn` (reducer), both Tree-sitter Rust manifests, and `extra/viz` (validation/runtime CLI). | Test the actual product boundary. A compiler check does not substitute for an LSP response, browser build, preprocessor protocol, grammar result, or renderer behavior. These standalone crates need their own Cargo commands. |
-| Shared source assets and sweeps | `testfiles/`, `testfiles/regressions/`, `testfiles/playground/`, package test programs, and `scripts/validate_testfiles.*` / `scripts/run_tests.sh`. | Reusable programs and broad compile/validation or execution sweeps. A source asset alone is not a test: identify its runner and assertions. Shader sweeps need `spirv-val` or the WGSL validator; GPU execution has additional requirements. |
+| Shared source assets and sweeps | `testfiles/`, `testfiles/regressions/`, `testfiles/playground/`, and package test programs. Run `cargo integration --sweep` or `cargo integration --packages`. | Reusable programs and broad compile/validation or execution sweeps. A source asset alone is not a test: identify its runner and assertions. Shader sweeps need `spirv-val` or the WGSL validator; GPU execution has additional requirements. |
 
 ## Fixture and assertion guidance
 

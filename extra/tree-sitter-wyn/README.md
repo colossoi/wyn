@@ -30,7 +30,7 @@ From the repository root, parse every `.wyn` file under `testfiles/`, `pkg/`,
 and `tests/` using the committed generated parser:
 
 ```sh
-scripts/test-tree-sitter-testfiles.sh
+cargo test --manifest-path extra/tree-sitter-wyn/Cargo.toml parse_all_repository_testfiles
 ```
 
 This repository-wide check uses Cargo and does not require Node.js. It does

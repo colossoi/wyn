@@ -34,7 +34,7 @@ Express the pre-loop allocations, seed copy, spare memory parameter, writer dest
 
 Allow an eligible counted loop to take a previously scheduled array result as its seed. Resolve its incoming block and logical length from that result. Independent repeats already work. This is new scheduling coverage and can land separately from the memory rewrite.
 
-**Independent check.** Feed one returned field of the first loop into the second. Give the loops independent trip counts and unequal seed lengths. Check the inter-loop dependency and incoming operand in Egglog, then compare values and lengths with a CPU reference for both zero-trip paths and multiple trips. Run the public integration fixture through scripts/test_integrations.py and the unit gate through scripts/test_units.py. Compare the full integration outcomes by name with the saved 606-case baseline.
+**Independent check.** Feed one returned field of the first loop into the second. Give the loops independent trip counts and unequal seed lengths. Check the inter-loop dependency and incoming operand in Egglog, then compare values and lengths with a CPU reference for both zero-trip paths and multiple trips. Run the public integration fixture through `cargo integration` and the unit gate through scripts/test_units.py. Compare the full integration outcomes by name with the saved 606-case baseline.
 
 The first milestone is step 1. Steps 2–4 establish the Futhark-style storage boundary. Step 5 checks its usefulness beyond the motivating example. Existing TLC ownership, fusion, rectangular views, counted host control and SSA backedges can be reused. General strided layouts, a separate GPUMem syntax tree, CPU backend IRs and additional compiler switches are outside this migration.
 

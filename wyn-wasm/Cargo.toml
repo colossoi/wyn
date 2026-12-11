@@ -24,3 +24,5 @@ getrandom = { version = "0.3.4", features = ["wasm_js"] }
 [profile.release]
 opt-level = "s"
 lto = true
+
+[workspace]

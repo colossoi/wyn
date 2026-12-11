@@ -418,10 +418,8 @@ test `wyn/tests/package_manager_functional.rs` serves as the test binary. It
 copies each fixture to a temporary directory, invokes `CARGO_BIN_EXE_wyn`, and
 checks status plus stable diagnostics, graph output, or lockfile contents.
 
-The convenience scripts `scripts/test_local_packages.sh` and
-`scripts/test_local_packages.ps1` invoke that test binary through Cargo. The
-test scaffold and rules for adding cases are in
-`tests/module-packages/README.md`.
+Run the functional cases with `cargo integration --filter package_manager_functional`.
+See the [fixture guide](../tests/module-packages/README.md) for adding cases.
 
 ## Acceptance criteria for the first complete release
 

@@ -28,7 +28,7 @@ From the repository root:
 
 ```sh
 cargo build -p wyn-analyzer --locked
-python3 scripts/check_analyzer_navigation.py target/debug/wyn-analyzer
+cargo integration --filter navigation::
 ```
 
 The script starts the real server over stdio and creates temporary packages. It

@@ -1163,8 +1163,19 @@ fn compute_semantic_tokens(text: &str) -> Vec<SemanticToken> {
 #[path = "main_tests.rs"]
 mod main_tests;
 
+fn main() {
+    // Like the CLI, the analyzer parses the prelude on startup. The Windows
+    // process main thread has a smaller stack than the compiler requires.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(serve)
+        .expect("spawn language server")
+        .join()
+        .expect("language server panicked");
+}
+
 #[tokio::main]
-async fn main() {
+async fn serve() {
     if std::env::args().any(|a| a == "--verbose" || a == "-v") {
         VERBOSE.store(true, Ordering::Relaxed);
         verbose!("[wyn-analyzer] verbose mode enabled");

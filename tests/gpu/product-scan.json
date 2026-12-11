@@ -1,0 +1,16 @@
+{
+  "product_scan": {
+    "source": "tests/gpu/sources/product_scan.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "product_scan",
+    "sizes": [0, 1, 31, 32, 33, 255, 256, 257, 8193],
+    "args": ["--subgroups"]
+  },
+  "product_scan_fixed": {
+    "source": "tests/compiler/cases/shared_fold_components.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "product_scan_fixed",
+    "sizes": [8193],
+    "args": ["--subgroups", "-O"]
+  }
+}

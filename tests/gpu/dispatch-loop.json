@@ -1,0 +1,58 @@
+{
+  "dispatch_conditional": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "tests/compiler/library/dispatch_loop_products.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "dispatch_conditional"
+  },
+  "dispatch_conditional_runtime": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "tests/compiler/library/dispatch_loop_products.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "dispatch_conditional_runtime"
+  },
+  "dispatch_counted": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "tests/compiler/library/dispatch_loop_products.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "dispatch_counted"
+  },
+  "dispatch_counted_runtime": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "tests/compiler/library/dispatch_loop_products.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "dispatch_counted_runtime"
+  },
+  "dispatch_nested": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "tests/compiler/library/dispatch_loop_products.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "dispatch_nested"
+  },
+  "dispatch_nested_runtime": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "tests/compiler/library/dispatch_loop_products.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "dispatch_nested_runtime"
+  },
+  "dispatch_projected": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "tests/compiler/library/dispatch_loop_products.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "dispatch_projected"
+  },
+  "dispatch_runtime": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "tests/compiler/library/dispatch_loop_products.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "dispatch_runtime"
+  }
+}

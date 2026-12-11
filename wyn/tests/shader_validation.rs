@@ -40,15 +40,23 @@ fn validators_accept_compiled_shaders_and_reject_invalid_output() {
         // Exercise fallback even on machines that have SPIRV-Tools installed.
         support::validate_shader_with(&shader, target, &missing_validator).unwrap();
 
-        #[cfg(unix)]
         if target == "spirv" {
-            use std::os::unix::fs::PermissionsExt;
-            let validator = directory.0.join("rejecting-spirv-val");
-            fs::write(&validator, "#!/bin/sh\necho validation-rejected >&2\nexit 1\n").unwrap();
-            fs::set_permissions(&validator, fs::Permissions::from_mode(0o700)).unwrap();
+            let validator = directory.0.join(format!("validator{}", std::env::consts::EXE_SUFFIX));
+            let built = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/support/validator_stub.rs"
+                ))
+                .arg("-o")
+                .arg(&validator)
+                .status()
+                .unwrap();
+            assert!(built.success());
+            let reject = validator.with_extension("reject");
+            fs::write(&reject, "").unwrap();
             let error = support::validate_shader_with(&shader, target, &validator).unwrap_err();
             assert!(error.contains("validation-rejected"), "{error}");
-            fs::write(&validator, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::remove_file(reject).unwrap();
             support::validate_shader_with(&shader, target, &validator).unwrap();
             let valid_shader = fs::read(&shader).unwrap();
             fs::write(&shader, "").unwrap();
@@ -56,9 +64,13 @@ fn validators_accept_compiled_shaders_and_reject_invalid_output() {
             assert!(error.contains("shader output is empty"), "{error}");
             fs::write(&shader, valid_shader).unwrap();
             // Launch errors other than NotFound must not silently fall back either.
-            fs::set_permissions(&validator, fs::Permissions::from_mode(0o600)).unwrap();
-            let error = support::validate_shader_with(&shader, target, &validator).unwrap_err();
-            assert!(error.contains("could not run spirv-val"), "{error}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&validator, fs::Permissions::from_mode(0o600)).unwrap();
+                let error = support::validate_shader_with(&shader, target, &validator).unwrap_err();
+                assert!(error.contains("could not run spirv-val"), "{error}");
+            }
         }
 
         fs::write(&shader, "invalid shader").unwrap();

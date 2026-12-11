@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "tools/integration-runner",
     "wyn-base",
     "wyn-core",
     "wyn-diagnostics",

@@ -90,24 +90,12 @@ Set `WYN_GPU_PROFILE=1` on a viewer invocation to inspect shader compilation,
 per-pass GPU timestamps and host readback waits directly.
 
 ```bash
-python3 fluid-simulation/test/check_clock.py
-python3 fluid-simulation/test/check.py
-python3 fluid-simulation/test/check_neighbors_step.py
-python3 fluid-simulation/test/spatial_check.py
-python3 fluid-simulation/test/check_linked_neighbors.py
-python3 fluid-simulation/test/check_prepare_order.py
-python3 fluid-simulation/test/check_renderer_path.py
-python3 fluid-simulation/test/check_renderer_production.py
+cargo build --manifest-path extra/viz/Cargo.toml --target-dir extra/target
+cargo integration --gpu --filter fluid_
 python3 fluid-simulation/test/check_build.py
 ```
 
-Builds both shader targets and compares a headless GPU step with a Python
-reference, including interacting particles and collisions at both bounds.
-The checks cover particle count, finite values, bounds, and overflow.
-
-GPU tests need access to the host GPU. Check the selected adapter before
-interpreting performance results.
-
-The checks use this checkout's release compiler and viewer by default. Set
-`WYN` and `VIZ` to test alternate builds (for example, `target/debug/wyn` and
-`extra/viz/target/debug/viz`). Readbacks use the host program's typed results.
+The GPU fixtures build shader targets and compare headless steps with independent
+Rust reference values. They cover particle count, finite values, bounds, and
+overflow. The fixtures use the local GPU adapter. Set `WYN` or `VIZ` to use a
+different compiler or viewer build. Readbacks use the host program's typed results.

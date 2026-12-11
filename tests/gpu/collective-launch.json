@@ -1,0 +1,11 @@
+{
+  "collective_launch": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "tests/gpu/sources/collective_launch.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "collective_launch",
+    "sizes": [0, 1, 31, 32, 33, 255, 256, 257, 8193, 65537],
+    "both_optimization_modes": true
+  }
+}

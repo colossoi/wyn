@@ -34,7 +34,7 @@ harness and reference; the GPU algorithm is entirely Wyn.
 Run from `/home/jonah/wyn`:
 
 ```sh
-python3 fluid-simulation/test/check_batched_traversal.py
+cargo integration --gpu --filter fluid_batched_traversal
 ```
 
 The harness defaults to `target/release/wyn`; set `WYN` to compare another
@@ -89,15 +89,15 @@ checks passed; workspace tests passed 1,645 with 16 ignored. The Bash
 testfile gates passed 124 SPIR-V cases and 123 WGSL cases (one linked-SPIR-V
 helper case skipped by the script). These counts include the local untracked
 `kogepan.wyn` playground shader. The `viz` tests passed 10, native `wyn-wasm`
-tests passed 3, and `scripts/check_wasm.sh` passed. The generated simulator
+tests passed 3, and the browser-target WASM check passed. The generated simulator
 also passed `spirv-val`.
 
 Useful checks (checkout compiler; NVIDIA access required for GPU tests):
 
 ```sh
 RUST_MIN_STACK=16777216 cargo test -p wyn-core --lib
-python3 fluid-simulation/test/check_batched_traversal.py
-python3 fluid-simulation/test/check_linked_neighbors.py
+cargo integration --gpu --filter fluid_batched_traversal
+cargo integration --gpu --filter fluid_linked_neighbors
 ```
 
 `repro_branch_array_layout.wyn` isolates an inferred queue array crossing a

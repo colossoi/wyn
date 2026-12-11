@@ -17,7 +17,7 @@ code-generation counts, not a measured GPU speedup.
 Focused regressions cover analysis/extraction, eager host evaluation, work
 accounting, malformed types, nested and loop-local diamonds, guarded fallbacks,
 multiple results, and floating-point bit preservation. The GPU regression script
-`scripts/test_select_gpu.ps1` compares SPIR-V and WGSL outputs against a CPU
+`cargo integration --gpu --filter gpu::select` compares SPIR-V and WGSL outputs against a CPU
 reference with algebraic optimization on/off and lengths 0, 1, 63, 64, 65, 257.
 All 24 cases pass, including division guarded against zero. Direct compilation
 is checked separately with scalar output because dynamic invocation-local array
@@ -264,7 +264,7 @@ without retaining unnecessary selects.
    `vertex_conditional_is_evaluated_once_for_nested_varyings` to test one shared
    conditional result rather than requiring one `OpSelectionMerge`.
 5. End-to-end gates: relevant crate tests, workspace checks, separate `wyn-wasm`
-   tests, and `scripts/validate_testfiles.ps1` in SPIR-V and WGSL modes. Exercise
+   tests, and `cargo integration --sweep` in SPIR-V and WGSL modes. Exercise
    optimized/unoptimized and scheduled/direct compilation paths. Compare GPU
    results for representative safe conversions and guarded fallback cases.
 6. Measure a fixed local shader corpus, including the existing tinyporto fixture

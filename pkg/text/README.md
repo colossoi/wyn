@@ -130,8 +130,7 @@ the example, as the current Wyn `direct_draw` requires literal counts.
 ```powershell
 node pkg/text/tools/demo.mjs --interactive
 node pkg/text/tools/demo.mjs path/to/output
-node pkg/text/test/check.mjs
-node pkg/text/test/check-slug.mjs
+cargo integration --gpu --filter text_
 ```
 
 The tests execute numerical GPU checks on WGSL and SPIR-V for distance decoding,

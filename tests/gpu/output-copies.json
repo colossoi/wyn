@@ -1,0 +1,30 @@
+{
+  "nested_component_copies": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "tests/compiler/library/nested_component_copies.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "nested_component_copies"
+  },
+  "output_copies": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "tests/compiler/library/output_copies.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "output_copies"
+  },
+  "output_copy_effects": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "tests/compiler/library/output_copy_effects.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "output_copy_effects"
+  },
+  "ranked_view_copies": {
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "source": "tests/compiler/library/ranked_view_copies.wyn",
+    "targets": ["wgsl", "spirv"],
+    "reference": "ranked_view_copies"
+  }
+}
