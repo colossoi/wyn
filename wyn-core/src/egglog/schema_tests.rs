@@ -134,7 +134,7 @@ fn row_loop_storage_is_selected_before_ssa() {
     let repeats = scheduled.stage.0.physical.host_repeats.clone();
     phases::plan_baseline_storage(&mut scheduled).unwrap();
     assert_eq!(scheduled.stage.0.physical.host_repeats, repeats);
-    let baseline = scheduled.graph.get_size("PhysicalLoopFor");
+    let baseline = scheduled.graph.get_size("BaselineLoopFor");
     scheduled
         .graph
         .parse_and_run_program(
@@ -154,33 +154,47 @@ fn row_loop_storage_is_selected_before_ssa() {
         .graph
         .parse_and_run_program(
             None,
-            concat!(include_str!("double_buffer.egg"), "(run double-buffer 1)"),
+            concat!(
+                include_str!("double_buffer.egg"),
+                "(run-schedule inspect-loop-views double-buffer apply-double-buffer)"
+            ),
         )
         .unwrap();
     extract::plan_storage(&mut scheduled.graph, &mut scheduled.stage.0).unwrap();
     let mut planned = scheduled;
-    assert_eq!(planned.graph.get_size("PhysicalLoopFor"), baseline + 3);
+    assert_eq!(planned.graph.get_size("PhysicalLoopFor"), baseline);
     planned
         .graph
         .parse_and_run_program(
             None,
             r#"
-        (check (= (MemoryLoop tree alloc entry merges views writers copies) (PhysicalLoopFor root s))
+        (check (SelectedEntryResult "step_both" root rv outs)
+               (= (MemoryLoop tree pools entry fixed views writers copies before) (BaselineLoopFor root n))
+               (= (MemoryLoop tree pools entry merges views writers copies after) (PhysicalLoopFor root n))
+               (= 2 (set-length before)) (= after (set-empty)))
+        (check (SelectedEntryResult "read_after_writer" root rv outs)
+               (= (MemoryLoop tree pools entry fixed views writers copies before) (BaselineLoopFor root n))
+               (= (MemoryLoop tree pools entry merges views writers copies after) (PhysicalLoopFor root n))
+               (= 2 (set-length before)) (= 1 (set-length after))
+               (MergeParameter n (vec-of 1) seed p back out) (= cur (BlockOf p))
+               (set-contains fixed (Merge cur init cur)) (set-contains merges (Merge cur init spare))
+               (set-contains merges (Merge spare other cur)))
+        (check (= (MemoryLoop tree alloc entry merges views writers copies commits) (PhysicalLoopFor root s))
                (= 2 (set-length entry)) (= 0 (set-length writers)))
-        (check (= (MemoryLoop tree pools entry merges views writers copies) (PhysicalLoopFor root s))
+        (check (= (MemoryLoop tree pools entry merges views writers copies commits) (PhysicalLoopFor root s))
                (set-contains pools (BlockArray arena leaf 6 stride axes))
                (= 2 (set-length writers)) (= 1 (set-length copies))
                (MergeParameter s (vec-of 0) seed0 p0 result out0)
                (MergeParameter s (vec-of 2) seed2 p2 result out2))
-        (check (= (MemoryLoop tree pools entry merges views writers copies) (PhysicalLoopFor root s))
+        (check (= (MemoryLoop tree pools entry merges views writers copies commits) (PhysicalLoopFor root s))
                (= 1 (set-length writers))
                (set-contains copies (CopyView (ViewAt arena (ChooseWord cond l r) dims) dest)))
-        (check (= (MemoryLoop p pools entry merges views (set-of (WriteInto w dest)) copies) (PhysicalLoopFor root n)) (MemoryBackedge n body p incoming seed back rank)
+        (check (= (MemoryLoop p pools entry merges views (set-of (WriteInto w dest)) copies commits) (PhysicalLoopFor root n)) (MemoryBackedge n body p incoming seed back rank)
                (= back (Result (Ev slice) 0)) (FullSliceSite slice) (!= slice w))
-        (check (= (MemoryLoop p pools entry merges views (set-of (WriteInto w dest)) copies) (PhysicalLoopFor root n)) (AllocatedAt reg block w action)
+        (check (= (MemoryLoop p pools entry merges views (set-of (WriteInto w dest)) copies commits) (PhysicalLoopFor root n)) (AllocatedAt reg block w action)
                (= rid (LoopRegionId reg)) (WitnessMember rid m id 1 w) (WitnessSelectedOp m (OperationId (Choose yes no))))
-        (check (= (MemoryLoop p pools entry merges views (set-of (WriteInto w dest)) copies) (PhysicalLoopFor root n)) (DeviceRowLoop root n)
-               (= pools (set-of (BlockArray arena leaf 2 stride axes))) (= dest (ViewAt arena spare axes))
+        (check (= (MemoryLoop p pools entry merges views (set-of (WriteInto w dest)) copies commits) (PhysicalLoopFor root n)) (DeviceRowLoop root n)
+               (= commits (set-empty)) (= pools (set-of (BlockArray arena leaf 2 stride axes))) (= dest (ViewAt arena spare axes))
                (= entry (set-of (CopyInto seed (ViewAt arena (SlotNumber 0) axes))))
                (= merges (set-of (Merge incoming (SlotNumber 0) spare) (Merge spare (SlotNumber 1) incoming)))
                (MemoryBackedge n body p incoming seed back rank) (DeviceAllocation n body block capacity)

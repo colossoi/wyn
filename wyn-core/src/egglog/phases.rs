@@ -224,7 +224,10 @@ pub fn prepare_interfaces(
     plan_baseline_storage(&mut program)?;
     program.graph.parse_and_run_program(
         None,
-        concat!(include_str!("double_buffer.egg"), "(run double-buffer 1)"),
+        concat!(
+            include_str!("double_buffer.egg"),
+            "(run-schedule inspect-loop-views double-buffer apply-double-buffer)"
+        ),
     )?;
     extract::plan_storage(&mut program.graph, &mut program.stage.0)?;
     Ok(program.advance(|stage| InterfacesPrepared(stage.0)))

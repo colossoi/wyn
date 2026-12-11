@@ -108,7 +108,8 @@ pub(super) fn emit(
 ) -> Result<ValueRef, OptimizeError> {
     let src = lowering.src;
     let mut args = scope.operands(src, event.args, b)?;
-    let ("MemoryLoop", [tree, allocs, entry, merges, views, writers, copies]) = src.app(plan)? else {
+    let ("MemoryLoop", [tree, allocs, entry, merges, views, writers, copies, commits]) = src.app(plan)?
+    else {
         return match src.app(plan)? {
             ("ReturnSeed", []) => Ok(args[0]),
             _ => Err(invalid("physical loop")),
@@ -193,14 +194,18 @@ pub(super) fn emit(
             let allocation = (dest.is_some() || lane.is_some()).then_some(site);
             lowering.region_event(body, scope, e, b, dest, allocation, bindings)
         })?;
-        for &copy in src.set(*copies)? {
+        // Snapshot operands and view descriptors while the old parameters are still readable.
+        let next = params.iter().map(|&(_, _, v)| frame.operand(scope, b, v)).collect::<Result<_, _>>()?;
+        let mut transfers = Vec::new();
+        for &copy in src.set(*copies)?.iter().chain(src.set(*commits)?) {
             let ("CopyView", [source, target]) = src.app(copy)? else {
                 return Err(invalid("loop result copy"));
             };
-            let value = frame.view(scope, b, *source)?;
-            frame.view(scope, b, *target)?.copy_from(b, value.data, Some(&value))?;
+            transfers.push((frame.view(scope, b, *source)?, frame.view(scope, b, *target)?));
         }
-        let next = params.iter().map(|&(_, _, v)| frame.operand(scope, b, v)).collect::<Result<_, _>>()?;
+        for (source, target) in transfers {
+            target.copy_from(b, source.data, Some(&source))?;
+        }
         Ok(b.pack(next)?)
     })
 }

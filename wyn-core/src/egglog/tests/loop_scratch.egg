@@ -208,7 +208,18 @@
 (check (ResultView 73 $empty (ViewAt blk (SlotNumber 0) (vec-of (AxisLength $empty 0))))
        (= (I32 0) (ArrayDimension $empty 0))
        (DeviceAllocation 73 $empty-body blk (CapacityProduct (vec-of (I32 8)))))
-(run double-buffer 1)
+; A second parameter viewing the same incoming slot prevents its exchange.
+(let $row-plan (BaselineLoopFor 10 3))
+(rule ((= $row-plan (MemoryLoop tree pools entry merges views writers copies commits))
+       (= (set-of (BindView p current)) views))
+      ((set (BaselineLoopFor 11 3) (MemoryLoop tree pools entry merges
+          (set-insert views (BindView $ys current)) writers copies commits))) :ruleset row-loop-allocations)
+(rule ((= $row-plan (MemoryLoop tree pools entry merges views writers copies commits))
+       (= (set-of (CopyView spare current)) commits))
+      ((set (BaselineLoopFor 12 3) (MemoryLoop tree pools entry merges
+          (set-insert views (BindView $ys spare)) writers copies commits))) :ruleset row-loop-allocations)
+(run row-loop-allocations 1)
+(run-schedule inspect-loop-views double-buffer apply-double-buffer)
 (check (= plan (PhysicalLoopFor 10 3)))
 (check (= plan (PhysicalLoopFor 10 51)))
 (fail (check (= plan (PhysicalLoopFor 10 60))))
@@ -219,3 +230,6 @@
 (fail (check (= plan (PhysicalLoopFor 10 65))))
 (check (= plan (PhysicalLoopFor 10 80)))
 (fail (check (= plan (PhysicalLoopFor 10 81))))
+
+(check (= plan (BaselineLoopFor 11 3)) (= plan (PhysicalLoopFor 11 3)))
+(check (= plan (BaselineLoopFor 12 3)) (= plan (PhysicalLoopFor 12 3)))
