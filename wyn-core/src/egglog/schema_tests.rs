@@ -111,6 +111,10 @@ fn row_loop_storage_is_selected_before_ssa() {
         .parse_and_run_program(
             None,
             r#"
+        (check (SelectedEntryResult "dependent_loops" root rv outs)
+               (= (CountedRepeat s t idx acc body fields) (HostRepeatFor root a))
+               (= (CountedRepeat r u j p b (vec-of (Merge k x v) (Merge l y w))) (HostRepeatFor root c))
+               (!= a c) (= x (ReturnedField s 0)) (= y (ReturnedField s 1)))
         (check (SelectedEntryResult "independent_loops" root rv outs) (= one (HostRepeatFor root a)) (= two (HostRepeatFor root b)) (!= a b))
         (check (= (CountedRepeat s trips idx acc body fields) (HostRepeatFor root loop-id))
                (= fields (vec-of (Merge a xs u) (Merge b ys v)))
@@ -130,13 +134,13 @@ fn row_loop_storage_is_selected_before_ssa() {
     let repeats = scheduled.stage.0.physical.host_repeats.clone();
     phases::plan_baseline_storage(&mut scheduled).unwrap();
     assert_eq!(scheduled.stage.0.physical.host_repeats, repeats);
-    assert!(scheduled.graph.get_function("DoubleBufferRow").is_none());
+    let baseline = scheduled.graph.get_size("PhysicalLoopFor");
     scheduled
         .graph
         .parse_and_run_program(
             None,
             r#"
-        (check (DeviceRowLoop outer site step n) (MemoryBackedge n body p incoming seed back rank)
+        (check (DeviceRowLoop root n) (MemoryBackedge n body p incoming seed back rank)
                (DeviceAllocation n body block cap) (ResultView n back (ViewAt block (SlotNumber 0) dims)))
         (check (ArrayField n p seed forwarded out arena) (ArrayField n forwarded s b o arena)
                (ResultView n forwarded (ViewAt arena (BlockOf forwarded) dims)))
@@ -155,8 +159,7 @@ fn row_loop_storage_is_selected_before_ssa() {
         .unwrap();
     extract::plan_storage(&mut scheduled.graph, &mut scheduled.stage.0).unwrap();
     let mut planned = scheduled;
-    assert_eq!(planned.graph.get_size("DoubleBufferRow"), 3);
-    assert_eq!(planned.stage.0.physical.double_buffer_rows.len(), 3);
+    assert_eq!(planned.graph.get_size("PhysicalLoopFor"), baseline + 3);
     planned
         .graph
         .parse_and_run_program(
@@ -172,11 +175,14 @@ fn row_loop_storage_is_selected_before_ssa() {
         (check (= (MemoryLoop tree pools entry merges views writers copies) (PhysicalLoopFor root s))
                (= 1 (set-length writers))
                (set-contains copies (CopyView (ViewAt arena (ChooseWord cond l r) dims) dest)))
-        (check (DoubleBufferRow outer site step n w) (MemoryBackedge n body p incoming seed back rank)
+        (check (= (MemoryLoop p pools entry merges views (set-of (WriteInto w dest)) copies) (PhysicalLoopFor root n)) (MemoryBackedge n body p incoming seed back rank)
                (= back (Result (Ev slice) 0)) (FullSliceSite slice) (!= slice w))
-        (check (DoubleBufferRow outer site step n w) (AllocatedAt reg block w action)
+        (check (= (MemoryLoop p pools entry merges views (set-of (WriteInto w dest)) copies) (PhysicalLoopFor root n)) (AllocatedAt reg block w action)
                (= rid (LoopRegionId reg)) (WitnessMember rid m id 1 w) (WitnessSelectedOp m (OperationId (Choose yes no))))
-        (check (DoubleBufferRow outer site step n w) (DeviceRowLoop outer site step n)
+        (check (= (MemoryLoop p pools entry merges views (set-of (WriteInto w dest)) copies) (PhysicalLoopFor root n)) (DeviceRowLoop root n)
+               (= pools (set-of (BlockArray arena leaf 2 stride axes))) (= dest (ViewAt arena spare axes))
+               (= entry (set-of (CopyInto seed (ViewAt arena (SlotNumber 0) axes))))
+               (= merges (set-of (Merge incoming (SlotNumber 0) spare) (Merge spare (SlotNumber 1) incoming)))
                (MemoryBackedge n body p incoming seed back rank) (DeviceAllocation n body block capacity)
                (ResultView n back (ViewAt block (SlotNumber 0) dims)))
     "#,

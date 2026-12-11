@@ -13,9 +13,13 @@
       ((EntryRepeat root s trips acc idx body) (set (CoveredSites root) (set-empty))) :ruleset host-repeats)
 
 (relation DispatchOperand (i64 Expr))
+(relation RepeatSeed (i64 Expr))
+(rule ((EntryRepeat root s trips acc idx body) (SelectedArrayField s p seed back out leaf 1)
+       (= seed (Param arg ty)) (StorageShaderParameter arg))
+      ((RepeatSeed root seed)) :ruleset host-repeats)
 (rule ((EntryRepeat root s trips acc idx body) (= rid (LoopRegionId body))
-       (SelectedArrayField s p seed back out leaf 1) (= seed (Param arg ty)) (StorageShaderParameter arg))
-      ((DispatchOperand rid p) (DispatchOperand root out)) :ruleset host-repeats)
+       (SelectedArrayField s p seed back out leaf 1) (RepeatSeed root seed))
+      ((DispatchOperand rid p)) :ruleset host-repeats)
 (relation RepeatDispatch (i64 i64 Expr Expr i64))
 (rule ((WitnessMember rid member id 1 w)
        (WitnessSelectedOp member op) (= op (OperationId writer))
@@ -29,7 +33,7 @@
 (rule ((EntryRepeat root s trips acc idx body)) ((set (HostCarryPrefix s 0) (vec-empty))) :ruleset host-repeats)
 (rule ((EntryRepeat root s trips acc idx body) (= carries (HostCarryPrefix s i))
        (MergeParameter s (vec-of i) seed p back out) (SelectedArrayField s p seed back out leaf 1)
-       (= seed (Param arg ty)) (StorageShaderParameter arg) (DispatchOperand (LoopRegionId body) back))
+       (RepeatSeed root seed) (DispatchOperand (LoopRegionId body) back))
       ((set (HostCarryPrefix s (+ i 1)) (vec-push carries (Merge p seed back)))) :ruleset host-repeats)
 ; Complete the loop's own schedule before binding any consumer of its results.
 (function ScheduledRepeat (i64) HostRepeat :no-merge)
@@ -38,6 +42,8 @@
        (= (CoveredSites rid) (WitnessSites rid)))
       ((set (ScheduledRepeat s) (CountedRepeat (Result (Ev s) 0) trips idx (Param sym t) body carries))) :ruleset host-repeats)
 
+(rule ((EntryRepeat root s trips acc idx body) (= plan (ScheduledRepeat s)) (SelectedArrayField s p seed back out leaf 1))
+      ((RepeatSeed root out) (DispatchOperand root out)) :ruleset host-repeats)
 (rule ((EntryRepeat root s trips acc idx body) (= plan (ScheduledRepeat s)) (WitnessMember root m id 1 s))
       ((set (CoveredSites root) (set-of id))) :ruleset host-repeats)
 (relation RepeatOutputs (i64 i64))

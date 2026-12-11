@@ -806,8 +806,11 @@ impl TraversalLowering<'_, '_> {
         if let Some(&buffers) = src.physical.loop_storage.get(&(e.op, site)) {
             return super::array_loop::lower(self, buffers, e, scope, b, bindings);
         }
-        let key = (body, e.op, site, destination.is_some());
+        let key = (body, e.op, site, destination.is_some() || allocation.is_some());
         let Some(&action) = src.physical.region_actions.get(&key) else {
+            if let Some(dest) = destination.filter(|_| allocation == Some(site)) {
+                return self.write_event(scope, b, e, dest, bindings);
+            }
             return scope.event(src, e, b);
         };
         let action = src.app(action)?;
@@ -843,7 +846,7 @@ impl TraversalLowering<'_, '_> {
         super::bind_results(scope, b, &targets, views)
     }
 
-    pub(super) fn write_event(
+    fn write_event(
         &self,
         scope: &mut ScalarScope,
         b: &mut FuncBuilder,
@@ -1044,11 +1047,15 @@ impl TraversalLowering<'_, '_> {
                         let (mut child, body) = values.bind_callback(src, b, f, args)?;
                         let result = child.region_with(src, body, b, |scope, e, b| {
                             let inner = event_number(src.dag, e.id)?;
-                            if let Some(&writer) =
-                                src.physical.double_buffer_rows.get(&(op, site, i, inner))
-                            {
-                                return super::array_loop::double_buffer_row(
-                                    self, e, scope, b, bindings, &domain, index, &row.shape, writer,
+                            if let Some(&plan) = src.physical.memory_loops.get(&(body, inner)) {
+                                return super::memory_loop::emit(
+                                    self,
+                                    plan,
+                                    e,
+                                    scope,
+                                    b,
+                                    bindings,
+                                    Some((&domain, index)),
                                 );
                             }
                             self.region_event(

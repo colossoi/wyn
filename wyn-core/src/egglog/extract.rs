@@ -111,7 +111,6 @@ pub(super) struct PhysicalPlan {
     pub(super) returned_fields: LookupMap<TermId, std::collections::BTreeMap<usize, TermId>>,
     pub(super) column_paths: LookupMap<(TermId, usize), Vec<usize>>,
     pub(super) direct_rows: LookupMap<(TermId, i64, usize), usize>,
-    pub(super) double_buffer_rows: LookupMap<(TermId, i64, usize, i64), i64>,
     pub(super) branch_destinations: LookupMap<(TermId, i64), TermId>,
     pub(super) allocation_tails: LookupMap<(i64, usize, usize), TermId>,
     pub(super) reused_partials: LookupMap<i64, i64>,
@@ -561,12 +560,6 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     }
     for ([op, s, step], f) in mappings(graph, "DirectRowField")? {
         plan.direct_rows.insert((extract(op, op_sort.clone())?, num(s), index(f)?), index(step)?);
-    }
-    for [op, s, step, inner, writer] in facts(graph, "DoubleBufferRow")? {
-        plan.double_buffer_rows.insert(
-            (extract(op, op_sort.clone())?, num(s), index(step)?, num(inner)),
-            num(writer),
-        );
     }
     for ([op, s], axes) in mappings(graph, "BranchShape")? {
         plan.branch_destinations.insert(

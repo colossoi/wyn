@@ -129,6 +129,11 @@ def check_loop_selection(directory, shader):
             inputs, counts = {'xs': xs, 'ys': ys}, {'trips': trips}
             check('previous_indexed', inputs, counts, [a, b])
             check('previous_only', inputs, counts, [a])
+            for second in (0, 1, 2, 3):
+                u, v = a, b
+                for j in range(second):
+                    u, v = v, [x-j-2 for x in u]
+                check('dependent_loops', inputs, {'first': trips, 'second': second}, [u, v])
             prior = ys if trips <= 0 else [v-trips+1 for v in xs]
             check('independent_loops', inputs, counts, [a, prior])
             check('after_previous', inputs, counts, [[2*v for v in a]])

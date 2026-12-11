@@ -38,12 +38,10 @@ struct Stages<'a> {
     next: &'a mut u32,
     ids: &'a mut wyn_base::IdSource<EntryId>,
 }
-impl Stages<'_> {
-    fn buffer(&self, term: TermId) -> Result<&Buffer, OptimizeError> {
-        match self.values.get(&term).map(Vec::as_slice) {
-            Some([buffer]) => Ok(buffer),
-            _ => Err(invalid("scheduled array operand")),
-        }
+fn buffer(values: &LookupMap<TermId, Vec<Buffer>>, term: TermId) -> Result<&Buffer, OptimizeError> {
+    match values.get(&term).map(Vec::as_slice) {
+        Some([buffer]) => Ok(buffer),
+        _ => Err(invalid("scheduled array operand")),
     }
 }
 
@@ -88,7 +86,7 @@ pub(super) fn lower(
         let ("AxisLength", [input, _]) = src.app(axis)? else {
             return Err(invalid("dispatch axis"));
         };
-        let width = stages.buffer(*input)?.length.clone();
+        let width = buffer(&stages.values, *input)?.length.clone();
         let shader = format!("{name}_stage_{}", stages.phases.len());
         let stage = execution.stage(&shader, owner, execution.grid(|_| Ok(width.clone()))?);
         let dimensions = Default::default();
@@ -162,18 +160,30 @@ pub(super) fn lower(
             let ("Merge", [param, seed, back]) = src.app(field)? else {
                 return Err(invalid("carried buffer"));
             };
-            let ("Param", [symbol, _]) = src.app(*seed)? else {
-                return Err(invalid("loop seed parameter"));
+            let (initial, element, seed_length) = match src.app(*seed)? {
+                ("Param", [symbol, _]) => {
+                    let sym = src.symbol(*symbol)?;
+                    let i = params
+                        .iter()
+                        .position(|(id, _)| *id == sym)
+                        .ok_or_else(|| invalid("entry parameter"))?;
+                    (
+                        inputs[i].storage_binding().ok_or_else(|| invalid("loop seed binding"))?,
+                        rectangular_axes(&params[i].1).1,
+                        input_axes[i][0].clone(),
+                    )
+                }
+                _ => {
+                    let value = buffer(&stages.values, *seed)?;
+                    (
+                        value.storage.binding,
+                        &value.storage.elem_ty,
+                        value.length.clone(),
+                    )
+                }
             };
-            let sym = src.symbol(*symbol)?;
-            let i =
-                params.iter().position(|(id, _)| *id == sym).ok_or_else(|| invalid("entry parameter"))?;
-            let initial = inputs[i].storage_binding().ok_or_else(|| invalid("loop seed binding"))?;
-            let storage = bindings.reserve_buffer(
-                ScalarExpr::U32(1),
-                rectangular_axes(&params[i].1).1,
-                InitialContents::Uninitialized,
-            )?;
+            let storage =
+                bindings.reserve_buffer(ScalarExpr::U32(1), element, InitialContents::Uninitialized)?;
             let length = ScalarExpr::Field {
                 tuple: Box::new(ScalarExpr::Local(shape_name.clone())),
                 index: seeds.len(),
@@ -183,7 +193,7 @@ pub(super) fn lower(
             state_fields.push(buffer.clone());
             stages.values.insert(*param, vec![buffer]);
             fields_in_order.push((*param, initial, *back, out));
-            seeds.push(input_axes[i][0].clone());
+            seeds.push(seed_length);
         }
         let declarations = bindings.finish();
         stages.phases.push(StageBuilder::new(inputs).finish(
@@ -200,8 +210,8 @@ pub(super) fn lower(
         let mut next_lengths = Vec::new();
         let mut carried = Vec::new();
         for &(param, initial, back, out) in &fields_in_order {
-            let current = stages.buffer(param)?.clone();
-            let next = stages.buffer(back)?;
+            let current = buffer(&stages.values, param)?.clone();
+            let next = buffer(&stages.values, back)?;
             next_lengths.push(next.length.clone());
             carried.push(LoopCarry {
                 binding: current.storage.binding.into(),
@@ -240,7 +250,7 @@ pub(super) fn lower(
     let mut joins = Vec::new();
     for (i, target) in targets.iter().enumerate() {
         let value = src.physical.field(returned, i, targets.len())?;
-        let buffer = stages.buffer(value)?;
+        let buffer = buffer(&stages.values, value)?;
         joins.push((target.binding()?.into(), buffer.source()));
         outputs.push(shaped_output(
             src,

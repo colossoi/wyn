@@ -104,6 +104,7 @@ pub(super) fn emit(
     scope: &mut ScalarScope,
     b: &mut FuncBuilder,
     bindings: &BindingAllocator<'_>,
+    lane: Option<(&Dimension, ValueRef)>,
 ) -> Result<ValueRef, OptimizeError> {
     let src = lowering.src;
     let mut args = scope.operands(src, event.args, b)?;
@@ -113,6 +114,13 @@ pub(super) fn emit(
             _ => Err(invalid("physical loop")),
         };
     };
+    if lane.is_some() {
+        let seed = src.vector(event.args)?[0];
+        let shape =
+            Shape::operand(src, scope, b, seed, args[0])?.ok_or_else(|| invalid("row seed shape"))?;
+        scope.substitutions.insert(seed, args[0]);
+        scope.arrays.insert(args[0], shape.view(args[0]));
+    }
     let mut frame = Frame {
         src,
         allocations: LookupMap::default(),
@@ -126,21 +134,23 @@ pub(super) fn emit(
         let cap = scope.loop_capacity(src, b, None, *stride)?;
         let stride = bindings.dimension(b, cap)?;
         let size = Shape::new(Dimension::fixed(count), vec![stride.clone()]);
+        let size = match lane {
+            Some((rows, _)) => Shape::new(rows.clone(), size.axes().to_vec()),
+            None => size,
+        };
         let binding = bindings.intermediate(&size, &leaf, crate::host::InitialContents::Uninitialized)?;
         let length = size.cells(b)?;
+        let data = b.storage_view(binding, &leaf, length)?;
+        let data = match lane {
+            Some((_, index)) => size.view(data).row(b, index)?.ok_or_else(|| invalid("lane storage"))?.data,
+            None => data,
+        };
         let bounds = src
             .vector(*axes)?
             .iter()
             .map(|&axis| scope.loop_capacity(src, b, None, axis))
             .collect::<Result<_, _>>()?;
-        frame.allocations.insert(
-            *key,
-            Allocation {
-                data: b.storage_view(binding, &leaf, length)?,
-                stride,
-                bounds,
-            },
-        );
+        frame.allocations.insert(*key, Allocation { data, stride, bounds });
     }
     frame.copies(scope, b, *entry)?;
     let params = src
@@ -176,11 +186,12 @@ pub(super) fn emit(
             };
             destinations.insert(src.number(*site)?, frame.view(scope, b, *term)?);
         }
-        scope.region_with(src, body, b, |scope, e, b| {
-            match destinations.get(&event_number(src.dag, e.id)?) {
-                Some(view) => lowering.write_event(scope, b, e, Destination::Row(view), bindings),
-                None => lowering.region_event(body, scope, e, b, None, None, bindings),
-            }
+        scope.region_events(src, body, b, |scope, e, b| {
+            let site = event_number(src.dag, e.id)?;
+            let dest = destinations.get(&site).map(Destination::Row);
+            // A row is materialized into caller-owned storage, including when this event is a temporary.
+            let allocation = (dest.is_some() || lane.is_some()).then_some(site);
+            lowering.region_event(body, scope, e, b, dest, allocation, bindings)
         })?;
         for &copy in src.set(*copies)? {
             let ("CopyView", [source, target]) = src.app(copy)? else {

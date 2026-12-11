@@ -128,6 +128,8 @@
       ((LoopRegion body) (LoopBodyResult ret)) :ruleset lane-independence)
 (rule ((LoopRegion body) (ActiveRegionMember body e) (= e (Eval id op args ts)))
       ((LaunchOperation op)) :ruleset lane-independence)
+(rule ((ShapeCallbackBody f ps callback) (ReturnedArrayEvent callback ret op) (LoopBodyOf op binder body))
+      ((LoopRegion callback)) :ruleset lane-independence)
 ; Entry storage planning uses these identities to follow only the selected body.
 (rule ((ComputeEntryRegion name r) (= r (RegionDef es os ret)))
       ((LoopRegion r) (LoopBodyResult ret)) :ruleset lane-independence)

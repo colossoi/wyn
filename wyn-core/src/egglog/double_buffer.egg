@@ -1,9 +1,14 @@
 (ruleset double-buffer)
-(relation DoubleBufferRow (Operation i64 i64 i64 i64))
 ; Seed capacity and host-computable bounds are outside the loop. For contiguous
 ; zero-offset views, invariant live axes also prove every row-major stride invariant.
-(rule ((DeviceRowLoop outer site step n) (MemoryBackedge n body p incoming seed back rank)
+(rule ((DeviceRowLoop root n) (= t (TypeOf p)) (RectangularLeaf t leaf) (= axes (AxisOperands seed rank)) (MemoryBackedge n body p incoming seed back rank)
        (= (BlockParameters n incoming) (set-of p)) (ResultView n back (ViewAt block (SlotNumber 0) dims))
        (= dims (AxisOperands back rank)) (InvariantAxes n rank)
        (= block (BlockOf (Result (Ev writer) 0))) (DeviceAllocation n body block capacity) (InvariantAllocationSize n capacity))
-      ((DoubleBufferRow outer site step n writer)) :ruleset double-buffer)
+      ((let arena (LoopArena n leaf rank)) (let spare (OutputBlock p))
+       (set (PhysicalLoopFor root n)
+            (MemoryLoop p (set-of (BlockArray arena leaf 2 (ViewCellsCapacity seed) axes))
+                (set-of (CopyInto seed (ViewAt arena (SlotNumber 0) axes)))
+                (set-of (Merge incoming (SlotNumber 0) spare) (Merge spare (SlotNumber 1) incoming))
+                (set-of (BindView p (ViewAt arena incoming axes)))
+                (set-of (WriteInto writer (ViewAt arena spare axes))) (set-empty)))) :ruleset double-buffer)

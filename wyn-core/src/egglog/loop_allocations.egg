@@ -28,7 +28,7 @@
 (relation MemoryBackedge (i64 Region Expr Expr Expr Expr i64))
 (rule ((LoopState n binder body seed back) (= binder (Bind s t)) (RegularArrayType t) (CollectionRank t rank)
        (= rid (LoopRegionId body)) (WitnessRegionResult rid (LoopReturnId back)))
-      ((let p (Param s t)) (AssignedBlock body p (BlockOf p)) (NeedsAxes back rank)
+      ((let p (Param s t)) (AssignedBlock body p (BlockOf p)) (NeedsAxes back rank) (NeedsAxes seed rank)
        (MemoryBackedge n body p (BlockOf p) seed back rank)) :ruleset row-loop-allocations)
 (rule ((LoopState n (Bind s t) body seed back) (CollectionRank t rank) (AssignedBlock body back block) (= dims (AxisOperands back rank)))
       ((ResultView n back (ViewAt block (SlotNumber 0) dims))) :ruleset row-loop-allocations)
@@ -49,12 +49,12 @@
        (= arena (LoopArena n leaf rank))) ((ResultView n back (ViewAt arena offset dims))) :ruleset row-loop-allocations)
 
 ; Row lowering supplies a disjoint rectangle per logical lane, even in a serial dispatch.
-(relation DeviceRowLoop (Operation i64 i64 i64))
+(relation DeviceRowLoop (i64 i64))
 (rule ((WitnessStageRoot root) (WitnessMember root m id arity site)
        (WitnessSelectedOp m (OperationId outer)) (= field (DirectRowField outer site step))
        (= outer (Screma w xs steps states pubs)) (= (InvokeLane (FullDomain) f refs) (vec-get steps step))
-       (ShapeCallbackBody f ps callback) (ReturnedArrayEvent callback (Result (Ev n) 0) op) (LoopBodyOf op binder body))
-      ((DeviceRowLoop outer site step n)) :ruleset row-loop-allocations)
+       (ShapeCallbackBody f ps callback) (= root-id (LoopRegionId callback)) (ReturnedArrayEvent callback (Result (Ev n) 0) op) (LoopBodyOf op binder body))
+      ((DeviceRowLoop root-id n)) :ruleset row-loop-allocations)
 
 (rule ((MemoryBackedge n body p incoming seed back rank) (= bounds (BoundPrefix (Result (Ev n) 0) rank)))
       ((InvariantAllocationSize n (CapacityProduct bounds))) :ruleset row-loop-allocations)

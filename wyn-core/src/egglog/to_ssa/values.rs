@@ -413,7 +413,7 @@ impl<'a> ScalarScope<'a> {
                     .shape
                     .leaf_capacity()
             }
-            ("ViewAxisCapacity", [a, d]) => {
+            ("ViewAxisCapacity" | "AxisLength", [a, d]) => {
                 let value = self.value(src, *a, b)?;
                 let view = self.arrays.get(&value).ok_or_else(|| invalid("loop capacity input"))?;
                 capacity(&view.shape, src.usize(*d)?)

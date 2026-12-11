@@ -23,6 +23,9 @@
 --! [[host]]
 --! entry = "independent_loops"
 --! calls = { "dotimes" = 2, "gpu-dispatch" = 2 }
+--! [[host]]
+--! entry = "dependent_loops"
+--! calls = { "dotimes" = 2, "gpu-dispatch" = 2 }
 
 entry alternate(xs:[]i32, ys:[]i32, trips:i32) ([]i32,[]i32) =
     loop (a,b) = (xs,ys) for i < trips do
@@ -80,3 +83,7 @@ entry independent_loops(xs:[]i32, ys:[]i32, trips:i32) ([]i32, []i32) =
     let (x,_) = loop (_a,b) = (xs,ys) for i < trips do (b,map(|v| v+i+1,b)) in
     let (_,y) = loop (a,_b) = (xs,ys) for _i < trips do (map(|v| v-1,a),a) in
     (x,y)
+
+entry dependent_loops(xs:[]i32, ys:[]i32, first:i32, second:i32) ([]i32, []i32) =
+    let (x,y) = loop (_a,b) = (xs,ys) for i < first do (b,map(|v| v+i+1,b)) in
+    loop (a,b) = (x,y) for i < second do (b,map(|v| v-i-2,a))

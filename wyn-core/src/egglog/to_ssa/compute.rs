@@ -584,7 +584,8 @@ pub(super) fn lower(
                 scalars.substitutions.insert(term, bindings.upload(builder, &src.ty(ty)?, value)?);
             }
             if let Some(&plan) = src.physical.memory_loops.get(&(region, site)) {
-                let value = memory_loop::emit(&lowering, plan, event, &mut scalars, builder, &bindings)?;
+                let value =
+                    memory_loop::emit(&lowering, plan, event, &mut scalars, builder, &bindings, None)?;
                 scalars.results.insert(site, value);
                 continue;
             }
