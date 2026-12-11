@@ -12,12 +12,29 @@ use crate::{BindingRef, LookupMap, LookupSet, ResourceAccess, SymbolId};
 use egglog_engine::{Term, TermId};
 use spirv::BuiltIn;
 
+pub(super) fn visit_operands(
+    src: &Decode,
+    roots: &[TermId],
+    mut bound: impl FnMut(TermId) -> Result<bool, OptimizeError>,
+) -> Result<(), OptimizeError> {
+    let mut seen = LookupSet::default();
+    let mut work = roots.to_vec();
+    while let Some(id) = work.pop() {
+        if seen.insert(id) && !bound(id)? {
+            if let Term::App(_, args) = src.dag.get(id) {
+                work.extend(args);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn bind_inputs(
     src: &Decode<'_>,
     builder: &mut FuncBuilder,
     inputs: &[EntryInput],
     params: &[(SymbolId, Type)],
-    body: TermId,
+    roots: &[TermId],
 ) -> Result<
     (
         LookupMap<SymbolId, ValueRef>,
@@ -29,19 +46,15 @@ pub(super) fn bind_inputs(
         return Err(invalid("entry parameter arity"));
     }
     let mut referenced = LookupSet::default();
-    let mut seen = LookupSet::default();
-    let mut work = vec![body];
-    while let Some(id) = work.pop() {
-        if seen.insert(id) {
-            if let Term::App(head, children) = src.dag.get(id) {
-                if let ("Param", [sym, _]) = (head.as_str(), children.as_slice()) {
-                    referenced.insert(src.symbol(*sym)?);
-                } else {
-                    work.extend(children.iter().copied());
-                }
+    visit_operands(src, roots, |id| {
+        if let Term::App(head, args) = src.dag.get(id) {
+            if let ("Param", [sym, _]) = (head.as_str(), args.as_slice()) {
+                referenced.insert(src.symbol(*sym)?);
+                return Ok(true);
             }
         }
-    }
+        Ok(false)
+    })?;
     let mut locals = LookupMap::default();
     for (i, ((sym, logical), input)) in params.iter().zip(inputs).enumerate() {
         if !referenced.contains(sym) {
@@ -191,7 +204,7 @@ pub(super) fn input_axis(
     term: TermId,
     binding: BindingRef,
 ) -> Result<crate::host::ScalarExpr, OptimizeError> {
-    use crate::host::{ScalarExpr, ScalarSource};
+    use crate::host::ScalarExpr;
     match src.app(term)? {
         ("I32", [n]) => Ok(ScalarExpr::U32(src.u32(*n)?)),
         ("BufferRows", [_, stride]) => Ok(crate::interface::array_layout::buffer_length(
@@ -199,10 +212,7 @@ pub(super) fn input_axis(
             src.u32(*stride)?,
         )),
         ("CallerDimension", [_, axis, ds, stride]) => Ok(ScalarExpr::InputDimension {
-            source: ScalarSource::Binding {
-                set: binding.set,
-                binding: binding.binding,
-            },
+            source: binding.into(),
             axis: src.usize(*axis)?,
             stride: src.u32(*stride)?,
             dimensions: src

@@ -345,7 +345,7 @@ impl<'a> ScalarScope<'a> {
                 return Ok(result);
             }
             (("ForRange" | "WhileLoop", _), _) => {
-                return self.lower_loop(src, b, event, &args, None, None, |scope, body, b| {
+                return self.lower_loop(src, b, event, &args, None, None, |scope, body, b, _| {
                     scope.region(src, body, b)
                 });
             }
@@ -424,7 +424,7 @@ impl<'a> ScalarScope<'a> {
         args: &[ValueRef],
         reserved: Option<&super::compute::Shape>,
         unpack: Option<&dyn Fn(&mut Self, &mut FuncBuilder, ValueRef) -> Result<ValueRef, OptimizeError>>,
-        step: impl FnOnce(&mut Self, TermId, &mut FuncBuilder) -> Result<ValueRef, OptimizeError>,
+        step: impl FnOnce(&mut Self, TermId, &mut FuncBuilder, ValueRef) -> Result<ValueRef, OptimizeError>,
     ) -> Result<ValueRef, OptimizeError> {
         let site = event_number(src.dag, event.id)?;
         let (binder, init, body, condition) = match (src.app(event.op)?, args) {
@@ -572,7 +572,7 @@ impl<'a> ScalarScope<'a> {
             _ => return Err(invalid("scalar loop condition")),
         };
         blocks.enter_body(b, cond)?;
-        let next = step(&mut scope, body, b)?;
+        let next = step(&mut scope, body, b, state)?;
         blocks.enter_continuing(b)?;
         let mut back = vec![next];
         if let Some(i) = index {

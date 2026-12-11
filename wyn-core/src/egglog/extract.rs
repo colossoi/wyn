@@ -74,8 +74,16 @@ pub(super) struct TileSchedule {
     pub(super) passes: Vec<(TilePass, TileGrid)>,
     pub(super) private_initializer: Option<i64>,
 }
+
+pub(super) struct RepeatDispatch {
+    pub(super) execution: StageExecution,
+    pub(super) result: TermId,
+}
+
 #[derive(Default)]
 pub(super) struct PhysicalPlan {
+    pub(super) host_repeats: LookupMap<TermId, LookupMap<i64, TermId>>,
+    pub(super) repeat_dispatches: LookupMap<(TermId, i64), RepeatDispatch>,
     pub(super) view_entries: LookupSet<String>,
     pub(super) compute_outputs: LookupMap<String, TermId>,
     pub(super) host_captures: LookupMap<i64, Vec<(usize, TermId, TermId, TermId)>>,
@@ -103,6 +111,7 @@ pub(super) struct PhysicalPlan {
     pub(super) returned_fields: LookupMap<TermId, std::collections::BTreeMap<usize, TermId>>,
     pub(super) column_paths: LookupMap<(TermId, usize), Vec<usize>>,
     pub(super) direct_rows: LookupMap<(TermId, i64, usize), usize>,
+    pub(super) double_buffer_rows: LookupSet<(TermId, i64, usize, i64)>,
     pub(super) branch_destinations: LookupMap<(TermId, i64), TermId>,
     pub(super) allocation_tails: LookupMap<(i64, usize, usize), TermId>,
     pub(super) reused_partials: LookupMap<i64, i64>,
@@ -322,6 +331,39 @@ pub(super) fn select_schedule(
         plan.schedules.get_mut(&index(r)?).ok_or_else(|| invalid("writer region"))?.returned_writer =
             Some(index(site)?);
     }
+    if graph.get_size("RepeatDispatch") != 0 || graph.get_size("HostRepeatFor") != 0 {
+        let expr_sort = graph.get_sort_by_name("Expr").ok_or_else(|| invalid("expression"))?;
+        let repeat_sort = graph.get_sort_by_name("HostRepeat").ok_or_else(|| invalid("host repeat"))?;
+        let extractor = Extractor::compute_costs_from_rootsorts(
+            Some(vec![repeat_sort.clone(), expr_sort.clone()]),
+            graph,
+            TreeAdditiveCostModel::default(),
+        );
+        let mut extract = |v, sort| {
+            extractor
+                .extract_best_with_sort(graph, &mut dag, v, sort)
+                .map(|(_, id)| id)
+                .ok_or_else(|| invalid("repeat schedule operand"))
+        };
+        for ([root, site], repeat) in mappings(graph, "HostRepeatFor")? {
+            plan.host_repeats.entry(index(root)?).or_default().insert(
+                graph.value_to_base::<i64>(site),
+                extract(repeat, repeat_sort.clone())?,
+            );
+        }
+        for [region, site, result, width, lanes] in facts(graph, "RepeatDispatch")? {
+            plan.repeat_dispatches.insert(
+                (index(region)?, graph.value_to_base::<i64>(site)),
+                RepeatDispatch {
+                    execution: StageExecution::GridStride {
+                        width: extract(width, expr_sort.clone())?,
+                        lanes: u32::try_from(index(lanes)?).map_err(|_| invalid("workgroup size"))?,
+                    },
+                    result: extract(result, expr_sort.clone())?,
+                },
+            );
+        }
+    }
     Ok(Extracted {
         entries,
         definitions,
@@ -519,6 +561,9 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     }
     for ([op, s, step], f) in mappings(graph, "DirectRowField")? {
         plan.direct_rows.insert((extract(op, op_sort.clone())?, num(s), index(f)?), index(step)?);
+    }
+    for [op, s, step, inner] in facts(graph, "DoubleBufferRow")? {
+        plan.double_buffer_rows.insert((extract(op, op_sort.clone())?, num(s), index(step)?, num(inner)));
     }
     for ([op, s], axes) in mappings(graph, "BranchShape")? {
         plan.branch_destinations.insert(

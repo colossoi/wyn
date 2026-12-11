@@ -89,16 +89,16 @@ impl<'a> BindingAllocator<'a> {
         )?))
     }
 
-    fn allocate(
+    fn reserve(
         &self,
         purpose: &str,
         element: &Type,
         length: BufferLen,
         initial_contents: InitialContents,
-    ) -> Result<BindingRef, OptimizeError> {
+    ) -> Result<StorageBindingDecl, OptimizeError> {
         let binding = BindingRef::new(AUTO_STORAGE_SET, self.next.get());
         self.next.set(binding.binding.checked_add(1).ok_or_else(|| invalid("available storage binding"))?);
-        self.declarations.borrow_mut().push(StorageBindingDecl {
+        Ok(StorageBindingDecl {
             binding,
             role: StorageRole::Intermediate,
             elem_ty: storage_value_type(element),
@@ -107,8 +107,7 @@ impl<'a> BindingAllocator<'a> {
                 logical_resource: format!("{}_{purpose}_{}", self.stage, binding.binding),
                 length,
             },
-        });
-        Ok(binding)
+        })
     }
 
     pub(super) fn intermediate(
@@ -117,10 +116,25 @@ impl<'a> BindingAllocator<'a> {
         element: &Type,
         contents: InitialContents,
     ) -> Result<BindingRef, OptimizeError> {
-        self.allocate(
+        Ok(self.declare(self.reserve_buffer(shape.leaf_capacity()?, element, contents)?))
+    }
+
+    pub(super) fn declare(&self, decl: StorageBindingDecl) -> BindingRef {
+        let binding = decl.binding;
+        self.declarations.borrow_mut().push(decl);
+        binding
+    }
+
+    pub(super) fn reserve_buffer(
+        &self,
+        capacity: ScalarExpr,
+        element: &Type,
+        contents: InitialContents,
+    ) -> Result<StorageBindingDecl, OptimizeError> {
+        self.reserve(
             "intermediate",
             element,
-            bytes(allocation_count(shape.leaf_capacity()?), element)?,
+            bytes(allocation_count(capacity), element)?,
             contents,
         )
     }
@@ -131,20 +145,14 @@ impl<'a> BindingAllocator<'a> {
         purpose: &str,
         ty: &Type,
     ) -> Result<(ScalarSource, ValueRef), OptimizeError> {
-        let binding = self.allocate(
+        let binding = self.declare(self.reserve(
             purpose,
             ty,
             bytes(ScalarExpr::U32(1), ty)?,
             InitialContents::Zeroed,
-        )?;
+        )?);
         let table = b.storage_view(binding, ty, ValueRef::u32(1))?;
-        Ok((
-            ScalarSource::Binding {
-                set: binding.set,
-                binding: binding.binding,
-            },
-            table,
-        ))
+        Ok((binding.into(), table))
     }
 
     pub(super) fn upload(
@@ -183,18 +191,9 @@ impl<'a> BindingAllocator<'a> {
                 b.read_element(table, ValueRef::u32(0), &types::u32())?,
             ));
         }
-        let (destination, table) = self.scalar_slot(b, "width", &types::u32())?;
+        let device = self.upload(b, &types::u32(), (count.clone(), ScalarType::U32))?;
         let decl = self.declarations.borrow().last().cloned().ok_or_else(|| invalid("allocated width"))?;
         self.dimensions.borrow_mut().push((count.clone(), decl));
-        let device = b.read_element(table, ValueRef::u32(0), &types::u32())?;
-        self.tasks.borrow_mut().push(ScalarTask {
-            stage: self.stage.into(),
-            destination,
-            offset: 0,
-            ty: ScalarType::U32,
-            value: count.clone(),
-            replaces_dispatch: false,
-        });
         Ok(Dimension::exact(count, device))
     }
 

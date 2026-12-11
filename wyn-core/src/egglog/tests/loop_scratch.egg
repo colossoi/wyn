@@ -84,3 +84,13 @@
 (SeedExtentCase 25 1 $mixed)
 (run-schedule (saturate publication-shapes))
 (fail (check (PreservesSeedExtent 25 1 $mixed)))
+
+; The copy-back plan is available before the optional rewrite. Grant both
+; loops the same row allocation and vary only the returned layout proof.
+(ReturnedRowAllocation $dense 90 0 $loop-a 3 $dense 1)
+(ReturnedRowAllocation $dense 91 0 $loop-b 4 $compact 1)
+(fail (check (DoubleBufferRow $dense 90 0 3)))
+(run double-buffer 1)
+(check (DoubleBufferRow $dense 90 0 3))
+(fail (check (DoubleBufferRow $dense 91 0 4)))
+(check (= (LoopStorageFor $loop-a 3 $dense) (CopyBack (SeedRectangle))))

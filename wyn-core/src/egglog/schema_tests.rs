@@ -82,8 +82,83 @@ fn physical_loop_edges_use_the_selected_writer() {
 }
 
 #[test]
+fn row_loop_storage_is_selected_before_ssa() {
+    use super::*;
+    let source = include_str!("../../../tests/compiler/cases/loop_buffer_selection.wyn");
+    let tlc = crate::compile_thru_tlc(source).unwrap();
+    let imported = from_tlc(&tlc).unwrap();
+    let placed = place(
+        optimize(fuse(imported).unwrap()).unwrap(),
+        crate::PipelineTopologyPolicy::AllowGenerated,
+    )
+    .unwrap();
+    let mut scheduled = schedule(placed).unwrap();
+    assert!(scheduled.graph.get_function("PhysicalLoopFor").is_none());
+    assert!(!scheduled.stage.0.physical.host_repeats.is_empty());
+    assert!(!scheduled.stage.0.physical.repeat_dispatches.is_empty());
+    for name in ["previous_indexed", "previous_only", "after_previous"] {
+        let check = format!(
+            r#"(check (SelectedEntryResult "{name}" root rv outs)
+            (= (CountedRepeat s trips idx acc body fields) (HostRepeatFor root loop-id))
+            (= fields (vec-of (Merge a xs b) (Merge b ys mapped)))
+            (RepeatDispatch (LoopRegionId body) w mapped (AxisLength b 0) 64)
+            (= 1 (set-length (WitnessSites (LoopRegionId body)))))"#
+        );
+        scheduled.graph.parse_and_run_program(None, &check).unwrap();
+    }
+    scheduled
+        .graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (SelectedEntryResult "independent_loops" root rv outs) (= one (HostRepeatFor root a)) (= two (HostRepeatFor root b)) (!= a b))
+        (check (= (CountedRepeat s trips idx acc body fields) (HostRepeatFor root loop-id))
+               (= fields (vec-of (Merge a xs u) (Merge b ys v)))
+               (RepeatDispatch (LoopRegionId body) k u (AxisLength a 0) 64)
+               (RepeatDispatch (LoopRegionId body) j v (AxisLength b 0) 64) (!= k j))
+        (check (= (CountedRepeat s trips idx acc body fields) (HostRepeatFor root loop-id))
+               (RepeatDispatch (LoopRegionId body) k u (AxisLength a 0) 64)
+               (RepeatDispatch (LoopRegionId body) j v (AxisLength u 0) 64)
+               (!= j k))
+        (check (SelectedEntryResult "after_previous" root rv outs) (= (CountedRepeat s trips idx acc body fields) (HostRepeatFor root loop-id))
+               (= fields (vec-of (Merge a xs b) (Merge b ys mapped)))
+               (RepeatDispatch (LoopRegionId body) w mapped (AxisLength b 0) 64) (= x (ReturnedField s 0)) (RepeatDispatch root j result (AxisLength x 0) 64))
+        (fail (check (SelectedEntryResult "read_after_writer" root rv outs) (= repeat (HostRepeatFor root site))))
+        "#,
+        )
+        .unwrap();
+    let mut planned = prepare_interfaces(scheduled).unwrap();
+    assert_eq!(planned.graph.get_size("DoubleBufferRow"), 1);
+    assert_eq!(planned.stage.0.physical.double_buffer_rows.len(), 1);
+    planned
+        .graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (= (MemoryLoop tree alloc entry merges views writers copies) (PhysicalLoopFor root s))
+               (= 2 (set-length entry)) (= 0 (set-length writers)))
+        (check (= (MemoryLoop tree pools entry merges views writers copies) (PhysicalLoopFor root s))
+               (set-contains pools (BlockArray arena leaf 6 stride axes))
+               (= 2 (set-length writers)) (= 1 (set-length copies))
+               (MergeParameter s (vec-of 0) seed0 p0 result out0)
+               (MergeParameter s (vec-of 2) seed2 p2 result out2))
+        (check (= (MemoryLoop tree pools entry merges views writers copies) (PhysicalLoopFor root s))
+               (= 1 (set-length writers))
+               (set-contains copies (CopyView (ViewAt arena (ChooseWord cond l r) dims) dest)))
+        (check (DoubleBufferRow outer site step n) (ReturnedRowAllocation outer site step op n writer rank)
+               (= (CopyBack rect) (LoopStorageFor op n writer)))
+    "#,
+        )
+        .unwrap();
+}
+
+#[test]
 fn loop_scratch_requires_a_bounded_writer_even_with_equal_result_dimensions() {
-    check_publication_facts(include_str!("tests/loop_scratch.egg"));
+    check_publication_facts(concat!(
+        include_str!("selected_regions.egg"),
+        include_str!("double_buffer.egg"),
+        include_str!("tests/loop_scratch.egg")
+    ));
 }
 
 #[test]
@@ -111,6 +186,7 @@ fn forwarding_an_entry_view_can_elide_only_its_own_dispatch() {
     check_publication_facts(concat!(
         include_str!("value_reads.egg"),
         include_str!("selected_regions.egg"),
+        include_str!("selected_entries.egg"),
         include_str!("entry_backing.egg"),
         include_str!("tests/entry_backing.egg")
     ));

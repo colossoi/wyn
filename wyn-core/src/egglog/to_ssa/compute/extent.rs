@@ -168,10 +168,7 @@ pub(super) fn leaf(
             } else {
                 let binding = input.descriptor_binding().ok_or_else(|| invalid("extent input binding"))?;
                 (
-                    ScalarSource::Binding {
-                        set: binding.set,
-                        binding: binding.binding,
-                    },
+                    binding.into(),
                     if input.uniform_binding().is_some() {
                         StorageLayout::Std140
                     } else {

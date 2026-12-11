@@ -141,7 +141,9 @@ pub(super) const ORDER_EVENTS: &str =
     "(run-schedule (saturate selected-region-uses) (saturate selected-region-order))";
 pub(super) const SELECT_LAUNCH: &str = concat!(
     include_str!("launch_witnesses.egg"),
-    "(run-schedule selected-writer-ranks selected-writer-numbers selected-writers (saturate selected-launches) (saturate serial-stages) (saturate selected-loop-bodies))");
+    include_str!("selected_entries.egg"),
+    include_str!("host_repeat.egg"),
+    "(run-schedule selected-writer-ranks selected-writer-numbers selected-writers (saturate selected-launches) (saturate serial-stages) (saturate selected-loop-bodies) (saturate selected-loop-fields) (saturate selected-entries) (saturate host-repeats))");
 
 pub fn schedule(program: Program<Placed>) -> Result<Program<Scheduled>, OptimizeError> {
     schedule_with_cost_model(program, false, cost::CostModel::default())
@@ -184,7 +186,7 @@ pub fn prepare_interfaces(
         None,
         "(run-schedule (saturate storage-facts) (saturate shape-vectors) complete-shapes
         (saturate allocation-sources) (saturate loop-memory) fixed-loop-axes (saturate number-loop-members)
-        (saturate loop-transfers) (saturate rewrite-memory-loops) (saturate loop-allocation) (saturate (seq size-loop-slots rewrite-memory-loops)) (saturate (seq publish-memory-loops allocation-sources))
+        (saturate loop-bounds) (saturate rewrite-memory-loops) (saturate loop-allocation) (saturate (seq size-loop-slots rewrite-memory-loops)) (saturate (seq publish-memory-loops allocation-sources))
         (saturate allocation-sources) range-shapes preferred-shape-source (saturate other-shape-source)
         bounded-allocation (saturate other-shape-source))",
     )?;
@@ -206,6 +208,13 @@ pub fn prepare_interfaces(
         concat!(
             include_str!("entry_backing.egg"),
             "(run-schedule (saturate metadata-reads) (saturate (seq entry-storage value-reads)) entry-interference (saturate backing-candidates) (saturate assign-entry-storage) (saturate preserve-entry-outputs))"
+        ),
+    )?;
+    program.graph.parse_and_run_program(
+        None,
+        concat!(
+            include_str!("double_buffer.egg"),
+            "(run-schedule (saturate row-loop-allocations) (saturate double-buffer))"
         ),
     )?;
     extract::plan_storage(&mut program.graph, &mut program.stage.0)?;

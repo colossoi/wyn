@@ -24,6 +24,7 @@ impl Readbacks {
                     let name = format!("host-readback-{}", self.next);
                     self.next += 1;
                     bindings.push(Operation::Bind {
+                        mode: super::BindMode::Let,
                         name: name.clone(),
                         value: value.clone(),
                     });
@@ -72,7 +73,7 @@ impl Readbacks {
         let mut operations = Vec::new();
         self.scalar(value, &mut operations);
         bindings.extend(operations.into_iter().map(|operation| match operation {
-            Operation::Bind { name, value } => (name, value),
+            Operation::Bind { name, value, .. } => (name, value),
             _ => unreachable!("scalar readback generation only emits bindings"),
         }));
     }

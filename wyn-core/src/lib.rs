@@ -162,6 +162,15 @@ impl BindingRef {
     }
 }
 
+impl From<BindingRef> for host::ScalarSource {
+    fn from(slot: BindingRef) -> Self {
+        Self::Binding {
+            set: slot.set,
+            binding: slot.binding,
+        }
+    }
+}
+
 impl std::fmt::Display for BindingRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "set={},binding={}", self.set, self.binding)

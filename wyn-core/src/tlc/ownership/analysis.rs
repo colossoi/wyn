@@ -51,7 +51,7 @@ pub(super) struct OwnerId(u32);
 /// Component-sensitive alias information for aggregate values. Futhark tracks
 /// tuple/record aliases per field: consuming the whole aggregate flattens all
 /// fields, while a projection sees only the selected component.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct AliasValue {
     owners: LookupSet<OwnerId>,
     components: Option<Vec<AliasValue>>,
@@ -105,6 +105,51 @@ impl AliasValue {
                 self.owners.extend(other.flattened());
             }
             (None, None) => {}
+        }
+    }
+
+    fn substitute(&self, inputs: &LookupMap<OwnerId, LookupSet<OwnerId>>) -> Self {
+        let mut owners = LookupSet::new();
+        for owner in &self.owners {
+            if let Some(actual) = inputs.get(owner) {
+                owners.extend(actual.iter().copied());
+            } else {
+                owners.insert(*owner);
+            }
+        }
+        Self {
+            owners,
+            components: self
+                .components
+                .as_ref()
+                .map(|xs| xs.iter().map(|x| x.substitute(inputs)).collect()),
+        }
+    }
+
+    fn bind_inputs(&self, actual: &Self, inputs: &mut LookupMap<OwnerId, LookupSet<OwnerId>>) {
+        for &id in &self.owners {
+            inputs.insert(id, actual.flattened());
+        }
+        if let Some(fields) = &self.components {
+            for (index, field) in fields.iter().enumerate() {
+                field.bind_inputs(&actual.project(index), inputs);
+            }
+        }
+    }
+
+    // Each pass substitutes all parameters simultaneously. Include the seed
+    // for zero trips and keep body-local allocation identities shared by results.
+    fn loop_aliases(&self, seed: &Self, backedge: &Self) -> Self {
+        let mut current = seed.clone();
+        loop {
+            let mut inputs = LookupMap::new();
+            self.bind_inputs(&current, &mut inputs);
+            let mut next = seed.clone();
+            next.union_with(&backedge.substitute(&inputs));
+            if next == current {
+                return current;
+            }
+            current = next;
         }
     }
 }
@@ -283,6 +328,7 @@ struct Builder<'p, C: Payload, S: Payload> {
     /// We deliberately do not model captured storage-image handles as
     /// linearly consumable across parallel SOAC lanes in v1.
     soac_body_depth: usize,
+    aliases_only: bool,
     payloads: std::marker::PhantomData<fn() -> (C, S)>,
 }
 
@@ -295,6 +341,7 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
             def_diets,
             alias_cache: LookupMap::new(),
             soac_body_depth: 0,
+            aliases_only: false,
             payloads: std::marker::PhantomData,
         }
     }
@@ -704,11 +751,8 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
             } => {
                 self.visit_term(init);
 
-                // The loop carry: each iteration binds `loop_var` to the
-                // running accumulator. Treat it as a fresh per-iteration
-                // owner, inheriting the init's owner if init is a direct
-                // alias of one. The liveness fixed-point still iterates
-                // correctly.
+                // A linear image transfers one handle. Array parameters carry
+                // all owners reachable from their seeds through the backedge.
                 if !types::is_copy(loop_var_ty) {
                     if matches!(loop_var_ty, Type::Constructed(TypeName::StorageTexture, _)) {
                         let init_aliases = self.alias_targets(init);
@@ -718,6 +762,21 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
                         self.bind(*loop_var, owner);
                     } else {
                         self.bind_value_from_term(*loop_var, loop_var_ty, init, Some(term.id));
+                        let seed = self.model.alias_value_of(*loop_var);
+                        let (inputs, outputs) = self.loop_input_aliases(
+                            term,
+                            *loop_var,
+                            loop_var_ty,
+                            &seed,
+                            init_bindings,
+                            kind,
+                            body,
+                        );
+                        self.bind_alias_value(*loop_var, inputs);
+                        self.alias_cache.insert(term.id, outputs);
+                        if self.aliases_only {
+                            return;
+                        }
                     }
                 }
 
@@ -758,6 +817,114 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
                 term.for_each_child(&mut |child| self.visit_term(child));
             }
         }
+    }
+
+    // Interpret the body once with distinct symbolic input leaves. Reuse the
+    // ordinary expression, call and binding rules. Diagnostics are emitted by
+    // the normal visit with the converged inputs, including captured owners.
+    fn loop_input_aliases(
+        &mut self,
+        term: &Term<C, S>,
+        binder: SymbolId,
+        ty: &Type<TypeName>,
+        seed: &AliasValue,
+        fields: &[(SymbolId, Type<TypeName>, Term<C, S>)],
+        kind: &LoopKind<C, S>,
+        body: &Term<C, S>,
+    ) -> (AliasValue, AliasValue) {
+        let mut probe = Self::new(self.symbols, self.def_diets.clone());
+        probe.aliases_only = true;
+        probe.next_owner = self.next_owner;
+        probe.model.var_alias_values.clone_from(&self.model.var_alias_values);
+        probe.model.var_aliases.clone_from(&self.model.var_aliases);
+        probe.model.var_to_owner.clone_from(&self.model.var_to_owner);
+        probe.model.origins.clone_from(&self.model.origins);
+        let first_local = probe.next_owner;
+        let params = probe.fresh_alias_value_for_type(ty, Origin::Fresh);
+        probe.bind_alias_value(binder, params.clone());
+        for (sym, field_ty, value) in fields {
+            if !types::is_copy(field_ty) {
+                probe.bind_value_from_term(*sym, field_ty, value, None);
+            }
+        }
+        if let LoopKind::For { var, var_ty, iter } = kind {
+            let item = AliasValue::leaf(probe.alias_targets(iter));
+            if !types::is_copy(var_ty) {
+                probe.bind_alias_value(*var, item);
+            }
+        }
+        if let LoopKind::While { cond } = kind {
+            probe.visit_term(cond);
+        }
+        probe.visit_term(body);
+        let mut backedge = probe.alias_value(body);
+        let (shape, diet) = probe.producer_shape(body);
+        probe.materialize_term_value(&mut backedge, &shape, &diet, body);
+        probe.materialize_all_missing(&mut backedge, ty, Origin::Borrowed);
+        let closed = params.loop_aliases(seed, &backedge);
+        for owner in closed.flattened() {
+            if let Some(origin) = probe.model.origin(owner) {
+                self.model.origins.insert(owner, origin);
+            }
+        }
+        self.next_owner = probe.next_owner;
+        let mut seeds = LookupMap::new();
+        let mut returns = LookupMap::new();
+        let mut current = LookupMap::new();
+        params.bind_inputs(seed, &mut seeds);
+        params.bind_inputs(&backedge, &mut returns);
+        params.bind_inputs(&closed, &mut current);
+        let mut consumes: LookupSet<_> =
+            probe.model.kills.values().flatten().copied().filter(|id| seeds.contains_key(id)).collect();
+        loop {
+            let previous = consumes.len();
+            let next: Vec<_> = consumes
+                .iter()
+                .flat_map(|p| &returns[p])
+                .copied()
+                .filter(|id| seeds.contains_key(id))
+                .collect();
+            consumes.extend(next);
+            if previous == consumes.len() {
+                break;
+            }
+        }
+        let mut outputs = current.clone();
+        for &param in &consumes {
+            let incoming = &seeds[&param];
+            let returned = &returns[&param];
+            let shared = |fields: &LookupMap<OwnerId, LookupSet<OwnerId>>, value: &LookupSet<OwnerId>| {
+                fields.iter().any(|(other, aliases)| *other != param && !value.is_disjoint(aliases))
+            };
+            let error = if incoming.is_empty()
+                || incoming.iter().any(|id| !self.model.origin(*id).is_some_and(Origin::is_mutable))
+            {
+                Some("cannot consume observing loop seed")
+            } else if shared(&seeds, incoming) {
+                Some("consuming loop seed aliases another loop parameter")
+            } else if shared(&returns, returned) {
+                Some("consuming loop result aliases another returned value")
+            } else if returned
+                .iter()
+                .any(|id| id.0 < first_local || !probe.model.origin(*id).is_some_and(Origin::is_mutable))
+            {
+                Some("consuming loop result aliases a captured value")
+            } else if probe.model.uses.values().any(|set| !set.is_disjoint(incoming)) {
+                Some("loop body or predicate reads the consumed seed through a capture")
+            } else {
+                None
+            };
+            if let Some(error) = error {
+                self.model.build_errors.push((error.into(), Some(term.span)));
+            }
+            self.model.kills.entry(term.id).or_default().extend(incoming);
+            self.model.origins.insert(param, Origin::Fresh);
+            self.model.defs.entry(term.id).or_default().insert(param);
+            current.insert(param, std::iter::once(param).collect());
+            let out = self.fresh_owner(Origin::Fresh);
+            outputs.insert(param, std::iter::once(out).collect());
+        }
+        (params.substitute(&current), params.substitute(&outputs))
     }
 
     /// Free-standing lambda binding: without a SOAC context to tie

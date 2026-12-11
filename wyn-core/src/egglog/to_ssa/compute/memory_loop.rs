@@ -24,16 +24,17 @@ impl Frame<'_, '_> {
             return Ok(value);
         }
         match self.src.app(term)? {
+            ("ChooseWord", [condition, left, right]) => {
+                let c = scope.value(self.src, *condition, b)?;
+                let l = self.operand(scope, b, *left)?;
+                let r = self.operand(scope, b, *right)?;
+                Ok(b.push_inst(crate::ssa::types::InstKind::select(r, l, c), types::u32())?.into())
+            }
             ("CountCast", [ty, arg]) => {
                 let value = scope.value(self.src, *arg, b)?;
                 Ok(b.integer_cast(value, &self.src.ty(*ty)?)?)
             }
-            ("SlotStart", [key, i]) => Ok(b.binary(
-                crate::op::BinaryOperator::Multiply,
-                ValueRef::u32(self.src.u32(*i)?),
-                self.allocations[key].stride.device,
-                &types::u32(),
-            )?),
+            ("SlotNumber", [i]) => Ok(ValueRef::u32(self.src.u32(*i)?)),
             ("AxisLength", [a, d]) => {
                 let value = scope.value(self.src, *a, b)?;
                 scope
@@ -53,11 +54,17 @@ impl Frame<'_, '_> {
         b: &mut FuncBuilder,
         term: TermId,
     ) -> Result<ArrayView, OptimizeError> {
-        let ("ViewAt", [key, offset, axes]) = self.src.app(term)? else {
+        let ("ViewAt", [key, slot, axes]) = self.src.app(term)? else {
             return Err(invalid("planned view"));
         };
         let allocation = &self.allocations[key];
-        let offset = self.operand(scope, b, *offset)?;
+        let slot = self.operand(scope, b, *slot)?;
+        let offset = b.binary(
+            crate::op::BinaryOperator::Multiply,
+            slot,
+            allocation.stride.device,
+            &types::u32(),
+        )?;
         let axes = self.src.vector(*axes)?;
         if axes.len() != allocation.bounds.len() {
             return Err(invalid("planned view rank"));
@@ -111,13 +118,14 @@ pub(super) fn emit(
         allocations: LookupMap::default(),
     };
     for &alloc in src.set(*allocs)? {
-        let ("AllocateSlots", [key, ty, count, stride, axes]) = src.app(alloc)? else {
+        let ("BlockArray", [key, ty, count, stride, axes]) = src.app(alloc)? else {
             return Err(invalid("loop allocation"));
         };
+        let count = src.u32(*count)?;
         let leaf = src.ty(*ty)?;
         let cap = scope.loop_capacity(src, b, None, *stride)?;
         let stride = bindings.dimension(b, cap)?;
-        let size = Shape::new(Dimension::fixed(src.u32(*count)?), vec![stride.clone()]);
+        let size = Shape::new(Dimension::fixed(count), vec![stride.clone()]);
         let binding = bindings.intermediate(&size, &leaf, crate::host::InitialContents::Uninitialized)?;
         let length = size.cells(b)?;
         let bounds = src
@@ -160,7 +168,7 @@ pub(super) fn emit(
         }
         scope.value(src, *tree, b)
     };
-    scope.lower_loop(src, b, event, &args, None, Some(&bind), |scope, body, b| {
+    scope.lower_loop(src, b, event, &args, None, Some(&bind), |scope, body, b, _| {
         let mut destinations = LookupMap::default();
         for &writer in src.set(*writers)? {
             let ("WriteInto", [site, term]) = src.app(writer)? else {
@@ -174,7 +182,13 @@ pub(super) fn emit(
                 None => lowering.region_event(body, scope, e, b, None, bindings),
             }
         })?;
-        frame.copies(scope, b, *copies)?;
+        for &copy in src.set(*copies)? {
+            let ("CopyView", [source, target]) = src.app(copy)? else {
+                return Err(invalid("loop result copy"));
+            };
+            let value = frame.view(scope, b, *source)?;
+            frame.view(scope, b, *target)?.copy_from(b, value.data, Some(&value))?;
+        }
         let next = params.iter().map(|&(_, _, v)| frame.operand(scope, b, v)).collect::<Result<_, _>>()?;
         Ok(b.pack(next)?)
     })

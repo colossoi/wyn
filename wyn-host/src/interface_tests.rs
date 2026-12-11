@@ -36,6 +36,7 @@ fn selected_loops_stay_contiguous_and_wait_for_outer_dependencies() {
             count: ScalarExpr::I32(8),
             index: ScalarSource::Binding { set: 0, binding: 0 },
         },
+        scalar_state: None,
         carried: vec![LoopCarry {
             binding: ScalarSource::Binding { set: 0, binding: 1 },
             initial: BufferSource::Binding(ScalarSource::Binding { set: 0, binding: 1 }),
@@ -94,6 +95,7 @@ fn nested_dispatch_loops_keep_inner_and_outer_dependencies() {
             initial_condition: None,
             condition: ScalarExpr::Bool(true),
         },
+        scalar_state: None,
         carried: vec![],
     };
     let outer = DispatchLoop {

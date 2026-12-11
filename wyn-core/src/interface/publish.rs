@@ -20,6 +20,7 @@ pub(crate) type EntryPoint = crate::ssa::types::EntryPoint<InputHost, OutputHost
 pub(crate) type EntryInput = crate::interface::EntryInput<InputHost>;
 pub(crate) type EntryOutput = crate::interface::EntryOutput<OutputHost>;
 pub(crate) type StorageBindingDecl = crate::interface::StorageBindingDecl<StorageHost>;
+pub(crate) type ComputePhase = (host::ComputeStage, EntryPoint, Vec<host::ScalarTask>);
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct InputHost {

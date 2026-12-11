@@ -19,10 +19,12 @@ pub use interface::{
     FrameBindingRef, FrameGraph, FramePass, FramePassKind, FrameResource, FrameResourceExtent,
     FrameResourceKind, FrontFace, GraphicsInvocation, GraphicsPipeline, GraphicsStage, IndexFormat,
     InitialContents, LoopCarry, ModuleInterface, Pipeline, PrimitiveTopology, RasterState, ResultShape,
-    SamplerBindingType, Scissor, ShaderStage, SourceResultBinding, StageBindingUses, StorageImageFormat,
-    StorageTextureSize, TextureSampleType, TextureViewDimension, UniformMember, VertexAttribute,
-    VertexFormat, Viewport,
+    SamplerBindingType, ScalarMerge, Scissor, ShaderStage, SourceResultBinding, StageBindingUses,
+    StorageImageFormat, StorageTextureSize, TextureSampleType, TextureViewDimension, UniformMember,
+    VertexAttribute, VertexFormat, Viewport,
 };
-pub use program::{Allocation, Entry, Expr, HostError, Operation, Program, ResourceId, ShaderFormat};
+pub use program::{
+    Allocation, BindMode, Entry, Expr, HostError, Operation, Program, ResourceId, ShaderFormat,
+};
 pub use results::{ResultField, ResultKind, ResultLayout, ResultScalar};
 pub use scalar::{ScalarExpr, ScalarSource, ScalarTask, ScalarType};

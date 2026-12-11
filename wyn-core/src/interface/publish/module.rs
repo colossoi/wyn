@@ -4,9 +4,8 @@ use super::{
     BindingInterface, DescriptorError, DescriptorLayout, EntryInput, EntryOutput, EntryPoint,
 };
 use crate::host::{
-    Access, Binding, BufferUsage, ComputePipeline, ComputeStage, Expr, FrameGraph, GraphicsInvocation,
-    GraphicsPipeline, GraphicsStage, ModuleInterface, Pipeline, ScalarTask, ShaderStage,
-    SourceResultBinding,
+    Access, Binding, BufferUsage, ComputePipeline, DispatchLoop, Expr, FrameGraph, GraphicsInvocation,
+    GraphicsPipeline, GraphicsStage, ModuleInterface, Pipeline, ShaderStage, SourceResultBinding,
 };
 use crate::ssa::types::EntryPoint as ShaderEntry;
 use crate::{BindingRef, LookupMap, ResourceAccess};
@@ -20,20 +19,49 @@ pub(crate) struct ModulePublisher {
 }
 
 impl ModulePublisher {
-    pub(crate) fn add_compute(
+    pub(crate) fn add_dispatch_schedule(
         &mut self,
-        stage: ComputeStage,
-        entry: EntryPoint,
-        tasks: Vec<ScalarTask>,
+        phases: Vec<super::ComputePhase>,
+        mut loops: Vec<DispatchLoop>,
+        outputs: Vec<(crate::host::ScalarSource, crate::host::BufferSource)>,
     ) -> Result<(), DescriptorError> {
-        self.add_compute_phases(vec![(stage, entry, tasks)])
+        let pipeline = self.module.pipelines.len();
+        let last = phases.len() - 1;
+        for region in &mut loops {
+            region.pipeline = pipeline;
+        }
+        self.add_compute_phases(phases)?;
+        self.module.buffer_joins.extend(outputs.into_iter().map(|(binding, source)| {
+            crate::host::BufferJoin {
+                pipeline,
+                stage: last,
+                binding,
+                source,
+            }
+        }));
+        self.module.dispatch_loops.extend(loops);
+        Ok(())
     }
 
     pub(crate) fn add_compute_phases(
         &mut self,
-        mut phases: Vec<(ComputeStage, EntryPoint, Vec<ScalarTask>)>,
+        mut phases: Vec<super::ComputePhase>,
     ) -> Result<(), DescriptorError> {
-        let (last, _, _) = phases.last().ok_or_else(|| DescriptorError("empty compute pipeline".into()))?;
+        let ((last, final_entry, _), earlier) =
+            phases.split_last_mut().ok_or_else(|| DescriptorError("empty compute pipeline".into()))?;
+        for (_, entry, _) in earlier {
+            entry.outputs.extend(
+                final_entry
+                    .outputs
+                    .iter()
+                    .filter(|out| {
+                        out.storage_binding().is_some_and(|binding| {
+                            entry.stage_descriptor_storage_accesses.contains_key(&binding)
+                        })
+                    })
+                    .cloned(),
+            );
+        }
         let owner = last.owner.clone();
         let entries = phases.iter().rev().map(|(_, entry, _)| entry.into()).collect::<Vec<_>>();
         let mut bindings = pipeline_bindings(&entries, &owner)?;

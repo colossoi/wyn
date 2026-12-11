@@ -1036,7 +1036,16 @@ impl TraversalLowering<'_, '_> {
                     if let Some(dest) = outputs.iter().find_map(|out| out.row_for_step(i)) {
                         let row = dest.row(b, index)?.ok_or_else(|| invalid("row destination"))?;
                         let (mut child, body) = values.bind_callback(src, b, f, args)?;
-                        self.fill_region(body, &mut child, b, &row, bindings)?;
+                        let result = child.region_with(src, body, b, |scope, e, b| {
+                            let inner = event_number(src.dag, e.id)?;
+                            if src.physical.double_buffer_rows.contains(&(op, site, i, inner)) {
+                                return super::array_loop::double_buffer_row(
+                                    self, e, scope, b, bindings, &domain, index, &row.shape,
+                                );
+                            }
+                            self.region_event(body, scope, e, b, Some(Destination::Row(&row)), bindings)
+                        })?;
+                        row.copy_from(b, result, child.arrays.get(&result))?;
                         let data = row.data;
                         values.to_mut().arrays.insert(data, row);
                         return Ok(Some(data));

@@ -82,6 +82,70 @@ def check_loop_results(check):
         check('consecutive', {'xs': xs, 'ys': ys}, {'n': n, 'm': m}, [a, b])
 
 
+def check_loop_selection(directory, shader):
+    source = ROOT / 'tests/compiler/cases/loop_buffer_selection.wyn'
+    target = 'wgsl' if shader.suffix == '.wgsl' else 'spirv'
+    subprocess.run([WYN, 'build', str(source), '-t', target, '-o', str(shader)],
+                   check=True, timeout=120)
+    check = shader_check(directory, shader)
+    for xs, ys in (([3, -2], [11]), ([], [4, 5])):
+        for trips in (0, 1, 2, 3, 4):
+            a, b = xs, ys
+            for i in range(trips):
+                if i % 2:
+                    a, b = b, a
+            check('alternate', {'xs': xs, 'ys': ys}, {'trips': trips}, [a, b])
+            a, b, last = xs, ys, 0
+            for _ in range(trips):
+                last = a[0] if a else last
+                a, b = b, [x + 1 for x in b]
+            check('read_after_writer', {'xs': xs, 'ys': ys}, {'trips': trips}, [a, b, [last]])
+    for xs, ys in (([3, -2], [11]), ([], [4, 5]), ([], [])):
+        for trips in (0, 1, 2, 5, 11):
+            inputs, counts = {'xs': xs, 'ys': ys}, {'trips': trips}
+            a, b, c = xs, ys, xs
+            for i in range(trips):
+                if i % 4 == 0:
+                    a, c = b, b
+                b = [x + 1 for x in b]
+            check('keep_history', inputs, counts, [a, b, c])
+            a, b, c = xs, ys, xs
+            for _ in range(trips):
+                u = [x + 1 for x in b]
+                a, b, c = u, [x - 2 for x in a], u
+            check('two_writers', inputs, counts, [a, b, c])
+    for xs, ys in (([7], list(range(139))), ([3, 5], [])):
+        for trips in (-1, 0, 1, 2, 5):
+            a, b = xs, ys
+            for i in range(trips):
+                a, b = b, [x+i+1 for x in b]
+            inputs, counts = {'xs': xs, 'ys': ys}, {'trips': trips}
+            check('previous_indexed', inputs, counts, [a, b])
+            check('previous_only', inputs, counts, [a])
+            prior = ys if trips <= 0 else [v-trips+1 for v in xs]
+            check('independent_loops', inputs, counts, [a, prior])
+            check('after_previous', inputs, counts, [[2*v for v in a]])
+            a, b, c = xs, ys, [8, 4, 2]
+            for i in range(trips):
+                a, b, c = [v+i+1 for v in c], a, b
+            check('rotate_sizes', {**inputs, 'zs': [8, 4, 2]}, counts, [a, b])
+            a, b = xs, ys
+            for i in range(trips):
+                a, b = [x+i+1 for x in a], [y-i-2 for y in b]
+            check('step_both', {'xs': xs, 'ys': ys}, {'trips': trips}, [a, b])
+            a, b = xs, ys
+            for i in range(trips):
+                a = [x+i+1 for x in a]
+                b = [x-2 for x in a]
+            check('use_previous_stage', {'xs': xs, 'ys': ys}, {'trips': trips}, [a, b])
+    rows = [[3, 2, -1], [7, -5, 0], [-2, 1, 9]]
+    for trips in (0, 1, 2, 5):
+        expected = rows
+        for _ in range(trips):
+            expected = [[x + row[0] for x in row] for row in expected]
+        check('step_rows', {'xs': [x for row in rows for x in row]}, {'trips': trips}, [expected])
+
+
 def check_collective_results(directory, shader):
     source = ROOT / 'tests/compiler/cases/collective_result_values.wyn'
     target = 'wgsl' if shader.suffix == '.wgsl' else 'spirv'
@@ -196,7 +260,8 @@ def main():
                 assert flatten(json.loads(outputs[offset].read_text())) == [len(expected)], target
                 assert flatten(json.loads(outputs[offset + 1].read_text()))[:len(expected)] == expected, target
             check_collective_results(directory, shader)
-            print(f'{target}: 70 compaction and collective GPU cases passed', flush=True)
+            check_loop_selection(directory, shader)
+            print(f'{target}: compaction, collective, and loop GPU checks passed', flush=True)
 
 
 if __name__ == '__main__':

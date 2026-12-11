@@ -1,0 +1,74 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["spirv", "wgsl"]
+--! rust_host = true
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = [":source-name \"alternate\"", ":source-name \"step_rows\"", "(dotimes (iteration"]
+--! [[host]]
+--! entry = "previous_indexed"
+--! calls = { "dotimes" = 1, "gpu-dispatch" = 1 }
+--! [[host]]
+--! entry = "step_both"
+--! calls = { "dotimes" = 1, "gpu-dispatch" = 2 }
+--! [[host]]
+--! entry = "use_previous_stage"
+--! calls = { "dotimes" = 1, "gpu-dispatch" = 2 }
+--! [[host]]
+--! entry = "previous_only"
+--! calls = { "dotimes" = 1, "gpu-dispatch" = 1 }
+--! [[host]]
+--! entry = "after_previous"
+--! calls = { "dotimes" = 1, "gpu-dispatch" = 2 }
+--! [[host]]
+--! entry = "independent_loops"
+--! calls = { "dotimes" = 2, "gpu-dispatch" = 2 }
+
+entry alternate(xs:[]i32, ys:[]i32, trips:i32) ([]i32,[]i32) =
+    loop (a,b) = (xs,ys) for i < trips do
+        if i % 2 == 0 then (a,b) else (b,a)
+
+entry step_rows(xs:[][3]i32, trips:i32) [][3]i32 =
+    map(|row| loop a = row for _i < trips do map(|x| x + a[0], a), xs)
+
+entry read_after_writer(xs:[]i32, ys:[]i32, trips:i32) ([]i32, []i32, i32) =
+    loop (a, b, last) = (xs, ys, 0) for _i < trips do
+        let next = map(|x| x + 1, b) in
+        (b, next, if length(a) > 0 then a[0] else last)
+
+entry keep_history(xs:[]i32, ys:[]i32, trips:i32) ([]i32, []i32, []i32) =
+    loop (a,b,c) = (xs,ys,xs) for i < trips do
+        let next = map(|x| x+1, b) in
+        let (u,v) = if i % 4 == 0 then (b,b) else (a,c) in
+        (u,next,v)
+
+entry two_writers(xs:[]i32, ys:[]i32, trips:i32) ([]i32, []i32, []i32) =
+    loop (a,b,_c) = (xs,ys,xs) for _i < trips do
+        let u = map(|x| x+1, b) in
+        let v = map(|x| x-2, a) in
+        (u,v,u)
+
+entry previous_indexed(xs:[]i32, ys:[]i32, trips:i32) ([]i32, []i32) =
+    loop (_a,b) = (xs,ys) for i < trips do (b,map(|x| x+i+1, b))
+
+entry step_both(xs:[]i32, ys:[]i32, trips:i32) ([]i32, []i32) =
+    loop (a,b) = (xs,ys) for i < trips do
+        (map(|x| x+i+1, a), map(|y| y-i-2, b))
+
+entry use_previous_stage(xs:[]i32, ys:[]i32, trips:i32) ([]i32, []i32) =
+    loop (a,_b) = (xs,ys) for i < trips do
+        let next = map(|x| x+i+1, a) in (next, map(|x| x-2, next))
+
+entry previous_only(xs:[]i32, ys:[]i32, trips:i32) []i32 =
+    let (x,_) = loop (_a,b) = (xs,ys) for i < trips do (b,map(|v| v+i+1, b)) in x
+
+entry after_previous(xs:[]i32, ys:[]i32, trips:i32) []i32 =
+    let (x,_) = loop (_a,b) = (xs,ys) for i < trips do (b,map(|v| v+i+1, b)) in map(|v| v*2, x)
+
+entry rotate_sizes(xs:[]i32, ys:[]i32, zs:[]i32, trips:i32) ([]i32, []i32) =
+    let (x,y,_) = loop (a,b,c) = (xs,ys,zs) for i < trips do (map(|v| v+i+1, c),a,b) in (x,y)
+
+entry independent_loops(xs:[]i32, ys:[]i32, trips:i32) ([]i32, []i32) =
+    let (x,_) = loop (_a,b) = (xs,ys) for i < trips do (b,map(|v| v+i+1,b)) in
+    let (_,y) = loop (a,_b) = (xs,ys) for _i < trips do (map(|v| v-1,a),a) in
+    (x,y)

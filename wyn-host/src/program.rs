@@ -69,6 +69,7 @@ struct Dependencies {
     reads: BTreeSet<ResourceId>,
     writes: BTreeSet<ResourceId>,
     loop_allocations: BTreeSet<ResourceId>,
+    uses_local: bool,
     shapes: BTreeSet<(ResourceId, Vec<Option<u32>>, u32)>,
     host_inputs: BTreeMap<ResourceId, u64>,
     scalar_inputs: BTreeSet<String>,
@@ -117,6 +118,7 @@ impl Dependencies {
                 shapes.push((source, dimensions, *stride));
                 sources.push((source, 0, false));
             }
+            ScalarExpr::Local(_) => self.uses_local = true,
             ScalarExpr::Read { source, .. } => sources.push((source, 0, true)),
             ScalarExpr::BufferLength { source, .. } => sources.push((source, 0, false)),
             _ => {}
@@ -279,9 +281,17 @@ impl Allocation {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindMode {
+    Let,
+    Initialize,
+    Assign,
+}
+
 #[derive(Clone, Debug)]
 pub enum Operation {
     Bind {
+        mode: BindMode,
         name: String,
         value: ScalarExpr,
     },
@@ -341,7 +351,7 @@ impl Operation {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Entry {
     pub name: String,
     pub inputs: BTreeSet<ResourceId>,
@@ -359,7 +369,7 @@ pub struct Entry {
 impl Entry {
     pub(crate) fn scalar_bindings(&self) -> impl Iterator<Item = &str> {
         walk_operations(&self.operations).filter_map(|operation| match operation {
-            Operation::Bind { name, .. } => Some(name.as_str()),
+            Operation::Bind { name, mode, .. } if *mode != BindMode::Assign => Some(name.as_str()),
             _ => None,
         })
     }
@@ -411,24 +421,13 @@ impl Program {
         operations: &[Operation],
         resources: &mut BTreeSet<ResourceId>,
     ) -> Result<(), HostError> {
-        for operation in operations {
+        for operation in walk_operations(operations) {
             if let Operation::JoinBuffer { pipeline, source, .. } = operation {
                 for binding in source.bindings() {
                     resources.insert(self.scalar_resource(*pipeline, binding)?);
                 }
             }
-            if let Operation::Choose { yes, no, .. } = operation {
-                self.loop_resources(yes, resources)?;
-                self.loop_resources(no, resources)?;
-            }
-            if let Operation::Loop {
-                pipeline,
-                region,
-                test,
-                body,
-                ..
-            } = operation
-            {
+            if let Operation::Loop { pipeline, region, .. } = operation {
                 let repeated = &self.interface.dispatch_loops[*region];
                 for carry in &repeated.carried {
                     resources.insert(self.scalar_resource(*pipeline, &carry.binding)?);
@@ -436,8 +435,6 @@ impl Program {
                         resources.insert(self.scalar_resource(*pipeline, binding)?);
                     }
                 }
-                self.loop_resources(body, resources)?;
-                self.loop_resources(test, resources)?;
             }
         }
         Ok(())
@@ -533,53 +530,48 @@ impl Program {
             };
             graphics.invocation.draw = draw;
         }
-        // Buffer joins publish handles after a pass, outside its shader accesses.
-        for join in &program.interface.buffer_joins {
-            let target = program.scalar_resource(join.pipeline, &join.binding)?;
-            let passes = &mut program.interface.frame_graph.passes;
-            let Some(producer) = passes
+        // Handles become available at the end of their producing stage or loop.
+        let publish = |passes: &mut [crate::FramePass],
+                       pipeline,
+                       stages: std::ops::RangeInclusive<usize>,
+                       targets: BTreeSet<ResourceId>| {
+            let completion = passes
                 .iter()
-                .position(|pass| (pass.pipeline_index, pass.stage_index) == (join.pipeline, join.stage))
-            else {
-                return Err(HostError::Invalid("buffer join has no published pass".into()));
-            };
-            for (index, pass) in passes.iter_mut().enumerate() {
-                if index != producer
-                    && pass.reads.iter().chain(&pass.writes).any(|access| access.resource == target.0)
-                    && !pass.depends_on.contains(&producer)
-                {
-                    pass.depends_on.push(producer);
+                .position(|p| (p.pipeline_index, p.stage_index) == (pipeline, *stages.end()))
+                .ok_or_else(|| HostError::Invalid("buffer publication has no completion pass".into()))?;
+            for pass in passes {
+                if pass.pipeline_index == pipeline && stages.contains(&pass.stage_index) {
+                    continue;
                 }
-            }
-        }
-        // Loop carries publish handles on completion, outside shader writes.
-        // Consumers in other pipelines must wait for that publication too.
-        for repeated in &program.interface.dispatch_loops {
-            let targets = repeated
-                .carried
-                .iter()
-                .map(|carry| program.scalar_resource(repeated.pipeline, &carry.binding))
-                .collect::<Result<BTreeSet<_>, _>>()?;
-            let passes = &mut program.interface.frame_graph.passes;
-            let Some(completion) = passes.iter().position(|pass| {
-                (pass.pipeline_index, pass.stage_index) == (repeated.pipeline, repeated.completion)
-            }) else {
-                return Err(HostError::Invalid("loop has no completion pass".into()));
-            };
-            for pass in passes.iter_mut() {
-                let internal = pass.pipeline_index == repeated.pipeline
-                    && (repeated.setup..=repeated.completion).contains(&pass.stage_index);
-                if !internal
-                    && pass
-                        .reads
-                        .iter()
-                        .chain(&pass.writes)
-                        .any(|access| targets.contains(&ResourceId(access.resource)))
+                if pass.reads.iter().chain(&pass.writes).any(|a| targets.contains(&ResourceId(a.resource)))
                     && !pass.depends_on.contains(&completion)
                 {
                     pass.depends_on.push(completion);
                 }
             }
+            Ok::<_, HostError>(())
+        };
+        for join in &program.interface.buffer_joins {
+            let target = program.scalar_resource(join.pipeline, &join.binding)?;
+            publish(
+                &mut program.interface.frame_graph.passes,
+                join.pipeline,
+                join.stage..=join.stage,
+                BTreeSet::from([target]),
+            )?;
+        }
+        for region in &program.interface.dispatch_loops {
+            let targets = region
+                .carried
+                .iter()
+                .map(|c| program.scalar_resource(region.pipeline, &c.binding))
+                .collect::<Result<_, _>>()?;
+            publish(
+                &mut program.interface.frame_graph.passes,
+                region.pipeline,
+                region.setup..=region.completion,
+                targets,
+            )?;
         }
         let order = program
             .interface
@@ -623,13 +615,7 @@ impl Program {
             };
             let entry = entries.entry(owner.clone()).or_insert_with(|| Entry {
                 name: owner,
-                inputs: BTreeSet::new(),
-                input_shapes: BTreeMap::new(),
-                host_inputs: BTreeMap::new(),
-                scalar_inputs: BTreeSet::new(),
-                operations: vec![],
-                results: vec![],
-                source_results: vec![],
+                ..Entry::default()
             });
             let start = entry.operations.len();
             let key = (pipeline, pass.stage_index);
@@ -646,11 +632,7 @@ impl Program {
                 };
                 for (task, scalar) in program.interface.scalar_tasks.iter().enumerate() {
                     if scalar.stage == compute.stages[*stage].entry_point {
-                        let mut value = Expr::Scalar(scalar.value.clone());
-                        program.resolve_size_sources(pipeline, &mut value)?;
-                        let Expr::Scalar(value) = value else {
-                            unreachable!()
-                        };
+                        let value = program.resolved_scalar(pipeline, &scalar.value)?;
                         entry.operations.push(Operation::Scalar {
                             pipeline,
                             task,
@@ -675,12 +657,7 @@ impl Program {
                     }
                     let mut source = join.source.clone();
                     if let BufferSource::Select { tag, .. } = &mut source {
-                        let mut expression = Expr::Scalar(tag.clone());
-                        program.resolve_size_sources(pipeline, &mut expression)?;
-                        let Expr::Scalar(value) = expression else {
-                            unreachable!()
-                        };
-                        *tag = value;
+                        *tag = program.resolved_scalar(pipeline, tag)?;
                     }
                     entry.operations.push(Operation::JoinBuffer {
                         pipeline,
@@ -695,13 +672,7 @@ impl Program {
             entry_stages.entry(result.entry.clone()).or_default();
             entries.entry(result.entry.clone()).or_insert_with(|| Entry {
                 name: result.entry.clone(),
-                inputs: BTreeSet::new(),
-                input_shapes: BTreeMap::new(),
-                host_inputs: BTreeMap::new(),
-                scalar_inputs: BTreeSet::new(),
-                operations: vec![],
-                results: vec![],
-                source_results: vec![],
+                ..Entry::default()
             });
         }
         for (_, mut entry) in entries {
@@ -754,31 +725,15 @@ impl Program {
                 .max_by_key(|(_, b)| b.yes.len() + b.no.len());
             if let Some((id, branch)) = choice {
                 enclosing.insert(id);
-                let ordered = |range: std::ops::Range<usize>| {
+                let mut lower = |range: std::ops::Range<usize>| {
                     let mut keys: Vec<_> = range.map(|stage| (key.0, stage)).collect();
                     keys.sort_by_key(|stage| positions[stage]);
-                    keys
+                    self.structured_operations(&keys, operations, positions, emitted, enclosing)
                 };
-                let yes = self.structured_operations(
-                    &ordered(branch.yes.clone()),
-                    operations,
-                    positions,
-                    emitted,
-                    enclosing,
-                )?;
-                let no = self.structured_operations(
-                    &ordered(branch.no.clone()),
-                    operations,
-                    positions,
-                    emitted,
-                    enclosing,
-                )?;
+                let yes = lower(branch.yes.clone())?;
+                let no = lower(branch.no.clone())?;
                 enclosing.remove(&id);
-                let mut condition = Expr::Scalar(branch.condition.clone());
-                self.resolve_size_sources(key.0, &mut condition)?;
-                let Expr::Scalar(condition) = condition else {
-                    unreachable!()
-                };
+                let condition = self.resolved_scalar(key.0, &branch.condition)?;
                 let outputs = branch
                     .outputs
                     .iter()
@@ -814,7 +769,7 @@ impl Program {
             if begin >= end {
                 return Err(HostError::Invalid("loop completion precedes its setup".into()));
             }
-            let ordered = |members: &[usize]| -> Result<Vec<(usize, usize)>, HostError> {
+            let mut lower = |members: &[usize]| {
                 let mut keys = members.iter().map(|&stage| (repeated.pipeline, stage)).collect::<Vec<_>>();
                 for key in &keys {
                     if !positions.get(key).is_some_and(|&position| begin < position && position < end) {
@@ -825,23 +780,23 @@ impl Program {
                     }
                 }
                 keys.sort_by_key(|key| positions[key]);
-                Ok(keys)
+                self.structured_operations(&keys, operations, positions, emitted, enclosing)
             };
-            let test = self.structured_operations(
-                &ordered(&repeated.test)?,
-                operations,
-                positions,
-                emitted,
-                enclosing,
-            )?;
-            let body = self.structured_operations(
-                &ordered(&repeated.body)?,
-                operations,
-                positions,
-                emitted,
-                enclosing,
-            )?;
+            let test = lower(&repeated.test)?;
+            let mut body = lower(&repeated.body)?;
             result.extend(operations[&key].iter().cloned());
+            if let Some(state) = &repeated.scalar_state {
+                let binding = |value: &ScalarExpr, mode| {
+                    let value = self.resolved_scalar(repeated.pipeline, value)?;
+                    Ok::<_, HostError>(Operation::Bind {
+                        name: state.name.clone(),
+                        mode,
+                        value,
+                    })
+                };
+                result.push(binding(&state.initial, BindMode::Initialize)?);
+                body.push(binding(&state.next, BindMode::Assign)?);
+            }
             result.push(Operation::Loop {
                 pipeline: repeated.pipeline,
                 region,
@@ -853,9 +808,15 @@ impl Program {
                     "loop completion must be a compute stage".into(),
                 ));
             };
-            if !compute.stages[repeated.completion].uses.writes.is_empty() {
-                result.extend(operations[&completion].iter().cloned());
-            }
+            result.extend(
+                operations[&completion]
+                    .iter()
+                    .filter(|op| {
+                        !matches!(op, Operation::Dispatch { .. })
+                            || !compute.stages[repeated.completion].uses.writes.is_empty()
+                    })
+                    .cloned(),
+            );
             emitted.insert(completion);
         }
         Ok(result)
@@ -1022,9 +983,7 @@ impl Program {
                     return Err(HostError::Invalid("buffer join redefines a binding".into()));
                 }
             }
-            let Some(pipeline) = op.pipeline() else {
-                return Err(HostError::Invalid("entry was already scheduled".into()));
-            };
+            let Some(pipeline) = op.pipeline() else { continue };
             if !pipelines.insert(pipeline) {
                 continue;
             }
@@ -1085,6 +1044,9 @@ impl Program {
                 let mut required = Dependencies::default();
                 for expr in allocation.expressions() {
                     expr.dependencies(&mut required)?;
+                }
+                if required.uses_local {
+                    dependencies.loop_allocations.insert(id);
                 }
                 let refs = required.resources.clone();
                 let reads = required.reads.clone();
@@ -1434,6 +1396,13 @@ impl Program {
             _ => dependencies = self.operation_dependencies(operation)?,
         }
         Ok(dependencies.resources.contains(&resource) || dependencies.writes.contains(&resource))
+    }
+
+    fn resolved_scalar(&self, pipeline: usize, value: &ScalarExpr) -> Result<ScalarExpr, HostError> {
+        let mut expr = Expr::Scalar(value.clone());
+        self.resolve_size_sources(pipeline, &mut expr)?;
+        let Expr::Scalar(value) = expr else { unreachable!() };
+        Ok(value)
     }
 
     fn resolve_size_sources(&self, pipeline: usize, expr: &mut Expr) -> Result<(), HostError> {

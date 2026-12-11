@@ -106,6 +106,15 @@ pub struct DispatchLoop {
     pub control: DispatchLoopControl,
     /// Simultaneous resource rebinding at entry and after each iteration.
     pub carried: Vec<LoopCarry>,
+    /// A host value carried alongside the buffer handles, e.g. their logical extents.
+    pub scalar_state: Option<ScalarMerge>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScalarMerge {
+    pub name: String,
+    pub initial: ScalarExpr,
+    pub next: ScalarExpr,
 }
 
 /// Half-open, contiguous stage ranges in a selected host conditional.

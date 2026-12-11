@@ -561,7 +561,7 @@ impl Program {
                 writeln!(out, "    )")?;
             }
             match op {
-                Operation::Bind { name, value } => writeln!(
+                Operation::Bind { name, value, .. } => writeln!(
                     out,
                     "    (setq {name} {})",
                     crate::scalar_emit::whl_scalar(value, &ScalarSource::resource)?

@@ -914,6 +914,54 @@ def main(c: bool) i32 =
 }
 
 #[test]
+fn loop_results_follow_multiple_backedges_and_shared_local_producers() {
+    let source = r#"
+entry shifted(xs:[]i32,ys:[]i32,zs:[]i32,n:i32) ([]i32,[]i32,[]i32) =
+    loop (a,b,c)=(xs,ys,zs) for _i<n do (b,c,c)
+entry duplicate(us:[]i32,vs:[]i32,n:i32) ([]i32,[]i32) =
+    loop (d,e)=(us,vs) for _i<n do let fresh=map(|x|x+1,e) in (fresh,fresh)
+entry swapped(as_:[]i32,bs_:[]i32,n:i32) ([]i32,[]i32) =
+    loop (l,r)=(as_,bs_) for i<n do if i%2==0 then (l,r) else (r,l)
+"#;
+    let checked = compile_thru_frontend(source).unwrap();
+    let program = tlc::lower_from_ast(ast_type_holes::reject_type_holes(checked).unwrap()).unwrap();
+    let facts = build(&program);
+    let owners = |name: &str| {
+        program
+            .symbols
+            .iter()
+            .filter(|(_, n)| n.as_str() == name)
+            .map(|(s, _)| facts.aliases_of(*s))
+            .find(|set| !set.is_empty())
+            .expect(name)
+    };
+    let all = |names: &[&str]| names.iter().flat_map(|name| owners(name)).collect::<crate::LookupSet<_>>();
+    assert_eq!(owners("a"), all(&["xs", "ys", "zs"]));
+    assert_eq!(owners("b"), all(&["ys", "zs"]));
+    assert_eq!(owners("c"), owners("zs"));
+    assert_eq!(owners("l"), all(&["as_", "bs_"]));
+    assert_eq!(owners("r"), owners("l"));
+    let shared = owners("d").intersection(&owners("e")).copied().collect::<crate::LookupSet<_>>();
+    assert_eq!(shared.len(), 1);
+    assert!(shared.is_disjoint(&all(&["us", "vs"])));
+}
+
+#[test]
+fn consuming_loop_parameters_require_exclusive_seeds_and_backedges() {
+    let program = |tail| format!("def update(x:*[3]i32) *[3]i32 = x with [0] = 8\n{tail}");
+    assert!(!has_use_after_move(&program(
+        "def f(xs:*[3]i32,n:i32) [3]i32 = loop a=xs for _i<n do update(a)"
+    )));
+    assert!(has_use_after_move(&program(
+        "def f(xs:[3]i32,n:i32) [3]i32 = loop a=xs for _i<n do update(a)"
+    )));
+    assert!(has_use_after_move(&program(
+        "def f(xs:*[3]i32,ys:*[3]i32,n:i32) ([3]i32,[3]i32) = loop (a,b)=(xs,ys) for _i<n do let v=update(a) in (v,v)")));
+    assert!(has_use_after_move(&program(
+        "def f(xs:*[3]i32,ys:*[3]i32,n:i32) ([3]i32,[3]i32) = loop (a,b)=(xs,ys) for _i<n do let v=update(a) in (ys,v)")));
+}
+
+#[test]
 fn control_flow_join_keeps_unannotated_parameter_observing() {
     let source = r#"
 def f(x, y: *[4]i32, c: bool) [4]i32 =

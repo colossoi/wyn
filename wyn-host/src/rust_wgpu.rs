@@ -602,10 +602,15 @@ impl Program {
         let mut code = vec![];
         for operation in operations {
             code.push(match operation {
-                Operation::Bind { name, value } => {
+                Operation::Bind { name, value, mode } => {
                     let name = format_ident!("{}", name.replace('-', "_"));
                     let value = crate::scalar_emit::rust_scalar(value, &|source| Ok((source.resource()?, false)))?;
-                    quote!(let #name = #value;)
+                    let declaration = match mode {
+                        crate::program::BindMode::Let => quote!(let),
+                        crate::program::BindMode::Initialize => quote!(let mut),
+                        crate::program::BindMode::Assign => quote!(),
+                    };
+                    quote!(#declaration #name = #value;)
                 }
                 Operation::Allocate(allocation) => self.rust_allocation(allocation, entry, context)?,
                 Operation::JoinBuffer { pipeline, target, source } => {

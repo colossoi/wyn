@@ -77,6 +77,7 @@ fn loop_carry_consumers_wait_for_handle_publication() {
                 count: ScalarExpr::I32(2),
                 index: source(3),
             },
+            scalar_state: None,
             carried: vec![LoopCarry {
                 binding: source(0),
                 initial: BufferSource::Binding(source(1)),
