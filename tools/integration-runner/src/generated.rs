@@ -8,6 +8,7 @@ struct Suite {
     targets: Vec<String>,
     sources: Vec<Source>,
     release: bool,
+    tests: BTreeSet<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +20,32 @@ struct Source {
 }
 
 pub fn run(root: &Path, options: &Options) -> Result<()> {
+    let mut suites = Vec::new();
+    for name in ["batching", "radix"] {
+        let suite: Suite = toml::from_str(&fs::read_to_string(
+            root.join(format!("tests/generated-host/{name}.toml")),
+        )?)?;
+        let prefix = format!("generated-host::{name}");
+        let labels: Vec<_> = suite
+            .tests
+            .iter()
+            .map(|test| format!("{prefix}::{test}"))
+            .filter(|label| label.contains(&options.filter))
+            .collect();
+        if !labels.is_empty() {
+            suites.push((name, suite, labels));
+        }
+    }
+    ensure!(!suites.is_empty(), "no matching generated-host tests");
+    if options.list {
+        for (_, _, labels) in suites {
+            for label in labels {
+                println!("{label}");
+            }
+        }
+        return Ok(());
+    }
+
     let compiler = match env::var_os("WYN") {
         Some(path) => PathBuf::from(path),
         None => sweep::binary(root, "wyn/Cargo.toml", "wyn", false)?,
@@ -27,17 +54,10 @@ pub fn run(root: &Path, options: &Options) -> Result<()> {
     let snapshot = scratch.path().join(compiler.file_name().context("missing compiler file name")?);
     fs::copy(compiler, &snapshot)?;
     let supervisor = env::current_exe()?;
-    let mut ran = false;
     let mut setup_failed = false;
     let mut all_tests = Vec::new();
-    for name in ["batching", "radix"] {
-        let suite: Suite = toml::from_str(&fs::read_to_string(
-            root.join(format!("tests/generated-host/{name}.toml")),
-        )?)?;
+    for (name, suite, labels) in suites {
         let prefix = format!("generated-host::{name}");
-        if !prefix.contains(&options.filter) && !options.filter.starts_with(&prefix) {
-            continue;
-        }
         let dir = scratch.path().join(name);
         fs::create_dir(&dir)?;
         fs::copy(root.join(suite.assertions), dir.join("lib.rs"))?;
@@ -100,7 +120,7 @@ pub fn run(root: &Path, options: &Options) -> Result<()> {
         }
         let output = cmd.stderr(std::process::Stdio::inherit()).output()?;
         ensure!(output.status.success(), "building generated Rust host failed");
-        let mut tests = Vec::new();
+        let mut discovered = BTreeSet::new();
         for msg in serde_json::Deserializer::from_slice(&output.stdout).into_iter::<Message>() {
             let msg = msg?;
             if msg.reason != "compiler-artifact" || !msg.profile.is_some_and(|p| p.test) {
@@ -113,8 +133,9 @@ pub fn run(root: &Path, options: &Options) -> Result<()> {
             ensure!(list.status.success(), "listing {prefix} failed");
             for test in std::str::from_utf8(&list.stdout)?.lines().filter_map(|l| l.strip_suffix(": test"))
             {
+                discovered.insert(test.to_owned());
                 let label = format!("{prefix}::{test}");
-                if !label.contains(&options.filter) {
+                if !labels.contains(&label) {
                     continue;
                 }
                 let mut cmd = case_command(&exe, &supervisor)?;
@@ -122,27 +143,18 @@ pub fn run(root: &Path, options: &Options) -> Result<()> {
                 if name == "radix" && env::var_os("WGPU_BACKEND").is_none() {
                     cmd.env("WGPU_BACKEND", "vulkan");
                 }
-                tests.push(Case { label, command: cmd });
+                all_tests.push(Case { label, command: cmd });
             }
         }
-        if tests.is_empty() {
-            continue;
-        }
-        ran = true;
-        if options.list {
-            for case in &tests {
-                println!("{}", case.label);
-            }
-        } else {
-            // A timeout stops the gate even with --keep-going. Execute all selected
-            // suites together so one scheduler controls that deadline policy.
-            all_tests.extend(tests);
-        }
+        ensure!(
+            discovered == suite.tests,
+            "{prefix} manifest test names differ from the compiled harness: {discovered:?}"
+        );
     }
+    // A timeout stops the gate even with --keep-going, including across suites.
     if !all_tests.is_empty() {
         execute(all_tests, options.keep_going, 1, Duration::from_secs(300))?;
     }
     ensure!(!setup_failed, "generated-host setup failed");
-    ensure!(ran, "no matching generated-host suites");
     Ok(())
 }

@@ -70,7 +70,8 @@ impl Running {
 
     pub fn poll(&mut self, limit: Duration) -> Result<Option<ExitStatus>> {
         let status = self.child.try_wait()?;
-        if status.is_none() && self.started.elapsed() >= limit {
+        // A successful exit first observed after the deadline may have happened late.
+        if self.started.elapsed() >= limit {
             bail!("TIMEOUT after {}s", limit.as_secs_f64());
         }
         Ok(status)

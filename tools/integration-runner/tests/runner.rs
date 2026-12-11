@@ -66,6 +66,7 @@ fn helper() {
             wait_for(&dir.join("ready"));
             std::process::exit(1);
         }
+        "finish" => wait_for(&dir.join("release")),
         "queued" => fs::write(dir.join("incorrectly-started"), "").unwrap(),
         _ => panic!("unexpected probe"),
     }
@@ -85,6 +86,48 @@ fn large_output_and_exit_code_are_preserved() {
     assert_eq!(status.code(), Some(7));
     let log = child.diagnostics().unwrap();
     assert!(log.contains(&"x".repeat(262144)) && log.contains("distinctive failure"));
+}
+
+#[test]
+fn successful_exit_after_deadline_is_a_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let case = probe("finish", dir.path());
+    let mut child = Running::spawn(case.label, case.command).unwrap();
+    let limit = Duration::from_millis(50);
+    thread::sleep(limit);
+    fs::write(dir.path().join("release"), "").unwrap();
+    // Observe the exit with a wider window so the test does not race child shutdown.
+    loop {
+        if let Some(status) = child.poll(Duration::from_secs(15)).unwrap() {
+            assert!(status.success());
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let error = child.poll(limit).unwrap_err();
+    assert!(error.to_string().starts_with("TIMEOUT"));
+}
+
+#[test]
+fn generated_host_filter_matches_a_bare_test_name() {
+    let output = Command::new(env!("CARGO_BIN_EXE_wyn-integration"))
+        .args([
+            "--generated-hosts",
+            "--list",
+            "--filter",
+            "resolution_sizes_use_cpu",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "generated-host::batching::tests::resolution_sizes_use_cpu_values_across_recorded_calls"
+    );
 }
 
 #[test]

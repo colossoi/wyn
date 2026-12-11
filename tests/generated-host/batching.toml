@@ -1,6 +1,11 @@
 assertions = "testfiles/rust_host_batching.rs"
 targets = ["spirv","wgsl"]
 release = false
+tests = [
+  "tests::recorded_uploads_scratch_reuse_gpu_captures_and_readback_boundaries",
+  "tests::resolution_sizes_use_cpu_values_across_recorded_calls",
+  "tests::segmented_collectives_preserve_rows_tiles_and_operand_order",
+]
 sources = [
   { name = "batching", path = "testfiles/rust_host_batching.wyn" },
   { name = "filter", path = "testfiles/rust_host_filter.wyn" },

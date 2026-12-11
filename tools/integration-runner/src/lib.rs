@@ -63,6 +63,11 @@ pub fn execute_with_output(
             let mut case = active.swap_remove(i);
             let elapsed = case.started.elapsed().as_secs_f64();
             let passed = matches!(status, Ok(Some(s)) if s.success());
+            let stop_gate = status.is_err() || (!passed && !keep_going);
+            if stop_gate {
+                active.clear();
+            }
+            case.stop();
             println!(
                 "{elapsed:.3}s {}: {}",
                 if passed { "ok" } else { "FAILED" },
@@ -72,17 +77,12 @@ pub fn execute_with_output(
                 print!("{}", case.diagnostics()?);
             }
             if !passed {
-                let timed_out = status.is_err();
                 if let Err(error) = status {
                     println!("{error:#}");
                 }
-                if timed_out || !keep_going {
-                    active.clear();
-                }
-                case.stop();
                 print!("{}", case.diagnostics()?);
                 failures += 1;
-                if timed_out || !keep_going {
+                if stop_gate {
                     bail!("integration gate stopped at {}", case.label);
                 }
             }
