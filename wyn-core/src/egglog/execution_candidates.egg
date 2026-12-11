@@ -124,8 +124,10 @@
        (= body (RegionDef es os ret)))
       ((LoopEvent e) (LoopRegion body) (LoopBodyResult ret)) :ruleset lane-independence)
 (rule ((SeriesWriter op)) ((LaunchOperation op)) :ruleset lane-independence)
-(rule ((LoopResultTraversal op site producer ret init acc rank) (LoopBodyOf op binder body))
-      ((LoopRegion body) (LaunchOperation producer)) :ruleset lane-independence)
+(rule ((LoopBodyOf op binder body) (= body (RegionDef es os ret)))
+      ((LoopRegion body) (LoopBodyResult ret)) :ruleset lane-independence)
+(rule ((LoopRegion body) (ActiveRegionMember body e) (= e (Eval id op args ts)))
+      ((LaunchOperation op)) :ruleset lane-independence)
 ; Entry storage planning uses these identities to follow only the selected body.
 (rule ((ComputeEntryRegion name r) (= r (RegionDef es os ret)))
       ((LoopRegion r) (LoopBodyResult ret)) :ruleset lane-independence)

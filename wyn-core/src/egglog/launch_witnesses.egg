@@ -8,7 +8,7 @@
 
 (ruleset selected-loop-bodies)
 (rule ((WitnessSingleInvocation root) (WitnessStageRoot root) (WitnessMember root member eid arity site)
-       (= member (LoopEventId e)) (= e (Eval id op args ts)) (LoopBodyOf op binder body)
+       (= member (LoopEventId e)) (= e (Eval id op args ts)) (LoopBodyOf op (Bind sym t) body) (= fields (ProductMembers t))
        (= rid (LoopRegionId body)) (WitnessRegionResult rid result) (= result (LoopReturnId ret)))
       ((ScheduledLoop root site op (vec-get args 0) ret)) :ruleset selected-loop-bodies)
 (rule ((ScheduledLoop root site op seed ret) (LoopBodyOf op binder body) (= rid (LoopRegionId body))

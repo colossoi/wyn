@@ -179,7 +179,7 @@ pub(super) fn emit(
         scope.region_with(src, body, b, |scope, e, b| {
             match destinations.get(&event_number(src.dag, e.id)?) {
                 Some(view) => lowering.write_event(scope, b, e, Destination::Row(view), bindings),
-                None => lowering.region_event(body, scope, e, b, None, bindings),
+                None => lowering.region_event(body, scope, e, b, None, None, bindings),
             }
         })?;
         for &copy in src.set(*copies)? {

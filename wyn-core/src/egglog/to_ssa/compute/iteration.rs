@@ -787,7 +787,7 @@ impl TraversalLowering<'_, '_> {
         bindings: &BindingAllocator<'_>,
     ) -> Result<ValueRef, OptimizeError> {
         scope.region_with(self.src, body, b, |scope, e, b| {
-            self.region_event(body, scope, e, b, destination, bindings)
+            self.region_event(body, scope, e, b, destination, None, bindings)
         })
     }
 
@@ -798,6 +798,7 @@ impl TraversalLowering<'_, '_> {
         e: Event,
         b: &mut FuncBuilder,
         destination: Option<Destination<'_>>,
+        allocation: Option<i64>,
         bindings: &BindingAllocator<'_>,
     ) -> Result<ValueRef, OptimizeError> {
         let src = self.src;
@@ -809,7 +810,9 @@ impl TraversalLowering<'_, '_> {
         let Some(&action) = src.physical.region_actions.get(&key) else {
             return scope.event(src, e, b);
         };
-        let targets = match (src.app(action)?, destination) {
+        let action = src.app(action)?;
+        let destination = destination.filter(|_| allocation.is_none_or(|assigned| assigned == site));
+        let targets = match (action, destination) {
             (("ForwardDestination", [f]), Some(Destination::Row(dest))) => {
                 let args = scope.operands(src, e.args, b)?;
                 let (mut child, inner) = scope.bind_callback(src, b, *f, &args)?;
@@ -819,6 +822,9 @@ impl TraversalLowering<'_, '_> {
             }
             (("FillDestination", []), Some(destination)) => {
                 return self.write_event(scope, b, e, destination, bindings);
+            }
+            (("AllocateBuffer", [_]), Some(dest)) if allocation == Some(site) => {
+                return self.write_event(scope, b, e, dest, bindings);
             }
             (("AllocateBuffer", [fields]), _) => src
                 .vector(*fields)?
@@ -1038,12 +1044,22 @@ impl TraversalLowering<'_, '_> {
                         let (mut child, body) = values.bind_callback(src, b, f, args)?;
                         let result = child.region_with(src, body, b, |scope, e, b| {
                             let inner = event_number(src.dag, e.id)?;
-                            if src.physical.double_buffer_rows.contains(&(op, site, i, inner)) {
+                            if let Some(&writer) =
+                                src.physical.double_buffer_rows.get(&(op, site, i, inner))
+                            {
                                 return super::array_loop::double_buffer_row(
-                                    self, e, scope, b, bindings, &domain, index, &row.shape,
+                                    self, e, scope, b, bindings, &domain, index, &row.shape, writer,
                                 );
                             }
-                            self.region_event(body, scope, e, b, Some(Destination::Row(&row)), bindings)
+                            self.region_event(
+                                body,
+                                scope,
+                                e,
+                                b,
+                                Some(Destination::Row(&row)),
+                                None,
+                                bindings,
+                            )
                         })?;
                         row.copy_from(b, result, child.arrays.get(&result))?;
                         let data = row.data;

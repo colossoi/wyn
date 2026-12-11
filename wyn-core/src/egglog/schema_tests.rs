@@ -127,9 +127,36 @@ fn row_loop_storage_is_selected_before_ssa() {
         "#,
         )
         .unwrap();
-    let mut planned = prepare_interfaces(scheduled).unwrap();
-    assert_eq!(planned.graph.get_size("DoubleBufferRow"), 1);
-    assert_eq!(planned.stage.0.physical.double_buffer_rows.len(), 1);
+    let repeats = scheduled.stage.0.physical.host_repeats.clone();
+    phases::plan_baseline_storage(&mut scheduled).unwrap();
+    assert_eq!(scheduled.stage.0.physical.host_repeats, repeats);
+    assert!(scheduled.graph.get_function("DoubleBufferRow").is_none());
+    scheduled
+        .graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (DeviceRowLoop outer site step n) (MemoryBackedge n body p incoming seed back rank)
+               (DeviceAllocation n body block cap) (ResultView n back (ViewAt block (SlotNumber 0) dims)))
+        (check (ArrayField n p seed forwarded out arena) (ArrayField n forwarded s b o arena)
+               (ResultView n forwarded (ViewAt arena (BlockOf forwarded) dims)))
+        (check (ArrayField n a seed0 back out0 arena) (ArrayField n b seed1 back out1 arena) (!= a b)
+               (= back (Result (Ev w) 0)) (= offset (ReturnedBlock n back))
+               (ResultView n back (ViewAt arena offset dims)))
+    "#,
+        )
+        .unwrap();
+    scheduled
+        .graph
+        .parse_and_run_program(
+            None,
+            concat!(include_str!("double_buffer.egg"), "(run double-buffer 1)"),
+        )
+        .unwrap();
+    extract::plan_storage(&mut scheduled.graph, &mut scheduled.stage.0).unwrap();
+    let mut planned = scheduled;
+    assert_eq!(planned.graph.get_size("DoubleBufferRow"), 3);
+    assert_eq!(planned.stage.0.physical.double_buffer_rows.len(), 3);
     planned
         .graph
         .parse_and_run_program(
@@ -145,8 +172,13 @@ fn row_loop_storage_is_selected_before_ssa() {
         (check (= (MemoryLoop tree pools entry merges views writers copies) (PhysicalLoopFor root s))
                (= 1 (set-length writers))
                (set-contains copies (CopyView (ViewAt arena (ChooseWord cond l r) dims) dest)))
-        (check (DoubleBufferRow outer site step n) (ReturnedRowAllocation outer site step op n writer rank)
-               (= (CopyBack rect) (LoopStorageFor op n writer)))
+        (check (DoubleBufferRow outer site step n w) (MemoryBackedge n body p incoming seed back rank)
+               (= back (Result (Ev slice) 0)) (FullSliceSite slice) (!= slice w))
+        (check (DoubleBufferRow outer site step n w) (AllocatedAt reg block w action)
+               (= rid (LoopRegionId reg)) (WitnessMember rid m id 1 w) (WitnessSelectedOp m (OperationId (Choose yes no))))
+        (check (DoubleBufferRow outer site step n w) (DeviceRowLoop outer site step n)
+               (MemoryBackedge n body p incoming seed back rank) (DeviceAllocation n body block capacity)
+               (ResultView n back (ViewAt block (SlotNumber 0) dims)))
     "#,
         )
         .unwrap();
@@ -156,6 +188,7 @@ fn row_loop_storage_is_selected_before_ssa() {
 fn loop_scratch_requires_a_bounded_writer_even_with_equal_result_dimensions() {
     check_publication_facts(concat!(
         include_str!("selected_regions.egg"),
+        include_str!("loop_allocations.egg"),
         include_str!("double_buffer.egg"),
         include_str!("tests/loop_scratch.egg")
     ));
@@ -225,5 +258,5 @@ fn loop_merge_operands_precede_storage_planning() {
     let mut graph = EGraph::default();
     graph.parse_and_run_program(None, super::phases::SCHEMA).unwrap();
     graph.parse_and_run_program(None, include_str!("tests/merge_parameters.egg")).unwrap();
-    assert!(graph.get_function("LoopStorageFor").is_none());
+    assert!(graph.get_function("SelectedLoopStorage").is_none());
 }

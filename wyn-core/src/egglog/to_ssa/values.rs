@@ -155,8 +155,19 @@ impl<'a> ScalarScope<'a> {
         src: &Decode<'_>,
         region: TermId,
         builder: &mut FuncBuilder,
-        mut emit: impl FnMut(&mut Self, Event, &mut FuncBuilder) -> Result<ValueRef, OptimizeError>,
+        emit: impl FnMut(&mut Self, Event, &mut FuncBuilder) -> Result<ValueRef, OptimizeError>,
     ) -> Result<ValueRef, OptimizeError> {
+        self.region_events(src, region, builder, emit)?;
+        scalar_value(src, src.schedule(region)?.result, builder, self)
+    }
+
+    pub(super) fn region_events(
+        &mut self,
+        src: &Decode<'_>,
+        region: TermId,
+        builder: &mut FuncBuilder,
+        mut emit: impl FnMut(&mut Self, Event, &mut FuncBuilder) -> Result<ValueRef, OptimizeError>,
+    ) -> Result<(), OptimizeError> {
         let schedule = src.schedule(region)?;
         for &event in &schedule.events {
             let site = event_number(src.dag, event.id)?;
@@ -167,7 +178,7 @@ impl<'a> ScalarScope<'a> {
                 };
             self.results.insert(site, value);
         }
-        scalar_value(src, schedule.result, builder, self)
+        Ok(())
     }
 
     pub(super) fn event(

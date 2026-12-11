@@ -31,6 +31,14 @@ entry alternate(xs:[]i32, ys:[]i32, trips:i32) ([]i32,[]i32) =
 entry step_rows(xs:[][3]i32, trips:i32) [][3]i32 =
     map(|row| loop a = row for _i < trips do map(|x| x + a[0], a), xs)
 
+entry step_rows_branch(xs:[][3]i32, trips:i32) [][3]i32 =
+    map(|row| loop a = row for i < trips do
+        if i % 2 == 0 then map(|x| x + a[0], a) else map(|x| x - a[0], a), xs)
+
+entry step_rows_forward(xs:[][3]i32, trips:i32) [][]i32 =
+    map(|row| loop a = row for _i < trips do
+        let next = map(|x| x + a[0], a) in next[0..length(next)], xs)
+
 entry read_after_writer(xs:[]i32, ys:[]i32, trips:i32) ([]i32, []i32, i32) =
     loop (a, b, last) = (xs, ys, 0) for _i < trips do
         let next = map(|x| x + 1, b) in

@@ -111,7 +111,7 @@ pub(super) struct PhysicalPlan {
     pub(super) returned_fields: LookupMap<TermId, std::collections::BTreeMap<usize, TermId>>,
     pub(super) column_paths: LookupMap<(TermId, usize), Vec<usize>>,
     pub(super) direct_rows: LookupMap<(TermId, i64, usize), usize>,
-    pub(super) double_buffer_rows: LookupSet<(TermId, i64, usize, i64)>,
+    pub(super) double_buffer_rows: LookupMap<(TermId, i64, usize, i64), i64>,
     pub(super) branch_destinations: LookupMap<(TermId, i64), TermId>,
     pub(super) allocation_tails: LookupMap<(i64, usize, usize), TermId>,
     pub(super) reused_partials: LookupMap<i64, i64>,
@@ -562,8 +562,11 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     for ([op, s, step], f) in mappings(graph, "DirectRowField")? {
         plan.direct_rows.insert((extract(op, op_sort.clone())?, num(s), index(f)?), index(step)?);
     }
-    for [op, s, step, inner] in facts(graph, "DoubleBufferRow")? {
-        plan.double_buffer_rows.insert((extract(op, op_sort.clone())?, num(s), index(step)?, num(inner)));
+    for [op, s, step, inner, writer] in facts(graph, "DoubleBufferRow")? {
+        plan.double_buffer_rows.insert(
+            (extract(op, op_sort.clone())?, num(s), index(step)?, num(inner)),
+            num(writer),
+        );
     }
     for ([op, s], axes) in mappings(graph, "BranchShape")? {
         plan.branch_destinations.insert(
@@ -642,14 +645,11 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
             extract(layout, sort("PhysicalLoop")?.clone())?,
         );
     }
-    let mut loops = Vec::new();
-    for ([op, s, producer], buffers) in mappings(graph, "LoopStorageFor")? {
-        loops.push((
-            extract(op, op_sort.clone())?,
-            num(s),
-            extract(producer, op_sort.clone())?,
-            extract(buffers, sort("LoopStorage")?.clone())?,
-        ));
+    for ([op, site], storage) in mappings(graph, "SelectedLoopStorage")? {
+        plan.loop_storage.insert(
+            (extract(op, op_sort.clone())?, num(site)),
+            extract(storage, sort("LoopStorage")?.clone())?,
+        );
     }
     let mut type_fields = LookupMap::default();
     for [t, i, _] in facts(graph, "TupleComponent")? {
@@ -721,13 +721,6 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
             for w in words {
                 db.add("WitnessWords", w)?;
             }
-            for (op, s, producer, buffers) in loops {
-                let (_, args) = app(dag, op)?;
-                db.add(
-                    "WitnessLoopCandidate",
-                    (op as i64, s, args[2] as i64, producer as i64, buffers as i64),
-                )?;
-            }
             for (&r, schedule) in &plan.schedules {
                 let mut i = 0i64;
                 for event in &schedule.events {
@@ -779,9 +772,6 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
                 words: n(w) as u32,
             },
         );
-    }
-    for [op, s, buffers] in facts(graph, "WitnessCopyBack")? {
-        plan.loop_storage.insert((n(op) as usize, n(s)), n(buffers) as usize);
     }
     for &entry in entries.iter() {
         let ("EntryDef", [name, body]) = app(dag, entry)? else {

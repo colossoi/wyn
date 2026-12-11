@@ -1,26 +1,9 @@
-; A direct row publication supplies a disjoint rectangle for each GPU lane.
-; The baseline already requires a single array and a directly returned writer.
-; Its contiguous layout and allocation size must be invariant on every axis.
-(ruleset row-loop-allocations)
-(relation ReturnedRowAllocation (Operation i64 i64 Operation i64 Operation i64))
-(rule ((WitnessStageRoot root) (WitnessMember root m id arity site)
-       (WitnessSelectedOp m outer-id) (= outer-id (OperationId outer))
-       (= field (DirectRowField outer site step))
-       (= outer (Screma w xs steps states pubs))
-       (= (InvokeLane (FullDomain) f refs) (vec-get steps step))
-       (ShapeCallbackBody f ps callback)
-       (ReturnedArrayEvent callback (Result (Ev n) 0) op)
-       (LoopResultTraversal op n writer ret seed param rank)
-       (= (CopyBack rect) (LoopStorageFor op n writer))
-       (LoopBodyOf op binder body) (= rid (LoopRegionId body))
-       (WitnessReturnedSlot rid wid 0) (WitnessMember rid wm wid wa ws)
-       (WitnessSelectedOp wm writer-id) (= writer-id (OperationId writer)))
-      ((ReturnedRowAllocation outer site step op n writer rank)) :ruleset row-loop-allocations)
-
-; CopyBack owns one array per storage block. For an identified result
-; allocation, invariant live axes prove both its row-major layout and size.
 (ruleset double-buffer)
-(relation DoubleBufferRow (Operation i64 i64 i64))
-(rule ((ReturnedRowAllocation outer site step op n writer rank)
-       (LoopAxesPrefix op n writer rank))
-      ((DoubleBufferRow outer site step n)) :ruleset double-buffer)
+(relation DoubleBufferRow (Operation i64 i64 i64 i64))
+; Seed capacity and host-computable bounds are outside the loop. For contiguous
+; zero-offset views, invariant live axes also prove every row-major stride invariant.
+(rule ((DeviceRowLoop outer site step n) (MemoryBackedge n body p incoming seed back rank)
+       (= (BlockParameters n incoming) (set-of p)) (ResultView n back (ViewAt block (SlotNumber 0) dims))
+       (= dims (AxisOperands back rank)) (InvariantAxes n rank)
+       (= block (BlockOf (Result (Ev writer) 0))) (DeviceAllocation n body block capacity) (InvariantAllocationSize n capacity))
+      ((DoubleBufferRow outer site step n writer)) :ruleset double-buffer)

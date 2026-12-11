@@ -4,6 +4,24 @@ use super::*;
 use crate::egglog::region::Event;
 use crate::types::rectangular_axes;
 
+// Bind only the selected allocation to the destination. A projected or forwarded
+// return still denotes the value produced at this site.
+fn emit_to_block(
+    lowering: &TraversalLowering,
+    body: TermId,
+    scope: &mut ScalarScope,
+    b: &mut FuncBuilder,
+    binding: Destination,
+    writer: i64,
+    bindings: &BindingAllocator,
+) -> Result<ValueRef, OptimizeError> {
+    let src = lowering.src;
+    scope.region_events(src, body, b, |scope, event, b| {
+        lowering.region_event(body, scope, event, b, Some(binding), Some(writer), bindings)
+    })?;
+    scope.results.get(&writer).copied().ok_or_else(|| invalid("loop result block"))
+}
+
 pub(super) fn lower(
     lowering: &TraversalLowering<'_, '_>,
     buffers: TermId,
@@ -31,9 +49,9 @@ pub(super) fn lower(
     let (_, element) = rectangular_axes(&ty);
     let recipe = src.app(buffers)?;
     let bounds = match recipe {
-        ("CopyBack", [rect]) => match src.app(*rect)? {
-            ("SeedRectangle", []) => None,
-            ("ReservedRectangle", [bounds]) => Some(*bounds),
+        ("CopyBack", [_, _, capacity]) => match src.app(*capacity)? {
+            ("ViewCellsCapacity", [seed]) if *seed == initial_operand => None,
+            ("CapacityProduct", [bounds]) => Some(*bounds),
             _ => return Err(invalid("loop rectangle")),
         },
         ("UpdateCarry", [_]) => None,
@@ -82,7 +100,18 @@ pub(super) fn lower(
                 return Ok(carry.data);
             }
         };
-        let value = lowering.emit_region(body, scope, b, Some(destination), bindings)?;
+        let ("CopyBack", [_, site, _]) = recipe else {
+            return Err(invalid("copy-back allocation"));
+        };
+        let value = emit_to_block(
+            lowering,
+            body,
+            scope,
+            b,
+            destination,
+            src.number(*site)?,
+            bindings,
+        )?;
         let produced = scope.arrays.get(&value).ok_or_else(|| invalid("loop body array view"))?;
         let cells = produced.shape.cells(b)?;
         let next = produced.shape.clone().view(b.subview(carry.data, ValueRef::u32(0), cells)?);
@@ -104,6 +133,7 @@ pub(super) fn double_buffer_row(
     rows: &Dimension,
     index: ValueRef,
     shape: &Shape,
+    writer: i64,
 ) -> Result<ValueRef, OptimizeError> {
     let src = lowering.src;
     let mut args = scope.operands(src, event.args, b)?;
@@ -139,7 +169,15 @@ pub(super) fn double_buffer_row(
             let current = b.field(state, 0)?;
             let spare = b.field(state, 1)?;
             let target = view(b, spare)?;
-            lowering.fill_region(body, scope, b, &target, bindings)?;
+            emit_to_block(
+                lowering,
+                body,
+                scope,
+                b,
+                Destination::Row(&target),
+                writer,
+                bindings,
+            )?;
             Ok(b.pack(vec![spare, current])?)
         },
     )

@@ -178,9 +178,7 @@ pub(super) const STORAGE: &str = concat!(
 pub(super) const SELECT_STORAGE: &str =
     "(run-schedule input-slots storage-costs zero-costs (saturate selected-storage))";
 
-pub fn prepare_interfaces(
-    mut program: Program<Scheduled>,
-) -> Result<Program<InterfacesPrepared>, OptimizeError> {
+pub(super) fn plan_baseline_storage(program: &mut Program<Scheduled>) -> Result<(), OptimizeError> {
     program.graph.parse_and_run_program(None, STORAGE)?;
     program.graph.parse_and_run_program(
         None,
@@ -213,9 +211,20 @@ pub fn prepare_interfaces(
     program.graph.parse_and_run_program(
         None,
         concat!(
-            include_str!("double_buffer.egg"),
-            "(run-schedule (saturate row-loop-allocations) (saturate double-buffer))"
+            include_str!("loop_allocations.egg"),
+            "(run-schedule select-updates (saturate (seq row-loop-allocations loop-memory)))"
         ),
+    )?;
+    Ok(())
+}
+
+pub fn prepare_interfaces(
+    mut program: Program<Scheduled>,
+) -> Result<Program<InterfacesPrepared>, OptimizeError> {
+    plan_baseline_storage(&mut program)?;
+    program.graph.parse_and_run_program(
+        None,
+        concat!(include_str!("double_buffer.egg"), "(run double-buffer 1)"),
     )?;
     extract::plan_storage(&mut program.graph, &mut program.stage.0)?;
     Ok(program.advance(|stage| InterfacesPrepared(stage.0)))

@@ -87,6 +87,13 @@ def check_loop_selection(directory, shader):
     target = 'wgsl' if shader.suffix == '.wgsl' else 'spirv'
     subprocess.run([WYN, 'build', str(source), '-t', target, '-o', str(shader)],
                    check=True, timeout=120)
+    if target == 'wgsl':
+        code = shader.read_text()
+        # Row traversal, seed copy, counted loop, map, and final publication.
+        # Returning the full view must not add another copy traversal.
+        for entry in ('step_rows', 'step_rows_forward'):
+            body = code.split(f'fn {entry}_compute(', 1)[1].split('\n}', 1)[0]
+            assert body.count('loop {') == 5, f'unexpected traversals in {entry}'
     check = shader_check(directory, shader)
     for xs, ys in (([3, -2], [11]), ([], [4, 5])):
         for trips in (0, 1, 2, 3, 4):
@@ -143,7 +150,12 @@ def check_loop_selection(directory, shader):
         expected = rows
         for _ in range(trips):
             expected = [[x + row[0] for x in row] for row in expected]
-        check('step_rows', {'xs': [x for row in rows for x in row]}, {'trips': trips}, [expected])
+        for entry in ('step_rows', 'step_rows_forward'):
+            check(entry, {'xs': [x for row in rows for x in row]}, {'trips': trips}, [expected])
+        expected = rows
+        for i in range(trips):
+            expected = [[x + (row[0] if i % 2 == 0 else -row[0]) for x in row] for row in expected]
+        check('step_rows_branch', {'xs': [x for row in rows for x in row]}, {'trips': trips}, [expected])
 
 
 def check_collective_results(directory, shader):

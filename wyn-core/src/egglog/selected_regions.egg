@@ -120,8 +120,6 @@
 (function WitnessBudget (i64 i64) i64 :no-merge)
 (relation WitnessShared (i64 i64 i64 i64 i64))
 (relation WitnessBuffer (i64 i64 i64))
-(relation WitnessLoopCandidate (i64 i64 i64 i64 i64))
-(relation WitnessCopyBack (i64 i64 i64))
 (ruleset selected-storage)
 (ruleset storage-costs)
 (ruleset input-slots)
@@ -139,10 +137,6 @@
       ((WitnessBuffer r site f) (set (WitnessBudget r (+ i 1)) b)) :ruleset selected-storage)
 (rule ((WitnessField r i site op f) (= (ScratchCost n) (WitnessFieldSpace r i)) (= b (WitnessBudget r i)) (> n b))
       ((WitnessBuffer r site f) (set (WitnessBudget r (+ i 1)) b)) :ruleset selected-storage)
-(rule ((WitnessLoopCandidate op site body producer buffers) (WitnessReturnedSlot body id 0)
-       (WitnessMember body member id arity n) (WitnessSelectedOp member producer))
-      ((WitnessCopyBack op site buffers)) :ruleset selected-storage)
-
 ; The proof describes a concrete region. Only its selected final writer may
 ; consume the host prefix, which uses the existing schedule's first len events.
 (relation WitnessHostCandidate (i64 i64 i64 i64))

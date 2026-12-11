@@ -1,12 +1,9 @@
 ; A physical loop carries ordinary operands. Storage is allocated once on entry.
 ; Each merge has a name, an entry operand and a simultaneous backedge operand.
 ; The logical binder is rebuilt from its scalar leaves and rectangular views.
-(constructor BlockOf (Expr) Expr)
 (constructor OutputBlock (Expr) Expr)
 (constructor LoopArena (i64 Type i64) Expr)
 (constructor SlotNumber (i64) Expr)
-(constructor CapacityProduct (Exprs) Expr)
-(constructor ViewCellsCapacity (Expr) Expr)
 (datatype LoopView (ViewAt Expr Expr Exprs))
 (sort LoopMembers (Set Expr))
 (datatype LoopAllocation (BlockArray Expr Type i64 Expr Exprs))
