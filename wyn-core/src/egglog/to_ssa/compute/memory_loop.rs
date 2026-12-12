@@ -131,12 +131,20 @@ pub(super) fn emit(
     };
     let mut args = scope.operands(src, event.args, b)?;
     let array_carry = src.app(*tree)?.0 == "Param";
-    if array_carry {
-        let seed = src.vector(event.args)?[0];
-        let shape =
-            Shape::operand(src, scope, b, seed, args[0])?.ok_or_else(|| invalid("row seed shape"))?;
-        scope.substitutions.insert(seed, args[0]);
-        scope.arrays.insert(args[0], shape.view(args[0]));
+    for &copy in src.set(*entry)? {
+        let ("CopyInto", [seed, _]) = src.app(copy)? else {
+            return Err(invalid("entry copy"));
+        };
+        let value = if array_carry { args[0] } else { scope.value(src, *seed, b)? };
+        if !scope.arrays.contains_key(&value) {
+            let shape = if array_carry {
+                Shape::operand(src, scope, b, *seed, value)?.ok_or_else(|| invalid("row seed shape"))?
+            } else {
+                lowering.allocated_shape(scope, b, *seed, Some(value), bindings)?
+            };
+            scope.arrays.insert(value, shape.view(value));
+        }
+        scope.substitutions.insert(*seed, value);
     }
     let mut frame = Frame {
         src,

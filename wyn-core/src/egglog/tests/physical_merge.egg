@@ -8,7 +8,8 @@
 (let $x (Param (Sym 1) $t))
 (let $y (Param (Sym 2) $t))
 (CapacityView $x)
-(CapacityView $y)
+; A seed can have a known allocation shape before it has a materialized view.
+(AllocatableShape $y)
 (let $seed (Tuple $pair (vec-of $x $y)))
 (let $binder (Bind (Sym 3) $pair))
 (let $p (Param (Sym 3) $pair))

@@ -29,6 +29,22 @@ where
             kind: TermKind::Lambda(lam),
             ..term
         },
+        TermKind::Body(mut body) => {
+            let mut shadowed = false;
+            crate::map_in_place(&mut body.statements, |mut stmt| {
+                if !shadowed {
+                    stmt.operation = substitute_with(stmt.operation, old, make_replacement, term_ids);
+                    shadowed = stmt.outputs.iter().any(|(name, _)| *name == old);
+                }
+                stmt
+            });
+            if !shadowed {
+                crate::map_in_place(&mut body.results, |value| {
+                    substitute_with(value, old, make_replacement, term_ids)
+                });
+            }
+            Term::fresh(term_ids, term.ty, term.span, TermKind::Body(body))
+        }
         TermKind::Let {
             name,
             name_ty,

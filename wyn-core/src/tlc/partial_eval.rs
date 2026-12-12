@@ -211,6 +211,9 @@ impl<'a> PartialEvaluator<'a> {
     /// Evaluate a term to a Value.
     fn eval(&mut self, term: &Term<Empty, Empty>) -> Value {
         match &term.kind {
+            TermKind::Body(_) | TermKind::Copy(_) => {
+                unreachable!("normalized TLC before partial evaluation")
+            }
             // Literals → known values
             TermKind::IntLit(s) => {
                 Value::Int(parse_integer_value(s, &term.ty).unwrap_or_else(|error| {

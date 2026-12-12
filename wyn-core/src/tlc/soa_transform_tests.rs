@@ -148,7 +148,12 @@ fn builtin(id: crate::builtins::BuiltinId) -> VarRef {
 /// with their operands, and duplicated uses must have distinct term IDs.
 fn lower_checked(term: Term, ids: &mut TermIdSource, symbols: &mut SymbolTable) -> Term {
     fn check(term: &Term, ids: &mut std::collections::HashSet<TermId>) {
-        assert!(ids.insert(term.id), "duplicate term ID: {:?}", term.id);
+        // Traversal exposes named array inputs through ephemeral variable terms.
+        if term.id == TermId::SYNTHETIC {
+            assert!(matches!(term.kind, TermKind::Var(_)));
+        } else {
+            assert!(ids.insert(term.id), "duplicate term ID: {:?}", term.id);
+        }
         assert_eq!(term.ty, soa_type(&term.ty));
         match &term.kind {
             TermKind::Tuple(fields) => {
@@ -167,12 +172,10 @@ fn lower_checked(term: Term, ids: &mut TermIdSource, symbols: &mut SymbolTable) 
             TermKind::Let {
                 name_ty, rhs, body, ..
             } => {
-                assert!(!matches!(rhs.kind, TermKind::Let { .. }));
                 assert_eq!(*name_ty, rhs.ty);
                 assert_eq!(term.ty, body.ty);
             }
             TermKind::App { func, args } => {
-                assert!(args.iter().all(|arg| !matches!(arg.kind, TermKind::Soac(_))));
                 assert_eq!(
                     func.ty,
                     tlc::curried_function_type(args.iter().map(|arg| &arg.ty), &term.ty)
@@ -471,12 +474,20 @@ fn map_input_and_callback_metadata_follow_nested_array_lowering() {
         }),
     );
     let result = lower_checked(term.clone(), &mut ids, &mut symbols);
-    let TermKind::Soac(tlc::SoacOp::Map { lam, inputs, .. }) = result.kind else {
+    let mut projections = Bindings::new();
+    let map = projections.append(result);
+    let TermKind::Soac(tlc::SoacOp::Map { lam, inputs }) = map.kind else {
         panic!("map")
     };
-    assert_eq!(lam.lam.params[0].1, soa_type(&row_ty));
+    assert_eq!(
+        tuple_ty(inputs.iter().map(ArrayExpr::array_type).collect()),
+        soa_type(&input_ty)
+    );
+    assert_eq!(
+        tuple_ty(lam.lam.params.iter().map(|(_, ty)| ty.clone()).collect()),
+        soa_type(&row_ty)
+    );
     assert_eq!(lam.lam.ret_ty, lam.lam.body.ty);
-    assert_eq!(inputs[0].array_type(), soa_type(&input_ty));
 
     // A consumer of the map must stay inside its lambda, with the original
     // let flattened after hoisting and all generated bindings correctly typed.
@@ -496,16 +507,154 @@ fn map_input_and_callback_metadata_follow_nested_array_lowering() {
     );
     let lambda = tlc::rebuild_nested_lam(&[(input, input_ty)], bound, Span::generated(), &mut ids);
     let result = lower_checked(lambda, &mut ids, &mut symbols);
+    let mut transformer = SoaTransformer {
+        term_ids: &mut ids,
+        symbols: &mut symbols,
+    };
+    let result = transformer.function_body(result);
     let TermKind::Lambda(lam) = result.kind else {
-        panic!("lambda")
+        panic!()
     };
-    let TermKind::Let { rhs, body, .. } = lam.body.kind else {
-        panic!("map binding")
+    let TermKind::Body(body) = lam.body.kind else {
+        panic!()
     };
-    assert!(matches!(rhs.kind, TermKind::Soac(_)));
-    let TermKind::Let { rhs, .. } = body.kind else {
-        panic!("consumer binding")
+    let [first, second, map, call] = body.statements.as_slice() else {
+        panic!()
     };
-    assert!(matches!(rhs.kind, TermKind::App { .. }));
-    assert_eq!(count_calls(&rhs, consume), 1);
+    assert!(matches!(first.operation.kind, TermKind::TupleProj { idx: 0, .. }));
+    assert!(matches!(
+        second.operation.kind,
+        TermKind::TupleProj { idx: 1, .. }
+    ));
+    assert!(matches!(map.operation.kind, TermKind::Soac(_)));
+    assert_eq!(count_calls(&call.operation, consume), 1);
+    assert_eq!(var(&body.results[0]), call.outputs[0].0);
+}
+
+fn normalized_entry(source: &str) -> Term {
+    let program = crate::test_pipeline::compile_thru_static_index(source);
+    program.defs.into_iter().find(|d| matches!(d.meta, tlc::DefMeta::EntryPoint(_))).unwrap().body
+}
+
+fn var(term: &Term) -> crate::SymbolId {
+    let TermKind::Var(VarRef::Symbol(v)) = term.kind else {
+        panic!("expected a variable: {term}")
+    };
+    v
+}
+
+#[test]
+fn direct_and_lifted_copies_use_the_same_operation() {
+    for source in [
+        "entry copied(xs:[4]i32) [4]i32 = copy(xs)",
+        "entry mixed(xs:[4]i32,ys:[4]i32) [4](i32,i32) = map(|(x,y)| (x,y+1),zip(xs,ys))",
+    ] {
+        let entry = normalized_entry(source);
+        let (term, params) = tlc::extract_lambda_params_ref(&entry);
+        let TermKind::Body(body) = &term.kind else {
+            panic!("normalized body")
+        };
+        let copy = &body.statements[0];
+        let TermKind::Copy(src) = &copy.operation.kind else {
+            panic!("expected copy: {term}")
+        };
+        assert_eq!(var(src), params[0].0);
+        assert_eq!(var(&body.results[0]), copy.outputs[0].0);
+        assert_eq!(body.results.len(), params.len());
+        assert_eq!(body.statements.len(), params.len());
+        if params.len() == 2 {
+            let map = &body.statements[1];
+            assert_eq!(var(&body.results[1]), map.outputs[0].0);
+            let TermKind::Soac(tlc::SoacOp::Map { lam, inputs }) = &map.operation.kind else {
+                panic!("residual map")
+            };
+            let TermKind::Body(callback) = &lam.lam.body.kind else {
+                panic!("callback body")
+            };
+            let increment = callback.sole_expression().expect("single callback result");
+            assert_eq!(increment.ty, i32_ty());
+            let TermKind::App { func, args } = &increment.kind else {
+                panic!("increment")
+            };
+            assert!(matches!(&func.kind,TermKind::BinOp(op) if op.op==crate::op::BinaryOperator::Add));
+            let lane = inputs.iter().position(|v| v.as_named_ref() == Some(params[1].0)).unwrap();
+            assert_eq!(var(&args[0]), lam.lam.params[lane].0);
+            assert!(matches!(&args[1].kind,TermKind::IntLit(v) if v=="1"));
+        }
+    }
+}
+
+#[test]
+fn one_map_operation_binds_two_distinct_typed_results() {
+    let entry = normalized_entry("entry main(xs:[4]i32) [4](i32,bool) = map(|x| (x+1,x==0),xs)");
+    let (term, _) = tlc::extract_lambda_params_ref(&entry);
+    let TermKind::Body(body) = &term.kind else {
+        panic!("normalized body")
+    };
+    let [map] = body.statements.as_slice() else {
+        panic!("single map")
+    };
+    assert_eq!(map.outputs.len(), 2);
+    assert_ne!(map.outputs[0].0, map.outputs[1].0);
+    for (v, (name, ty)) in body.results.iter().zip(&map.outputs) {
+        assert_eq!((&var(v), &v.ty), (name, ty));
+    }
+}
+
+#[test]
+fn returning_a_tuple_name_and_constructing_one_have_the_same_result_slots() {
+    let entry =
+        normalized_entry("entry choose(p:(i32,bool), b:bool) (i32,bool) = if b then p else (7,false)");
+    let (term, _) = tlc::extract_lambda_params_ref(&entry);
+    let TermKind::Body(body) = &term.kind else {
+        panic!("function body")
+    };
+    let TermKind::If {
+        then_branch,
+        else_branch,
+        ..
+    } = &body.sole_expression().unwrap().kind
+    else {
+        panic!("choice")
+    };
+    for branch in [then_branch, else_branch] {
+        let TermKind::Body(body) = &branch.kind else {
+            panic!("branch body")
+        };
+        assert_eq!(
+            body.results.iter().map(|r| r.ty.clone()).collect::<Vec<_>>(),
+            [i32_ty(), types::bool_type()]
+        );
+    }
+}
+
+#[test]
+fn branch_and_loop_copies_stay_in_their_lexical_bodies() {
+    let entry = normalized_entry(
+        "entry main(xs:[4]i32,b:bool,n:i32) [4]i32 =
+        loop acc=xs for _i<n do if b then copy(acc) else acc",
+    );
+    let (term, _) = tlc::extract_lambda_params_ref(&entry);
+    let TermKind::Body(body) = &term.kind else {
+        panic!("function body")
+    };
+    let TermKind::Loop { body: step, .. } = &body.sole_expression().unwrap().kind else {
+        panic!("loop")
+    };
+    let TermKind::Body(step) = &step.kind else {
+        panic!("loop body")
+    };
+    let TermKind::If {
+        then_branch,
+        else_branch,
+        ..
+    } = &step.sole_expression().unwrap().kind
+    else {
+        panic!("choice")
+    };
+    let (TermKind::Body(yes), TermKind::Body(no)) = (&then_branch.kind, &else_branch.kind) else {
+        panic!("branch bodies")
+    };
+    assert!(matches!(yes.sole_expression().unwrap().kind, TermKind::Copy(_)));
+    assert!(matches!(no.sole_expression().unwrap().kind, TermKind::Var(_)));
 }

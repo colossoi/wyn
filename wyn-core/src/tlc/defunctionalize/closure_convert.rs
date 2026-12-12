@@ -187,6 +187,36 @@ impl ClosureConverter {
                 span,
                 kind: TermKind::Lambda(lambda),
             }),
+            TermKind::Copy(value) => {
+                let value = self.convert_term(*value);
+                self.term(ty, span, TermKind::Copy(Box::new(value)))
+            }
+            TermKind::Body(body) => {
+                let mut statements = Vec::new();
+                let mut previous = Vec::new();
+                for stmt in body.statements {
+                    let operation = self.convert_term(stmt.operation);
+                    if let [(name, _)] = stmt.outputs.as_slice() {
+                        if self.is_callable(&operation) {
+                            previous.push((*name, self.callable_bindings.insert(*name, operation)));
+                            continue;
+                        }
+                    }
+                    statements.push(tlc::Statement {
+                        outputs: stmt.outputs,
+                        operation,
+                    });
+                }
+                let results = body.results.into_iter().map(|v| self.convert_term(v)).collect();
+                for (name, old) in previous.into_iter().rev() {
+                    if let Some(value) = old {
+                        self.callable_bindings.insert(name, value);
+                    } else {
+                        self.callable_bindings.remove(&name);
+                    }
+                }
+                self.term(ty, span, TermKind::Body(tlc::Body { statements, results }))
+            }
             TermKind::Closure(()) => {
                 unreachable!("pre-defunctionalization family cannot contain a closure")
             }
@@ -359,6 +389,10 @@ impl ClosureConverter {
         params: &[(SymbolId, Type<TypeName>)],
         body: &Term<ExplicitClosurePayload, ExplicitCapturesPayload>,
     ) -> Option<SymbolId> {
+        let body = match &body.kind {
+            TermKind::Body(b) => b.sole_expression()?,
+            _ => body,
+        };
         let TermKind::App { func, args } = &body.kind else {
             return None;
         };

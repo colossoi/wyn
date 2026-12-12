@@ -1,0 +1,13 @@
+{
+  "explicit_copy_results": {
+    "source": "tests/compiler/cases/explicit_copy_results.wyn",
+    "targets": ["wgsl", "spirv"],
+    "args": [],
+    "cases": [
+      {"entry": "copied", "inputs": {"xs": [-3,0,7]}, "expected": {"copied": [-3,0,7]}},
+      {"entry": "copied", "inputs": {"xs": []}, "expected": {"copied": []}},
+      {"entry": "mixed", "inputs": {"xs": [-3,0,7], "ys": [8,-1,3]}, "expected": {"result_0": [-3,0,7], "result_1": [9,0,4]}},
+      {"entry": "independent", "inputs": {"xs": [-3,0,7]}, "expected": {"result_0": [-3,0,7], "result_1": [42,0,7]}}
+    ]
+  }
+}

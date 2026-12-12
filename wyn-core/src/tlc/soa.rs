@@ -6,13 +6,12 @@
 //!    (tuple of arrays) for local arrays. Operations on array-of-tuple types
 //!    (index, array_with, array_lit, uninit, length) operate on the distributed components.
 //!
-//! 2. Converts standalone `zip(a, b)` into tuple construction. Map inputs and
-//!    callback parameters already correspond when the Map is constructed.
+//! 2. Converts standalone `zip(a, b)` into tuple construction. A map over a named
+//!    tuple of arrays receives one input and callback parameter per column, just like a map over zip.
 //!
 //! Runs once, after monomorphization and helper inlining, before fusion and
 //! defunctionalization. Storage-backed arrays retain their declared layout.
 
-use super::bindings::flatten_nested_let;
 use super::data::Empty;
 use super::stage::Monomorphized;
 use super::{
@@ -116,7 +115,31 @@ struct SoaTransformer<'a, 'ids> {
     symbols: &'a mut SymbolTable,
 }
 
+mod body;
+
 impl SoaTransformer<'_, '_> {
+    fn normalize_map_inputs(&mut self, mut term: Term, outer: &mut Bindings<Empty, Empty>) -> Term {
+        let TermKind::Soac(tlc::SoacOp::Map { mut lam, mut inputs }) = term.kind else {
+            return term;
+        };
+        // Expand from the right so each index still names its original callback parameter.
+        for i in (0..inputs.len()).rev() {
+            let ArrayExpr::Var(reference, ty @ Type::Constructed(TypeName::Tuple(n), _)) = &inputs[i]
+            else {
+                continue;
+            };
+            lam.lam = lam.lam.split_tuple_param(i, *n, self.symbols, self.term_ids);
+            let tuple = self.term(ty.clone(), term.span, TermKind::Var(*reference));
+            let columns = (0..*n).map(|field| {
+                let projected = self.project(&tuple, field, term.span);
+                outer.input(projected, self.symbols, self.term_ids)
+            });
+            inputs.splice(i..=i, columns);
+        }
+        term.kind = TermKind::Soac(tlc::SoacOp::Map { lam, inputs });
+        term
+    }
+
     fn structural_replacement(&mut self, term: &Term) -> Option<Term> {
         let span = term.span;
         let known = catalog().known();
@@ -288,7 +311,11 @@ impl SoaTransformer<'_, '_> {
             ArrayExpr::Literal(elements) if matches!(ty, Type::Constructed(TypeName::Tuple(_), _)) => {
                 self.literal_value(elements, ty, span)
             }
-            _ => self.term(ty.clone(), span, TermKind::ArrayExpr(array.clone())),
+            _ => {
+                let term = self.term(ty.clone(), span, TermKind::ArrayExpr(array.clone()));
+                let id = term.id;
+                term.map_children(id, &mut |child| tlc::refresh_term_ids(child, self.term_ids))
+            }
         }
     }
 
@@ -360,26 +387,12 @@ impl TermRewriter<Empty, Empty> for SoaTransformer<'_, '_> {
         // Child expressions are already in the target representation. Rewrite
         // this node's annotations and construct its target operation together.
         term.rewrite_node_types(&mut soa_type);
+        let mut map_inputs = Bindings::new();
+        term = self.normalize_map_inputs(term, &mut map_inputs);
         if let Some(replacement) = self.structural_replacement(&term) {
             term = replacement;
         }
-        if let TermKind::App { args, .. } = &mut term.kind {
-            if args.iter().any(|arg| matches!(arg.kind, TermKind::Soac(_))) {
-                let mut bindings = Bindings::new();
-                crate::map_in_place(args, |arg| {
-                    if matches!(arg.kind, TermKind::Soac(_)) {
-                        bindings.name(arg, "_anf", self.symbols, self.term_ids)
-                    } else {
-                        arg
-                    }
-                });
-                // The application becomes a child of the new lets, so the
-                // walker's root-ID refresh no longer covers it.
-                term.id = self.next_term_id();
-                term = bindings.finish(term, self.term_ids);
-            }
-        }
-        let (term, _) = flatten_nested_let(term, self.term_ids);
+        term = map_inputs.finish(term, self.term_ids);
         (term, RewriteDecision::Changed)
     }
 }
@@ -393,7 +406,7 @@ impl TermRewriter<Empty, Empty> for SoaTransformer<'_, '_> {
 /// 1. Rewrites `[n](A,B)` types to `([n]A, [n]B)` and adjusts all operations
 ///    that touch array-of-tuple types.
 /// 2. Converts standalone Zip to tuple construction.
-/// 3. Names SOAC application arguments and flattens nested let RHSs.
+/// 3. Emits ordered, typed statements and explicit results in each lexical body.
 pub fn normalize_soacs(mut program: Monomorphized) -> SoacsAnfNormalized {
     let mut transformer = SoaTransformer {
         term_ids: &mut program.term_ids,
@@ -402,32 +415,11 @@ pub fn normalize_soacs(mut program: Monomorphized) -> SoacsAnfNormalized {
     crate::map_in_place(&mut program.defs, |mut def| {
         def.ty = soa_type(&def.ty);
         def.body = def.body.rewrite_owned(&mut transformer);
+        def.body = transformer.function_body(def.body);
         def
     });
-    let program = program.retag();
-    debug_assert!(
-        verify_flattened(&program).is_ok(),
-        "SOAC normalization left a nested let rhs"
-    );
-    program
+    program.retag()
 }
-
-fn verify_flattened(program: &SoacsAnfNormalized) -> Result<(), ()> {
-    fn walk(term: &Term) -> Result<(), ()> {
-        if matches!(&term.kind, TermKind::Let { rhs, .. } if matches!(rhs.kind, TermKind::Let { .. })) {
-            return Err(());
-        }
-        let mut result = Ok(());
-        term.for_each_child(&mut |child| {
-            if result.is_ok() {
-                result = walk(child);
-            }
-        });
-        result
-    }
-    program.defs.iter().try_for_each(|def| walk(&def.body))
-}
-
 // =============================================================================
 // Tests
 // =============================================================================

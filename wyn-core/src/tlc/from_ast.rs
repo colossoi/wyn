@@ -1021,7 +1021,8 @@ impl<'a> Transformer<'a> {
         let core = binds.append(arr_term);
         let inputs = match core.kind {
             TermKind::ArrayExpr(ArrayExpr::Zip(exprs)) => {
-                lam.lam = self.unpack_map_tuple_parameter(lam.lam, exprs.len());
+                assert_eq!(lam.lam.params.len(), 1, "zip callback arity");
+                lam.lam = lam.lam.split_tuple_param(0, exprs.len(), self.symbols, self.term_ids);
                 exprs
             }
             _ => vec![self.soac_input(core, &mut binds)],
@@ -1029,47 +1030,6 @@ impl<'a> Transformer<'a> {
 
         let soac = self.mk_term(ty, span, TermKind::Soac(SoacOp::Map { lam, inputs }));
         binds.finish(soac, self.term_ids)
-    }
-
-    /// Adapt the logical tuple element of a zip to a multi-input Map.
-    /// Rebind the original parameter once, preserving its typed tuple shape
-    /// and all uses in the callback, including nested array-input positions.
-    fn unpack_map_tuple_parameter(&mut self, lam: Lambda, input_count: usize) -> Lambda {
-        let [(tuple_name, tuple_ty)] = lam.params.as_slice() else {
-            panic!("BUG: a map over zip must take one tuple parameter");
-        };
-        let Type::Constructed(TypeName::Tuple(_), fields) = tuple_ty else {
-            panic!("BUG: a map over zip must take a tuple element");
-        };
-        assert_eq!(fields.len(), input_count, "map zip input/parameter arity");
-        let tuple_name = *tuple_name;
-        let tuple_ty = tuple_ty.clone();
-        let params: Vec<_> = fields
-            .iter()
-            .enumerate()
-            .map(|(index, ty)| (self.fresh(&format!("_map_{index}")), ty.clone()))
-            .collect();
-        let span = lam.body.span;
-        let elements = params
-            .iter()
-            .map(|(name, ty)| self.mk_term(ty.clone(), span, TermKind::Var(VarRef::Symbol(*name))))
-            .collect();
-        let tuple = self.mk_term(tuple_ty.clone(), span, TermKind::Tuple(elements));
-        let body = self.mk_term(
-            lam.ret_ty.clone(),
-            span,
-            TermKind::Let {
-                name: tuple_name,
-                name_ty: tuple_ty,
-                rhs: Box::new(tuple),
-                body: lam.body,
-            },
-        );
-        Lambda {
-            params,
-            body: Box::new(body),
-            ret_ty: lam.ret_ty,
-        }
     }
 
     /// Transform `reduce(op, ne, arr)` → `Soac(Reduce { op, ne, input })`.

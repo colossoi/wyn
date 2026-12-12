@@ -292,6 +292,9 @@ fn check_linear_image_results_in_term(
     }
 
     match &term.kind {
+        TermKind::Body(_) | TermKind::Copy(_) => {
+            unreachable!("source ownership validation precedes normalization")
+        }
         TermKind::Let {
             name_ty, rhs, body, ..
         } => {

@@ -698,6 +698,20 @@ impl<C: tlc::Payload, S: tlc::Payload> Display for tlc::Term<C, S> {
 impl<C: tlc::Payload, S: tlc::Payload> tlc::Term<C, S> {
     fn fmt_prec(&self, f: &mut Formatter<'_>, prec: usize) -> fmt::Result {
         match &self.kind {
+            tlc::TermKind::Copy(value) => write!(f, "copy({value})"),
+            tlc::TermKind::Body(body) => {
+                writeln!(f, "{{")?;
+                for stmt in &body.statements {
+                    let outputs = stmt
+                        .outputs
+                        .iter()
+                        .map(|(v, t)| format!("{v}: {}", format_type(t)))
+                        .collect::<Vec<_>>();
+                    writeln!(f, "  {} = {}", outputs.join(", "), stmt.operation)?;
+                }
+                let results = body.results.iter().map(ToString::to_string).collect::<Vec<_>>();
+                write!(f, "  return {}\n}}", results.join(", "))
+            }
             tlc::TermKind::Var(VarRef::Symbol(name)) => write!(f, "{}", name),
             tlc::TermKind::Var(VarRef::Builtin { id, .. }) => {
                 write!(f, "{}", builtins::by_id(*id).raw.surface_name)

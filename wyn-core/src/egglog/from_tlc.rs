@@ -61,6 +61,7 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
                 types: &mut types,
                 safety: SafetyAnalysis::new(source),
                 locals: LookupMap::default(),
+                repacked: LookupMap::new(),
                 next_event: 0,
                 definition_symbol: None,
                 region: OpenRegion::default(),
@@ -123,6 +124,8 @@ struct Import<'a, 'db, 't> {
     sink: FullState<'a, 'db>,
     types: &'t mut wyn_base::Interner<u32, Type>,
     locals: LookupMap<SymbolId, Binding>,
+    // Egglog represents a multi-result event as one tuple; rebuilding all its slots is the same value.
+    repacked: LookupMap<Value, Value>,
     safety: SafetyAnalysis<'t>,
     next_event: i64,
     definition_symbol: Option<Value>,
@@ -916,6 +919,11 @@ impl Import<'_, '_, '_> {
         }
     }
 
+    fn pack_results(&mut self, ty: Value, fields: Value) -> Result<Value, OptimizeError> {
+        let tuple = self.sink.add("Tuple", (ty, fields))?;
+        Ok(self.repacked.get(&tuple).copied().unwrap_or(tuple))
+    }
+
     fn terms(&mut self, terms: &[TlcTerm]) -> Result<Operand, OptimizeError> {
         let items = terms.iter().map(|t| self.term(t)).collect::<Result<Vec<_>, _>>()?;
         Ok(self.operands(&items))
@@ -983,7 +991,7 @@ impl Import<'_, '_, '_> {
                 inputs.iter().map(|input| self.array_operand(input)).collect::<Result<Vec<_>, _>>()?;
             let items = self.operands(&items);
             return Ok(Operand {
-                value: self.sink.add("Tuple", (ty, items.value))?,
+                value: self.pack_results(ty, items.value)?,
                 latest: items.latest,
             });
         }
@@ -1234,7 +1242,7 @@ impl Import<'_, '_, '_> {
                         self.sink.add("DefinitionBuiltin", (owner, id.as_index() as i64))?;
                     }
                 }
-                TermKind::Soac(_) | TermKind::Extern(_) => {
+                TermKind::Soac(_) | TermKind::Copy(_) | TermKind::Extern(_) => {
                     self.sink.add("DefinitionCollection", owner)?;
                 }
                 _ => {}
@@ -1332,6 +1340,60 @@ impl Import<'_, '_, '_> {
                     return self.event(op, args.value, &term.ty, term.span);
                 }
             },
+            TermKind::Body(body) => {
+                let mut saved = Vec::new();
+                for stmt in &body.statements {
+                    let rhs = self.term(&stmt.operation)?;
+                    let mut projected = Vec::new();
+                    for (i, (name, field_ty)) in stmt.outputs.iter().enumerate() {
+                        let field = if stmt.outputs.len() == 1 {
+                            rhs
+                        } else {
+                            let ft = self.ty(field_ty)?;
+                            Operand {
+                                value: self.sink.add("TupleProj", (ft, rhs.value, i as i64))?,
+                                ..rhs
+                            }
+                        };
+                        projected.push(field.value);
+                        saved.push((*name, self.locals.insert(*name, Binding::Local(field))));
+                    }
+                    if projected.len() > 1 {
+                        let ty = self.ty(&stmt.operation.ty)?;
+                        let fields = self.vector(projected);
+                        let packed = self.sink.add("Tuple", (ty, fields))?;
+                        self.repacked.insert(packed, rhs.value);
+                    }
+                }
+                let result = match body.results.as_slice() {
+                    [one] if one.ty == term.ty => self.term(one)?,
+                    fields => {
+                        let fields = self.terms(fields)?;
+                        Operand {
+                            value: self.pack_results(ty, fields.value)?,
+                            ..fields
+                        }
+                    }
+                };
+                for (name, old) in saved.into_iter().rev() {
+                    if let Some(old) = old {
+                        self.locals.insert(name, old);
+                    } else {
+                        self.locals.remove(&name);
+                    }
+                }
+                return Ok(result);
+            }
+            TermKind::Copy(value) => {
+                let input = self.term(value)?.value;
+                let width = self.sink.add("OuterLength", input)?;
+                let item = self.sink.add("IndexedElement", 0_i64)?;
+                let source = self.sink.add("FromLane", item)?;
+                let full = self.sink.add("FullDomain", RawValues(vec![]))?;
+                let empty = self.vector(vec![]);
+                let inputs = self.vector(vec![input]);
+                return self.series_event(term, width, inputs, empty, empty, full, source);
+            }
             TermKind::Let { name, rhs, body, .. } => {
                 let rhs = self.term(rhs)?;
                 let previous = self.locals.insert(*name, Binding::Local(rhs));
@@ -1369,7 +1431,11 @@ impl Import<'_, '_, '_> {
                 let fields = self.terms(fields)?;
                 latest = fields.latest;
                 let head = if matches!(term.kind, TermKind::Tuple(_)) { "Tuple" } else { "VecLit" };
-                self.sink.add(head, (ty, fields.value))?
+                if head == "Tuple" {
+                    self.pack_results(ty, fields.value)?
+                } else {
+                    self.sink.add(head, (ty, fields.value))?
+                }
             }
             TermKind::TupleProj { tuple, idx } => {
                 let tuple = self.term(tuple)?;

@@ -116,6 +116,48 @@ impl<C: Payload, S: Payload> Bindings<C, S> {
     }
 }
 
+impl super::Lambda {
+    /// Expose one tuple parameter as separate lanes, preserving uses of the original tuple.
+    pub(super) fn split_tuple_param(
+        mut self,
+        index: usize,
+        arity: usize,
+        symbols: &mut SymbolTable,
+        ids: &mut TermIdSource,
+    ) -> Self {
+        let (name, ty) = &self.params[index];
+        let Type::Constructed(TypeName::Tuple(_), fields) = ty else {
+            panic!("expected tuple parameter")
+        };
+        assert_eq!(fields.len(), arity, "map input/parameter arity");
+        let span = self.body.span;
+        let params: Vec<_> = fields
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| (symbols.alloc(format!("_map_{i}")), ty.clone()))
+            .collect();
+        let elements = params
+            .iter()
+            .map(|(sym, ty)| Term::fresh(ids, ty.clone(), span, TermKind::Var(VarRef::Symbol(*sym))))
+            .collect();
+        let rhs = Box::new(Term::fresh(ids, ty.clone(), span, TermKind::Tuple(elements)));
+        let body = self.body;
+        self.body = Box::new(Term::fresh(
+            ids,
+            self.ret_ty.clone(),
+            span,
+            TermKind::Let {
+                name: *name,
+                name_ty: ty.clone(),
+                rhs,
+                body,
+            },
+        ));
+        self.params.splice(index..=index, params);
+        self
+    }
+}
+
 /// Normalize an existing let with a let RHS using the same construction rules.
 /// Unchanged terms retain their identity; rebuilt bindings get fresh IDs.
 pub(super) fn flatten_nested_let<C: Payload, S: Payload>(

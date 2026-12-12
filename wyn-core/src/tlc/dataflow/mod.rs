@@ -319,6 +319,10 @@ impl Dataflow {
         let mut writer = None;
         let mut captures = 0;
         match &term.kind {
+            TermKind::Body(body) => {
+                self.locals
+                    .extend(body.statements.iter().flat_map(|s| s.outputs.iter().map(|(name, _)| *name)));
+            }
             TermKind::Let { name, .. } => {
                 self.locals.insert(*name);
             }
@@ -399,6 +403,34 @@ impl Dataflow {
                     (value, record.value, index as i64, replacement.value),
                 )?;
                 self.evaluated(value, &[record, replacement], sink)?
+            }
+            TermKind::Body(body) => {
+                for stmt in &body.statements {
+                    let rhs = self.child(&stmt.operation, sink, &mut children)?;
+                    for (i, (name, _)) in stmt.outputs.iter().enumerate() {
+                        let value = self.fresh(sink)?;
+                        if stmt.outputs.len() == 1 {
+                            sink.set("SourceAlias", value, rhs.value)?;
+                        } else {
+                            sink.add("SourceSelect", (value, i as i64, rhs.value))?;
+                        }
+                        self.bindings.insert(*name, Expression { value, ..rhs });
+                    }
+                }
+                let mut results = Vec::new();
+                for result in &body.results {
+                    results.push(self.child(result, sink, &mut children)?);
+                }
+                let value = if results.len() == 1 && body.results[0].ty == term.ty {
+                    results[0].value
+                } else {
+                    let value = self.fresh(sink)?;
+                    for (i, result) in results.iter().enumerate() {
+                        sink.add("SourceField", (value, i as i64, result.value))?;
+                    }
+                    value
+                };
+                self.evaluated(value, &children, sink)?
             }
             TermKind::Let { name, rhs, body, .. } => {
                 let rhs = self.child(rhs, sink, &mut children)?;

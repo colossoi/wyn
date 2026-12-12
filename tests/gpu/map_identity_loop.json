@@ -1,0 +1,27 @@
+{
+  "zipped_runtime_loop_retains_its_domain": {
+    "source": "tests/compiler/cases/array_loop_map_zipped_runtime_loop_retains_its_domain_0_main.wyn",
+    "wrap_scalar": true,
+    "targets": ["wgsl", "spirv"],
+    "args": [],
+    "cases": [
+      {"entry": "zipped_with_unique_result", "inputs": {"xs": [4,-2,7], "other": [10,-1]}, "constants": ["n:i32=2"], "expected": {"result_0": [4,0,11], "result_1": [11,0]}},
+      {"entry": "update_forwarded_column", "inputs": {"xs": [2,5]}, "expected": {"result_0": [2,5], "result_1": [45,11]}},
+      {"entry": "updated_column", "inputs": {"xs": [1,2,3]}, "expected": {"updated_column": [42,2,3]}},
+      {"entry": "zipped_runtime_loop_retains_its_domain_0_main", "inputs": {"xs": []}, "expected": {"zipped_runtime_loop_retains_its_domain_0_main": []}},
+      {"entry": "zipped_runtime_loop_retains_its_domain_0_main", "inputs": {"xs": [4]}, "expected": {"zipped_runtime_loop_retains_its_domain_0_main": [4]}},
+      {"entry": "zipped_runtime_loop_retains_its_domain_0_main", "inputs": {"xs": [4,-2,7]}, "expected": {"zipped_runtime_loop_retains_its_domain_0_main": [4,1,13]}},
+      {"entry": "zipped_loop_columns", "inputs": {"xs": [4,-2,7]}, "constants": ["n:i32=0"], "expected": {"result_0": [4,-2,7], "result_1": [0,1,2]}},
+      {"entry": "zipped_loop_columns", "inputs": {"xs": [4,-2,7]}, "constants": ["n:i32=2"], "expected": {"result_0": [4,0,11], "result_1": [0,1,2]}}
+    ]
+  },
+  "map_over_filtered_pairs": {
+    "source": "tests/compiler/cases/tuple_array_operations_tuple_helper_5.wyn",
+    "args": ["--graphics"],
+    "targets": ["wgsl", "spirv"],
+    "cases": [
+      {"entry": "tuple_helper_5_main", "inputs": {"tuple_helper_5_xs": [-3,5,-1,2]}, "expected": {"tuple_helper_5_main": [5,2]}},
+      {"entry": "tuple_helper_5_main", "inputs": {"tuple_helper_5_xs": [-3,0,-1,0]}, "expected": {"tuple_helper_5_main": []}}
+    ]
+  }
+}

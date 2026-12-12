@@ -76,6 +76,17 @@ fn literal_expansion_preserves_component_order() {
         env: &mut HashMap<crate::SymbolId, Vec<i32>>,
     ) -> Vec<i32> {
         match &term.kind {
+            TermKind::Body(body) => {
+                let mut local = env.clone();
+                for stmt in &body.statements {
+                    let [(name, _)] = stmt.outputs.as_slice() else {
+                        panic!("literal with multiple outputs")
+                    };
+                    let value = values(&stmt.operation, &mut local);
+                    local.insert(*name, value);
+                }
+                body.results.iter().flat_map(|v| values(v, &mut local)).collect()
+            }
             TermKind::IntLit(value) => vec![value.parse().unwrap()],
             TermKind::VecLit(parts) | TermKind::ArrayExpr(ArrayExpr::Literal(parts)) => {
                 parts.iter().flat_map(|part| values(part, env)).collect()
@@ -122,7 +133,11 @@ fn inclusive_stepped_ranges_count_the_endpoint_after_dividing() {
     for (range, count) in [("0..2..=4", 3), ("0..2..=5", 3), ("1..3..=10", 4), ("2..=2", 1)] {
         let source = format!("entry main() [{count}]i32 = {range}");
         let tlc = compile_thru_tlc(&source).unwrap();
-        let TermKind::ArrayExpr(ArrayExpr::Range { len, .. }) = &tlc.defs[0].body.kind else {
+        let TermKind::Body(body) = &tlc.defs[0].body.kind else {
+            panic!("expected normalized body")
+        };
+        let TermKind::ArrayExpr(ArrayExpr::Range { len, .. }) = &body.sole_expression().unwrap().kind
+        else {
             panic!("expected a virtual range: {source}");
         };
         let TermKind::IntLit(length) = &len.kind else {

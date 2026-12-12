@@ -488,12 +488,11 @@ pub fn clone_term_with_fresh_ids<C: Payload, S: Payload>(
     term: &Term<C, S>,
     term_ids: &mut TermIdSource,
 ) -> Term<C, S> {
-    fn refresh<C: Payload, S: Payload>(term: Term<C, S>, term_ids: &mut TermIdSource) -> Term<C, S> {
-        let fresh_id = term_ids.next_id();
-        term.map_children(fresh_id, &mut |child| refresh(child, term_ids))
-    }
+    refresh_term_ids(term.clone(), term_ids)
+}
 
-    refresh(term.clone(), term_ids)
+fn refresh_term_ids<C: Payload, S: Payload>(term: Term<C, S>, ids: &mut TermIdSource) -> Term<C, S> {
+    term.map_children(ids.next_id(), &mut |child| refresh_term_ids(child, ids))
 }
 
 /// Borrowed, all-levels counterpart to [`extract_lambda_params`]: walk through
@@ -675,6 +674,10 @@ pub(crate) fn record_update_parts<C: Payload, S: Payload>(
 /// The kind of term.
 #[derive(Debug, Clone)]
 pub enum TermKind<C: Payload = data::Empty, S: Payload = data::Empty> {
+    /// An ordered lexical scope in normalized TLC.
+    Body(Body<C, S>),
+    /// A value with the contents and shape of the operand and independent storage.
+    Copy(Box<Term<C, S>>),
     /// Variable reference.
     Var(VarRef),
 
@@ -1009,6 +1012,37 @@ pub enum DefMeta<E: Clone + std::fmt::Debug> {
 pub struct EntryPoint<E: Clone + std::fmt::Debug> {
     pub declaration: Box<interface::EntryDecl>,
     pub data: E,
+}
+
+/// A statement evaluates its operation once. Multiple binders destructure its tuple result.
+#[derive(Debug, Clone)]
+pub struct Statement<C: Payload = data::Empty, S: Payload = data::Empty> {
+    pub outputs: Vec<(SymbolId, Type<TypeName>)>,
+    pub operation: Term<C, S>,
+}
+
+/// The statements run in order. Results name the values that leave this scope.
+#[derive(Debug, Clone)]
+pub struct Body<C: Payload = data::Empty, S: Payload = data::Empty> {
+    pub statements: Vec<Statement<C, S>>,
+    pub results: Vec<Term<C, S>>,
+}
+
+impl<C: Payload, S: Payload> Body<C, S> {
+    /// The single expression evaluated by a trivial body, if its full result is returned.
+    pub(crate) fn sole_expression(&self) -> Option<&Term<C, S>> {
+        match (self.statements.as_slice(), self.results.as_slice()) {
+            ([], [one]) => Some(one),
+            ([stmt], results) if stmt.outputs.len() == results.len() => {
+                let mut bindings = stmt.outputs.iter().zip(results);
+                let returned_in_order = bindings.all(|((name, _), value)| {
+                    matches!(value.kind, TermKind::Var(VarRef::Symbol(v)) if v == *name)
+                });
+                returned_in_order.then_some(&stmt.operation)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A top-level definition in TLC.

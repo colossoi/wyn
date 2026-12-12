@@ -177,6 +177,17 @@ fn substitute_in_place(
                 substitute_in_place(&mut lambda.body, old_symbol, replacement, term_ids);
             }
         }
+        TermKind::Body(body) => {
+            for stmt in &mut body.statements {
+                substitute_in_place(&mut stmt.operation, old_symbol, replacement, term_ids);
+                if stmt.outputs.iter().any(|(name, _)| *name == old_symbol) {
+                    return;
+                }
+            }
+            for result in &mut body.results {
+                substitute_in_place(result, old_symbol, replacement, term_ids);
+            }
+        }
         TermKind::Let { name, rhs, body, .. } => {
             substitute_in_place(rhs, old_symbol, replacement, term_ids);
             if *name != old_symbol {

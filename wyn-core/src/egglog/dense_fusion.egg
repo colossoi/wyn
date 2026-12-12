@@ -11,6 +11,10 @@
 (rule ((ColumnarSeries stream a op row) (= ev (Eval a op args ts)))
       ((ProducerRow ev stream row)) :ruleset dense-fusion)
 (relation DenseProducer (TraversalChain Expr TraversalWidth Exprs LaneSteps LaneValueRef))
+; A straight copy already publishes an input lane and has no callback to evaluate.
+(rule ((RegionMember r ev) (= ev (Eval a (Screma w xs (vec-empty) (vec-empty) outs) (vec-empty) ts))
+       (ProducerRow ev stream (WriteEach (FullDomain) (FromLane (IndexedElement i)))))
+      ((DenseProducer (Through r (set-of ev) (set-empty) a ts) stream w xs (vec-empty) (IndexedElement i))) :ruleset dense-fusion)
 (rule ((RegionMember r event) (= event (Eval a (Screma w xs steps (vec-empty) outs) (vec-empty) ts))
        (ProducerRow event stream (WriteEach (FullDomain) (FromLane (StepValue 0))))
        (= 1 (vec-length steps)) (= (InvokeLane (FullDomain) f args) (vec-get steps 0)) (TotalLaneFunction f))

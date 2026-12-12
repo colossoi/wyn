@@ -59,6 +59,13 @@ impl<C: Payload, S: Payload> Term<C, S> {
         self.ty = map(&self.ty);
         match &mut self.kind {
             TermKind::Lambda(lambda) => rewrite_lambda_types(lambda, map),
+            TermKind::Body(body) => {
+                for stm in &mut body.statements {
+                    for (_, ty) in &mut stm.outputs {
+                        *ty = map(ty);
+                    }
+                }
+            }
             TermKind::Let { name_ty, .. } => *name_ty = map(name_ty),
             TermKind::Coerce { target_ty, .. } => *target_ty = map(target_ty),
             TermKind::Loop {
@@ -143,6 +150,15 @@ impl<C: Payload, S: Payload> Term<C, S> {
             | TermKind::UnitLit
             | TermKind::Extern(_) => self.kind,
 
+            TermKind::Body(mut body) => {
+                crate::map_in_place(&mut body.statements, |mut stm| {
+                    stm.operation = f(stm.operation);
+                    stm
+                });
+                crate::map_in_place(&mut body.results, f);
+                TermKind::Body(body)
+            }
+            TermKind::Copy(value) => TermKind::Copy(Box::new(f(*value))),
             TermKind::Closure(data) => TermKind::Closure(C::map(data, f)),
 
             TermKind::Coerce { inner, target_ty } => TermKind::Coerce {
@@ -238,6 +254,15 @@ impl<C: Payload, S: Payload> Term<C, S> {
             | TermKind::UnitLit
             | TermKind::Extern(_) => {}
 
+            TermKind::Body(body) => {
+                for stm in &body.statements {
+                    f(&stm.operation);
+                }
+                for result in &body.results {
+                    f(result);
+                }
+            }
+            TermKind::Copy(value) => f(value),
             TermKind::Closure(data) => C::for_each(data, f),
 
             TermKind::Coerce { inner, .. } => f(inner),
@@ -315,6 +340,15 @@ impl<C: Payload, S: Payload> Term<C, S> {
             | TermKind::UnitLit
             | TermKind::Extern(_) => {}
 
+            TermKind::Body(body) => {
+                for stm in &mut body.statements {
+                    f(&mut stm.operation);
+                }
+                for result in &mut body.results {
+                    f(result);
+                }
+            }
+            TermKind::Copy(value) => f(value),
             TermKind::Closure(data) => C::for_each_mut(data, f),
 
             TermKind::Coerce { inner, .. } => f(inner),

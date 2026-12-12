@@ -1,0 +1,11 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["wgsl"]
+--! [[artifacts]]
+--! path = "output.wgsl"
+--! contains = ["+ _pc0.w_step)"]
+
+entry strict_field(n:i32, step:i32) i32 =
+  let (a,b) = loop (a,b) = (n,0) for _i < n do
+    ((a, loop k = 0 while k < n do k + step).0, b+1)
+  in a+b

@@ -92,6 +92,8 @@ fn discriminant_name(kind: &TermKind<ExplicitClosurePayload, ExplicitCapturesPay
         TermKind::Lambda(_) => "Lambda",
         TermKind::Closure(_) => "Closure",
         TermKind::App { .. } => "App",
+        TermKind::Body(_) => "Body",
+        TermKind::Copy(_) => "Copy",
         TermKind::Let { .. } => "Let",
         TermKind::IntLit(_) => "IntLit",
         TermKind::FloatLit(_) => "FloatLit",

@@ -59,6 +59,10 @@ impl<'a> SafetyAnalysis<'a> {
                 if self.total_value(body, &bound) {
                     return Total;
                 }
+                let body = match &body.kind {
+                    TermKind::Body(b) => b.sole_expression().unwrap_or(body),
+                    _ => body,
+                };
                 if let TermKind::App { func, args } = &body.kind {
                     if matches!(&func.kind, TermKind::BinOp(op) if !op.op.is_speculatable())
                         && args.len() == 2
@@ -75,6 +79,16 @@ impl<'a> SafetyAnalysis<'a> {
 
     pub(crate) fn total_value(&mut self, term: &TypedTerm, bound: &dyn Fn(SymbolId) -> bool) -> bool {
         match &term.kind {
+            TermKind::Body(body) => {
+                let mut locals = crate::LookupSet::new();
+                for stmt in &body.statements {
+                    if !self.total_value(&stmt.operation, &|v| locals.contains(&v) || bound(v)) {
+                        return false;
+                    }
+                    locals.extend(stmt.outputs.iter().map(|(s, _)| *s));
+                }
+                body.results.iter().all(|r| self.total_value(r, &|v| locals.contains(&v) || bound(v)))
+            }
             TermKind::Var(VarRef::Symbol(id)) => bound(*id),
             TermKind::IntLit(_) | TermKind::FloatLit(_) | TermKind::BoolLit(_) | TermKind::UnitLit => true,
             TermKind::Tuple(fields)

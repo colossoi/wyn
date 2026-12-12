@@ -1188,6 +1188,9 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
         match &term.kind {
             TermKind::Var(VarRef::Symbol(sym)) => self.model.alias_value_of(*sym),
             TermKind::Var(_) => Self::empty_alias_value_for_type(&term.ty),
+            TermKind::Body(_) | TermKind::Copy(_) => {
+                unreachable!("ownership validation precedes normalization")
+            }
             TermKind::Coerce { inner, .. } => self.alias_value(inner),
             TermKind::Index { array, .. } => AliasValue::leaf(self.alias_targets(array)),
             TermKind::TupleProj { tuple, idx } => self.alias_value(tuple).project(*idx),
