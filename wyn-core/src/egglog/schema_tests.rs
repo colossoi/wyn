@@ -29,6 +29,18 @@ fn standalone_constant_folding() {
 }
 
 #[test]
+fn soac_fusion_binds_each_consumer_input_to_its_producer_field() {
+    let program = concat!(
+        include_str!("schema.egg"),
+        include_str!("collection_semantics.egg"),
+        include_str!("loop_dependencies.egg"),
+        include_str!("soac_fusion.egg"),
+        include_str!("tests/dense_columns.egg")
+    );
+    EGraph::default().parse_and_run_program(None, program).unwrap();
+}
+
+#[test]
 fn lane_independence_requires_every_callback() {
     let mut graph = EGraph::default();
     let program = concat!(
@@ -84,10 +96,8 @@ fn physical_loop_edges_use_the_selected_writer() {
     ));
 }
 
-#[test]
-fn row_loop_storage_is_selected_before_ssa() {
+fn schedule_fixture(source: &str) -> super::Program<super::Scheduled> {
     use super::*;
-    let source = include_str!("../../../tests/compiler/cases/loop_buffer_selection.wyn");
     let tlc = crate::compile_thru_tlc(source).unwrap();
     let imported = from_tlc(&tlc).unwrap();
     let placed = place(
@@ -95,7 +105,83 @@ fn row_loop_storage_is_selected_before_ssa() {
         crate::PipelineTopologyPolicy::AllowGenerated,
     )
     .unwrap();
-    let mut scheduled = schedule(placed).unwrap();
+    schedule(placed).unwrap()
+}
+
+#[test]
+fn fused_columns_are_selected_before_ssa() {
+    let mut scheduled = schedule_fixture(include_str!(
+        "../../../tests/compiler/cases/dense_column_fusion.wyn"
+    ));
+    let first = "(RowField (StepValue 0) 0)";
+    let second = "(RowField (StepValue 0) 1)";
+    for (name, steps, results) in [
+        ("chain", 3, vec!["(StepValue 2)"]),
+        ("keep_column", 2, vec![second, "(StepValue 1)"]),
+        ("one_column", 2, vec!["(RowField (StepValue 1) 1)"]),
+        (
+            "branches",
+            4,
+            vec!["(StepValue 3)", first, second, "(StepValue 1)", "(StepValue 2)"],
+        ),
+    ] {
+        let outputs = results
+            .iter()
+            .map(|lane| format!("(WriteEach (FullDomain) (FromLane {lane}))"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let check = format!(
+            r#"(check (SelectedEntryResult "{name}" root result outs)
+                (= (GridStride width 64) (WitnessStagePlan root))
+                (= 1 (set-length (WitnessSites root)))
+                (WitnessMember root member id arity site)
+                (WitnessSelectedOp member (OperationId (Screma w inputs calls (vec-empty) pubs)))
+                (= 1 (vec-length inputs)) (= {steps} (vec-length calls))
+                (= pubs (vec-of {outputs})))"#
+        );
+        scheduled.graph.parse_and_run_program(None, &check).unwrap();
+    }
+}
+
+#[test]
+fn soac_subgraphs_preserve_scheduled_uses_and_order() {
+    let mut scheduled = schedule_fixture(include_str!("../../../tests/compiler/cases/soac_subgraphs.wyn"));
+    scheduled
+        .graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (relation SelectedTraversal (i64 i64 i64 i64))
+        (rule ((WitnessMember r m id arity site) (WitnessSelectedOp m (OperationId (Screma w xs ss st ps))))
+              ((SelectedTraversal r id (vec-length ss) (vec-length ps))))
+        (run 1)
+        (check (SelectedEntryResult "interleaved" r rv outs) (= 4 (set-length (WitnessSites r)))
+               (SelectedTraversal r c 2 1) (SelectedTraversal r d 2 1) (WitnessEdge r c d)
+               (WitnessMember r x i ai si) (WitnessRead x c 0)
+               (WitnessMember r y j aj sj) (WitnessRead y d 0) (WitnessEdge r i j))
+        (check (SelectedEntryResult "interior" r rv outs) (= 3 (set-length (WitnessSites r)))
+               (SelectedTraversal r m 2 1) (WitnessEdge r before m) (WitnessEdge r m after))
+        (check (SelectedEntryResult "retained" r rv outs) (= 2 (set-length (WitnessSites r)))
+               (SelectedTraversal r m 2 2) (WitnessEdge r before m) (WitnessReturnedSlot r m 0))
+        (check (SelectedEntryResult "observed" r rv outs) (= 4 (set-length (WitnessSites r)))
+               (SelectedTraversal r a 1 1) (SelectedTraversal r b 1 1)
+               (WitnessEdge r a read) (WitnessEdge r read b)
+               (WitnessMember r use read arity site) (WitnessRead use a 0))
+        (check (SelectedEntryResult "fold" r rv outs) (= 2 (set-length (WitnessSites r)))
+               (WitnessMember r m id arity site) (WitnessEdge r before id)
+               (WitnessSelectedOp m (OperationId (Screma w xs ss st (vec-of (FinalValue 0)))))
+               (= 1 (vec-length ss)) (= 1 (vec-length st)))
+    "#,
+        )
+        .unwrap();
+}
+
+#[test]
+fn row_loop_storage_is_selected_before_ssa() {
+    use super::*;
+    let mut scheduled = schedule_fixture(include_str!(
+        "../../../tests/compiler/cases/loop_buffer_selection.wyn"
+    ));
     assert!(scheduled.graph.get_function("PhysicalLoopFor").is_none());
     assert!(!scheduled.stage.0.physical.host_repeats.is_empty());
     assert!(!scheduled.stage.0.physical.repeat_dispatches.is_empty());

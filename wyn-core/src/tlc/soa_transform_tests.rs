@@ -585,6 +585,79 @@ fn direct_and_lifted_copies_use_the_same_operation() {
 }
 
 #[test]
+fn unzip_returns_the_fresh_column_bindings_directly() {
+    let entry = normalized_entry(
+        "entry mixed<[n]>(xs:[n]i32, ys:[n]i32) ([]i32, []i32) =
+        unzip(map(|(x,y)| (x,y+1), zip(xs,ys)))",
+    );
+    let (term, params) = tlc::extract_lambda_params_ref(&entry);
+    let TermKind::Body(body) = &term.kind else {
+        panic!("body")
+    };
+    let [copied, computed] = body.statements.as_slice() else {
+        panic!("{term}")
+    };
+    let TermKind::Copy(input) = &copied.operation.kind else {
+        panic!("copy of xs")
+    };
+    assert_eq!(var(input), params[0].0);
+    assert!(matches!(
+        computed.operation.kind,
+        TermKind::Soac(tlc::SoacOp::Map { .. })
+    ));
+    assert_eq!(
+        body.results.iter().map(var).collect::<Vec<_>>(),
+        [copied.outputs[0].0, computed.outputs[0].0]
+    );
+}
+
+#[test]
+fn a_chain_of_copies_can_forward_one_result_of_a_multi_result_map() {
+    let entry = normalized_entry(
+        "entry main(xs:[4]i32) ([4]i32, [4]bool) =
+        let (ys, zs) = unzip(map(|x| (x+1,x==0),xs)) in (copy(copy(ys)),zs)",
+    );
+    let (term, _) = tlc::extract_lambda_params_ref(&entry);
+    let TermKind::Body(body) = &term.kind else {
+        panic!("body")
+    };
+    let [map] = body.statements.as_slice() else {
+        panic!("{term}")
+    };
+    assert!(matches!(
+        map.operation.kind,
+        TermKind::Soac(tlc::SoacOp::Map { .. })
+    ));
+    assert_eq!(
+        body.results.iter().map(var).collect::<Vec<_>>(),
+        map.outputs.iter().map(|(name, _)| *name).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_returned_source_and_its_copy_keep_distinct_names() {
+    let entry = normalized_entry(
+        "entry retained(xs:[4]i32) ([4]i32,[4]i32) =
+        let ys = map(|x| x+1,xs) in (ys,copy(ys))",
+    );
+    let (term, _) = tlc::extract_lambda_params_ref(&entry);
+    let TermKind::Body(body) = &term.kind else {
+        panic!("body")
+    };
+    let [producer, copy] = body.statements.as_slice() else {
+        panic!("{term}")
+    };
+    let TermKind::Copy(source) = &copy.operation.kind else {
+        panic!("independent copy")
+    };
+    assert_eq!(var(source), producer.outputs[0].0);
+    assert_eq!(
+        body.results.iter().map(var).collect::<Vec<_>>(),
+        [var(source), copy.outputs[0].0]
+    );
+}
+
+#[test]
 fn one_map_operation_binds_two_distinct_typed_results() {
     let entry = normalized_entry("entry main(xs:[4]i32) [4](i32,bool) = map(|x| (x+1,x==0),xs)");
     let (term, _) = tlc::extract_lambda_params_ref(&entry);

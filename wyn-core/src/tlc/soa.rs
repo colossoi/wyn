@@ -416,6 +416,7 @@ pub fn normalize_soacs(mut program: Monomorphized) -> SoacsAnfNormalized {
         def.ty = soa_type(&def.ty);
         def.body = def.body.rewrite_owned(&mut transformer);
         def.body = transformer.function_body(def.body);
+        super::copy_elimination::run(&mut def.body, transformer.symbols);
         def
     });
     program.retag()

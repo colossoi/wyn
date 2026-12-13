@@ -43,8 +43,8 @@ pub fn fuse(mut program: Program<Imported>) -> Result<Program<Fused>, OptimizeEr
     program.graph.parse_and_run_program(
         None,
         concat!(
-            include_str!("dense_fusion.egg"),
-            "(run-schedule (saturate dense-fusion))"
+            include_str!("soac_fusion.egg"),
+            "(run-schedule (saturate soac-fusion) (saturate fusion-candidates) (saturate fusion-selection))"
         ),
     )?;
     Ok(program.advance(|_| Fused))

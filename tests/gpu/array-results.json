@@ -1,4 +1,40 @@
 {
+  "soac_subgraphs": {
+    "source": "tests/compiler/cases/soac_subgraphs.wyn",
+    "targets": ["wgsl", "spirv"],
+    "args": ["-O"],
+    "cases": [
+      {"entry": "interleaved", "inputs": {"xs": [-3, 0, 7, 2], "ys": [5, -4, 8]}, "expected": {"interleaved": 16}},
+      {"entry": "interior", "inputs": {"xs": [-3, 0, 7, 2], "ys": [5, -4, 8]}, "expected": {"interior": 7}},
+      {"entry": "retained", "inputs": {"xs": [-3, 0, 7, 2], "ys": [5, -4, 8]}, "expected": {"result_0": [2, 5, 12, 7], "result_1": [6, 15, 36, 21]}},
+      {"entry": "observed", "inputs": {"xs": [-3, 0, 7, 2]}, "expected": {"observed": -5}},
+      {"entry": "fold", "inputs": {"xs": [-3, 0, 7, 2], "ys": [5, -4, 8]}, "expected": {"fold": 6}}
+    ]
+  },
+  "dense_column_fusion": {
+    "source": "tests/compiler/cases/dense_column_fusion.wyn",
+    "targets": ["wgsl", "spirv"],
+    "args": ["-O"],
+    "cases": [
+      {"entry": "columns", "inputs": {"xs": [-3, 0, 7]}, "expected": {"columns": [0, -3, -10]}},
+      {"entry": "columns", "inputs": {"xs": []}, "expected": {"columns": []}},
+      {"entry": "chain", "inputs": {"xs": [-3, 0, 7]}, "expected": {"chain": [-42, -45, -52]}},
+      {"entry": "keep_column", "inputs": {"xs": [-3, 0, 7]}, "expected": {"result_0": [-6, 0, 14], "result_1": [4, 1, -6]}},
+      {"entry": "keep_column", "inputs": {"xs": []}, "expected": {"result_0": [], "result_1": []}},
+      {"entry": "one_column", "inputs": {"xs": [-3, 0, 7]}, "expected": {"one_column": [-7, 2, 23]}},
+      {
+        "entry": "branches",
+        "inputs": {"xs": [-3, 0, 7]},
+        "expected": {
+          "result_0": [-12, 0, 28],
+          "result_1": [-2, 1, 8],
+          "result_2": [-1, 2, 9],
+          "result_3": [-4, 2, 16],
+          "result_4": [-3, 6, 27]
+        }
+      }
+    ]
+  },
   "allocated_array_loop": {
     "check_viewer_validation": true,
     "validate_spirv": true,

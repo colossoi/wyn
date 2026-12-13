@@ -823,7 +823,7 @@ impl Import<'_, '_, '_> {
 
     fn finish_region(&mut self, child: OpenRegion, result: Operand) -> Result<Operand, OptimizeError> {
         // Each adjacent pair of local events is explicitly ordered during import.
-        let exit = child.last.filter(|_| child.events.len() > 1);
+        let exit = child.last;
         let events = self.sink.container_to_value(SetContainer {
             data: child.events.clone(),
             do_rebuild: true,
@@ -892,10 +892,10 @@ impl Import<'_, '_, '_> {
         }
         self.region.events.insert(event);
         // A rewrite can erase a Result operand. Required source order survives on this edge.
-        // TODO: Emit MustPrecede only for required ordering. Fusion and output layout
-        // currently use this chain to establish adjacency.
+        // Distinguish source adjacency from ordering constraints introduced by other passes.
         if let Some(prev) = self.region.last {
             let prev = self.sink.add("Ev", prev)?;
+            self.sink.add("SourceSequence", (prev, id))?;
             self.region.orders.insert(self.sink.add("MustPrecede", (prev, id))?);
         }
         self.region.last = Some(n);

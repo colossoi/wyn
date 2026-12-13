@@ -81,6 +81,8 @@
 
 (relation StaticExtent (Expr i64 i64))
 (relation RegionMember (Region Event))
+; Imported sequencing edges may be relaxed when commuting independent reads.
+(relation SourceSequence (EventId EventId))
 (relation ActiveRegionReturn (Region Expr))
 (relation ActiveRegionMember (Region Event))
 (datatype UsePosition (Argument i64) (UseField UsePosition i64))

@@ -1382,7 +1382,7 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
             }
             _ if types::is_copy(ty) => {}
             _ => {
-                if self.allocates_fresh_outer(term, ty)
+                if term.allocates_fresh_outer(self.symbols)
                     || value.owners.is_empty() && self.is_definitely_alias_free(term)
                 {
                     value.owners.insert(self.fresh_owner(Origin::Fresh));
@@ -1411,22 +1411,6 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
                 value.owners.insert(self.fresh_owner(origin));
             }
             _ => {}
-        }
-    }
-
-    /// Whether `term`'s outermost value is a freshly allocated store:
-    /// array/range literals, the fresh-array SOACs, and the functional
-    /// `array_with` builtin. The
-    /// single allocator list shared by leaf materialization and
-    /// `is_definitely_alias_free`.
-    fn allocates_fresh_outer(&self, term: &Term<C, S>, _ty: &Type<TypeName>) -> bool {
-        match &term.kind {
-            TermKind::ArrayExpr(ArrayExpr::Literal(_) | ArrayExpr::Range { .. }) => true,
-            TermKind::Soac(SoacOp::Map { .. } | SoacOp::Scan { .. } | SoacOp::Filter { .. }) => true,
-            TermKind::App { func, .. } => {
-                var_term_builtin_id(func, self.symbols) == Some(catalog().known().array_with)
-            }
-            _ => false,
         }
     }
 
@@ -1515,7 +1499,7 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
             return false;
         }
         match &term.kind {
-            _ if self.allocates_fresh_outer(term, &term.ty) => true,
+            _ if term.allocates_fresh_outer(self.symbols) => true,
             TermKind::Tuple(parts) | TermKind::VecLit(parts) => {
                 parts.iter().all(|part| types::is_copy(&part.ty) || self.is_definitely_alias_free(part))
             }
