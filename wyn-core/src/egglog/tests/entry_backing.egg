@@ -1,3 +1,4 @@
+(GeneratedStages)
 (let $t (TypeRef 0))
 (let $xs (Param (Sym 1) $t))
 (let $body (RegionDef (set-empty) (set-empty) $xs))

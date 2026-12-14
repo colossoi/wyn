@@ -109,6 +109,21 @@ impl Target<'_> {
         })
     }
 
+    fn bind(
+        &self,
+        scope: &mut ScalarScope,
+        builder: &mut FuncBuilder,
+        view: ArrayView,
+    ) -> Result<ValueRef, OptimizeError> {
+        let data = view.data;
+        if types::strip_existentials(&self.ty).is_array() {
+            scope.arrays.insert(data, view);
+            Ok(data)
+        } else {
+            Ok(builder.read_element(data, ValueRef::u32(0), self.storage_element())?)
+        }
+    }
+
     fn storage_element(&self) -> &Type {
         rectangular_axes(&self.ty).1
     }
@@ -130,15 +145,7 @@ fn bind_results(
     }
     let mut values = Vec::new();
     for (target, view) in destinations.iter().zip(results) {
-        let elem = target.storage_element();
-        let array = view.data;
-        let value = if types::strip_existentials(&target.ty).is_array() {
-            scalars.arrays.insert(array, view);
-            array
-        } else {
-            builder.read_element(array, ValueRef::u32(0), elem)?
-        };
-        values.push(value);
+        values.push(target.bind(scalars, builder, view)?);
     }
     Ok(builder.pack(values)?)
 }
@@ -502,7 +509,15 @@ pub(super) fn lower(
     }
     let execution = *src.physical.stages.get(&region).ok_or_else(|| invalid("stage execution"))?;
     let count = |w| extent::count(src, &params, &inputs, w);
-    let grid = execution.grid(count)?;
+    let mut grid = execution.grid(count)?;
+    // Even an empty traversal must publish its independent scalar outputs.
+    if matches!(execution, StageExecution::GridStride { .. })
+        && targets.iter().any(|t| !types::strip_existentials(&t.ty).is_array())
+    {
+        if let DispatchSize::Computed { groups, .. } = &mut grid {
+            groups[0] = Expr::Max(Box::new(Expr::Integer(1)), Box::new(groups[0].clone()));
+        }
+    }
     let tile = match execution {
         StageExecution::OrderedTiles { .. } => {
             Some(src.physical.tiles.get(&region).ok_or_else(|| invalid("tile schedule"))?)
@@ -538,6 +553,7 @@ pub(super) fn lower(
             }
         }
         let mut published = None;
+        let mut direct = vec![None; targets.len()];
         let emit = |scope: &mut ScalarScope, body, builder: &mut FuncBuilder| {
             lowering.emit_region(body, scope, builder, None, &bindings)
         };
@@ -580,7 +596,7 @@ pub(super) fn lower(
                 ScalarType::Bool => types::bool_type(),
                 ScalarType::F32 => types::f32(),
             };
-            scalars.results.insert(export, bindings.upload(builder, &ty, value)?);
+            scalars.results.insert((export, 0), bindings.upload(builder, &ty, value)?);
             events = device;
         }
         for &event in events {
@@ -592,7 +608,7 @@ pub(super) fn lower(
             if let Some(&plan) = src.physical.memory_loops.get(&(region, site)) {
                 let value =
                     memory_loop::emit(&lowering, plan, event, &mut scalars, builder, &bindings, None)?;
-                scalars.results.insert(site, value);
+                scalars.results.insert((site, 0), value);
                 continue;
             }
             let op = if src.physical.spaces.contains_key(&event.op)
@@ -604,36 +620,26 @@ pub(super) fn lower(
                     .physical
                     .reused_partials
                     .get(&site)
-                    .and_then(|old| scalars.results.get(old))
+                    .and_then(|old| scalars.results.get(&(*old, 0)))
                 {
                     Some(&value) => value,
                     None => scalars.event(src, event, builder)?,
                 };
-                scalars.results.insert(site, value);
+                scalars.results.insert((site, 0), value);
                 continue;
             };
             let returned = returned == Some(event.id);
             if tile.and_then(|recipe| recipe.private_initializer) == Some(site) {
-                let [ty] = src.vector(event.types)? else {
-                    return Err(invalid("carry initializer type"));
-                };
-                let v = emit_private(src, &mut scalars, builder, op, site, &src.ty(*ty)?)?;
-                scalars.results.insert(site, v);
+                let v = emit_private(src, &mut scalars, builder, op, site, event.types)?;
+                scalars.results.insert((site, 0), v);
                 continue;
             }
             let scratch;
             let destinations = if returned {
                 targets.as_slice()
             } else {
-                let [ty] = src.vector(event.types)? else {
-                    return Err(invalid("traversal result type"));
-                };
-                let ty = src.ty(*ty)?;
-                let fields = match types::strip_existentials(&ty) {
-                    Type::Constructed(TypeName::Tuple(_), fields) => fields.clone(),
-                    _ => vec![ty],
-                };
-                scratch = fields
+                scratch = src
+                    .result_fields(event.types)?
                     .into_iter()
                     .enumerate()
                     .map(|(field, ty)| {
@@ -643,6 +649,7 @@ pub(super) fn lower(
                             .get(&(region, site, field))
                             .ok_or_else(|| invalid("intermediate placement"))?;
                         let destination = match *placement {
+                            IntermediateStorage::Output(i) => targets[i].destination,
                             IntermediateStorage::Workgroup { id, words } => {
                                 Destination::Workgroup { id, words }
                             }
@@ -671,8 +678,24 @@ pub(super) fn lower(
                 published = Some(results);
                 continue;
             }
+            let arity = src.vector(event.types)?.len();
+            if arity > 1 {
+                if results.len() != arity || destinations.len() != arity {
+                    return Err(invalid("traversal result arity"));
+                }
+                for (field, view) in results.into_iter().enumerate() {
+                    if let Some(&IntermediateStorage::Output(i)) =
+                        src.physical.intermediate.get(&(region, site, field))
+                    {
+                        direct[i] = Some(view.clone());
+                    }
+                    let value = destinations[field].bind(&mut scalars, builder, view)?;
+                    scalars.results.insert((site, field), value);
+                }
+                continue;
+            }
             let value = bind_results(&mut scalars, builder, destinations, results)?;
-            scalars.results.insert(site, value);
+            scalars.results.insert((site, 0), value);
         }
         let published = if let Some(views) = published {
             views
@@ -686,6 +709,7 @@ pub(super) fn lower(
                 &targets,
                 &bindings,
                 None,
+                &direct,
             )?
         };
         let mut counts: LookupMap<ValueRef, ScalarExpr> = LookupMap::default();

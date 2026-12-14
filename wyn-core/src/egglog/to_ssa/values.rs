@@ -20,7 +20,7 @@ pub(in crate::egglog) struct ScalarScope<'a> {
     pub(super) arrays: LookupMap<ValueRef, super::compute::ArrayView>,
     pub(super) substitutions: LookupMap<TermId, ValueRef>,
     input_choices: LookupMap<ValueRef, (ValueRef, [ValueRef; 2])>,
-    pub(super) results: LookupMap<i64, ValueRef>,
+    pub(super) results: LookupMap<(i64, usize), ValueRef>,
     calls: Vec<TermId>,
 }
 
@@ -171,12 +171,22 @@ impl<'a> ScalarScope<'a> {
         let schedule = src.schedule(region)?;
         for &event in &schedule.events {
             let site = event_number(src.dag, event.id)?;
-            let value =
-                match src.physical.reused_partials.get(&site).and_then(|before| self.results.get(before)) {
-                    Some(&value) => value,
-                    None => emit(self, event, builder)?,
-                };
-            self.results.insert(site, value);
+            let value = match src
+                .physical
+                .reused_partials
+                .get(&site)
+                .and_then(|before| self.results.get(&(*before, 0)))
+            {
+                Some(&value) => value,
+                None => emit(self, event, builder)?,
+            };
+            let arity = src.vector(event.types)?.len();
+            for i in 0..arity.max(1) {
+                self.results.insert(
+                    (site, i),
+                    if arity > 1 { builder.field(value, i)? } else { value },
+                );
+            }
         }
         Ok(())
     }
@@ -187,12 +197,15 @@ impl<'a> ScalarScope<'a> {
         event: Event,
         b: &mut FuncBuilder,
     ) -> Result<ValueRef, OptimizeError> {
+        let site = event_number(src.dag, event.id)?;
+        if src.physical.local_execution.contains(&(event.op, site)) {
+            return super::compute::emit_private(src, self, b, event.op, site, event.types);
+        }
         let [ty] = src.vector(event.types)? else {
             return Err(OptimizeError::Unsupported("scalar event arity"));
         };
         let mut ty = src.ty(*ty)?;
         let args = self.operands(src, event.args, b)?;
-        let site = event_number(src.dag, event.id)?;
         let tag = match (src.app(event.op)?, args.as_slice()) {
             (("ApplyBinary", [op]), [_, _]) => {
                 let ("Binary", [name]) = src.app(*op)? else {
@@ -252,9 +265,6 @@ impl<'a> ScalarScope<'a> {
                     id: def.id,
                     overload_idx: src.usize(*overload)?,
                 }
-            }
-            _ if src.physical.local_execution.contains(&(event.op, site)) => {
-                return super::compute::emit_private(src, self, b, event.op, site, &ty)
             }
             (("IndexAt", []), [array, index]) => {
                 if let Some(&(cond, inputs)) = self.input_choices.get(array).filter(|_| !ty.is_array()) {
@@ -640,8 +650,10 @@ fn scalar_value(
             };
             return Ok(value);
         }
-        ("Result", [site, slot]) if src.number(*slot)? == 0 => {
-            let Some(&value) = scope.results.get(&event_number(src.dag, *site)?) else {
+        ("Result", [site, slot]) => {
+            let site = event_number(src.dag, *site)?;
+            let slot = src.usize(*slot)?;
+            let Some(&value) = scope.results.get(&(site, slot)) else {
                 return Err(invalid("scheduled scalar result"));
             };
             return Ok(value);

@@ -101,7 +101,7 @@
 (rule ((= fields (BufferFields op site i)) (BoundedOutput op site i t))
       ((set (BufferFields op site (+ i 1)) (vec-push fields t))) :ruleset buffer-results)
 (rule ((= e (Eval (Ev site) op args ts)) (= count (StorageFieldCount (vec-get ts 0)))
-       (= fields (BufferFields op site count)))
+       (= fields (BufferFields op site (max count (vec-length ts)))))
       ((set (NestedStorageFor op site) (BufferResult fields))) :ruleset buffer-results)
 (rule ((= (BufferResult fields) (NestedStorageFor op site)) (= e (Eval (Ev site) op args ts))
        (TupleComponent (vec-get ts 0) i ft) (RegularArrayType ft))

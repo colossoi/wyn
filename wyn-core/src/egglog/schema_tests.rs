@@ -34,10 +34,13 @@ fn soac_fusion_binds_each_consumer_input_to_its_producer_field() {
         include_str!("schema.egg"),
         include_str!("collection_semantics.egg"),
         include_str!("loop_dependencies.egg"),
-        include_str!("soac_fusion.egg"),
         include_str!("tests/dense_columns.egg")
     );
-    EGraph::default().parse_and_run_program(None, program).unwrap();
+    let (input, checks) = program.split_once("; CHECKS").unwrap();
+    let mut graph = EGraph::default();
+    graph.parse_and_run_program(None, input).unwrap();
+    super::fusion::run(&mut graph).unwrap();
+    graph.parse_and_run_program(None, checks).unwrap();
 }
 
 #[test]
@@ -113,6 +116,19 @@ fn fused_columns_are_selected_before_ssa() {
     let mut scheduled = schedule_fixture(include_str!(
         "../../../tests/compiler/cases/dense_column_fusion.wyn"
     ));
+    scheduled
+        .graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (SelectedEntryResult "reversed" root result outs)
+               (= (GridStride width 64) (WitnessStagePlan root))
+               (= 1 (set-length (WitnessSites root)))
+               (WitnessMember root member id 2 site)
+               (SelectedEntryOutput "reversed" root 0 (Result (Ev site) 1) t)
+               (SelectedEntryOutput "reversed" root 1 (Result (Ev site) 0) u))"#,
+        )
+        .unwrap();
     let first = "(RowField (StepValue 0) 0)";
     let second = "(RowField (StepValue 0) 1)";
     for (name, steps, results) in [
@@ -125,9 +141,16 @@ fn fused_columns_are_selected_before_ssa() {
             vec!["(StepValue 3)", first, second, "(StepValue 1)", "(StepValue 2)"],
         ),
     ] {
+        let count = results.len();
         let outputs = results
             .iter()
-            .map(|lane| format!("(WriteEach (FullDomain) (FromLane {lane}))"))
+            .enumerate()
+            .map(|(i, lane)| {
+                format!(
+                    r#"(SelectedEntryOutput "{name}" root {i} (Result (Ev site) slot{i}) ty{i})
+                (= (vec-get pubs slot{i}) (WriteEach (FullDomain) (FromLane {lane})))"#
+                )
+            })
             .collect::<Vec<_>>()
             .join(" ");
         let check = format!(
@@ -137,7 +160,7 @@ fn fused_columns_are_selected_before_ssa() {
                 (WitnessMember root member id arity site)
                 (WitnessSelectedOp member (OperationId (Screma w inputs calls (vec-empty) pubs)))
                 (= 1 (vec-length inputs)) (= {steps} (vec-length calls))
-                (= pubs (vec-of {outputs})))"#
+                (= {count} (vec-length pubs)) {outputs})"#
         );
         scheduled.graph.parse_and_run_program(None, &check).unwrap();
     }
@@ -155,6 +178,29 @@ fn soac_subgraphs_preserve_scheduled_uses_and_order() {
         (rule ((WitnessMember r m id arity site) (WitnessSelectedOp m (OperationId (Screma w xs ss st ps))))
               ((SelectedTraversal r id (vec-length ss) (vec-length ps))))
         (run 1)
+        (check (SelectedEntryResult "branches" r rv outs) (SelectedTraversal r a 4 2))
+        (check (ComputeEntryRegion "branches" region)
+               (FusionJoin region left right) (= 2 (set-length left)) (= 2 (set-length right))
+               (FusionChoice region end (set-union left right) step))
+        (check (SelectedEntryResult "late" r rv outs) (SelectedTraversal r a 2 2))
+        (check (SelectedEntryResult "mixed" r rv outs) (SelectedTraversal r a 2 2)
+               (= (GridStride w 64) (WitnessStagePlan r))
+               (= 1 (set-length (WitnessSites r))) (WitnessMember r m a 2 site)
+               (= 0 (OutputSlotFor r site i)) (= 1 (OutputSlotFor r site j)) (!= i j))
+        (check (SelectedEntryResult "live_columns" r rv outs) (SelectedTraversal r a 2 2)
+               (= (GridStride w 64) (WitnessStagePlan r))
+               (= 1 (set-length (WitnessSites r))) (WitnessMember r m a 2 site)
+               (= 0 (OutputSlotFor r site i)) (= 1 (OutputSlotFor r site j)) (!= i j))
+        (check (SelectedEntryResult "repeated" r rv outs) (SelectedTraversal r a 2 2)
+               (WitnessMember r m a 2 site) (= 0 (OutputSlotFor r site i))
+               (SelectedEntryOutput "repeated" r 2 (Result (Ev site) i) t))
+        (check (SelectedEntryResult "read_return" r rv outs) (SelectedTraversal r a 2 2))
+        (check (SelectedEntryResult "suffix" r rv outs)
+               (SelectedTraversal r a 1 1) (SelectedTraversal r bc 2 1)
+               (WitnessEdge r a read) (WitnessEdge r read bc))
+        (check (SelectedEntryResult "partial" r rv outs) (SelectedTraversal r a 3 1))
+        (check (SelectedEntryResult "diamond" r rv outs) (= 1 (set-length (WitnessSites r)))
+               (SelectedTraversal r a 4 1))
         (check (SelectedEntryResult "interleaved" r rv outs) (= 4 (set-length (WitnessSites r)))
                (SelectedTraversal r c 2 1) (SelectedTraversal r d 2 1) (WitnessEdge r c d)
                (WitnessMember r x i ai si) (WitnessRead x c 0)
@@ -162,7 +208,8 @@ fn soac_subgraphs_preserve_scheduled_uses_and_order() {
         (check (SelectedEntryResult "interior" r rv outs) (= 3 (set-length (WitnessSites r)))
                (SelectedTraversal r m 2 1) (WitnessEdge r before m) (WitnessEdge r m after))
         (check (SelectedEntryResult "retained" r rv outs) (= 2 (set-length (WitnessSites r)))
-               (SelectedTraversal r m 2 2) (WitnessEdge r before m) (WitnessReturnedSlot r m 0))
+               (SelectedTraversal r m 2 2) (WitnessEdge r before m) (WitnessMember r member m 2 site)
+               (= 0 (OutputSlotFor r site i)) (= 1 (OutputSlotFor r site j)))
         (check (SelectedEntryResult "observed" r rv outs) (= 4 (set-length (WitnessSites r)))
                (SelectedTraversal r a 1 1) (SelectedTraversal r b 1 1)
                (WitnessEdge r a read) (WitnessEdge r read b)

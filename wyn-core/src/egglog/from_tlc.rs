@@ -62,6 +62,7 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
                 safety: SafetyAnalysis::new(source),
                 locals: LookupMap::default(),
                 repacked: LookupMap::new(),
+                columns: LookupMap::new(),
                 next_event: 0,
                 definition_symbol: None,
                 region: OpenRegion::default(),
@@ -124,8 +125,9 @@ struct Import<'a, 'db, 't> {
     sink: FullState<'a, 'db>,
     types: &'t mut wyn_base::Interner<u32, Type>,
     locals: LookupMap<SymbolId, Binding>,
-    // Egglog represents a multi-result event as one tuple; rebuilding all its slots is the same value.
+    // Preserve unprojected tuple results and resolve columns of named series directly.
     repacked: LookupMap<Value, Value>,
+    columns: LookupMap<Value, Vec<Value>>,
     safety: SafetyAnalysis<'t>,
     next_event: i64,
     definition_symbol: Option<Value>,
@@ -876,9 +878,6 @@ impl Import<'_, '_, '_> {
         result_ty: &Type,
         span: Span,
     ) -> Result<Operand, OptimizeError> {
-        let n = self.next_event;
-        self.next_event += 1;
-        let id = self.sink.add("Ev", n)?;
         let unit = *result_ty == types::unit();
         let types = if unit {
             self.vector(vec![])
@@ -886,19 +885,7 @@ impl Import<'_, '_, '_> {
             let ty = self.ty(result_ty)?;
             self.vector(vec![ty])
         };
-        let event = self.sink.add("Eval", (id, op, args, types))?;
-        if let Some(span) = self.source_span(span)? {
-            self.sink.set("EventSpan", id, span)?;
-        }
-        self.region.events.insert(event);
-        // A rewrite can erase a Result operand. Required source order survives on this edge.
-        // Distinguish source adjacency from ordering constraints introduced by other passes.
-        if let Some(prev) = self.region.last {
-            let prev = self.sink.add("Ev", prev)?;
-            self.sink.add("SourceSequence", (prev, id))?;
-            self.region.orders.insert(self.sink.add("MustPrecede", (prev, id))?);
-        }
-        self.region.last = Some(n);
+        let (n, id) = self.emit_event(op, args, types, span)?;
         if unit {
             // Unit has no result edge. Its evaluation stays live through region membership.
             return Ok(Operand {
@@ -912,10 +899,41 @@ impl Import<'_, '_, '_> {
         })
     }
 
+    fn emit_event(
+        &mut self,
+        op: Value,
+        args: Value,
+        types: Value,
+        span: Span,
+    ) -> Result<(i64, Value), OptimizeError> {
+        let n = self.next_event;
+        self.next_event += 1;
+        let id = self.sink.add("Ev", n)?;
+        let event = self.sink.add("Eval", (id, op, args, types))?;
+        if let Some(span) = self.source_span(span)? {
+            self.sink.set("EventSpan", id, span)?;
+        }
+        self.region.events.insert(event);
+        // A rewrite can erase a Result operand. Required source order survives on this edge.
+        if let Some(prev) = self.region.last {
+            let prev = self.sink.add("Ev", prev)?;
+            self.region.orders.insert(self.sink.add("MustPrecede", (prev, id))?);
+        }
+        self.region.last = Some(n);
+        Ok((n, id))
+    }
+
     fn operands(&mut self, items: &[Operand]) -> Operand {
         Operand {
             value: self.vector(items.iter().map(|v| v.value).collect()),
             latest: items.iter().filter_map(|v| v.latest).max(),
+        }
+    }
+
+    fn project(&mut self, ty: Value, tuple: Value, i: usize) -> Result<Value, OptimizeError> {
+        match self.columns.get(&tuple) {
+            Some(fields) => fields.get(i).copied().ok_or(OptimizeError::Unsupported("column index")),
+            None => Ok(self.sink.add("TupleProj", (ty, tuple, i as i64))?),
         }
     }
 
@@ -1062,12 +1080,11 @@ impl Import<'_, '_, '_> {
             let child = project(self, value, i, column)?;
             items.push(self.map_columns(child, column, field, project, leaf)?);
         }
-        let items = self.operands(&items);
+        let fields = self.operands(&items);
         let ty = self.ty(result)?;
-        Ok(Operand {
-            value: self.sink.add("Tuple", (ty, items.value))?,
-            latest: items.latest,
-        })
+        let value = self.sink.add("Tuple", (ty, fields.value))?;
+        self.columns.insert(value, items.iter().map(|x| x.value).collect());
+        Ok(Operand { value, ..fields })
     }
 
     fn series_event(
@@ -1080,15 +1097,8 @@ impl Import<'_, '_, '_> {
         gate: Value,
         source: Value,
     ) -> Result<Operand, OptimizeError> {
-        let row = self.sink.add("WriteEach", (gate, source))?;
-        let args = self.vector(vec![]);
-        if types::as_soa_tuple(types::strip_existentials(&term.ty)).is_none() {
-            let outputs = self.vector(vec![row]);
-            let op = self.sink.add("Screma", (width, inputs, steps, states, outputs))?;
-            return self.event(op, args, &term.ty, term.span);
-        }
-        let id = self.sink.add("Ev", self.next_event)?;
-        let flat_result = self.sink.add("Result", (id, 0_i64))?;
+        let n = self.next_event;
+        let id = self.sink.add("Ev", n)?;
         let mut columns = Vec::new();
         let mut outputs = Vec::new();
         let logical = self.map_columns(
@@ -1097,27 +1107,25 @@ impl Import<'_, '_, '_> {
             &term.ty,
             |this, base, i, _| Ok(this.sink.add("SeriesField", (base, i as i64))?),
             &mut |this, source, column, _| {
-                let t = this.ty(column)?;
-                let value = this.sink.add("TupleProj", (t, flat_result, columns.len() as i64))?;
-                columns.push(column.clone());
+                let value = this.sink.add("Result", (id, columns.len() as i64))?;
+                columns.push(this.ty(column)?);
                 outputs.push(this.sink.add("WriteEach", (gate, source))?);
-                Ok(Operand { value, latest: None })
+                Ok(Operand {
+                    value,
+                    latest: Some(n),
+                })
             },
         )?;
-        let mut flat = term.ty.clone();
-        let mut body = &mut flat;
-        while let Type::Constructed(TypeName::Existential(_), args) = body {
-            body = &mut args[0];
-        }
-        *body = types::tuple(columns);
         let outputs = self.vector(outputs);
         let op = self.sink.add("Screma", (width, inputs, steps, states, outputs))?;
-        let mut result = self.event(op, args, &flat, term.span)?;
-        if flat != term.ty {
-            result.value = logical.value;
+        let args = self.vector(vec![]);
+        if columns.len() > 1 {
+            let row = self.sink.add("WriteEach", (gate, source))?;
+            self.sink.add("ColumnarSeries", (logical.value, id, op, row))?;
         }
-        self.sink.add("ColumnarSeries", (result.value, id, op, row))?;
-        Ok(result)
+        let types = self.vector(columns);
+        self.emit_event(op, args, types, term.span)?;
+        Ok(logical)
     }
 
     // Record the row layout required by the entry ABI. The producer and its consumers
@@ -1202,7 +1210,7 @@ impl Import<'_, '_, '_> {
             row_ty,
             |this, base, i, ty| {
                 let t = this.ty(ty)?;
-                Ok(this.sink.add("TupleProj", (t, base, i as i64))?)
+                this.project(t, base, i)
             },
             &mut |this, column, _, ty| {
                 let op = this.sink.add("IndexAt", RawValues(vec![]))?;
@@ -1351,14 +1359,14 @@ impl Import<'_, '_, '_> {
                         } else {
                             let ft = self.ty(field_ty)?;
                             Operand {
-                                value: self.sink.add("TupleProj", (ft, rhs.value, i as i64))?,
+                                value: self.project(ft, rhs.value, i)?,
                                 ..rhs
                             }
                         };
                         projected.push(field.value);
                         saved.push((*name, self.locals.insert(*name, Binding::Local(field))));
                     }
-                    if projected.len() > 1 {
+                    if projected.len() > 1 && !self.columns.contains_key(&rhs.value) {
                         let ty = self.ty(&stmt.operation.ty)?;
                         let fields = self.vector(projected);
                         let packed = self.sink.add("Tuple", (ty, fields))?;
@@ -1440,7 +1448,7 @@ impl Import<'_, '_, '_> {
             TermKind::TupleProj { tuple, idx } => {
                 let tuple = self.term(tuple)?;
                 latest = tuple.latest;
-                self.sink.add("TupleProj", (ty, tuple.value, *idx as i64))?
+                self.project(ty, tuple.value, *idx as usize)?
             }
             TermKind::Lambda(lam) => {
                 let binders = self.binders(&lam.params)?;

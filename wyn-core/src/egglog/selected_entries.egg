@@ -1,7 +1,7 @@
 (ruleset selected-entries)
 (relation SelectedEntryResult (String i64 Expr StorageResults))
 (relation SelectedEntryOutput (String i64 i64 Expr Type))
-(rule ((GeneratedStages) (ProgramEntry (EntryDef name (KernelBody name inputs outs root)))
+(rule ((ProgramEntry (EntryDef name (KernelBody name inputs outs root)))
        (ComputeEntryRegion name r) (= key (LoopRegionId r)) (WitnessStageRoot key)
        (WitnessRegionResult key ret) (= ret (LoopReturnId value)) (> (vec-length outs) 0))
       ((SelectedEntryResult name key value outs)) :ruleset selected-entries)
@@ -12,3 +12,22 @@
        (= (StorageOutput t set slot aliases) (vec-get outs i)) (> (vec-length outs) 1)
        (= x (ReturnedField value i)))
       ((SelectedEntryOutput name r i x t)) :ruleset selected-entries)
+; A repeated return of the same slot owns one destination. Other occurrences
+; are ordinary reads, just like later consumers of the same array.
+(rule ((SelectedEntryOutput name r i (Result (Ev site) f) t)
+       (WitnessMember r m id arity site) (> arity 1) (< f arity))
+      ((set (OutputSlotFor r site f) i)) :ruleset selected-entries)
+
+; A single dense traversal may return its slots in any order alongside
+; independent scalars. No invocation may need to copy another lane's array.
+(relation ParallelOutputs (i64 i64 i64 i64))
+(rule ((WitnessMember r m id arity site) (> arity 1) (= (set-of id) (WitnessSites r))
+       (WitnessSelectedOp m op) (WitnessLaunchMember op site width 1))
+      ((ParallelOutputs r site width 0)) :ruleset selected-launches)
+(rule ((ParallelOutputs r site width i) (SelectedEntryOutput name r i (Result (Ev site) slot) t)
+       (= i (OutputSlotFor r site slot)))
+      ((ParallelOutputs r site width (+ i 1))) :ruleset selected-launches)
+(rule ((ParallelOutputs r site width i) (SelectedEntryOutput name r i x t) (SharedScalar t))
+      ((ParallelOutputs r site width (+ i 1))) :ruleset selected-launches)
+(rule ((ParallelOutputs r site width n) (SelectedEntryResult name r v outs) (= n (vec-length outs)))
+      ((set (WitnessStagePlan r) (GridStride width 64))) :ruleset selected-launches)

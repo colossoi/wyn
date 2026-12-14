@@ -20,6 +20,79 @@
 --! [[shader]]
 --! entry = "fold"
 --! loop_depths = [0]
+--! [[shader]]
+--! entry = "diamond"
+--! workgroup_size = [64, 1, 1]
+--! loop_depths = [0]
+--! [[shader]]
+--! entry = "late"
+--! loop_depths = [0]
+--! [[shader]]
+--! entry = "partial"
+--! loop_depths = [0, 0]
+--! [[shader]]
+--! entry = "branches"
+--! loop_depths = [0]
+--! [[shader]]
+--! entry = "suffix"
+--! loop_depths = [0, 0]
+--! [[shader]]
+--! entry = "mixed"
+--! workgroup_size = [64, 1, 1]
+--! loop_depths = [0]
+--! [[shader]]
+--! entry = "live_columns"
+--! workgroup_size = [64, 1, 1]
+--! loop_depths = [0]
+--! [[shader]]
+--! entry = "read_return"
+--! loop_depths = [0]
+
+entry suffix(xs: [4]i32) i32 =
+  let a = map(|x| x+1, xs) in
+  let z = a[1] in
+  let b = map(|x| x*3, a) in
+  let c = map(|x| x-3, b) in z+c[0]
+
+entry mixed(xs: []i32) ([]i32, []i32, i32) =
+  let a = map(|x| x+1, xs) in
+  let b = map(|x| x*3, a) in (a,b,1)
+
+entry live_columns(xs: []i32) ([]i32, []i32, i32) =
+  let (a,b) = unzip(map(|x| (x+1,x*3), xs)) in
+  let c = map(|x| x-3, b) in (a,c,1)
+
+entry read_return(xs: [4]i32) ([4]i32, i32) =
+  let a = map(|x| x+1, xs) in
+  let b = map(|x| x*3, a) in (a,b[1])
+
+entry repeated(xs: []i32) ([]i32, i32, []i32) =
+  let a = map(|x| x+1, xs) in
+  let b = map(|x| x*3, a) in (a,b[1],a)
+
+-- Each branch fuses vertically before the two traversals share a read.
+entry branches(xs: [4]i32) ([4]i32, [4]i32) =
+  let a = map(|x| x+1, xs) in
+  let c = map(|x| x-2, xs) in
+  let b = map(|x| x*3, a) in
+  let d = map(|x| x*5, c) in (b,d)
+
+entry late(xs: [4]i32) i32 =
+  let a = map(|x| x+1, xs) in
+  let b = map(|x| x*3, a) in
+  a[0]+b[1]
+
+entry partial(xs: [4]i32) [4]i32 =
+  let a = map(|x| 10/x, xs) in
+  let b = map(|x| x+1, a) in
+  let c = map(|x| x*2, b) in
+  map(|x| x-3, c)
+
+entry diamond(xs: []i32) []i32 =
+  let a = map(|x| x+2, xs) in
+  let b = map(|x| x*2, a) in
+  let c = map(|x| x-1, a) in
+  map2(|x,y| x+y, b, c)
 
 -- The two chains overlap in source order and have different iteration widths.
 entry interleaved(xs: [4]i32, ys: [3]i32) i32 =

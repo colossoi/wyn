@@ -102,7 +102,7 @@
 (rule ((InputBacking r x (Sym n) producer)) ((set (PreferredBacking r x) n)) :ruleset backing-candidates)
 (relation EntryAlias (String i64 i64 i64))
 (relation NeededBacking (i64 Expr SymbolId))
-(rule ((SelectedEntryOutput name r i x t) (InputBacking r x s producer) (= s (Sym (PreferredBacking r x))) (InputStorageSlot s set slot)
+(rule ((GeneratedStages) (SelectedEntryOutput name r i x t) (InputBacking r x s producer) (= s (Sym (PreferredBacking r x))) (InputStorageSlot s set slot)
        (= xt (TypeOf x)) (RectangularLeaf xt leaf) (RectangularLeaf t leaf))
       ((EntryAlias name i set slot) (NeededBacking r producer s)) :ruleset assign-entry-storage)
 (rule ((NeededBacking r (Result (Ev n) 0) s) (OverwriteStep r e src p q) (= e (Eval (Ev n) op args ts))

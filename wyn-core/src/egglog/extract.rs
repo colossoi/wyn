@@ -130,6 +130,7 @@ pub(super) struct PhysicalPlan {
 
 #[derive(Clone, Copy)]
 pub(super) enum IntermediateStorage {
+    Output(usize),
     Scratch,
     Workgroup {
         id: u32,
@@ -151,7 +152,7 @@ impl PhysicalPlan {
     }
 }
 
-fn facts<const N: usize>(graph: &EGraph, name: &str) -> Result<Vec<[Value; N]>, OptimizeError> {
+pub(super) fn facts<const N: usize>(graph: &EGraph, name: &str) -> Result<Vec<[Value; N]>, OptimizeError> {
     let mut rows = Vec::new();
     graph.constructor_enodes(name, |r| {
         rows.push(r.children.try_into().map_err(|_| invalid(name)))
@@ -718,10 +719,10 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
                     {
                         continue;
                     }
-                    let [ty] = vector(dag, event.types)? else {
-                        continue;
+                    let count = match vector(dag, event.types)? {
+                        [ty] => type_fields.get(ty).copied().unwrap_or(1),
+                        slots => slots.len(),
                     };
-                    let count = type_fields.get(ty).copied().unwrap_or(1);
                     for f in 0..count {
                         db.add("WitnessField", (r as i64, i, s, event.op as i64, f as i64))?;
                         i += 1;
@@ -735,6 +736,12 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     let n = |v| graph.value_to_base::<i64>(v);
     for [r, len, export, result] in facts(graph, "WitnessHostPrefix")? {
         plan.host_prefixes.insert(n(r) as usize, (n(len) as usize, n(export), n(result) as usize));
+    }
+    for [r, s, f, output] in facts(graph, "WitnessOutputPlacement")? {
+        plan.intermediate.insert(
+            (n(r) as usize, n(s), n(f) as usize),
+            IntermediateStorage::Output(n(output) as usize),
+        );
     }
     for [r, s, f] in facts(graph, "WitnessBuffer")? {
         plan.intermediate.insert((n(r) as usize, n(s), n(f) as usize), IntermediateStorage::Scratch);
@@ -910,6 +917,18 @@ impl Decode<'_> {
     pub(super) fn app(&self, id: TermId) -> Result<(&str, &[TermId]), OptimizeError> {
         app(self.dag, id)
     }
+    pub(super) fn result_fields(&self, types: TermId) -> Result<Vec<Type>, OptimizeError> {
+        let slots = self.vector(types)?;
+        if let [id] = slots {
+            let ty = self.ty(*id)?;
+            return Ok(match crate::types::strip_existentials(&ty) {
+                Type::Constructed(crate::types::TypeName::Tuple(_), fields) => fields.clone(),
+                _ => vec![ty],
+            });
+        }
+        slots.iter().map(|&id| self.ty(id)).collect()
+    }
+
     pub(super) fn vector(&self, id: TermId) -> Result<&[TermId], OptimizeError> {
         vector(self.dag, id)
     }

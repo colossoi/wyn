@@ -497,7 +497,7 @@ pub(in crate::egglog::to_ssa) fn local(
     b: &mut FuncBuilder,
     op: TermId,
     site: i64,
-    ty: &Type,
+    types: TermId,
 ) -> Result<ValueRef, OptimizeError> {
     let bound = strict_operands(src, scalars, b, op)?;
     let scope = Scope {
@@ -508,6 +508,7 @@ pub(in crate::egglog::to_ssa) fn local(
         inputs: &[],
     };
     let traversal = Traversal::prepare(src, op, src.physical.shader_spaces.get(&op), &scope, b)?;
+    let fields = src.result_fields(types)?;
     let outputs = traversal.publications;
     let action = traversal.write;
     let domain = traversal.domain(&scope, b, op, None, None)?;
@@ -515,12 +516,7 @@ pub(in crate::egglog::to_ssa) fn local(
     let write = if let Some((initial, action, roles)) = action {
         let layout = PrivateLayout::for_field(src, op, site, 0)?;
         let (cap, bounded_dest) = layout.outer()?;
-        let (result_ty, fields) = match types::strip_existentials(ty) {
-            Type::Constructed(TypeName::Tuple(_), fields) => {
-                fields.split_first().ok_or_else(|| invalid("write destination field"))?
-            }
-            t => (t, &[][..]),
-        };
+        let (result_ty, fields) = fields.split_first().ok_or_else(|| invalid("write destination field"))?;
         let leaf = types::rectangular_axes(result_ty).1;
         let elem = layout.ty(1, leaf);
         let (place, n, initial_shape) = if let Some(&length) = src.physical.fresh_lengths.get(&initial) {
@@ -567,14 +563,7 @@ pub(in crate::egglog::to_ssa) fn local(
     };
     let mut publications = Vec::with_capacity(outputs.len());
     for (i, &output) in outputs.iter().enumerate() {
-        let ty = if outputs.len() == 1 {
-            ty
-        } else {
-            let Type::Constructed(TypeName::Tuple(_), fields) = types::strip_existentials(ty) else {
-                return Err(invalid("local publication tuple"));
-            };
-            fields.get(i).ok_or_else(|| invalid("local publication field"))?
-        };
+        let ty = fields.get(i).ok_or_else(|| invalid("local publication field"))?;
         publications.push(traversal.publication(src, b, output, None, &[], |b| {
             let layout = PrivateLayout::for_field(src, op, site, i)?;
             let (capacity, bounded) = layout.outer()?;
@@ -1118,7 +1107,16 @@ impl TraversalLowering<'_, '_> {
                 }
                 Publication::Final { place, targets, seed } => {
                     let value = b.load(place)?;
-                    results.extend(self.publish_value(scalars, seed, b, value, targets, bindings, pass)?);
+                    results.extend(self.publish_value(
+                        scalars,
+                        seed,
+                        b,
+                        value,
+                        targets,
+                        bindings,
+                        pass,
+                        &[],
+                    )?);
                 }
             }
         }
@@ -1883,10 +1881,15 @@ impl TraversalLowering<'_, '_> {
         targets: &[Target],
         bindings: &BindingAllocator<'_>,
         pass: Option<TilePass>,
+        direct: &[Option<ArrayView>],
     ) -> Result<Vec<ArrayView>, OptimizeError> {
         let src = self.src;
         let mut results = Vec::new();
         for (i, target) in targets.iter().enumerate() {
+            if let Some(Some(view)) = direct.get(i) {
+                results.push(view.clone());
+                continue;
+            }
             let value = if targets.len() == 1 { value } else { b.field(value, i)? };
             let is_array = types::strip_existentials(&target.ty).is_array();
             let shape = if !is_array {
@@ -1913,6 +1916,12 @@ impl TraversalLowering<'_, '_> {
                 }
             };
             match pass {
+                None if !is_array && direct.iter().any(Option::is_some) => {
+                    let id = gpu_index(b, crate::builtins::catalog().known().thread_id)?;
+                    let first =
+                        b.binary(BinaryOperator::Equal, id, ValueRef::u32(0), &types::bool_type())?;
+                    b.guard_if(first, write)?;
+                }
                 None => write(b)?,
                 Some(TilePass::Whole | TilePass::Fold | TilePass::Prefix) => {
                     let lane = gpu_index(b, crate::builtins::catalog().known().local_id)?;

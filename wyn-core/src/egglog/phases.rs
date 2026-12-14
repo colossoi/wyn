@@ -40,13 +40,7 @@ pub fn fuse(mut program: Program<Imported>) -> Result<Program<Fused>, OptimizeEr
             return Err(OptimizeError::Output(message.into()));
         }
     }
-    program.graph.parse_and_run_program(
-        None,
-        concat!(
-            include_str!("soac_fusion.egg"),
-            "(run-schedule (saturate soac-fusion) (saturate fusion-candidates) (saturate fusion-selection))"
-        ),
-    )?;
+    timing::time("egglog / SOAC fusion", || super::fusion::run(&mut program.graph))?;
     Ok(program.advance(|_| Fused))
 }
 
@@ -143,7 +137,7 @@ pub(super) const SELECT_LAUNCH: &str = concat!(
     include_str!("launch_witnesses.egg"),
     include_str!("selected_entries.egg"),
     include_str!("host_repeat.egg"),
-    "(run-schedule selected-writer-ranks selected-writer-numbers selected-writers (saturate selected-launches) (saturate serial-stages) (saturate selected-loop-bodies) (saturate selected-loop-fields) (saturate selected-entries) (saturate host-repeats))");
+    "(run-schedule selected-writer-ranks selected-writer-numbers selected-writers (saturate selected-entries) (saturate selected-launches) (saturate serial-stages) (saturate selected-loop-bodies) (saturate selected-loop-fields) (saturate host-repeats))");
 
 pub fn schedule(program: Program<Placed>) -> Result<Program<Scheduled>, OptimizeError> {
     schedule_with_cost_model(program, false, cost::CostModel::default())

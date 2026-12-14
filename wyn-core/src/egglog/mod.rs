@@ -14,6 +14,7 @@ mod loop_benchmark;
 mod optimization;
 mod phases;
 pub use phases::*;
+mod fusion;
 mod region;
 mod to_ssa;
 

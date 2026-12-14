@@ -33,7 +33,7 @@
        (IndependentPrefix steps (vec-length steps)))
       ((DenseFields op s pubs 0)) :ruleset lane-independence)
 (relation DenseField (Operation i64 Publications i64))
-(rule ((DenseFields op s pubs 0) (PublicationField (Ev s) op i v) (< i (vec-length pubs)) (= (WriteEach (FullDomain) (FromLane ref)) (vec-get pubs i)))
+(rule ((DenseFields op s pubs 0) (PublicationField (Ev s) op i v) (< i (vec-length pubs)) (= (WriteEach (FullDomain) source) (vec-get pubs i)))
       ((DenseField op s pubs i)) :ruleset lane-independence)
 (rule ((DenseFields op s pubs i) (DenseField op s pubs i)
        (PublicationField (Ev s) op i a) (= t (TypeOf a)) (CollectionRank t rank) (HostAxes a rank))
