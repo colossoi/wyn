@@ -112,7 +112,7 @@ def partition<[n], A>(p: A -> bool, xs: [n]A) =
 -- Conflicting values have unspecified behavior; no winner is guaranteed.
 -- Out-of-bounds writes are discarded. This caller contract permits parallel
 -- writes; use reduce_by_index/hist when collisions need to be combined.
--- Use `#[scratch] replicate(size, default)` as a scatter destination to omit
+-- Use `scratch(size)` or `empty_like(xs)` as a scatter destination to omit
 -- initialization; every element must then be written before it is read.
 def spread<[n], [m], A>(
     size: i32,           -- ^ Length of the output array.

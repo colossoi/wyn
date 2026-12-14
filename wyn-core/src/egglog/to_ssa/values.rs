@@ -99,7 +99,7 @@ impl<'a> ScalarScope<'a> {
                 };
                 Ok(Some(b.integer_cast(length, ty)?))
             }
-            [v] if id == known.scratch_annotation
+            [v] if id == known.empty_like
                 && b.func()
                     .value_ref_type(*v)
                     .array_variant()

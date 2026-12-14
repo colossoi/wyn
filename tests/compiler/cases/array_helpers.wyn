@@ -86,13 +86,13 @@ entry shared_producer_matrix_reaches_both_backends_0_nested(xs: []i32) []i32 =
 entry shared_producer_matrix_reaches_both_backends_0_action(xs: []i32) []i32 =
   let a = map(|x| x+17, xs) in
   let offsets = scan((+), 0, map(|x| 1, xs)) in
-  scatter((#[scratch] copy(xs)), map(|x| x-1, offsets), a)
+  scatter(empty_like(copy(xs)), map(|x| x-1, offsets), a)
 
 entry shared_producer_matrix_reaches_both_backends_0_observed_action(xs: []i32) ([]i32,[]i32) =
   let offsets = scan((+), 0, map(|x| 1, xs)) in
-  (offsets, scatter((#[scratch] copy(xs)), map(|x| x-1, offsets), xs))
+  (offsets, scatter(empty_like(copy(xs)), map(|x| x-1, offsets), xs))
 
 entry shared_producer_matrix_reaches_both_backends_0_dead_output(xs: []i32) []i32 =
   let dead = map(|x| x*x, xs) in
   let live = map(|x| x+17, xs) in
-  scatter((#[scratch] dead), iota(length(xs)), live)
+  scatter(empty_like(dead), iota(length(xs)), live)

@@ -502,17 +502,15 @@ mod source_host {
         module
     }
     #[test]
-    fn loop_local_scratch_annotation_is_consumed_before_codegen() {
-        let source = include_str!("../../../tests/compiler/library/loop_local_scratch_annotation_is_consumed_before_codegen_additional.wyn");
+    fn loop_local_empty_like_is_consumed_before_codegen() {
+        let source = include_str!("../../../tests/compiler/library/loop_local_empty_like.wyn");
         let program = compile_thru_ssa(source).unwrap();
         wyn_core::lower_ssa_to_spirv(program.clone()).unwrap();
         wyn_core::lower_ssa_to_wgsl(program).unwrap();
     }
     #[test]
     fn loop_local_zip_preserves_nested_input_elements() {
-        let source = include_str!(
-            "../../../tests/compiler/library/loop_local_scratch_annotation_is_consumed_before_codegen.wyn"
-        );
+        let source = include_str!("../../../tests/compiler/library/loop_local_zip.wyn");
         let program = compile_thru_ssa(source).unwrap();
         wyn_core::lower_ssa_to_spirv(program.clone()).unwrap();
         wyn_core::lower_ssa_to_wgsl(program).unwrap();

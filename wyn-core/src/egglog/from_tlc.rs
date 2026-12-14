@@ -221,7 +221,7 @@ impl Import<'_, '_, '_> {
         }
         self.sink.add("ViewSliceBuiltin", catalog().known().slice.as_index() as i64)?;
         let known = catalog().known();
-        for id in [known.scratch_alloc, known.scratch_annotation] {
+        for id in [known.scratch_alloc, known.empty_like] {
             self.sink.add("FreshArrayBuiltin", id.as_index() as i64)?;
         }
         self.sink.add("SizedArrayBuiltin", known.scratch_alloc.as_index() as i64)?;
@@ -231,11 +231,7 @@ impl Import<'_, '_, '_> {
             self.sink.add("ArrayUpdateBuiltin", builtin.as_index() as i64)?;
         }
         self.sink.add("TextureLoadBuiltin", known.texture_load.as_index() as i64)?;
-        for builtin in [
-            known.array_with,
-            known.array_with_in_place,
-            known.scratch_annotation,
-        ] {
+        for builtin in [known.array_with, known.array_with_in_place, known.empty_like] {
             self.sink.add("CopiesExtentBuiltin", builtin.as_index() as i64)?;
         }
         let host_types = [
@@ -1324,11 +1320,7 @@ impl Import<'_, '_, '_> {
                 }
                 (TermKind::Var(VarRef::Builtin { id, overload_idx }), args)
                     if by_id(*id).is_speculatable(*overload_idx)
-                        || [
-                            catalog().known().scratch_alloc,
-                            catalog().known().scratch_annotation,
-                        ]
-                        .contains(id)
+                        || [catalog().known().scratch_alloc, catalog().known().empty_like].contains(id)
                         || (*id == catalog().known().length
                             && matches!(args, [arg] if matches!(
                             &arg.kind, TermKind::Var(VarRef::Symbol(s)) if matches!(

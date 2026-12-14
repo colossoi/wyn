@@ -63,8 +63,8 @@ entry local_scatter_4_main() [4]i32 = scatter([7i32, 7i32, 7i32, 7i32], [2i32, 0
 
 entry local_scatter_5_main() [4]i32 = spread(4, 7i32, [2i32, 0i32], [30i32, 10i32])
 
-entry scratch_0_main(xs:[]i32) []i32 = scatter(duplicate_scratch(xs),iota(length(xs)),xs)
+entry scratch_0_main(xs:[]i32) []i32 = scatter(empty_like(xs),iota(length(xs)),xs)
 
 entry scratch_1_main(xs:[]i32) []i32 = scatter(scratch(length(xs)),iota(length(xs)),xs)
 
-entry scratch_2_main(xs:[4]vec2u32) [4]vec2u32 = scatter(duplicate_scratch(xs),[3,2,1,0],xs)
+entry scratch_2_main(xs:[4]vec2u32) [4]vec2u32 = scatter(empty_like(xs),[3,2,1,0],xs)

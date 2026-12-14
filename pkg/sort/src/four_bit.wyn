@@ -41,7 +41,7 @@ def sort_digit<[n], T>(xs: [n]T, get_digit: T -> i32) [n]T =
     let block = i/32 in
     let packed = ranks[block][i%32] in
     offsets[(packed%16)*blocks+block] + packed/16) in
-  scatter(duplicate_scratch(xs),destinations,xs)
+  scatter(empty_like(xs),destinations,xs)
 
 def radix_sort_step<[n], T>(xs: [n]T, get_bit: i32 -> T -> i32, digit_n: i32) [n]T =
   sort_digit(xs,|x| digit(get_bit,digit_n,x))

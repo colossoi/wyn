@@ -619,13 +619,13 @@ static STATIC_BUILTINS: &[BuiltinDefRaw] = &[
         ],
     },
     BuiltinDefRaw {
-        surface_name: "duplicate_scratch",
-        intrinsic_source_names: &["duplicate_scratch", crate::builtins::names::INTRINSIC_SCRATCH],
+        surface_name: "empty_like",
+        intrinsic_source_names: &["empty_like", crate::builtins::names::INTRINSIC_SCRATCH],
         impl_source_names: &[crate::builtins::names::INTRINSIC_SCRATCH],
         kind: BuiltinKind::InternalIntrinsic,
         purity: Purity::Pure,
         overloads: &[BuiltinOverload {
-            scheme: Some(builtins::scheme::scratch_annotation_scheme),
+            scheme: Some(builtins::scheme::empty_like_scheme),
             lowering: BuiltinLowering::ByBuiltinId,
         }],
     },

@@ -8,13 +8,13 @@
 
 entry routed(keys:[8193]i32,ids:[8193]i32) [8193]i32 =
  let prefix=scan((+),0,map(|i|keys[i],ids)) in
- scatter(duplicate_scratch(ids),map(|x|x-1,prefix),ids)
+ scatter(empty_like(ids),map(|x|x-1,prefix),ids)
 entry initialized(keys:[8193]i32,ids:[8193]i32) [8193]i32 =
  let prefix=scan((+),0,map(|i|keys[i],ids)) in
  scatter(replicate(8193,-1),map(|x|x-1,prefix),ids)
 entry small(keys:[16]i32,ids:[16]i32) [16]i32 =
  let prefix=scan((+),0,map(|i|keys[i],ids)) in
- scatter(duplicate_scratch(ids),map(|x|x-1,prefix),ids)
+ scatter(empty_like(ids),map(|x|x-1,prefix),ids)
 entry retained(keys:[8193]i32,ids:[8193]i32) ([8193]i32,[8193]i32) =
  let prefix=scan((+),0,map(|i|keys[i],ids)) in
- (prefix,scatter(duplicate_scratch(ids),map(|x|x-1,prefix),ids))
+ (prefix,scatter(empty_like(ids),map(|x|x-1,prefix),ids))

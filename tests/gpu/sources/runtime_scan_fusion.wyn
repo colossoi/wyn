@@ -10,13 +10,13 @@ entry different(keys:[]i32,ids:[]i32) ([]i32,i32) =
 
 entry routed(keys:[]i32,ids:[]i32) []i32 =
  let prefix=scan((+),0,map(|i|keys[i],ids)) in
- scatter(duplicate_scratch(ids),map(|x|x-1,prefix),ids)
+ scatter(empty_like(ids),map(|x|x-1,prefix),ids)
 entry initialized(keys:[]i32,ids:[]i32) []i32 =
  let prefix=scan((+),0,map(|i|keys[i],ids)) in
  scatter(replicate(length(ids),-1),map(|x|x-1,prefix),ids)
 entry small(keys:[]i32,ids:[]i32) []i32 =
  let prefix=scan((+),0,map(|i|keys[i],ids)) in
- scatter(duplicate_scratch(ids),map(|x|x-1,prefix),ids)
+ scatter(empty_like(ids),map(|x|x-1,prefix),ids)
 entry retained(keys:[]i32,ids:[]i32) ([]i32,[]i32) =
  let prefix=scan((+),0,map(|i|keys[i],ids)) in
- (prefix,scatter(duplicate_scratch(ids),map(|x|x-1,prefix),ids))
+ (prefix,scatter(empty_like(ids),map(|x|x-1,prefix),ids))

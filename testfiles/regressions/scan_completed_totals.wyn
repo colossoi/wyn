@@ -21,4 +21,4 @@ entry local_scatter() [2][17]i32 =
     let ones = map(|_| 1, xs) in
     let prefix = scan((+), 0, ones) in
     let total = reduce((+), 0, ones) in
-    scatter((#[scratch] copy(xs)), map(|p| total - p, prefix), xs), iota(2))
+    scatter(empty_like(copy(xs)), map(|p| total - p, prefix), xs), iota(2))

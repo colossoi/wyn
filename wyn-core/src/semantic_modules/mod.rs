@@ -681,12 +681,7 @@ impl SemanticModules {
     fn expr_uses_intrinsic(expr: &ast::Expression) -> bool {
         use crate::ast::ExprKind;
         match &expr.kind {
-            ExprKind::Identifier(identifier) => {
-                // A source annotation does not turn its enclosing function
-                // into an intrinsic declaration that module checking can skip.
-                identifier.name != crate::builtins::names::INTRINSIC_SCRATCH
-                    && identifier.name.starts_with("_w_intrinsic_")
-            }
+            ExprKind::Identifier(identifier) => identifier.name.starts_with("_w_intrinsic_"),
             ExprKind::Application(func, args) => {
                 Self::expr_uses_intrinsic(func) || args.iter().any(Self::expr_uses_intrinsic)
             }

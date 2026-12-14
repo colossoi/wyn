@@ -96,7 +96,7 @@ def linked_particle_neighbor_row<[n]>(i: i32, positions: [n]vec4f32,
     ([96]i32,i32,bool) =
   let (segment,overflow) = descriptor in
   let (row,count) = collect_linked_particle_neighbors(i,positions,Segmented.size(segment),
-    |ordinal| Segmented.get(packed,segment,ordinal),radius,(#[scratch] replicate(96,-1i32))) in
+    |ordinal| Segmented.get(packed,segment,ordinal),radius,empty_like(replicate(96,-1i32))) in
   (row,count,overflow)
 
 def linked_particle_neighbors<[n],[k]>(i: i32, positions: [n]vec4f32, ranges: [k]vec2i32,

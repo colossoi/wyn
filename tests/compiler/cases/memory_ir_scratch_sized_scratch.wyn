@@ -17,4 +17,4 @@ entry scratch_length(n:i32) i32 =
 
 entry filtered_scratch(xs:[]i32) []i32 =
   let kept = filter(|x|x>0,xs) in
-  scatter(duplicate_scratch(kept),iota(length(kept)),kept)
+  scatter(empty_like(kept),iota(length(kept)),kept)

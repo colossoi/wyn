@@ -394,9 +394,8 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
     fn callee_return_diet(&self, func: &Term<C, S>, n_args: usize) -> Diet {
         let known = catalog().known();
         let builtin = var_term_builtin_id(func, self.symbols);
-        if builtin.is_some_and(|id| {
-            [known.array_with, known.scratch_alloc, known.scratch_annotation].contains(&id)
-        }) {
+        if builtin.is_some_and(|id| [known.array_with, known.scratch_alloc, known.empty_like].contains(&id))
+        {
             // A functional update and either form of scratch allocate a fresh array.
             return Diet::Leaf(true);
         }

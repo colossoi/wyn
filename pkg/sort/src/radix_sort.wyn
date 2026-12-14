@@ -5,7 +5,7 @@
 -- Array dimensions, indices, ranks, and bucket counts use Wyn-native i32
 -- instead of Futhark i64. Bucket labels use i32 instead of i8 for GPU portability.
 -- Key types and the algorithm are unchanged.
--- Scratch allocation uses Wyn's duplicate_scratch instead of the scratch-copy attribute.
+-- Scratch allocation uses Wyn's empty_like to match the input shape.
 -- Compiler support is incomplete. Do not change the allocation contract,
 -- inline away higher-order helpers, unroll the loop,
 -- or replace the separate totals reduction with the last scan element.
@@ -41,7 +41,7 @@ def radix_sort_step<[n], T>(
     + nc * i32.bool(bin > 2i32)
     + d * i32.bool(bin == 3i32) in
   let is = map2(f, bins, offsets) in
-  scatter(duplicate_scratch(xs), is, xs)
+  scatter(empty_like(xs), is, xs)
 
 -- Stable unsigned bit-pattern order. Supply the numeric module's num_bits
 -- and get_bit, or a smaller bit count when the key representation permits it.

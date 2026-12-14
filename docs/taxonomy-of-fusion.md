@@ -630,7 +630,7 @@ This should not be confused with recognizing two separate source expressions `ma
 </tr>
 <tr>
 <td valign="top"><pre><code>scatter(
-  (#[scratch] map(f, xs)),
+  empty_like(map(f, xs)),
   is, vs)</code></pre></td>
 <td valign="top"><pre><code>scatter(
   scratch(length(xs)),

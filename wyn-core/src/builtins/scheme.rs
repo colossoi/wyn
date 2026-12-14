@@ -717,7 +717,7 @@ pub fn image_load_scheme(ctx: &mut dyn TypeVarGenerator) -> TypeScheme {
 }
 
 /// A fresh, uninitialized array with the input's shape and element type.
-pub fn scratch_annotation_scheme(ctx: &mut dyn TypeVarGenerator) -> TypeScheme {
+pub fn empty_like_scheme(ctx: &mut dyn TypeVarGenerator) -> TypeScheme {
     let (a, n, s, r, out_s, out_r) = (
         ctx.new_variable(),
         ctx.new_variable(),

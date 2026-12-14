@@ -98,7 +98,7 @@ def radix_scan_step<[n]>(xs: [n]vec2u32) [n]vec2u32 =
   let destinations = map2(|bin,rank|
     let start = loop start=0i32 for b<bin do start+totals[b] in
     start+rank[bin]-1,bins,ranks) in
-  scatter(duplicate_scratch(xs),destinations,xs)
+  scatter(empty_like(xs),destinations,xs)
 
 entry dynamic(xs:[]vec2u32) []vec2u32=radix_scan_step(xs)
 entry fixed(xs:[4320]vec2u32) [4320]vec2u32=radix_scan_step(xs)

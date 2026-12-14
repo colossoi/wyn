@@ -55,7 +55,7 @@ def build<[m],[k]>(corners: [m]u32, offsets: [m]i32, slots: [k]i32, world_size: 
     [depth_destination(rank,ends,depth.x),depth_destination(rank,ends,depth.y)],depths,ranks)) in
   -- Even IDs stand for leaves and odd IDs for internal nodes. Only the live
   -- prefix is read, and each live rank writes its own scalar destination.
-  let order = scatter(#[scratch] replicate(length(slots),0i32),destinations,iota(length(destinations))) in
+  let order = scatter(empty_like(replicate(length(slots),0i32)),destinations,iota(length(destinations))) in
   let keys = map(|i|
     if i >= count then 0u32 else
     let code = order[i] in

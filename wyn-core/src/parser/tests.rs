@@ -519,6 +519,11 @@ fn test_parse_unattributed_return_type() {
 }
 
 #[test]
+fn reject_scratch_expression_attribute() {
+    expect_parse_error("def f(xs: []i32) = #[scratch] xs", |_| Ok(()));
+}
+
+#[test]
 fn test_parse_parameter_with_size_hint_attribute() {
     let program = parse_ok("def foo<[n], A>(#[size_hint(1024)] arr: [n]A) A = arr[0]");
     assert_eq!(program.declarations.len(), 1);
