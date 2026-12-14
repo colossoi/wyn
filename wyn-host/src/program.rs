@@ -630,6 +630,13 @@ impl Program {
                         "compute operation in graphics pipeline".into(),
                     ));
                 };
+                for (i, check) in compute.stages[*stage].checks.iter().enumerate() {
+                    entry.operations.push(Operation::Bind {
+                        name: format!("range-check-{pipeline}-{stage}-{i}"),
+                        mode: BindMode::Let,
+                        value: program.resolved_scalar(pipeline, check)?,
+                    });
+                }
                 for (task, scalar) in program.interface.scalar_tasks.iter().enumerate() {
                     if scalar.stage == compute.stages[*stage].entry_point {
                         let value = program.resolved_scalar(pipeline, &scalar.value)?;

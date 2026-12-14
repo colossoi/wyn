@@ -13,7 +13,7 @@ use crate::SymbolId;
 /// replace it with arbitrary syntax. Shadowing by `Let`, `Lambda`, and `Loop`
 /// binders is handled here once.
 pub(crate) fn substitute_with<C, S, F>(
-    term: Term<C, S>,
+    mut term: Term<C, S>,
     old: SymbolId,
     make_replacement: &mut F,
     term_ids: &mut TermIdSource,
@@ -23,6 +23,12 @@ where
     S: Payload,
     F: FnMut(Term<C, S>, &mut TermIdSource) -> Term<C, S>,
 {
+    substitute_sizes(&mut term, old, || {
+        make_replacement(
+            super::synthetic_atom_var_term(VarRef::Symbol(old), crate::types::i32()),
+            term_ids,
+        )
+    });
     match term.kind {
         TermKind::Var(VarRef::Symbol(sym)) if sym == old => make_replacement(term, term_ids),
         TermKind::Lambda(lam) if lam.params.iter().any(|(param, _)| *param == old) => Term {
@@ -153,5 +159,67 @@ where
             },
             false,
         ),
+    }
+}
+
+// Normalized size operands have the same lexical scope as scalar variables.
+// Only invoke the replacement when the node actually names the old size.
+pub(super) fn substitute_sizes<C: Payload, S: Payload>(
+    term: &mut Term<C, S>,
+    old: SymbolId,
+    replacement: impl FnOnce() -> Term<C, S>,
+) {
+    use super::Dimension;
+    use crate::types::{Type, TypeName};
+    // Output types are scoped over the complete pattern, including sizes
+    // the operation returns alongside its arrays.
+    if matches!(&term.kind,TermKind::Lambda(lam) if lam.params.iter().any(|(n,_)| *n==old)) {
+        return;
+    }
+    let mut used = false;
+    if let TermKind::Body(body) = &term.kind {
+        for (name, ty) in body.statements.iter().flat_map(|s| &s.outputs) {
+            if *name == old {
+                return;
+            }
+            used |= Dimension::outer(ty) == Some(Dimension::Scalar(old));
+        }
+    }
+    term.size_uses(|n| used |= n == old);
+    if !used {
+        return;
+    }
+    let (new, size) = match replacement().kind {
+        TermKind::Var(VarRef::Symbol(n)) => (Dimension::Scalar(n), TypeName::SizeValue(n)),
+        TermKind::IntLit(s) => {
+            let n = s.parse::<i32>().expect("normalized scalar dimension");
+            (
+                Dimension::Constant(n),
+                TypeName::Size(n.try_into().expect("array length")),
+            )
+        }
+        _ => panic!("size substitution requires a scalar atom"),
+    };
+    fn rewrite(ty: &mut Type, old: SymbolId, size: &TypeName) {
+        if let Type::Constructed(name, args) = ty {
+            if *name == TypeName::SizeValue(old) {
+                *name = size.clone();
+            }
+            for arg in args {
+                rewrite(arg, old, size);
+            }
+        }
+    }
+    term.rewrite_node_types(&mut |ty| {
+        let mut ty = ty.clone();
+        rewrite(&mut ty, old, &size);
+        ty
+    });
+    if let TermKind::Soac(op) = &mut term.kind {
+        if let Some((width, _)) = op.linear_domain_mut() {
+            if *width == Dimension::Scalar(old) {
+                *width = new;
+            }
+        }
     }
 }

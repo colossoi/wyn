@@ -12,6 +12,46 @@
 --! entry = "live_elements"
 --! targets = ["wgsl"]
 --! self_binary = { "Multiply" = 1 }
+--! [[shader]]
+--! entry = "dynamic_shape"
+--! targets = ["wgsl"]
+--! self_binary = { "Multiply" = 0 }
+--! [[shader]]
+--! entry = "partial_elements"
+--! targets = ["wgsl"]
+--! binary = { Divide = 1 }
+--! [[shader]]
+--! entry = "branch_length"
+--! targets = ["wgsl"]
+--! loop_depths = []
+--! [[shader]]
+--! entry = "zipped_length"
+--! targets = ["wgsl"]
+--! loop_depths = []
+--! [[shader]]
+--! entry = "nested_length"
+--! targets = ["wgsl"]
+--! loop_depths = []
+--! [[shader]]
+--! entry = "same_width"
+--! targets = ["wgsl"]
+--! loop_depths = []
+--! [[shader]]
+--! entry = "different_width"
+--! targets = ["wgsl"]
+--! loop_depths = []
+--! [[shader]]
+--! entry = "partial_branch"
+--! targets = ["wgsl"]
+--! binary = { Divide = 1 }
+--! [[shader]]
+--! entry = "unsigned_length"
+--! targets = ["wgsl"]
+--! loop_depths = []
+--! [[shader]]
+--! entry = "index_swap"
+--! targets = ["wgsl"]
+--! loop_depths = []
 
 -- empty_like consumes only the shape of the first map.
 entry dead_elements(xs:[8]i32) [8]i32 =
@@ -20,3 +60,100 @@ entry dead_elements(xs:[8]i32) [8]i32 =
 
 -- The same arithmetic must survive when its values are returned.
 entry live_elements(xs:[8]i32) [8]i32 = map(|x|x*x,xs)
+
+-- Both shape queries can use xs even when its length is only known at runtime.
+entry dynamic_shape(xs:[]i32) []i32 =
+  let a = map(|x| x*x, xs) in
+  let b = map(|x| x+2, a) in
+  scatter(empty_like(b), iota(length(b)), xs)
+
+-- A shape-only use must preserve potentially failing evaluations.
+entry partial_elements(xs:[]i32) i32 = length(map(|x| 100/x, xs))
+
+entry branch_length(xs:[]i32, p:i32) i32 =
+  let a = map(|x| x*x, xs) in if p != 0 then length(a) else 0
+
+entry zipped_length(xs:[]i32) i32 = length(map2(|x,y| x*y, xs, xs))
+
+entry nested_length(xs:[][3]i32) i32 = length(map(|row| map(|x| x*x, row), xs))
+
+entry same_width(xs:[]i32, p:i32) i32 =
+  let ys = if p != 0 then map(|x| x*x,xs) else map(|x| x+1,xs) in length(ys)
+
+entry different_width(xs:[]i32, ys:[]i32, p:i32) i32 =
+  let zs = if p != 0 then map(|x| x*x,xs) else map(|y| y+1,ys) in length(zs)
+
+entry partial_branch(xs:[]i32, p:i32) i32 =
+  let zs = if p != 0 then map(|x| 100/x,xs) else map(|x| x+1,xs) in length(zs)
+
+entry value_and_width(xs:[]i32, ys:[]i32, p:i32) i32 =
+  let zs = if p != 0 then map(|x| x*x,xs) else map(|y| y+1,ys) in
+  zs[0] + length(zs)
+
+entry unsigned_length(n:u32) i32 = length(map(|i:u32| i+1u32,0u32..<n))
+
+entry sibling_length(xs:[]i32,ys:[]i32,p:i32) i32 =
+  let (a,b) = if p!=0 then (map(|x|x*x,xs),map(|x|x+1,xs))
+              else (map(|y|y*y,ys),map(|y|y+1,ys))
+  in a[0]+length(b)
+
+-- The selected length can differ from the surviving array's length.
+entry other_length(xs:[]i32,ys:[]i32,p:i32) i32 =
+  let (a,b) = if p!=0 then (map(|x|x*x,xs),map(|y|y+1,ys))
+              else (map(|y|y*y,ys),map(|x|x+1,xs))
+  in a[0]+length(b)
+
+-- The selected arm computes the live length after compaction.
+entry filtered_branch(xs:[]i32,ys:[]i32,p:i32) i32 =
+  let a = if p!=0 then filter(|x|x>0,xs) else filter(|x|x>1,ys)
+  in a[0]+length(a)
+
+-- The unselected input can be empty. Keep the indexed read inside its arm.
+entry read_branch(xs:[]i32,ys:[]i32,p:i32) i32 =
+  let (a,b) = if p!=0 then (map(|x|x*x,xs),xs[0]) else (map(|y|y*y,ys),ys[0])
+  in a[0]+b
+
+entry pair_branch(xs:[]i32,ys:[]i32,p:i32) i32 =
+  let (a,b) = if p!=0 then (map(|x|x*x,xs),map(|y|y+1,ys))
+              else (map(|y|y*y,ys),map(|x|x+1,xs))
+  in a[0]+b[0]+length(a)*10+length(b)
+
+-- Export the live count, including a selected arm with no survivors.
+entry filtered_output(xs:[]i32,ys:[]i32,p:i32) []i32 =
+  if p!=0 then filter(|x|x>0,xs) else filter(|x|x>1,ys)
+
+-- A nested choice can return a scalar first.
+entry nested_branch(xs:[]i32,ys:[]i32,p:i32) i32 =
+  let (b,a) = if p>0 then
+                (if p>1 then (xs[0],map(|x|x*x,xs)) else (ys[0],map(|y|y*y,ys)))
+              else (xs[0],map(|x|x+1,xs))
+  in a[0]+b
+
+entry computed_width(xs:[]i32,ys:[]i32,p:i32) i32 =
+  let a = if p>0 then map(|x|x*x,iota(length(xs)+1)) else map(|y|y+1,ys)
+  in a[0]+length(a)
+
+entry nested_pair(xs:[]i32,ys:[]i32,p:i32) i32 =
+  let (a,(u,v)) = if p>0 then (map(|x|x*x,xs),(xs[0],xs[1]))
+                   else (map(|y|y*y,ys),(ys[0],ys[1]))
+  in a[0]+u+v
+
+entry index_swap(xs:[]i32,ys:[]i32,p:i32) i32 =
+  let (a,b) = if p>0 then (xs,ys) else (ys,xs)
+  in a[0]*10+b[0]
+
+-- A traversal needs the whole selected view even when it is also indexed.
+entry index_and_map(xs:[]i32,ys:[]i32,p:i32) i32 =
+  let a = if p>0 then xs else ys in
+  let b = map(|x|x*x,a) in a[0]+b[0]
+
+entry captured_index(xs:[]i32,ys:[]i32,p:i32) []i32 =
+  let a = if p>0 then xs else ys in map(|i|a[i],iota(2))
+
+entry divided_width(xs:[]i32,ys:[]i32,p:i32) i32 =
+  let a = if p>0 then map(|x|x*x,iota(length(xs)/2)) else map(|y|y+1,ys)
+  in a[0]+length(a)
+
+entry indexed_width(xs:[]i32,ys:[]i32,p:i32) i32 =
+  let a = if p>0 then map(|x|x*x,iota(xs[0])) else map(|x|x+1,iota(ys[0]))
+  in length(a)+a[0]

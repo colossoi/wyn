@@ -116,10 +116,16 @@ struct SoaTransformer<'a, 'ids> {
 }
 
 mod body;
+pub(crate) use body::{output_type, result_type};
 
 impl SoaTransformer<'_, '_> {
     fn normalize_map_inputs(&mut self, mut term: Term, outer: &mut Bindings<Empty, Empty>) -> Term {
-        let TermKind::Soac(tlc::SoacOp::Map { mut lam, mut inputs }) = term.kind else {
+        let TermKind::Soac(tlc::SoacOp::Map {
+            width,
+            mut lam,
+            mut inputs,
+        }) = term.kind
+        else {
             return term;
         };
         // Expand from the right so each index still names its original callback parameter.
@@ -136,7 +142,7 @@ impl SoaTransformer<'_, '_> {
             });
             inputs.splice(i..=i, columns);
         }
-        term.kind = TermKind::Soac(tlc::SoacOp::Map { lam, inputs });
+        term.kind = TermKind::Soac(tlc::SoacOp::Map { width, lam, inputs });
         term
     }
 

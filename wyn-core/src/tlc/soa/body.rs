@@ -1,27 +1,60 @@
 //! Normalize strict expressions into bindings within each independently evaluated body.
 use super::*;
-use crate::tlc::{Body, LoopKind, SoacOp, Statement};
+use crate::tlc::{Body, Dimension, LoopKind, SoacOp, Statement};
 use crate::{LookupMap, SymbolId};
 
 type BindingsInScope = LookupMap<SymbolId, Term>;
 
 impl SoaTransformer<'_, '_> {
     pub(super) fn function_body(&mut self, term: Term) -> Term {
-        self.function(term, &mut BindingsInScope::new())
+        self.function(term, &mut BindingsInScope::default())
     }
 
-    fn function(&mut self, mut term: Term, env: &mut BindingsInScope) -> Term {
-        if let TermKind::Lambda(mut lam) = term.kind {
-            lam.body = Box::new(self.function(*lam.body, env));
-            term.kind = TermKind::Lambda(lam);
-            return term;
+    fn function(&mut self, term: Term, env: &mut BindingsInScope) -> Term {
+        self.lambda(term, env, Vec::new(), &mut LookupMap::default())
+    }
+
+    fn lambda(
+        &mut self,
+        mut body: Term,
+        env: &mut BindingsInScope,
+        mut statements: Vec<Statement>,
+        sizes: &mut LookupMap<Type<TypeName>, Dimension>,
+    ) -> Term {
+        if let TermKind::Lambda(mut lam) = body.kind {
+            for (v, ty) in &lam.params {
+                if crate::types::strip_existentials(ty).is_array() && Dimension::outer(ty).is_none() {
+                    let arg = self.term(ty.clone(), body.span, TermKind::Var(VarRef::Symbol(*v)));
+                    let mut value = clone_term_with_fresh_ids(&arg, self.term_ids);
+                    // Parameters quantified over the same size share one scalar.
+                    let width = match ty.array_size() {
+                        Some(d @ (Type::Variable(_) | Type::Constructed(TypeName::SizeVar(_), _))) => {
+                            *sizes.entry(d.clone()).or_insert_with(|| self.length(arg, &mut statements))
+                        }
+                        _ => self.length(arg, &mut statements),
+                    };
+                    width.refine(&mut value.ty);
+                    env.insert(*v, value);
+                }
+            }
+            lam.body = Box::new(self.lambda(*lam.body, env, statements, sizes));
+            body.kind = TermKind::Lambda(lam);
+            return body;
         }
-        self.region(term, env)
+        self.normalize_region(body, env, statements)
     }
 
     fn region(&mut self, term: Term, env: &mut BindingsInScope) -> Term {
+        self.normalize_region(term, env, Vec::new())
+    }
+
+    fn normalize_region(
+        &mut self,
+        term: Term,
+        env: &mut BindingsInScope,
+        mut statements: Vec<Statement>,
+    ) -> Term {
         let (ty, span) = (term.ty.clone(), term.span);
-        let mut statements = Vec::new();
         let mut result = self.value(term, env, &mut statements);
         // Returning a tuple parameter exposes the same result slots as constructing the tuple here.
         if matches!(&result.ty, Type::Constructed(TypeName::Tuple(_), fields) if fields.len() > 1)
@@ -32,6 +65,11 @@ impl SoaTransformer<'_, '_> {
         let results = match result.kind {
             TermKind::Tuple(parts) => parts,
             _ => vec![result],
+        };
+        let ty = if crate::types::strip_existentials(&ty).is_array() || results.len() > 1 {
+            result_type(&results)
+        } else {
+            ty
         };
         self.term(ty, span, TermKind::Body(Body { statements, results }))
     }
@@ -51,7 +89,11 @@ impl SoaTransformer<'_, '_> {
             }
             TermKind::Var(VarRef::Symbol(sym)) if env.contains_key(&sym) => {
                 let mut value = clone_term_with_fresh_ids(&env[&sym], self.term_ids);
+                let dim = Dimension::outer(&value.ty);
                 value.ty = term.ty;
+                if let Some(d) = dim {
+                    d.refine(&mut value.ty);
+                }
                 return value;
             }
             TermKind::Lambda(_) => {
@@ -111,7 +153,7 @@ impl SoaTransformer<'_, '_> {
             _ => {}
         }
         let id = term.id;
-        let op = term.map_children(id, &mut |child| {
+        let mut op = term.map_children(id, &mut |child| {
             if nested.contains(&child.id) {
                 self.region(child, env)
             } else {
@@ -130,11 +172,187 @@ impl SoaTransformer<'_, '_> {
             | TermKind::Tuple(_) => return op,
             _ => {}
         }
+        if let Some(value) = self.shape_query(&op, out) {
+            return value;
+        }
+        if let TermKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } = &mut op.kind
+        {
+            let (TermKind::Body(a), TermKind::Body(b)) = (&mut then_branch.kind, &mut else_branch.kind)
+            else {
+                unreachable!()
+            };
+            // Keep tuple structure at uses. At the join each leaf has one slot.
+            for arm in [&mut *a, &mut *b] {
+                let results = std::mem::take(&mut arm.results);
+                for v in results {
+                    self.flatten_result(v, &mut arm.results);
+                }
+            }
+            assert_eq!(a.results.len(), b.results.len());
+            let (mut outputs, mut context) = (Vec::new(), Vec::new());
+            let result = self.join_result(&op.ty, op.span, a, b, &mut outputs, &mut context);
+            then_branch.ty = result_type(&a.results);
+            else_branch.ty = result_type(&b.results);
+            outputs.extend(context);
+            op.ty = output_type(&outputs);
+            out.push(Statement {
+                outputs,
+                operation: op,
+            });
+            return result;
+        }
+        if let TermKind::Soac(soac) = &mut op.kind {
+            if let Some((width, input)) = soac.linear_domain_mut() {
+                *width = self.domain(input, op.span, out);
+            }
+            if matches!(soac, SoacOp::Map { .. } | SoacOp::Scan { .. }) {
+                let width = soac.width().unwrap();
+                match &mut op.ty {
+                    Type::Constructed(TypeName::Tuple(_), fields) => {
+                        fields.iter_mut().for_each(|ty| width.refine(ty))
+                    }
+                    ty => width.refine(ty),
+                }
+            }
+        } else if let TermKind::Copy(value) = &op.kind {
+            if let Some(n) = Dimension::outer(&value.ty) {
+                n.refine(&mut op.ty);
+            }
+        }
         self.bind_results(op, out)
     }
 
+    fn scalar(&mut self, dim: Dimension, span: Span) -> Term {
+        let kind = match dim {
+            Dimension::Input => unreachable!(),
+            Dimension::Constant(n) => TermKind::IntLit(n.to_string()),
+            Dimension::Scalar(v) => TermKind::Var(VarRef::Symbol(v)),
+        };
+        self.term(crate::types::i32(), span, kind)
+    }
+
+    fn length(&mut self, array: Term, out: &mut Vec<Statement>) -> Dimension {
+        let span = array.span;
+        let query = self.builtin_call(catalog().known().length, vec![array], crate::types::i32(), span);
+        self.bind_size(query, out)
+    }
+
+    fn bind_size(&mut self, operation: Term, out: &mut Vec<Statement>) -> Dimension {
+        let size = self.bind_operation(operation, out);
+        let TermKind::Var(VarRef::Symbol(n)) = size.kind else {
+            unreachable!()
+        };
+        Dimension::Scalar(n)
+    }
+
+    fn domain(&mut self, input: &mut ArrayExpr, span: Span, out: &mut Vec<Statement>) -> Dimension {
+        if let Some(width) = input.dimension() {
+            // Bind a dynamic range independently. Discarding the map must
+            // preserve the range's length check.
+            if matches!(input, ArrayExpr::Range { .. }) && matches!(width, Dimension::Scalar(_)) {
+                let mut ty = input.array_type();
+                width.refine(&mut ty);
+                let range = self.array_value(input, &ty, span);
+                *input = tlc::term_as_input_atom(self.bind_operation(range, out));
+            }
+            return width;
+        }
+        match input {
+            ArrayExpr::Zip(parts) => self.domain(&mut parts[0], span, out),
+            ArrayExpr::Var(v, ty) => {
+                let arg = self.term(ty.clone(), span, TermKind::Var(*v));
+                let width = self.length(arg, out);
+                width.refine(ty);
+                width
+            }
+            ArrayExpr::Range { len, .. } => {
+                // Convert only the width. The descriptor keeps its element type.
+                let Type::Constructed(source, _) = &len.ty else {
+                    unreachable!()
+                };
+                let convert = catalog().conversion(&TypeName::Int(32), source).expect("integer range");
+                let arg = clone_term_with_fresh_ids(len, self.term_ids);
+                let cast = self.builtin_call(convert, vec![arg], crate::types::i32(), span);
+                self.bind_size(cast, out)
+            }
+            ArrayExpr::Literal(_) => unreachable!("literal width"),
+        }
+    }
+
+    fn shape_query(&mut self, op: &Term, out: &mut Vec<Statement>) -> Option<Term> {
+        let TermKind::App { func, args } = &op.kind else {
+            return None;
+        };
+        let [array] = args.as_slice() else { return None };
+        let known = catalog().known();
+        let id = tlc::var_term_builtin_id(func, self.symbols)?;
+        if id != known.length && !(id == known.empty_like && array.ty.array_rank() == Some(1)) {
+            return None;
+        }
+        let n = self.scalar(Dimension::outer(&array.ty)?, op.span);
+        if id == known.length {
+            return Some(n);
+        }
+        let alloc = self.builtin_call(known.scratch_alloc, vec![n], op.ty.clone(), op.span);
+        Some(self.bind_operation(alloc, out))
+    }
+
+    fn flatten_result(&mut self, v: Term, out: &mut Vec<Term>) {
+        if let TermKind::Tuple(fields) = v.kind {
+            for field in fields {
+                self.flatten_result(field, out);
+            }
+        } else if let Type::Constructed(TypeName::Tuple(n), _) = &v.ty {
+            for i in 0..*n {
+                let field = self.project(&v, i, v.span);
+                self.flatten_result(field, out);
+            }
+        } else {
+            out.push(v);
+        }
+    }
+
+    fn join_result(
+        &mut self,
+        ty: &Type<TypeName>,
+        span: Span,
+        a: &mut Body,
+        b: &mut Body,
+        outputs: &mut Vec<(SymbolId, Type<TypeName>)>,
+        context: &mut Vec<(SymbolId, Type<TypeName>)>,
+    ) -> Term {
+        if let Type::Constructed(TypeName::Tuple(_), fields) = ty {
+            let fields = fields.iter().map(|t| self.join_result(t, span, a, b, outputs, context)).collect();
+            return self.tuple(fields, span);
+        }
+        let i = outputs.len();
+        let mut ty = ty.clone();
+        if let (Some(x), Some(y)) = (
+            Dimension::outer(&a.results[i].ty),
+            Dimension::outer(&b.results[i].ty),
+        ) {
+            let d = if x == y {
+                x
+            } else {
+                let n = self.symbols.alloc("_size".into());
+                a.results.push(self.scalar(x, span));
+                b.results.push(self.scalar(y, span));
+                context.push((n, crate::types::i32()));
+                Dimension::Scalar(n)
+            };
+            d.refine(&mut ty);
+        }
+        let name = self.symbols.alloc("_result".into());
+        outputs.push((name, ty.clone()));
+        self.term(ty, span, TermKind::Var(VarRef::Symbol(name)))
+    }
+
     fn bind_results(&mut self, mut op: Term, out: &mut Vec<Statement>) -> Term {
-        let TermKind::Soac(SoacOp::Map { lam, inputs }) = &mut op.kind else {
+        let TermKind::Soac(SoacOp::Map { lam, inputs, .. }) = &mut op.kind else {
             return self.bind_operation(op, out);
         };
         let TermKind::Body(callback) = &mut lam.lam.body.kind else {
@@ -218,20 +436,29 @@ impl SoaTransformer<'_, '_> {
             ty => std::slice::from_ref(ty),
         };
         let span = operation.span;
-        let outputs: Vec<_> =
-            types.iter().map(|ty| (self.symbols.alloc("_result".into()), ty.clone())).collect();
-        let vars: Vec<_> = outputs
+        let (outputs, vars) = types
             .iter()
-            .map(|(v, ty)| self.term(ty.clone(), span, TermKind::Var(VarRef::Symbol(*v))))
-            .collect();
+            .map(|ty| {
+                let name = self.symbols.alloc("_result".into());
+                let var = self.term(ty.clone(), span, TermKind::Var(VarRef::Symbol(name)));
+                ((name, ty.clone()), var)
+            })
+            .unzip();
         out.push(Statement { outputs, operation });
         self.pack(vars, span)
     }
 }
 
-fn result_type(values: &[Term]) -> Type<TypeName> {
+pub(crate) fn result_type(values: &[Term]) -> Type<TypeName> {
     match values {
         [one] => one.ty.clone(),
         fields => crate::types::tuple(fields.iter().map(|v| v.ty.clone()).collect()),
+    }
+}
+
+pub(crate) fn output_type(outputs: &[(SymbolId, Type<TypeName>)]) -> Type<TypeName> {
+    match outputs {
+        [(_, ty)] => ty.clone(),
+        _ => crate::types::tuple(outputs.iter().map(|(_, ty)| ty.clone()).collect()),
     }
 }

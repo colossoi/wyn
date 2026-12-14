@@ -43,6 +43,10 @@
        (set-contains es ev) (ArrayUpdateBuiltin u) (= x (vec-get args 0)) (= n (FreshArrayLength x)))
       ((BufferUpdateSource x)) :ruleset input-updates)
 ; Query a fresh destination's descriptor before allocating any storage.
+(rewrite (Intrinsic t l ov args)
+         n
+         :when ((LengthBuiltin l) (= n (FreshArrayLength (vec-get args 0))))
+         :ruleset input-updates :subsume)
 (rewrite (Eval id (Call (Builtin ft l ov)) args ts)
          (Eval id (ExtentValue) (vec-of n) ts)
          :when ((LengthBuiltin l) (= n (FreshArrayLength (vec-get args 0))))

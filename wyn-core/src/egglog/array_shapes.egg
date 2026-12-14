@@ -183,8 +183,17 @@
       ((set (BoundScalar ctx x) (Eq t va vb))) :ruleset array-shapes)
 (rule ((NeedScalar ctx x) (= x (If c a b)) (= vc (BoundScalar ctx c)) (= va (BoundScalar ctx a)) (= vb (BoundScalar ctx b)))
       ((set (BoundScalar ctx x) (If vc va vb))) :ruleset array-shapes)
+; The upper bound may have been simplified to a constant or to the length
+; of an earlier array with the same outer extent.
+(relation SliceEnd (i64 Expr Expr))
 (rule ((= ev (Eval (Ev site) (Call (Builtin t b ov)) args ts)) (ViewSliceBuiltin b)
-       (= (I32 0) (vec-get args 1)) (CollectionLength (vec-get args 2) (vec-get args 0)))
+       (= (I32 0) (vec-get args 1)))
+      ((SliceEnd site (vec-get args 0) (vec-get args 2))) :ruleset array-shapes)
+(rule ((SliceEnd site a end) (OuterExtentFrom a source))
+      ((SliceEnd site source end)) :ruleset array-shapes)
+(rule ((SliceEnd site a end) (= end (ArrayDimension a 0)))
+      ((FullSliceSite site)) :ruleset array-shapes)
+(rule ((SliceEnd site a end) (CollectionLength end a))
       ((FullSliceSite site)) :ruleset array-shapes)
 ; Preserve a literal's inner axes only when every row has the same bound extent.
 (relation CommonDimension (Exprs i64 i64 Expr))

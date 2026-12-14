@@ -155,7 +155,7 @@ pub fn schedule_with_cost_model(
     program.graph.parse_and_run_program(None, "(run-schedule (saturate select-iteration) destination-boundaries
                        (saturate (seq value-types collection-semantics row-shapes array-shapes publication-shapes))
                        (saturate ranked-domains) (saturate publication-shapes)
-                       branch-bounds (saturate publication-shapes) (saturate execution-candidates)
+                       (saturate (seq axis-bounds publication-shapes integer-bounds)) (saturate branch-uses) (saturate execution-candidates)
                        (saturate callback-independence) (saturate (seq lane-independence integer-bounds)))")?;
     let selected = timing::time("egglog / select schedule", || {
         extract::select_schedule(&mut program.graph, costs.resident_workgroups)

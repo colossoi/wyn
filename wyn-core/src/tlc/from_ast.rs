@@ -931,6 +931,7 @@ impl<'a> Transformer<'a> {
                     ty,
                     span,
                     TermKind::Soac(SoacOp::FlatMap {
+                        width: crate::tlc::Dimension::Input,
                         dest: Box::new(dest),
                         lam,
                         inputs: vec![input],
@@ -969,6 +970,7 @@ impl<'a> Transformer<'a> {
             ty.clone(),
             span,
             TermKind::Soac(SoacOp::Map {
+                width: crate::tlc::Dimension::Input,
                 lam: SoacBody {
                     lam: Lambda {
                         params: vec![(index, index_ty)],
@@ -1028,7 +1030,15 @@ impl<'a> Transformer<'a> {
             _ => vec![self.soac_input(core, &mut binds)],
         };
 
-        let soac = self.mk_term(ty, span, TermKind::Soac(SoacOp::Map { lam, inputs }));
+        let soac = self.mk_term(
+            ty,
+            span,
+            TermKind::Soac(SoacOp::Map {
+                width: crate::tlc::Dimension::Input,
+                lam,
+                inputs,
+            }),
+        );
         binds.finish(soac, self.term_ids)
     }
 
@@ -1051,6 +1061,7 @@ impl<'a> Transformer<'a> {
             ty,
             span,
             TermKind::Soac(SoacOp::Reduce {
+                width: crate::tlc::Dimension::Input,
                 op,
                 ne: Box::new(ne_term),
                 input,
@@ -1078,6 +1089,7 @@ impl<'a> Transformer<'a> {
             ty,
             span,
             TermKind::Soac(SoacOp::Scan {
+                width: crate::tlc::Dimension::Input,
                 op,
                 ne: Box::new(ne_term),
                 input,
@@ -1100,7 +1112,15 @@ impl<'a> Transformer<'a> {
 
         let mut binds = Bindings::new();
         let input = self.soac_input(arr_term, &mut binds);
-        let soac = self.mk_term(ty, span, TermKind::Soac(SoacOp::Filter { pred, input }));
+        let soac = self.mk_term(
+            ty,
+            span,
+            TermKind::Soac(SoacOp::Filter {
+                width: crate::tlc::Dimension::Input,
+                pred,
+                input,
+            }),
+        );
         binds.finish(soac, self.term_ids)
     }
 
@@ -1146,6 +1166,7 @@ impl<'a> Transformer<'a> {
             ty,
             span,
             TermKind::Soac(SoacOp::ReduceByIndex {
+                width: crate::tlc::Dimension::Input,
                 dest: Box::new(dest_term),
                 op,
                 ne: Box::new(ne_term),
@@ -1197,6 +1218,7 @@ impl<'a> Transformer<'a> {
             ty,
             span,
             TermKind::Soac(SoacOp::Scatter {
+                width: crate::tlc::Dimension::Input,
                 dest: Box::new(dest_term),
                 lam,
                 inputs: vec![indices, values],
@@ -1224,6 +1246,7 @@ impl<'a> Transformer<'a> {
             ty,
             span,
             TermKind::Soac(SoacOp::ScatterRanges {
+                width: crate::tlc::Dimension::Input,
                 dest: Box::new(dest),
                 lam,
                 emit,

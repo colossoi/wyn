@@ -35,11 +35,6 @@ pub(super) enum WriteRoles {
     Buckets,
 }
 
-pub(super) enum JoinAxis {
-    Constant(u32),
-    ArmLengthsMaxCapacity,
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum TilePass {
     Whole,
@@ -110,17 +105,18 @@ pub(super) struct PhysicalPlan {
     pub(super) returned_fields: LookupMap<TermId, std::collections::BTreeMap<usize, TermId>>,
     pub(super) column_paths: LookupMap<(TermId, usize), Vec<usize>>,
     pub(super) direct_rows: LookupMap<(TermId, i64, usize), usize>,
-    pub(super) branch_destinations: LookupMap<(TermId, i64), TermId>,
+    pub(super) branch_writes: LookupMap<(i64, i64), usize>,
+    pub(super) branch_destinations: LookupMap<(TermId, i64), LookupMap<usize, TermId>>,
     pub(super) allocation_tails: LookupMap<(i64, usize, usize), TermId>,
     pub(super) reused_partials: LookupMap<i64, i64>,
     pub(super) loop_fields: LookupMap<i64, Vec<(TermId, TermId)>>,
-    pub(super) branch_axes: LookupMap<i64, std::collections::BTreeMap<usize, JoinAxis>>,
     pub(super) loop_initial: LookupMap<i64, TermId>,
     pub(super) invariant_axes: LookupSet<(i64, usize)>,
     pub(super) loop_capacities: LookupMap<(i64, usize), TermId>,
     pub(super) shader_spaces: LookupMap<TermId, TermId>,
     pub(super) spaces: LookupMap<TermId, TermId>,
     pub(super) output_width: LookupSet<TermId>,
+    pub(super) range_extents: LookupMap<TermId, Vec<TermId>>,
     pub(super) host_counts: LookupMap<TermId, TermId>,
     pub(super) publication_capacities: LookupMap<TermId, CapacityBasis>,
     pub(super) slice_capacities: LookupMap<i64, CapacityBasis>,
@@ -537,6 +533,12 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     for [op] in facts(graph, "UsesOutputWidth")? {
         plan.output_width.insert(extract(op, op_sort.clone())?);
     }
+    for [region, width] in facts(graph, "CheckRange")? {
+        plan.range_extents
+            .entry(extract(region, region_sort.clone())?)
+            .or_default()
+            .push(extract(width, expr_sort.clone())?);
+    }
     for ([x], n) in mappings(graph, "HostCount")? {
         plan.host_counts.insert(extract(x, expr_sort.clone())?, extract(n, expr_sort.clone())?);
     }
@@ -560,11 +562,21 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     for ([op, s, step], f) in mappings(graph, "DirectRowField")? {
         plan.direct_rows.insert((extract(op, op_sort.clone())?, num(s), index(f)?), index(step)?);
     }
-    for ([op, s], axes) in mappings(graph, "BranchShape")? {
-        plan.branch_destinations.insert(
-            (extract(op, op_sort.clone())?, num(s)),
-            extract(axes, axes_sort.clone())?,
-        );
+    for ([s, w], field) in mappings(graph, "BranchWrite")? {
+        plan.branch_writes.insert((num(s), num(w)), index(field)?);
+    }
+    for [op, s] in facts(graph, "BranchDestination")? {
+        plan.branch_destinations.entry((extract(op, op_sort.clone())?, num(s))).or_default();
+    }
+    for ([op, s, field], axes) in mappings(graph, "BranchShape")? {
+        if let Some(fields) = plan.branch_destinations.get_mut(&(extract(op, op_sort.clone())?, num(s))) {
+            fields.insert(index(field)?, extract(axes, axes_sort.clone())?);
+        }
+    }
+    for [op, s, field] in facts(graph, "ForwardBranchInput")? {
+        if let Some(fields) = plan.branch_destinations.get_mut(&(extract(op, op_sort.clone())?, num(s))) {
+            fields.remove(&index(field)?);
+        }
     }
     let mut allocated_fields = LookupMap::default();
     for [s, op, f, rank] in facts(graph, "AllocatesSeries")? {
@@ -584,12 +596,6 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
             extract(path, sort("Dimensions")?.clone())?,
             extract(layout, sort("LoopFieldStorage")?.clone())?,
         ));
-    }
-    for [s, d, n] in facts(graph, "ConstantJoinAxis")? {
-        plan.branch_axes.entry(num(s)).or_default().insert(index(d)?, JoinAxis::Constant(size(n)?));
-    }
-    for [s, d] in facts(graph, "JoinArmLengthsMaxCapacity")? {
-        plan.branch_axes.entry(num(s)).or_default().insert(index(d)?, JoinAxis::ArmLengthsMaxCapacity);
     }
     for ([s], v) in mappings(graph, "LoopShapeInitial")? {
         plan.loop_initial.insert(num(s), extract(v, expr_sort.clone())?);

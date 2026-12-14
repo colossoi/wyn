@@ -1,10 +1,11 @@
-//! Evaluation guarantees for fully applied callbacks in closure-converted TLC.
+//! Evaluation guarantees for fully applied callbacks in TLC.
 use super::data::{ExplicitCapturesPayload, ExplicitClosurePayload};
 use super::stage::OwnershipApplied;
-use super::{extract_lambda_params_ref, Term, TermKind, VarRef};
+use super::{extract_lambda_params_ref, ArrayExpr, Payload, SoacOp, Term, TermKind, VarRef};
 use crate::builtins::by_id;
 use crate::{LookupMap, SymbolId};
 
+#[cfg(test)]
 type TypedTerm = Term<ExplicitClosurePayload, ExplicitCapturesPayload>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,8 +17,12 @@ pub(crate) enum CallbackSafety {
 }
 
 #[derive(Default)]
-pub(crate) struct SafetyAnalysis<'a> {
-    definitions: LookupMap<SymbolId, &'a TypedTerm>,
+pub(crate) struct SafetyAnalysis<
+    'a,
+    C: Payload = ExplicitClosurePayload,
+    S: Payload = ExplicitCapturesPayload,
+> {
+    definitions: LookupMap<SymbolId, &'a Term<C, S>>,
     summaries: LookupMap<SymbolId, CallbackSafety>,
 }
 
@@ -28,8 +33,10 @@ impl<'a> SafetyAnalysis<'a> {
             summaries: LookupMap::default(),
         }
     }
+}
 
-    pub(crate) fn callback(&mut self, term: &TypedTerm) -> CallbackSafety {
+impl<C: Payload, S: Payload> SafetyAnalysis<'_, C, S> {
+    pub(crate) fn callback(&mut self, term: &Term<C, S>) -> CallbackSafety {
         use CallbackSafety::*;
         match &term.kind {
             TermKind::Var(VarRef::Symbol(id)) => {
@@ -77,7 +84,41 @@ impl<'a> SafetyAnalysis<'a> {
         }
     }
 
-    pub(crate) fn total_value(&mut self, term: &TypedTerm, bound: &dyn Fn(SymbolId) -> bool) -> bool {
+    /// Removing an unused statement need not make its work safe to move
+    /// into another lane. In particular, nested array work stays out of fusion.
+    pub(crate) fn discardable(&mut self, term: &Term<C, S>) -> bool {
+        match &term.kind {
+            TermKind::Body(body) => {
+                body.statements.iter().all(|s| self.discardable(&s.operation))
+                    && body.results.iter().all(|v| self.discardable(v))
+            }
+            TermKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => [cond, then_branch, else_branch].iter().all(|v| self.discardable(v)),
+            TermKind::Copy(value) => self.discardable(value),
+            // Normalization binds strict range computations before the map.
+            TermKind::Soac(SoacOp::Map { lam, inputs, .. }) => {
+                inputs.iter().all(|a| match a {
+                    ArrayExpr::Var(..) => true,
+                    ArrayExpr::Range { start, len, step } => {
+                        self.discardable(start)
+                            && self.discardable(len)
+                            && step.as_deref().is_none_or(|v| self.discardable(v))
+                    }
+                    _ => false,
+                }) && self.discardable(&lam.lam.body)
+            }
+            TermKind::App { func, args } if matches!(func.kind,TermKind::Var(VarRef::Builtin{id,..}) if id==crate::builtins::catalog().known().length) =>
+            {
+                matches!(args.as_slice(), [v] if matches!(v.kind, TermKind::Var(_)))
+            }
+            _ => self.total_value(term, &|_| true),
+        }
+    }
+
+    pub(crate) fn total_value(&mut self, term: &Term<C, S>, bound: &dyn Fn(SymbolId) -> bool) -> bool {
         match &term.kind {
             TermKind::Body(body) => {
                 let mut locals = crate::LookupSet::new();

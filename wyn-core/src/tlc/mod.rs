@@ -873,6 +873,20 @@ impl<C: Payload, S: Payload> ArrayExpr<C, S> {
         None
     }
 
+    pub(crate) fn dimension(&self) -> Option<Dimension> {
+        match self {
+            Self::Var(_, ty) => Dimension::outer(ty),
+            Self::Zip(xs) => xs.first()?.dimension(),
+            Self::Literal(xs) => Some(Dimension::Constant(xs.len().try_into().ok()?)),
+            Self::Range { len, .. } if len.ty != types::i32() => None,
+            Self::Range { len, .. } => match &len.kind {
+                TermKind::Var(VarRef::Symbol(v)) => Some(Dimension::Scalar(*v)),
+                TermKind::IntLit(n) => Some(Dimension::Constant(n.parse().ok()?)),
+                _ => None,
+            },
+        }
+    }
+
     /// The array type of this input atom. `Var` carries its type verbatim
     /// (consumers that need the bare type strip uniqueness themselves);
     /// `Literal` is a composite array sized to its element count; `Range` a
@@ -926,16 +940,19 @@ impl<C: Payload, S: Payload> ArrayExpr<C, S> {
 #[derive(Debug, Clone)]
 pub enum SoacOp<C: Payload = data::Empty, S: Payload = data::Empty> {
     Map {
+        width: Dimension,
         lam: SoacBody<C, S>,
         /// Parallel inputs. `inputs.len() == lam.lam.params.len()`.
         inputs: Vec<ArrayExpr<C, S>>,
     },
     Reduce {
+        width: Dimension,
         op: SoacBody<C, S>,
         ne: Box<Term<C, S>>,
         input: ArrayExpr<C, S>,
     },
     Scan {
+        width: Dimension,
         /// Pure, associative combiner for inclusive prefixes in input order.
         op: SoacBody<C, S>,
         /// The caller supplies a two-sided identity for the combiner.
@@ -943,6 +960,7 @@ pub enum SoacOp<C: Payload = data::Empty, S: Payload = data::Empty> {
         input: ArrayExpr<C, S>,
     },
     Filter {
+        width: Dimension,
         pred: SoacBody<C, S>,
         input: ArrayExpr<C, S>,
     },
@@ -952,6 +970,7 @@ pub enum SoacOp<C: Payload = data::Empty, S: Payload = data::Empty> {
     /// `lam = λ(i, v) → (i, v)` with `inputs = [is, vs]`. egglog receives that
     /// callable ABI and owns any later producer composition.
     Scatter {
+        width: Dimension,
         dest: Box<Term<C, S>>,
         lam: SoacBody<C, S>,
         inputs: Vec<ArrayExpr<C, S>>,
@@ -970,11 +989,13 @@ pub enum SoacOp<C: Payload = data::Empty, S: Payload = data::Empty> {
         domain_rank: u8,
     },
     FlatMap {
+        width: Dimension,
         dest: Box<Term<C, S>>,
         lam: SoacBody<C, S>,
         inputs: Vec<ArrayExpr<C, S>>,
     },
     ScatterRanges {
+        width: Dimension,
         dest: Box<Term<C, S>>,
         lam: SoacBody<C, S>,
         emit: SoacBody<C, S>,
@@ -983,6 +1004,7 @@ pub enum SoacOp<C: Payload = data::Empty, S: Payload = data::Empty> {
     /// General histogram update. egglog retains the reducer and neutral value;
     /// physical expansion currently emits a serial read-combine-write loop.
     ReduceByIndex {
+        width: Dimension,
         dest: Box<Term<C, S>>,
         op: SoacBody<C, S>,
         ne: Box<Term<C, S>>,
@@ -1013,6 +1035,95 @@ pub enum DefMeta<E: Clone + std::fmt::Debug> {
 pub struct EntryPoint<E: Clone + std::fmt::Debug> {
     pub declaration: Box<interface::EntryDecl>,
     pub data: E,
+}
+
+/// A dimension in normalized TLC refers to a scalar in scope, never a type variable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dimension {
+    /// Before normalization only. Replaced with a scalar or constant in ANF.
+    Input,
+    Constant(i32),
+    Scalar(SymbolId),
+}
+
+impl Dimension {
+    pub fn outer(ty: &Type<TypeName>) -> Option<Self> {
+        match types::array_size(types::strip_existentials(ty))? {
+            Type::Constructed(TypeName::Size(n), _) => Some(Self::Constant((*n).try_into().ok()?)),
+            Type::Constructed(TypeName::SizeValue(v), _) => Some(Self::Scalar(*v)),
+            _ => None,
+        }
+    }
+
+    fn refine(self, ty: &mut Type<TypeName>) {
+        if let Type::Constructed(TypeName::Existential(_), args) = ty {
+            return self.refine(&mut args[0]);
+        }
+        let Type::Constructed(TypeName::Array, args) = ty else {
+            return;
+        };
+        args[2] = Type::Constructed(
+            match self {
+                Self::Constant(n) => TypeName::Size(n.try_into().expect("negative array dimension")),
+                Self::Scalar(v) => TypeName::SizeValue(v),
+                Self::Input => unreachable!("unnormalized array width"),
+            },
+            vec![],
+        );
+    }
+}
+
+impl<C: Payload, S: Payload> SoacOp<C, S> {
+    /// Ranked writes have a separate multidimensional iteration domain.
+    fn linear_domain_mut(&mut self) -> Option<(&mut Dimension, &mut ArrayExpr<C, S>)> {
+        Some(match self {
+            Self::Map { width, inputs, .. }
+            | Self::Scatter { width, inputs, .. }
+            | Self::FlatMap { width, inputs, .. }
+            | Self::ScatterRanges { width, inputs, .. } => (width, &mut inputs[0]),
+            Self::Scan { width, input, .. }
+            | Self::Reduce { width, input, .. }
+            | Self::Filter { width, input, .. } => (width, input),
+            Self::ReduceByIndex { width, indices, .. } => (width, indices),
+            Self::BucketScatter { .. } => return None,
+        })
+    }
+
+    pub fn width(&self) -> Option<Dimension> {
+        match self {
+            Self::Map { width, .. }
+            | Self::Scan { width, .. }
+            | Self::Reduce { width, .. }
+            | Self::Filter { width, .. }
+            | Self::FlatMap { width, .. }
+            | Self::Scatter { width, .. }
+            | Self::ScatterRanges { width, .. }
+            | Self::ReduceByIndex { width, .. } => Some(*width),
+            Self::BucketScatter { .. } => None,
+        }
+    }
+}
+
+impl<C: Payload, S: Payload> Term<C, S> {
+    /// Scalar operands referenced through the result type or iteration domain.
+    fn size_uses(&self, mut visit: impl FnMut(SymbolId)) {
+        fn walk(ty: &Type<TypeName>, visit: &mut impl FnMut(SymbolId)) {
+            if let Type::Constructed(name, args) = ty {
+                if let TypeName::SizeValue(n) = name {
+                    visit(*n);
+                }
+                for t in args {
+                    walk(t, visit);
+                }
+            }
+        }
+        walk(&self.ty, &mut visit);
+        if let TermKind::Soac(op) = &self.kind {
+            if let Some(Dimension::Scalar(n)) = op.width() {
+                visit(n);
+            }
+        }
+    }
 }
 
 /// A statement evaluates its operation once. Multiple binders destructure its tuple result.

@@ -581,6 +581,9 @@ fn adapt_host_interface_for_wgsl(
             }
         }
         for stage in &mut compute.stages {
+            for check in &mut stage.checks {
+                check.reads_mut(&mut |source, offset| legalize(source, offset, None));
+            }
             stage.dispatch_size.reads_mut(&mut |source, offset| {
                 legalize(source, offset, Some(&stage.entry_point));
             });

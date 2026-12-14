@@ -112,6 +112,98 @@ fn schedule_fixture(source: &str) -> super::Program<super::Scheduled> {
 }
 
 #[test]
+#[ignore = "host width uploads can speculate division from an inactive branch"]
+fn inactive_branch_does_not_upload_an_unguarded_division() {
+    // With p == 0 only ys is evaluated. The allocation is guarded, but
+    // HostSizedWidth also uploads the quotient before entering the shader.
+    // Futhark's Internalise/Exps.hs certifies division with a nonzero assertion.
+    // Simplify/Engine.hs (protectIf, makeSafe) guards a hoisted assertion with
+    // !taken || divisor != 0 and makes the hoisted division safe. Operations
+    // without a safe form stay conditional. Either a guarded host expression
+    // or evaluating the width in the selected arm would work here.
+    let mut program = schedule_fixture(
+        "entry f(xs:[]i32,ys:[]i32,p:i32) i32 =
+         let a = if p>0 then map(|x|x*x,iota(length(xs)/p)) else map(|y|y+1,ys)
+         in length(a)+a[0]",
+    );
+    super::phases::plan_baseline_storage(&mut program).unwrap();
+    program
+        .graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (BranchDestination (Choose a b) site))
+        (fail (check (= (HostSizedWidth (BinaryValue t (Binary "/") n (Param p tp)))
+                        (SelectedDomain op))))
+    "#,
+        )
+        .unwrap();
+}
+
+#[test]
+fn mixed_conditional_selects_an_array_writer_and_an_independent_length() {
+    let mut scheduled = schedule_fixture(include_str!(
+        "../../../tests/compiler/cases/memory_ir_dead_elements.wyn"
+    ));
+    scheduled
+        .graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (SelectedEntryResult "computed_width" r rv outs)
+               (WitnessMember r m id arity site)
+               (WitnessSelectedOp m (OperationId (Choose a b)))
+               (= axes (BranchShape (Choose a b) site 0)))
+        (check (SelectedEntryResult "nested_pair" r rv outs)
+               (WitnessMember r m id 4 site)
+               (WitnessSelectedOp m (OperationId (Choose a b)))
+               (BranchDestination (Choose a b) site))
+        (check (SelectedEntryResult "index_swap" r rv outs)
+               (WitnessMember r m id arity site)
+               (WitnessSelectedOp m (OperationId (Choose a b)))
+               (= false (NeedsBlock (Result (Ev site) 0)))
+               (= false (NeedsBlock (Result (Ev site) 1))))
+        (check (SelectedEntryResult "captured_index" r rv outs)
+               (WitnessMember r m id arity site)
+               (WitnessSelectedOp m (OperationId (Choose a b)))
+               (= false (NeedsBlock (Result (Ev site) 0))))
+        (check (SelectedEntryResult "indexed_width" r rv outs)
+               (WitnessMember r m id arity site)
+               (WitnessSelectedOp m (OperationId (Choose a b)))
+               (= axes (BranchShape (Choose a b) site 0))
+               (= (If c (InputElement xs 0) (InputElement ys 0)) (vec-get axes 0)))
+        (check (SelectedEntryResult "divided_width" r rv outs)
+               (WitnessMember r m id arity site)
+               (WitnessSelectedOp m (OperationId (Choose a b)))
+               (= axes (BranchShape (Choose a b) site 0)))
+        (check (SelectedEntryResult "index_and_map" r rv outs)
+               (WitnessMember r m id arity site)
+               (WitnessSelectedOp m (OperationId (Choose a b)))
+               (= true (NeedsBlock (Result (Ev site) 0))))
+        (check (SelectedEntryResult "other_length" r (Add t v (Result (Ev site) 2)) outs)
+               (WitnessMember r m id 3 site)
+               (WitnessSelectedOp m (OperationId (Choose yes no)))
+               (BranchDestination (Choose yes no) site)
+               (RegularArrayType (TypeOf (Result (Ev site) 0))))
+        (check (SelectedEntryResult "filtered_branch" r rv outs)
+               (WitnessMember r m id 1 site)
+               (WitnessSelectedOp m (OperationId (Choose a b)))
+               (= axes (BranchShape (Choose a b) site 0)))
+        (check (SelectedEntryResult "pair_branch" r rv outs)
+               (WitnessMember r m id 4 site)
+               (WitnessSelectedOp m (OperationId (Choose a b)))
+               (= xs (BranchShape (Choose a b) site 0))
+               (= ys (BranchShape (Choose a b) site 1)))
+        (check (SelectedEntryResult "read_branch" r rv outs)
+               (WitnessMember r m id 3 site)
+               (WitnessSelectedOp m (OperationId (Choose a b)))
+               (BranchDestination (Choose a b) site))
+    "#,
+        )
+        .unwrap();
+}
+
+#[test]
 fn fused_columns_are_selected_before_ssa() {
     let mut scheduled = schedule_fixture(include_str!(
         "../../../tests/compiler/cases/dense_column_fusion.wyn"

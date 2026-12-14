@@ -1533,6 +1533,7 @@ fn synth_program_with_populated_soac_captures() -> tlc::stage::GeneratedLambdasF
         ),
         span: Span::generated(),
         kind: TermKind::Soac(SoacOp::Map {
+            width: crate::tlc::Dimension::Input,
             lam: SoacBody {
                 lam: lambda,
                 data: ExplicitCaptures {
@@ -1718,6 +1719,7 @@ fn soac_capture_term_is_analyzed_for_liveness() {
         ty: arr_ty.clone(),
         span: Span::generated(),
         kind: TermKind::Soac(SoacOp::Map {
+            width: crate::tlc::Dimension::Input,
             lam: SoacBody {
                 lam: lambda,
                 data: ExplicitCaptures {

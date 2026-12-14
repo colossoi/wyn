@@ -60,6 +60,7 @@ fn format_constructed_type(name: &TypeName, args: &[PolyType<TypeName>]) -> Stri
         TypeName::Int(bits) => format!("i{}", bits),
         TypeName::Size(n) => format!("{}", n),
         TypeName::SizeVar(s) => s.clone(),
+        TypeName::SizeValue(v) => v.to_string(),
         TypeName::SizeArithmetic(operator) => match args {
             [left, right] => format!(
                 "({} {} {})",

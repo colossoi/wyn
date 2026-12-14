@@ -234,6 +234,7 @@ fn unlifted_scatter_envelope_fails_verifier() {
     let scatter = converted_term(
         &mut program,
         TermKind::Soac(SoacOp::Scatter {
+            width: crate::tlc::Dimension::Input,
             dest: Box::new(destination),
             lam: SoacBody {
                 lam: Lambda {
@@ -274,6 +275,7 @@ fn scatter_envelope_params_count_as_bound_symbols() {
         ty: unit_ty(),
         span: span(),
         kind: TermKind::Soac(SoacOp::Scatter {
+            width: crate::tlc::Dimension::Input,
             dest: Box::new(term_with_ids(
                 &mut ids,
                 TermKind::Var(VarRef::Symbol(dest)),
@@ -390,6 +392,7 @@ fn reduce_with_operator(
     let reduce = term(
         &mut program,
         TermKind::Soac(SoacOp::Reduce {
+            width: crate::tlc::Dimension::Input,
             op,
             ne: Box::new(ne),
             input: input_ae(Box::new(input)),

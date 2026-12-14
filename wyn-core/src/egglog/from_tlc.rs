@@ -96,7 +96,7 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
 enum Binding {
     Local(Operand),
     ParameterProjection(Operand),
-    Parameter,
+    Parameter(Value),
 }
 
 // The latest dependency identifies captures from an enclosing evaluation region.
@@ -111,6 +111,7 @@ struct OpenRegion {
     first_id: i64,
     last: Option<i64>,
     capture: Option<i64>,
+    ranges: BTreeSet<Value>,
     events: BTreeSet<Value>,
     orders: BTreeSet<Value>,
 }
@@ -782,9 +783,9 @@ impl Import<'_, '_, '_> {
     }
 
     fn parameter(&mut self, sym: SymbolId, ty: &Type) -> Result<Value, OptimizeError> {
-        self.locals.insert(sym, Binding::Parameter);
-        let sym = self.symbol(sym)?;
         let ty = self.ty(ty)?;
+        self.locals.insert(sym, Binding::Parameter(ty));
+        let sym = self.symbol(sym)?;
         Ok(self.sink.add("Bind", (sym, ty))?)
     }
 
@@ -793,13 +794,6 @@ impl Import<'_, '_, '_> {
     }
 
     fn scoped(&mut self, term: &TlcTerm) -> Result<(OpenRegion, Operand), OptimizeError> {
-        self.scoped_with(|this| this.term(term))
-    }
-
-    fn scoped_with(
-        &mut self,
-        build: impl FnOnce(&mut Self) -> Result<Operand, OptimizeError>,
-    ) -> Result<(OpenRegion, Operand), OptimizeError> {
         let parent = mem::replace(
             &mut self.region,
             OpenRegion {
@@ -807,7 +801,7 @@ impl Import<'_, '_, '_> {
                 ..OpenRegion::default()
             },
         );
-        let result = build(self);
+        let result = self.term(term);
         let child = mem::replace(&mut self.region, parent);
         self.capture(child.capture);
         Ok((child, result?))
@@ -831,6 +825,9 @@ impl Import<'_, '_, '_> {
             do_rebuild: true,
         });
         let region = self.sink.add("RegionDef", (events, orders, result.value))?;
+        for n in child.ranges {
+            self.sink.add("RangeExtent", (region, n))?;
+        }
         let row = self.sink.add("Ev", self.next_event)?;
         self.next_event += 1;
         self.sink.set("RowSite", region, row)?;
@@ -874,21 +871,15 @@ impl Import<'_, '_, '_> {
         result_ty: &Type,
         span: Span,
     ) -> Result<Operand, OptimizeError> {
-        let unit = *result_ty == types::unit();
-        let types = if unit {
-            self.vector(vec![])
-        } else {
-            let ty = self.ty(result_ty)?;
-            self.vector(vec![ty])
-        };
-        let (n, id) = self.emit_event(op, args, types, span)?;
-        if unit {
-            // Unit has no result edge. Its evaluation stays live through region membership.
-            return Ok(Operand {
-                value: self.sink.add("UnitLit", RawValues(vec![]))?,
-                latest: None,
-            });
+        if *result_ty == types::unit() {
+            let types = self.vector(vec![]);
+            self.emit_event(op, args, types, span)?;
+            let value = self.sink.add("UnitLit", RawValues(vec![]))?;
+            return Ok(Operand { value, latest: None });
         }
+        let ty = self.ty(result_ty)?;
+        let types = self.vector(vec![ty]);
+        let (n, id) = self.emit_event(op, args, types, span)?;
         Ok(Operand {
             value: self.sink.add("Result", (id, 0_i64))?,
             latest: Some(n),
@@ -960,7 +951,7 @@ impl Import<'_, '_, '_> {
             && self.safety.total_value(term, &|sym| {
                 matches!(
                     locals.get(&sym),
-                    Some(Binding::Parameter | Binding::ParameterProjection(_))
+                    Some(Binding::Parameter(_) | Binding::ParameterProjection(_))
                 )
             })
         {
@@ -990,6 +981,28 @@ impl Import<'_, '_, '_> {
         Ok(self.sink.add("InvokeLane", (gate, f, actuals))?)
     }
 
+    // Keep the descriptor form when it denotes the exact scalar width.
+    // This preserves the array identity needed for fusion and scheduling.
+    fn traversal_width(
+        &mut self,
+        width: tlc::Dimension,
+        input: &ArrayExpr<ExplicitClosurePayload, ExplicitCapturesPayload>,
+        source: Value,
+    ) -> Result<Value, OptimizeError> {
+        if input.dimension() == Some(width) {
+            return Ok(self.sink.add("OuterLength", source)?);
+        }
+        let n = match width {
+            tlc::Dimension::Constant(n) => self.sink.add("I32", i64::from(n))?,
+            tlc::Dimension::Scalar(n) => {
+                let ty = self.ty(&types::i32())?;
+                self.variable(n, ty)?.value
+            }
+            tlc::Dimension::Input => return Err(OptimizeError::Unsupported("unresolved SOAC width")),
+        };
+        Ok(self.sink.add("ExplicitWidth", n)?)
+    }
+
     fn array_operand(
         &mut self,
         array: &ArrayExpr<ExplicitClosurePayload, ExplicitCapturesPayload>,
@@ -1016,6 +1029,9 @@ impl Import<'_, '_, '_> {
                 let mut args = vec![self.term(start)?, self.term(len)?];
                 if let Some(step) = step {
                     args.push(self.term(step)?);
+                }
+                if len.ty == types::i32() {
+                    self.region.ranges.insert(args[1].value);
                 }
                 ("RangeValue", self.operands(&args))
             }
@@ -1217,13 +1233,14 @@ impl Import<'_, '_, '_> {
     }
 
     fn variable(&mut self, sym: SymbolId, ty: Value) -> Result<Operand, OptimizeError> {
-        let head = match self.locals.get(&sym).copied() {
+        let (head, ty) = match self.locals.get(&sym).copied() {
             Some(Binding::Local(v) | Binding::ParameterProjection(v)) => {
                 self.capture(v.latest);
                 return Ok(v);
             }
-            Some(Binding::Parameter) => "Param",
-            None => "Var",
+            // Uses can have a more precise runtime dimension than the ABI binder.
+            Some(Binding::Parameter(declared)) => ("Param", declared),
+            None => ("Var", ty),
         };
         let sym = self.symbol(sym)?;
         if let Some(caller) = self.definition_symbol.filter(|_| head == "Var") {
@@ -1233,6 +1250,56 @@ impl Import<'_, '_, '_> {
             value: self.sink.add(head, (sym, ty))?,
             latest: None,
         })
+    }
+
+    fn statement(
+        &mut self,
+        stmt: &tlc::Statement<ExplicitClosurePayload, ExplicitCapturesPayload>,
+    ) -> Result<Vec<Operand>, OptimizeError> {
+        let op = &stmt.operation;
+        if stmt.outputs.len() == 1 {
+            return Ok(vec![self.term(op)?]);
+        }
+        let TermKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } = &op.kind
+        else {
+            let rhs = self.term(op)?;
+            let mut fields = Vec::new();
+            for (i, (_, field)) in stmt.outputs.iter().enumerate() {
+                let ty = self.ty(field)?;
+                fields.push(Operand {
+                    value: self.project(ty, rhs.value, i)?,
+                    ..rhs
+                });
+            }
+            if !self.columns.contains_key(&rhs.value) {
+                let ty = self.ty(&op.ty)?;
+                let items = self.operands(&fields);
+                let packed = self.sink.add("Tuple", (ty, items.value))?;
+                self.repacked.insert(packed, rhs.value);
+            }
+            return Ok(fields);
+        };
+        let cond = self.term(cond)?;
+        let yes = self.region(then_branch)?;
+        let no = self.region(else_branch)?;
+        let choose = self.sink.add("Choose", (yes.value, no.value))?;
+        let args = self.vector(vec![cond.value]);
+        let types = stmt.outputs.iter().map(|(_, t)| self.ty(t)).collect::<Result<Vec<_>, _>>()?;
+        let types = self.vector(types);
+        let (n, id) = self.emit_event(choose, args, types, op.span)?;
+        let mut fields = Vec::with_capacity(stmt.outputs.len());
+        for i in 0..stmt.outputs.len() {
+            let value = self.sink.add("Result", (id, i as i64))?;
+            fields.push(Operand {
+                value,
+                latest: Some(n),
+            });
+        }
+        Ok(fields)
     }
 
     fn term(&mut self, term: &TlcTerm) -> Result<Operand, OptimizeError> {
@@ -1322,9 +1389,7 @@ impl Import<'_, '_, '_> {
                     if by_id(*id).is_speculatable(*overload_idx)
                         || [catalog().known().scratch_alloc, catalog().known().empty_like].contains(id)
                         || (*id == catalog().known().length
-                            && matches!(args, [arg] if matches!(
-                            &arg.kind, TermKind::Var(VarRef::Symbol(s)) if matches!(
-                                self.locals.get(s), Some(Binding::Parameter | Binding::ParameterProjection(_)))))) =>
+                            && matches!(args, [arg] if matches!(arg.kind, TermKind::Var(VarRef::Symbol(_))))) =>
                 {
                     let args = self.terms(args)?;
                     latest = args.latest;
@@ -1343,38 +1408,15 @@ impl Import<'_, '_, '_> {
             TermKind::Body(body) => {
                 let mut saved = Vec::new();
                 for stmt in &body.statements {
-                    let rhs = self.term(&stmt.operation)?;
-                    let mut projected = Vec::new();
-                    for (i, (name, field_ty)) in stmt.outputs.iter().enumerate() {
-                        let field = if stmt.outputs.len() == 1 {
-                            rhs
-                        } else {
-                            let ft = self.ty(field_ty)?;
-                            Operand {
-                                value: self.project(ft, rhs.value, i)?,
-                                ..rhs
-                            }
-                        };
-                        projected.push(field.value);
+                    let fields = self.statement(stmt)?;
+                    if fields.len() != stmt.outputs.len() {
+                        return Err(OptimizeError::Unsupported("statement result arity"));
+                    }
+                    for ((name, _), field) in stmt.outputs.iter().zip(fields) {
                         saved.push((*name, self.locals.insert(*name, Binding::Local(field))));
                     }
-                    if projected.len() > 1 && !self.columns.contains_key(&rhs.value) {
-                        let ty = self.ty(&stmt.operation.ty)?;
-                        let fields = self.vector(projected);
-                        let packed = self.sink.add("Tuple", (ty, fields))?;
-                        self.repacked.insert(packed, rhs.value);
-                    }
                 }
-                let result = match body.results.as_slice() {
-                    [one] if one.ty == term.ty => self.term(one)?,
-                    fields => {
-                        let fields = self.terms(fields)?;
-                        Operand {
-                            value: self.pack_results(ty, fields.value)?,
-                            ..fields
-                        }
-                    }
-                };
+                let fields = body.results.iter().map(|r| self.term(r)).collect::<Result<Vec<_>, _>>()?;
                 for (name, old) in saved.into_iter().rev() {
                     if let Some(old) = old {
                         self.locals.insert(name, old);
@@ -1382,7 +1424,15 @@ impl Import<'_, '_, '_> {
                         self.locals.remove(&name);
                     }
                 }
-                return Ok(result);
+
+                if matches!(body.results.as_slice(), [one] if one.ty == term.ty) {
+                    return Ok(fields[0]);
+                }
+                let items = self.operands(&fields);
+                return Ok(Operand {
+                    value: self.pack_results(ty, items.value)?,
+                    ..items
+                });
             }
             TermKind::Copy(value) => {
                 let input = self.term(value)?.value;
@@ -1411,21 +1461,21 @@ impl Import<'_, '_, '_> {
                 else_branch,
             } => {
                 let cond = self.term(cond)?;
-                let (yes_region, yes) = self.scoped(then_branch)?;
-                let (no_region, no) = self.scoped(else_branch)?;
-                if yes_region.events.is_empty()
-                    && no_region.events.is_empty()
+                let (a, x) = self.scoped(then_branch)?;
+                let (b, y) = self.scoped(else_branch)?;
+                if [&a, &b].iter().all(|arm| arm.events.is_empty() && arm.ranges.is_empty())
                     && crate::builtins::select::supported_type(&term.ty)
                 {
-                    latest = cond.latest.max(yes.latest).max(no.latest);
-                    self.sink.add("If", (cond.value, yes.value, no.value))?
-                } else {
-                    let yes = self.finish_region(yes_region, yes)?;
-                    let no = self.finish_region(no_region, no)?;
-                    let op = self.sink.add("Choose", (yes.value, no.value))?;
-                    let args = self.vector(vec![cond.value]);
-                    return self.event(op, args, &term.ty, term.span);
+                    return Ok(Operand {
+                        value: self.sink.add("If", (cond.value, x.value, y.value))?,
+                        latest: cond.latest.max(x.latest).max(y.latest),
+                    });
                 }
+                let yes = self.finish_region(a, x)?;
+                let no = self.finish_region(b, y)?;
+                let op = self.sink.add("Choose", (yes.value, no.value))?;
+                let args = self.vector(vec![cond.value]);
+                return self.event(op, args, &term.ty, term.span);
             }
             TermKind::Tuple(fields) | TermKind::VecLit(fields) => {
                 let fields = self.terms(fields)?;
@@ -1529,7 +1579,7 @@ impl Import<'_, '_, '_> {
                 }
                 return self.event(op, args.value, &term.ty, term.span);
             }
-            TermKind::Soac(SoacOp::Map { lam, inputs }) => {
+            TermKind::Soac(SoacOp::Map { width, lam, inputs }) => {
                 let mut indexed = Vec::new();
                 let mut lane_args = Vec::new();
                 for (i, input) in inputs.iter().enumerate() {
@@ -1540,7 +1590,7 @@ impl Import<'_, '_, '_> {
                     return Err(OptimizeError::Unsupported("traversal without an input width"));
                 };
                 let callback = self.callback(&lam.lam.body)?;
-                let width = self.sink.add("OuterLength", first)?;
+                let width = self.traversal_width(*width, &inputs[0], first)?;
                 let full = self.sink.add("FullDomain", RawValues(vec![]))?;
                 let step = self.lane_call(full, callback, lam, lane_args)?;
                 let result = self.sink.add("StepValue", 0_i64)?;
@@ -1550,18 +1600,20 @@ impl Import<'_, '_, '_> {
                 let states = self.vector(vec![]);
                 return self.series_event(term, width, indexed, steps, states, full, value);
             }
-            TermKind::Soac(SoacOp::Reduce { op, ne, input } | SoacOp::Scan { op, ne, input }) => {
+            TermKind::Soac(
+                SoacOp::Reduce { width, op, ne, input } | SoacOp::Scan { width, op, ne, input },
+            ) => {
                 let seed = self.traversal_operand(ne)?;
-                let input = self.array_operand(input)?.value;
+                let array = self.array_operand(input)?.value;
+                let width = self.traversal_width(*width, input, array)?;
                 let callback = self.callback(&op.lam.body)?;
                 let captures = self.captures(op)?;
                 let captures = self.vector(captures);
                 let full = self.sink.add("FullDomain", RawValues(vec![]))?;
 
-                let width = self.sink.add("OuterLength", input)?;
                 let item = self.sink.add("IndexedElement", 0_i64)?;
                 let state = self.sink.add("CarryStep", (full, seed, callback, captures, item))?;
-                let inputs = self.vector(vec![input]);
+                let inputs = self.vector(vec![array]);
                 let steps = self.vector(vec![]);
                 let states = self.vector(vec![state]);
                 if matches!(term.kind, TermKind::Soac(SoacOp::Scan { .. })) {
@@ -1574,13 +1626,13 @@ impl Import<'_, '_, '_> {
                 let args = self.vector(vec![]);
                 return self.event(traversal, args, &term.ty, term.span);
             }
-            TermKind::Soac(SoacOp::Filter { pred, input }) => {
+            TermKind::Soac(SoacOp::Filter { width, pred, input }) => {
                 let arg = self.array_operand(input)?.value;
                 let item = self.sink.add("IndexedElement", 0_i64)?;
                 let actuals = vec![item];
                 let callback = self.callback(&pred.lam.body)?;
 
-                let width = self.sink.add("OuterLength", arg)?;
+                let width = self.traversal_width(*width, input, arg)?;
                 let full = self.sink.add("FullDomain", RawValues(vec![]))?;
                 let step = self.lane_call(full, callback, pred, actuals)?;
                 let predicate = self.sink.add("StepValue", 0_i64)?;
@@ -1597,6 +1649,7 @@ impl Import<'_, '_, '_> {
                 ne,
                 indices,
                 values,
+                width,
             }) => {
                 let dest = self.term(dest)?.value;
                 let seed = self.traversal_operand(ne)?;
@@ -1611,7 +1664,7 @@ impl Import<'_, '_, '_> {
                 let action = self.sink.add("AccumulateAt", (key, item, seed, callback, captures))?;
 
                 let indexed = self.vector(vec![keys, items]);
-                let width = self.sink.add("OuterLength", keys)?;
+                let width = self.traversal_width(*width, indices, keys)?;
                 let domain = self.sink.add("LinearWidth", width)?;
 
                 let steps = self.vector(vec![]);
@@ -1620,8 +1673,12 @@ impl Import<'_, '_, '_> {
                 return self.event(operation, args, &term.ty, term.span);
             }
             TermKind::Soac(
-                soac @ (SoacOp::Scatter { dest, lam, inputs }
-                | SoacOp::FlatMap { dest, lam, inputs }
+                soac @ (SoacOp::Scatter {
+                    dest, lam, inputs, ..
+                }
+                | SoacOp::FlatMap {
+                    dest, lam, inputs, ..
+                }
                 | SoacOp::ScatterRanges {
                     dest, lam, inputs, ..
                 }
@@ -1676,7 +1733,7 @@ impl Import<'_, '_, '_> {
                     let Some(&source) = indexed.first() else {
                         return Err(OptimizeError::Unsupported("write traversal without width"));
                     };
-                    let width = self.sink.add("OuterLength", source)?;
+                    let width = self.traversal_width(soac.width().unwrap(), &inputs[0], source)?;
                     let domain = self.sink.add("LinearWidth", width)?;
                     let action = match soac {
                         SoacOp::FlatMap { .. } => self.sink.add("ReserveWholeRow", (first, second))?,
@@ -1701,21 +1758,9 @@ impl Import<'_, '_, '_> {
                 let args = self.vector(vec![]);
                 return self.event(op, args, &term.ty, term.span);
             }
-            TermKind::ArrayExpr(ArrayExpr::Range { start, len, step }) => {
-                let mut args = vec![self.term(start)?, self.term(len)?];
-                if let Some(step) = step {
-                    args.push(self.term(step)?);
-                }
-                let args = self.operands(&args);
-                latest = args.latest;
-                self.sink.add("RangeValue", (ty, args.value))?
-            }
-            TermKind::ArrayExpr(ArrayExpr::Literal(items)) => {
-                let args = self.terms(items)?;
-                latest = args.latest;
-                self.sink.add("ArrayLit", (ty, args.value))?
-            }
-            TermKind::ArrayExpr(array @ ArrayExpr::Zip(_)) => return self.array_operand(array),
+            TermKind::ArrayExpr(
+                array @ (ArrayExpr::Range { .. } | ArrayExpr::Literal(_) | ArrayExpr::Zip(_)),
+            ) => return self.array_operand(array),
             TermKind::ArrayExpr(_) => {
                 return self.pending(term);
             }

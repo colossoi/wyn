@@ -462,6 +462,7 @@ fn map_input_and_callback_metadata_follow_nested_array_lowering() {
         &mut ids,
         array_ty(i32_ty(), 2),
         TermKind::Soac(tlc::SoacOp::Map {
+            width: crate::tlc::Dimension::Input,
             lam: tlc::SoacBody {
                 lam: tlc::Lambda {
                     params: vec![(param, row_ty.clone())],
@@ -476,7 +477,7 @@ fn map_input_and_callback_metadata_follow_nested_array_lowering() {
     let result = lower_checked(term.clone(), &mut ids, &mut symbols);
     let mut projections = Bindings::new();
     let map = projections.append(result);
-    let TermKind::Soac(tlc::SoacOp::Map { lam, inputs }) = map.kind else {
+    let TermKind::Soac(tlc::SoacOp::Map { lam, inputs, .. }) = map.kind else {
         panic!("map")
     };
     assert_eq!(
@@ -565,7 +566,7 @@ fn direct_and_lifted_copies_use_the_same_operation() {
         if params.len() == 2 {
             let map = &body.statements[1];
             assert_eq!(var(&body.results[1]), map.outputs[0].0);
-            let TermKind::Soac(tlc::SoacOp::Map { lam, inputs }) = &map.operation.kind else {
+            let TermKind::Soac(tlc::SoacOp::Map { lam, inputs, .. }) = &map.operation.kind else {
                 panic!("residual map")
             };
             let TermKind::Body(callback) = &lam.lam.body.kind else {
@@ -594,9 +595,11 @@ fn unzip_returns_the_fresh_column_bindings_directly() {
     let TermKind::Body(body) = &term.kind else {
         panic!("body")
     };
-    let [copied, computed] = body.statements.as_slice() else {
+    let [size, copied, computed] = body.statements.as_slice() else {
         panic!("{term}")
     };
+    assert_eq!(width(computed), Some(tlc::Dimension::Scalar(size.outputs[0].0)));
+    assert_eq!(tlc::Dimension::outer(&copied.outputs[0].1), width(computed));
     let TermKind::Copy(input) = &copied.operation.kind else {
         panic!("copy of xs")
     };
@@ -730,4 +733,123 @@ fn branch_and_loop_copies_stay_in_their_lexical_bodies() {
     };
     assert!(matches!(yes.sole_expression().unwrap().kind, TermKind::Copy(_)));
     assert!(matches!(no.sole_expression().unwrap().kind, TermKind::Var(_)));
+}
+
+#[test]
+fn shape_queries_bypass_total_maps_but_preserve_strict_and_live_uses() {
+    for (ty, expr, expected) in [
+        ("i32", "length(map(|x|x*x, xs))", 0),
+        ("[]i32", "empty_like(map(|x|x+1, map(|x|x*x, xs)))", 0),
+        (
+            "i32",
+            "let a=map(|x|x*x,xs) in if length(xs)>1 then length(a) else 0",
+            0,
+        ),
+        ("i32", "length(map2(|x,y|x*y,xs,xs))", 0),
+        ("i32", "length(map(|x|100/x, xs))", 1),
+        ("(i32,[]i32)", "let a=map(|x|x*x,xs) in (length(a),a)", 1),
+    ] {
+        let entry = normalized_entry(&format!("entry main(xs:[]i32) {ty} = {expr}"));
+        let (term, _) = tlc::extract_lambda_params_ref(&entry);
+        let TermKind::Body(body) = &term.kind else {
+            panic!("body")
+        };
+        assert_eq!(
+            body.statements
+                .iter()
+                .filter(|s| matches!(s.operation.kind, TermKind::Soac(tlc::SoacOp::Map { .. })))
+                .count(),
+            expected,
+            "{term}"
+        );
+    }
+}
+
+#[test]
+fn normalized_width_is_shared_by_the_map_and_its_result() {
+    let entry = normalized_entry("entry f(xs:[]i32) ([]i32,i32) = let a=map(|x| x*x,xs) in (a,length(a))");
+    let (term, _) = tlc::extract_lambda_params_ref(&entry);
+    let TermKind::Body(body) = &term.kind else {
+        panic!("body")
+    };
+    let [size, map] = &body.statements[..] else {
+        panic!("{term}")
+    };
+    let n = size.outputs[0].0;
+    assert_eq!(width(map), Some(tlc::Dimension::Scalar(n)));
+    assert_eq!(tlc::Dimension::outer(&map.outputs[0].1), width(map));
+    assert_eq!(var(&body.results[1]), n);
+}
+
+#[test]
+fn branch_context_is_only_needed_for_distinct_sizes() {
+    for (other, arity) in [("xs", 1), ("ys", 2)] {
+        let entry = normalized_entry(&format!(
+            "entry f(xs:[]i32,ys:[]i32,p:i32) ([]i32,i32) =
+              let a=if p!=0 then map(|x|x*x,xs) else map(|y|y+1,{other}) in (a,length(a))"
+        ));
+        let (term, _) = tlc::extract_lambda_params_ref(&entry);
+        let TermKind::Body(body) = &term.kind else {
+            panic!("body")
+        };
+        let choice = body.statements.last().unwrap();
+        let n = var(&body.results[1]);
+        assert_eq!(choice.outputs.len(), arity, "{term}");
+        assert_eq!(
+            tlc::Dimension::outer(&choice.outputs[0].1),
+            Some(tlc::Dimension::Scalar(n))
+        );
+        if arity == 2 {
+            assert_eq!(choice.outputs[1].0, n);
+        }
+    }
+}
+
+fn width(stmt: &tlc::Statement) -> Option<tlc::Dimension> {
+    let TermKind::Soac(op) = &stmt.operation.kind else {
+        panic!("expected SOAC")
+    };
+    op.width()
+}
+
+#[test]
+fn width_substitution_updates_input_and_result_types_and_free_variables() {
+    use tlc::Dimension;
+    let entry = normalized_entry("entry f(xs:[]i32) []i32 = map(|x| x*x,xs)");
+    let (term, _) = tlc::extract_lambda_params_ref(&entry);
+    let TermKind::Body(body) = &term.kind else {
+        panic!("body")
+    };
+    let [size, map] = body.statements.as_slice() else {
+        panic!("{term}")
+    };
+    let old = size.outputs[0].0;
+    let new = crate::SymbolId(100_000);
+    let renamed = tlc::subst::substitute_with(
+        map.operation.clone(),
+        old,
+        &mut |mut v, _| {
+            v.kind = TermKind::Var(VarRef::Symbol(new));
+            v
+        },
+        &mut TermIdSource::new(),
+    );
+    let TermKind::Soac(tlc::SoacOp::Map { width, inputs, .. }) = &renamed.kind else {
+        panic!("map")
+    };
+    assert_eq!(*width, Dimension::Scalar(new));
+    assert_eq!(inputs[0].dimension(), Some(*width));
+    assert_eq!(Dimension::outer(&renamed.ty), Some(*width));
+    let (flow, _) = tlc::dataflow::Dataflow::build(&renamed);
+    assert!(flow.free_symbols().any(|v| v == new));
+    assert!(!flow.free_symbols().any(|v| v == old));
+    let (flow, _) = tlc::dataflow::Dataflow::build(term);
+    assert!(!flow.free_symbols().any(|v| v == old));
+    let intact = tlc::subst::substitute_with(
+        term.clone(),
+        old,
+        &mut |_, _| panic!("locally bound width"),
+        &mut TermIdSource::new(),
+    );
+    assert_eq!(intact.ty, term.ty);
 }

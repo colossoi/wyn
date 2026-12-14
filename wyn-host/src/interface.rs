@@ -677,6 +677,8 @@ impl StageBindingUses {
 /// A single dispatch stage within a `ComputePipeline`.
 #[derive(Debug, Clone)]
 pub struct ComputeStage {
+    /// Host expressions that must succeed even for an empty dispatch.
+    pub checks: Vec<ScalarExpr>,
     /// Required predecessor stages, identified by (pipeline index, stage index).
     /// Includes control dependencies that cannot be recovered from buffer access.
     pub dependencies: Vec<(usize, usize)>,

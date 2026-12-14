@@ -144,6 +144,7 @@ fn frame_graph_aliases_storage_texture_views_and_orders_consumers() {
                     resource: None,
                 }],
                 stages: vec![ComputeStage {
+                    checks: vec![],
                     dependencies: vec![],
                     entry_point: "paint".to_string(),
                     owner: "paint".to_string(),
@@ -269,6 +270,7 @@ fn frame_graph_fragment_target_write_orders_downstream_reader() {
                     resource: None,
                 }],
                 stages: vec![ComputeStage {
+                    checks: vec![],
                     dependencies: vec![],
                     entry_point: "occ_reduce".to_string(),
                     owner: "occ_reduce".to_string(),
@@ -328,6 +330,7 @@ fn producer_consumer_descriptor(producer_first: bool) -> ModuleInterface {
         members: Vec::new(),
     };
     let stage = |entry: &str| ComputeStage {
+        checks: vec![],
         dependencies: vec![],
         entry_point: entry.to_string(),
         owner: entry.to_string(),
@@ -537,6 +540,7 @@ fn frame_graph_target_write_merges_with_storage_read_view() {
                     resource: Some("gbuf".to_string()),
                 }],
                 stages: vec![ComputeStage {
+                    checks: vec![],
                     dependencies: vec![],
                     entry_point: "reduce".to_string(),
                     owner: "reduce".to_string(),

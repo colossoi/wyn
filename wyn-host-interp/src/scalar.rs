@@ -108,6 +108,12 @@ pub(crate) fn evaluate(name: &str, args: &[Value]) -> Result<Value> {
         "i32" => {
             if let [Number::I32(n)] = numbers.as_slice() {
                 match op {
+                    "checked-size" => {
+                        return Ok(Value::Number(Number::U32(
+                            u32::try_from(*n)
+                                .map_err(|_| Error::Invalid("negative array length".into()))?,
+                        )))
+                    }
                     "abs" => return Ok(Value::Number(Number::I32(n.wrapping_abs()))),
                     "sign" => return Ok(Value::Number(Number::I32(n.signum()))),
                     _ => {}

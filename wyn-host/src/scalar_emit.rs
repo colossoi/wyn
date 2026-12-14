@@ -104,6 +104,9 @@ fn rust_operation(op: &str, ty: ScalarType, args: &[TokenStream]) -> Result<Toke
         ("neg", [a]) => quote!(-(#a)),
         ("not", [a]) => quote!(!(#a)),
         ("to-i32", [a]) => quote!((#a) as i32),
+        ("checked-size", [a]) => {
+            quote!(u32::try_from(#a).map_err(|_| HostError::Invalid("negative array length".into()))?)
+        }
         ("to-u32", [a]) => quote!((#a) as u32),
         ("to-f32", [a]) => quote!((#a) as f32),
         ("abs", [a]) if ty == ScalarType::I32 => quote!((#a).wrapping_abs()),

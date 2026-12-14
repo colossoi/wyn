@@ -233,6 +233,8 @@ pub enum TypeName {
     Size(usize),
     /// Size variable: [n]
     SizeVar(String),
+    /// Scalar dimension in normalized TLC, bound by a parameter or statement.
+    SizeValue(crate::SymbolId),
     /// Arithmetic on two dimension terms.
     SizeArithmetic(size::SizeOperator),
     /// Type variable from user code: 'a, 'b (not yet bound to TypeVar)
@@ -373,6 +375,7 @@ impl std::fmt::Display for TypeName {
             TypeName::Mat => write!(f, "Mat"),
             TypeName::Size(n) => write!(f, "{}", n),
             TypeName::SizeVar(name) => write!(f, "{}", name),
+            TypeName::SizeValue(v) => write!(f, "{v}"),
             TypeName::SizeArithmetic(operator) => write!(f, "{}", operator.symbol()),
             TypeName::UserVar(name) => write!(f, "'{}", name),
             TypeName::Named(name) => write!(f, "{}", name),
@@ -449,6 +452,7 @@ impl polytype::Name for TypeName {
             TypeName::Mat => "Mat".to_string(),
             TypeName::Size(n) => format!("Size({})", n),
             TypeName::SizeVar(v) => format!("[{}]", v),
+            TypeName::SizeValue(v) => format!("[{v}]"),
             TypeName::SizeArithmetic(operator) => operator.symbol().to_string(),
             TypeName::UserVar(v) => format!("'{}", v),
             TypeName::Named(name) => name.clone(),
@@ -1561,6 +1565,7 @@ pub fn debug_assert_top_level_type(ty: &Type, context: &str) {
             TypeName::Size(_)
             | TypeName::SizePlaceholder
             | TypeName::SizeVar(_)
+            | TypeName::SizeValue(_)
             | TypeName::SizeArithmetic(_) => {
                 panic!(
                     "BUG: Size marker {:?} used as top-level type in {}. \

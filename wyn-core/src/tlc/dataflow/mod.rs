@@ -313,6 +313,9 @@ impl Dataflow {
         term: &Term<C, S>,
         sink: &mut FullState<'_, '_>,
     ) -> Result<Expression, Error> {
+        term.size_uses(|n| {
+            self.references.entry(n).or_insert_with(|| (TermId::SYNTHETIC, crate::types::i32(), term.span));
+        });
         let first_reference = self.reference_occurrences.len();
         let mut children = Vec::new();
         let mut body = None;

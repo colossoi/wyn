@@ -506,7 +506,7 @@ fn check_linear_image_results_in_soac(
             }
             check_body(lam)
         }
-        SoacOp::Reduce { op, ne, input } => {
+        SoacOp::Reduce { op, ne, input, .. } => {
             check_linear_image_results_in_term(ne, program, model, LinearImageUseContext::Discarded)
                 .or_else(|| check_linear_image_results_in_array_expr(input, program, model))
                 .or_else(|| check_body(op))
@@ -519,8 +519,12 @@ fn check_linear_image_results_in_soac(
         SoacOp::Filter { pred, input, .. } => {
             check_linear_image_results_in_array_expr(input, program, model).or_else(|| check_body(pred))
         }
-        SoacOp::FlatMap { dest, lam, inputs }
-        | SoacOp::Scatter { dest, lam, inputs }
+        SoacOp::FlatMap {
+            dest, lam, inputs, ..
+        }
+        | SoacOp::Scatter {
+            dest, lam, inputs, ..
+        }
         | SoacOp::BucketScatter {
             dest, lam, inputs, ..
         } => check_linear_image_results_in_term(dest, program, model, LinearImageUseContext::Used)
@@ -535,6 +539,7 @@ fn check_linear_image_results_in_soac(
             lam,
             emit,
             inputs,
+            ..
         } => check_linear_image_results_in_term(dest, program, model, LinearImageUseContext::Used)
             .or_else(|| {
                 inputs

@@ -10,12 +10,13 @@ use crate::types::{self, Type, TypeExt, TypeName};
 use crate::{LookupMap, SymbolId};
 use egglog_engine::{ast::Literal, Term, TermId};
 
-type RegionEmitter<'a> =
-    dyn Fn(&mut ScalarScope, TermId, &mut FuncBuilder) -> Result<ValueRef, OptimizeError> + 'a;
+pub(super) type Results = smallvec::SmallVec<[ValueRef; 2]>;
+type EventEmitter<'a> =
+    dyn Fn(&mut ScalarScope, TermId, Event, &mut FuncBuilder) -> Result<Results, OptimizeError> + 'a;
 
 #[derive(Clone, Default)]
 pub(in crate::egglog) struct ScalarScope<'a> {
-    pub(super) emit_region: Option<&'a RegionEmitter<'a>>,
+    pub(super) emit_event: Option<&'a EventEmitter<'a>>,
     pub(super) locals: LookupMap<SymbolId, ValueRef>,
     pub(super) arrays: LookupMap<ValueRef, super::compute::ArrayView>,
     pub(super) substitutions: LookupMap<TermId, ValueRef>,
@@ -144,51 +145,143 @@ impl<'a> ScalarScope<'a> {
         region: TermId,
         builder: &mut FuncBuilder,
     ) -> Result<ValueRef, OptimizeError> {
-        if let Some(emit) = self.emit_region {
-            return emit(self, region, builder);
-        }
-        self.region_with(src, region, builder, |scope, event, b| scope.event(src, event, b))
+        Ok(self.region_values(src, region, builder, 1)?[0])
+    }
+
+    fn region_values(
+        &mut self,
+        src: &Decode<'_>,
+        region: TermId,
+        b: &mut FuncBuilder,
+        arity: usize,
+    ) -> Result<Results, OptimizeError> {
+        self.region_with(src, region, b, arity, |scope, e, b| match scope.emit_event {
+            Some(emit) => emit(scope, region, e, b),
+            None => scope.event(src, e, b),
+        })
     }
 
     pub(super) fn region_with(
         &mut self,
         src: &Decode<'_>,
         region: TermId,
-        builder: &mut FuncBuilder,
-        emit: impl FnMut(&mut Self, Event, &mut FuncBuilder) -> Result<ValueRef, OptimizeError>,
-    ) -> Result<ValueRef, OptimizeError> {
-        self.region_events(src, region, builder, emit)?;
-        scalar_value(src, src.schedule(region)?.result, builder, self)
+        b: &mut FuncBuilder,
+        arity: usize,
+        emit: impl FnMut(&mut Self, Event, &mut FuncBuilder) -> Result<Results, OptimizeError>,
+    ) -> Result<Results, OptimizeError> {
+        self.region_events(src, region, b, emit)?;
+        let result = src.schedule(region)?.result;
+        (0..arity).map(|i| self.value(src, src.physical.field(result, i, arity)?, b)).collect()
     }
 
     pub(super) fn region_events(
         &mut self,
         src: &Decode<'_>,
         region: TermId,
-        builder: &mut FuncBuilder,
-        mut emit: impl FnMut(&mut Self, Event, &mut FuncBuilder) -> Result<ValueRef, OptimizeError>,
+        b: &mut FuncBuilder,
+        mut emit: impl FnMut(&mut Self, Event, &mut FuncBuilder) -> Result<Results, OptimizeError>,
     ) -> Result<(), OptimizeError> {
-        let schedule = src.schedule(region)?;
-        for &event in &schedule.events {
-            let site = event_number(src.dag, event.id)?;
-            let value = match src
-                .physical
-                .reused_partials
-                .get(&site)
-                .and_then(|before| self.results.get(&(*before, 0)))
-            {
-                Some(&value) => value,
-                None => emit(self, event, builder)?,
-            };
-            let arity = src.vector(event.types)?.len();
-            for i in 0..arity.max(1) {
-                self.results.insert(
-                    (site, i),
-                    if arity > 1 { builder.field(value, i)? } else { value },
-                );
-            }
+        for &event in &src.schedule(region)?.events {
+            self.bind_event(src, event, b, |scope, b| emit(scope, event, b))?;
         }
         Ok(())
+    }
+
+    pub(super) fn bind_event(
+        &mut self,
+        src: &Decode<'_>,
+        event: Event,
+        b: &mut FuncBuilder,
+        emit: impl FnOnce(&mut Self, &mut FuncBuilder) -> Result<Results, OptimizeError>,
+    ) -> Result<(), OptimizeError> {
+        let site = event_number(src.dag, event.id)?;
+        let values =
+            match src.physical.reused_partials.get(&site).and_then(|old| self.results.get(&(*old, 0))) {
+                Some(&v) => smallvec::smallvec![v],
+                None => emit(self, b)?,
+            };
+        if values.len() != src.vector(event.types)?.len() {
+            return Err(invalid("event result arity"));
+        }
+        for (i, v) in values.into_iter().enumerate() {
+            self.results.insert((site, i), v);
+        }
+        Ok(())
+    }
+
+    /// Both arms execute an ordinary region. Merge each returned value and
+    /// its live dimensions, sharing storage already common to both arms.
+    pub(super) fn choose(
+        &mut self,
+        src: &Decode<'_>,
+        event: Event,
+        b: &mut FuncBuilder,
+        mut emit: impl FnMut(&mut Self, TermId, &mut FuncBuilder, usize) -> Result<Results, OptimizeError>,
+    ) -> Result<Results, OptimizeError> {
+        use super::compute::Shape;
+        let (("Choose", [yes, no]), [c]) = (src.app(event.op)?, src.vector(event.args)?) else {
+            return Err(invalid("conditional plan"));
+        };
+        let cond = self.value(src, *c, b)?;
+        let (a, z, merge) = b.selection(cond)?;
+        let slots = src.vector(event.types)?;
+        let mut arm = |block, region| -> Result<_, OptimizeError> {
+            b.switch_to_block_unchecked(block);
+            let mut scope = self.clone();
+            let values = emit(&mut scope, region, b, slots.len())?;
+            let mut fields = Vec::new();
+            for (i, (&t, v)) in slots.iter().zip(values).enumerate() {
+                let shape = if let Some(view) = scope.arrays.get(&v) {
+                    Some(view.shape.clone())
+                } else if types::strip_existentials(&src.ty(t)?).is_array() {
+                    let operand = src.physical.field(src.schedule(region)?.result, i, slots.len())?;
+                    Shape::operand(src, &scope, b, operand, v)?
+                } else {
+                    None
+                };
+                fields.push((v, shape));
+            }
+            Ok((b.current_block().ok_or_else(|| invalid("branch exit"))?, fields))
+        };
+        let (left, xs) = arm(a, *yes)?;
+        let (right, ys) = arm(z, *no)?;
+        let (mut l, mut r, mut results) = (Vec::new(), Vec::new(), Results::new());
+        for ((&t, (x, sx)), (y, sy)) in slots.iter().zip(xs).zip(ys) {
+            let (tx, ty) = (b.func().value_ref_type(x), b.func().value_ref_type(y));
+            let mut join = |x, y, ty| -> ValueRef {
+                if x == y {
+                    return x;
+                }
+                l.push(x);
+                r.push(y);
+                b.add_block_param(merge, ty).into()
+            };
+            let result = join(x, y, if tx == ty { tx.clone() } else { src.ty(t)? });
+            if types::array_view_buffer(&tx).zip(types::array_view_buffer(&ty)).is_some_and(|(a, b)| a != b)
+                && [x, y].iter().all(|v| self.locals.values().chain(self.results.values()).any(|u| u == v))
+            {
+                self.input_choices.insert(result, (cond, [x, y]));
+            }
+            if let (Some(sx), Some(sy)) = (sx, sy) {
+                let shape = sx.map_axes(|i, mut d| {
+                    let other = sy.axes().get(i).ok_or_else(|| invalid("branch rank"))?;
+                    d.device = join(d.device, other.device, types::u32());
+                    d.capacity = d
+                        .capacity
+                        .zip(other.capacity.clone())
+                        .map(|(x, y)| super::compute::max_capacity(x, y));
+                    Ok(d)
+                })?;
+                self.arrays.insert(result, shape.view(result));
+            }
+            results.push(result);
+        }
+        for (exit, args) in [(left, l), (right, r)] {
+            b.switch_to_block_unchecked(exit);
+            b.terminate(Terminator::Branch { target: merge, args })?;
+        }
+        b.switch_to_block(merge)?;
+        Ok(results)
     }
 
     pub(super) fn event(
@@ -196,11 +289,29 @@ impl<'a> ScalarScope<'a> {
         src: &Decode<'_>,
         event: Event,
         b: &mut FuncBuilder,
-    ) -> Result<ValueRef, OptimizeError> {
+    ) -> Result<Results, OptimizeError> {
+        if src.app(event.op)?.0 == "Choose" {
+            return self.choose(src, event, b, |scope, r, b, n| scope.region_values(src, r, b, n));
+        }
         let site = event_number(src.dag, event.id)?;
         if src.physical.local_execution.contains(&(event.op, site)) {
-            return super::compute::emit_private(src, self, b, event.op, site, event.types);
+            let value = super::compute::emit_private(src, self, b, event.op, site, event.types)?;
+            let n = src.vector(event.types)?.len();
+            if n > 1 {
+                return (0..n).map(|i| Ok(b.field(value, i)?)).collect();
+            }
+            return Ok(smallvec::smallvec![value]);
         }
+        Ok(smallvec::smallvec![self.scalar_event(src, event, site, b)?])
+    }
+
+    fn scalar_event(
+        &mut self,
+        src: &Decode<'_>,
+        event: Event,
+        site: i64,
+        b: &mut FuncBuilder,
+    ) -> Result<ValueRef, OptimizeError> {
         let [ty] = src.vector(event.types)? else {
             return Err(OptimizeError::Unsupported("scalar event arity"));
         };
@@ -294,77 +405,6 @@ impl<'a> ScalarScope<'a> {
                 return Ok(b.integer_cast(extent, &ty)?);
             }
             (("ConvertTo", [_]), [value]) => return Ok(b.integer_cast(*value, &ty)?),
-            (("Choose", [yes, no]), [cond]) => {
-                let (then_target, else_target, merge) = b.selection(*cond)?;
-                use super::compute::{Dimension, Shape};
-                use crate::egglog::extract::JoinAxis;
-                let axes = src.physical.branch_axes.get(&site);
-                let mut emit = |block, arm| -> Result<_, OptimizeError> {
-                    b.switch_to_block_unchecked(block);
-                    let mut scope = self.clone();
-                    let value = scope.region(src, arm, b)?;
-                    let shape = if axes
-                        .is_some_and(|xs| xs.values().any(|x| matches!(x, JoinAxis::ArmLengthsMaxCapacity)))
-                    {
-                        Shape::operand(src, &scope, b, src.schedule(arm)?.result, value)?
-                    } else {
-                        None
-                    };
-                    let exit = b.current_block().ok_or_else(|| invalid("branch exit"))?;
-                    Ok((exit, vec![value], shape))
-                };
-                let (yes_exit, mut yes_args, yes_shape) = emit(then_target, *yes)?;
-                let (no_exit, mut no_args, no_shape) = emit(else_target, *no)?;
-                let yes_ty = b.func().value_ref_type(yes_args[0]);
-                let no_ty = b.func().value_ref_type(no_args[0]);
-                let inputs = [yes_args[0], no_args[0]];
-                let different_inputs = types::array_view_buffer(&yes_ty)
-                    .zip(types::array_view_buffer(&no_ty))
-                    .is_some_and(|(yes, no)| yes != no)
-                    && inputs
-                        .iter()
-                        .all(|v| self.locals.values().chain(self.results.values()).any(|x| x == v));
-                if yes_ty == no_ty {
-                    ty = yes_ty;
-                }
-                let result = b.add_block_param(merge, ty).into();
-                if different_inputs {
-                    // These inputs dominate the join. Keep each read in its selected descriptor's arm.
-                    self.input_choices.insert(result, (*cond, inputs));
-                }
-                if let Some(axes) = axes {
-                    let mut dims = Vec::new();
-                    for (&axis, recipe) in axes {
-                        dims.push(match recipe {
-                            JoinAxis::Constant(n) => Dimension::fixed(*n),
-                            JoinAxis::ArmLengthsMaxCapacity => {
-                                let argument = |shape: &Option<Shape>, args: &mut Vec<ValueRef>| {
-                                    let dim = shape
-                                        .as_ref()
-                                        .and_then(|s| s.axes().get(axis))
-                                        .ok_or_else(|| invalid("planned branch axis"))?;
-                                    args.push(dim.device);
-                                    Ok::<_, OptimizeError>(dim.capacity.clone())
-                                };
-                                let cap = argument(&yes_shape, &mut yes_args)?
-                                    .zip(argument(&no_shape, &mut no_args)?);
-                                let uint = types::u32();
-                                Dimension {
-                                    device: b.add_block_param(merge, uint).into(),
-                                    capacity: cap.map(|(a, b)| super::compute::max_capacity(a, b)),
-                                }
-                            }
-                        });
-                    }
-                    self.arrays.insert(result, Shape::from_axes(dims)?.view(result));
-                }
-                for (exit, args) in [(yes_exit, yes_args), (no_exit, no_args)] {
-                    b.switch_to_block_unchecked(exit);
-                    b.terminate(Terminator::Branch { target: merge, args })?;
-                }
-                b.switch_to_block(merge)?;
-                return Ok(result);
-            }
             (("ForRange" | "WhileLoop", _), _) => {
                 return self.lower_loop(src, b, event, &args, None, None, |scope, body, b, _| {
                     scope.region(src, body, b)

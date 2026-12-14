@@ -168,6 +168,7 @@ fn substitute_in_place(
     replacement: &Term<ExplicitClosurePayload, ExplicitCapturesPayload>,
     term_ids: &mut TermIdSource,
 ) {
+    tlc::subst::substitute_sizes(term, old_symbol, || replacement.clone());
     match &mut term.kind {
         TermKind::Var(VarRef::Symbol(symbol)) if *symbol == old_symbol => {
             *term = tlc::clone_term_with_fresh_ids(replacement, term_ids);
@@ -258,7 +259,7 @@ fn substitute_in_soac(
                 substitute_in_array(input, old_symbol, replacement, term_ids);
             }
         }
-        SoacOp::Reduce { op, ne, input } | SoacOp::Scan { op, ne, input, .. } => {
+        SoacOp::Reduce { op, ne, input, .. } | SoacOp::Scan { op, ne, input, .. } => {
             body(op, old_symbol, replacement, term_ids);
             substitute_in_place(ne, old_symbol, replacement, term_ids);
             substitute_in_array(input, old_symbol, replacement, term_ids);
@@ -267,8 +268,12 @@ fn substitute_in_soac(
             body(pred, old_symbol, replacement, term_ids);
             substitute_in_array(input, old_symbol, replacement, term_ids);
         }
-        SoacOp::FlatMap { dest, lam, inputs }
-        | SoacOp::Scatter { dest, lam, inputs }
+        SoacOp::FlatMap {
+            dest, lam, inputs, ..
+        }
+        | SoacOp::Scatter {
+            dest, lam, inputs, ..
+        }
         | SoacOp::BucketScatter {
             dest, lam, inputs, ..
         } => {
@@ -283,6 +288,7 @@ fn substitute_in_soac(
             lam,
             emit,
             inputs,
+            ..
         } => {
             substitute_in_place(dest, old_symbol, replacement, term_ids);
             body(lam, old_symbol, replacement, term_ids);

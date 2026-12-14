@@ -150,6 +150,18 @@ pub(super) fn leaf(
                 ty,
             ))
         }
+        ("InputElement", [array, index]) => {
+            let (sym, _) = path(src, *array)?;
+            let i = params.iter().position(|(s, _)| *s == sym).ok_or_else(|| invalid("array parameter"))?;
+            let source = inputs[i].storage_binding().ok_or_else(|| invalid("array input binding"))?.into();
+            let elem = params[i].1.elem_type().ok_or_else(|| invalid("array element"))?;
+            let ty = scalar(elem)?;
+            let index = src.u32(*index)?;
+            let offset = type_byte_size(elem)
+                .and_then(|n| n.checked_mul(index))
+                .ok_or_else(|| invalid("array offset"))?;
+            Ok((ScalarExpr::Read { source, offset, ty }, ty))
+        }
         ("Param", _) | ("TupleProj", _) => {
             let (sym, path) = path(src, term)?;
             let i = params

@@ -526,40 +526,58 @@ impl ClosureConverter {
         span: Span,
     ) -> SoacOp<ExplicitClosurePayload, ExplicitCapturesPayload> {
         match soac {
-            SoacOp::Map { lam, inputs } => SoacOp::Map {
+            SoacOp::Map { width, lam, inputs } => SoacOp::Map {
+                width,
                 lam: self.lift_soac_lambda(lam.lam, span),
                 inputs: inputs.into_iter().map(|input| self.convert_array_expr(input)).collect(),
             },
-            SoacOp::Reduce { op, ne, input } => SoacOp::Reduce {
+            SoacOp::Reduce { width, op, ne, input } => SoacOp::Reduce {
+                width,
                 op: self.lift_soac_lambda(op.lam, span),
                 ne: Box::new(self.convert_term(*ne)),
                 input: self.convert_array_expr(input),
             },
-            SoacOp::Scan { op, ne, input } => SoacOp::Scan {
+            SoacOp::Scan { width, op, ne, input } => SoacOp::Scan {
+                width,
                 op: self.lift_soac_lambda(op.lam, span),
                 ne: Box::new(self.convert_term(*ne)),
                 input: self.convert_array_expr(input),
             },
-            SoacOp::Filter { pred, input } => SoacOp::Filter {
+            SoacOp::Filter { width, pred, input } => SoacOp::Filter {
+                width,
                 pred: self.lift_soac_lambda(pred.lam, span),
                 input: self.convert_array_expr(input),
             },
-            SoacOp::FlatMap { dest, lam, inputs } => SoacOp::FlatMap {
+            SoacOp::FlatMap {
+                width,
+                dest,
+                lam,
+                inputs,
+            } => SoacOp::FlatMap {
+                width,
                 dest: Box::new(self.convert_term(*dest)),
                 lam: self.lift_soac_lambda(lam.lam, span),
                 inputs: inputs.into_iter().map(|input| self.convert_array_expr(input)).collect(),
             },
-            SoacOp::Scatter { dest, lam, inputs } => SoacOp::Scatter {
+            SoacOp::Scatter {
+                width,
+                dest,
+                lam,
+                inputs,
+            } => SoacOp::Scatter {
+                width,
                 dest: Box::new(self.convert_term(*dest)),
                 lam: self.lift_soac_lambda(lam.lam, span),
                 inputs: inputs.into_iter().map(|input| self.convert_array_expr(input)).collect(),
             },
             SoacOp::ScatterRanges {
+                width,
                 dest,
                 lam,
                 emit,
                 inputs,
             } => SoacOp::ScatterRanges {
+                width,
                 emit: self.lift_soac_lambda(emit.lam, span),
                 dest: Box::new(self.convert_term(*dest)),
                 lam: self.lift_soac_lambda(lam.lam, span),
@@ -579,12 +597,14 @@ impl ClosureConverter {
                 domain_rank,
             },
             SoacOp::ReduceByIndex {
+                width,
                 dest,
                 op,
                 ne,
                 indices,
                 values,
             } => SoacOp::ReduceByIndex {
+                width,
                 dest: Box::new(self.convert_term(*dest)),
                 op: self.lift_soac_lambda(op.lam, span),
                 ne: Box::new(self.convert_term(*ne)),

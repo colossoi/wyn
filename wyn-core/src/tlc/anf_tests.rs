@@ -63,6 +63,7 @@ fn arr_var(sym: u32) -> ArrayExpr {
 /// `map(λx. 0, xs)` — a producer over a named input `xs` (itself ANF).
 fn map_producer(xs: u32, ids: &mut TermIdSource) -> SoacOp {
     SoacOp::Map {
+        width: crate::tlc::Dimension::Input,
         lam: trivial_lam(i32_ty(), TermKind::IntLit("0".into()), ids),
         inputs: vec![arr_var(xs)],
     }
@@ -72,6 +73,7 @@ fn map_producer(xs: u32, ids: &mut TermIdSource) -> SoacOp {
 fn filter_term(input: ArrayExpr, ids: &mut TermIdSource) -> Term {
     term(
         TermKind::Soac(SoacOp::Filter {
+            width: crate::tlc::Dimension::Input,
             pred: trivial_lam(bool_ty(), TermKind::BoolLit(true), ids),
             input,
         }),

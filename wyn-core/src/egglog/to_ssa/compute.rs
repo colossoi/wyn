@@ -139,15 +139,19 @@ fn bind_results(
     builder: &mut FuncBuilder,
     destinations: &[Target],
     results: Vec<ArrayView>,
-) -> Result<ValueRef, OptimizeError> {
-    if destinations.len() != results.len() {
+    arity: usize,
+) -> Result<super::values::Results, OptimizeError> {
+    if destinations.len() != results.len() || (arity != 1 && arity != results.len()) {
         return Err(invalid("output field count"));
     }
-    let mut values = Vec::new();
+    let mut values = super::values::Results::new();
     for (target, view) in destinations.iter().zip(results) {
         values.push(target.bind(scalars, builder, view)?);
     }
-    Ok(builder.pack(values)?)
+    if arity == 1 && values.len() > 1 {
+        return Ok(smallvec::smallvec![builder.pack(values.into_vec())?]);
+    }
+    Ok(values)
 }
 
 impl StageExecution {
@@ -192,6 +196,7 @@ impl StageExecution {
 
     fn stage(self, name: &str, owner: &str, dispatch_size: DispatchSize) -> ComputeStage {
         ComputeStage {
+            checks: vec![],
             entry_point: name.into(),
             owner: owner.into(),
             workgroup_size: (self.lanes().unwrap_or(1), 1, 1),
@@ -554,10 +559,10 @@ pub(super) fn lower(
         }
         let mut published = None;
         let mut direct = vec![None; targets.len()];
-        let emit = |scope: &mut ScalarScope, body, builder: &mut FuncBuilder| {
-            lowering.emit_region(body, scope, builder, None, &bindings)
+        let emit = |scope: &mut ScalarScope, body, e, builder: &mut FuncBuilder| {
+            lowering.region_event(body, scope, e, builder, None, None, &bindings, None)
         };
-        scalars.emit_region = Some(&emit);
+        scalars.emit_event = Some(&emit);
         let returned = schedule.returned_writer;
         let host_result =
             if src.physical.host_entries.get(name).is_some_and(|regions| regions.contains(&region)) {
@@ -616,16 +621,7 @@ pub(super) fn lower(
             {
                 event.op
             } else {
-                let value = match src
-                    .physical
-                    .reused_partials
-                    .get(&site)
-                    .and_then(|old| scalars.results.get(&(*old, 0)))
-                {
-                    Some(&value) => value,
-                    None => scalars.event(src, event, builder)?,
-                };
-                scalars.results.insert((site, 0), value);
+                scalars.bind_event(src, event, builder, |scope, b| scope.event(src, event, b))?;
                 continue;
             };
             let returned = returned == Some(event.id);
@@ -665,37 +661,35 @@ pub(super) fn lower(
                     .collect::<Result<Vec<_>, OptimizeError>>()?;
                 &scratch
             };
-            let results = lowering.emit(
-                crate::egglog::region::Event { op, ..event },
-                &scalars,
-                builder,
-                destinations,
-                &bindings,
-                Some(execution),
-                pass,
-            )?;
-            if returned {
-                published = Some(results);
-                continue;
-            }
             let arity = src.vector(event.types)?.len();
-            if arity > 1 {
-                if results.len() != arity || destinations.len() != arity {
-                    return Err(invalid("traversal result arity"));
+            let values = if src.physical.branch_destinations.contains_key(&(op, site)) {
+                lowering.choose(event, &mut scalars, builder, destinations, &bindings)?
+            } else {
+                let views = lowering.emit(
+                    crate::egglog::region::Event { op, ..event },
+                    &scalars,
+                    builder,
+                    destinations,
+                    &bindings,
+                    Some(execution),
+                    pass,
+                )?;
+                if returned {
+                    published = Some(views);
+                    continue;
                 }
-                for (field, view) in results.into_iter().enumerate() {
-                    if let Some(&IntermediateStorage::Output(i)) =
-                        src.physical.intermediate.get(&(region, site, field))
-                    {
-                        direct[i] = Some(view.clone());
-                    }
-                    let value = destinations[field].bind(&mut scalars, builder, view)?;
-                    scalars.results.insert((site, field), value);
+                bind_results(&mut scalars, builder, destinations, views, arity)?
+            };
+            for (field, value) in values.into_iter().enumerate() {
+                if returned {
+                    direct[field] = scalars.arrays.get(&value).cloned();
+                } else if let Some(&IntermediateStorage::Output(i)) =
+                    src.physical.intermediate.get(&(region, site, field))
+                {
+                    direct[i] = scalars.arrays.get(&value).cloned();
                 }
-                continue;
+                scalars.results.insert((site, field), value);
             }
-            let value = bind_results(&mut scalars, builder, destinations, results)?;
-            scalars.results.insert((site, 0), value);
         }
         let published = if let Some(views) = published {
             views
@@ -745,7 +739,19 @@ pub(super) fn lower(
         } else {
             grid.clone()
         };
-        let stage = execution.stage(&shader_name, owner, dispatch);
+        let mut stage = execution.stage(&shader_name, owner, dispatch);
+        if i == 0 {
+            for &n in src.physical.range_extents.get(&region).into_iter().flatten() {
+                let (v, ty) = extent::value(src, &params, &inputs, n)?;
+                match v {
+                    ScalarExpr::I32(k) if k < 0 => {
+                        return Err(OptimizeError::Output("negative array length".into()))
+                    }
+                    ScalarExpr::I32(_) | ScalarExpr::U32(_) => (),
+                    _ => stage.checks.push(host_scalar::apply("checked-size", ty, vec![v])),
+                }
+            }
+        }
         phases.push(phase.finish(stage, ids.next_id(), outputs, (storage_bindings, tasks))?);
     }
     Ok(module.add_compute_phases(phases)?)

@@ -430,7 +430,13 @@ fn computed_dispatch_extents_preserve_parameters_wrapping_and_grid_limits() {
                     })
                 })
                 .collect();
-            program.run("main", &arguments, &mut backend).unwrap();
+            let result = program.run("main", &arguments, &mut backend);
+            if rows.wrapping_mul(columns) < 0 {
+                assert!(result.unwrap_err().to_string().contains("negative array length"));
+                assert!(backend.dispatches.is_empty());
+                continue;
+            }
+            result.unwrap();
             let [(_, actual)] = backend.dispatches.as_slice() else {
                 panic!("one scatter dispatch: {:?}", backend.dispatches);
             };
@@ -783,6 +789,43 @@ fn bounded_device_array_returns_its_live_range() {
 }
 
 #[test]
+fn negative_iota_lengths_fail_before_dispatch_even_when_elements_are_dead() {
+    for source in [
+        "entry main(n:i32) []i32 = iota(n)",
+        "entry main(n:i32) i32 = length(iota(n))",
+        "entry main(n:i32) i32 = if n<0 then length(iota(n)) else n",
+        "entry main(n:i32) i32 = length(map(|x|x*x,iota(n+1)))",
+        "entry main(n:i32) i32 = length(map(|x|x*x,iota(n)))",
+        "entry main(n:i32) (i32,[]i32) = let a=map(|x|x*x,iota(n)) in (length(a),a)",
+    ] {
+        let program = generated(source);
+        for n in [-2i32, 0, 2] {
+            let mut backend = Trace::default();
+            let input = backend.input(n.to_le_bytes().to_vec());
+            let result = program.run("main", &[input], &mut backend);
+            if n < 0 {
+                let error = result.unwrap_err();
+                assert!(
+                    error.to_string().contains("negative array length"),
+                    "{source}: {error}"
+                );
+                assert!(backend.dispatches.is_empty());
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn unselected_range_does_not_reject_a_negative_length() {
+    let program = generated("entry main(n:i32) i32 = if n>0 then length(iota(n)) else 0");
+    let mut backend = Trace::default();
+    let input = backend.input((-2i32).to_le_bytes().to_vec());
+    program.run("main", &[input], &mut backend).unwrap();
+}
+
+#[test]
 fn cpu_launch_sizes_preserve_division_errors_for_empty_maps() {
     let program = generated("entry main(n:i32) []i32=map(|i|i,iota(10/n))");
     let mut backend = Trace::default();
@@ -791,6 +834,13 @@ fn cpu_launch_sizes_preserve_division_errors_for_empty_maps() {
     assert!(backend.dispatches.is_empty());
     let mut backend = Trace::default();
     let input = backend.input((-2i32).to_le_bytes().to_vec());
+    assert!(program
+        .run("main", &[input], &mut backend)
+        .unwrap_err()
+        .to_string()
+        .contains("negative array length"));
+    assert!(backend.dispatches.is_empty());
+    let input = backend.input(11i32.to_le_bytes().to_vec());
     let output = program.run("main", &[input], &mut backend).unwrap();
     assert!(backend.buffers[&output.handle().unwrap()].is_empty());
     assert!(backend.dispatches.iter().all(|(_, groups)| groups.contains(&0)));
@@ -838,6 +888,7 @@ fn readbacks_are_shared_until_a_writer_and_unselected_reads_remain_lazy() {
     for stage in 0..4 {
         let writes_count = stage % 2 == 0;
         stages.push(ComputeStage {
+            checks: vec![],
             entry_point: format!("stage{stage}"),
             owner: "main".into(),
             dependencies: vec![],

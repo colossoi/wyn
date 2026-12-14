@@ -1452,6 +1452,7 @@ fn let_bound_array_substituted_through_soac_input() {
         ty: arr_ty.clone(),
         span: b.span(),
         kind: TermKind::Soac(SoacOp::Map {
+            width: crate::tlc::Dimension::Input,
             lam: SoacBody { lam, data: () },
             inputs: vec![input_ae(Box::new(m_var))],
         }),

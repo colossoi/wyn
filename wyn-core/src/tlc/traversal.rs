@@ -61,8 +61,8 @@ impl<C: Payload, S: Payload> Term<C, S> {
             TermKind::Lambda(lambda) => rewrite_lambda_types(lambda, map),
             TermKind::Body(body) => {
                 for stm in &mut body.statements {
-                    for (_, ty) in &mut stm.outputs {
-                        *ty = map(ty);
+                    for (_, result) in &mut stm.outputs {
+                        *result = map(result);
                     }
                 }
             }
@@ -438,7 +438,7 @@ where
     M: FnMut(&Type<TypeName>) -> Type<TypeName>,
 {
     match soac {
-        SoacOp::Map { lam, inputs }
+        SoacOp::Map { lam, inputs, .. }
         | SoacOp::FlatMap { lam, inputs, .. }
         | SoacOp::Scatter { lam, inputs, .. }
         | SoacOp::BucketScatter { lam, inputs, .. } => {
@@ -537,8 +537,12 @@ where
             visit_soac_body_children(pred, f);
             visit_array_expr_children(input, f);
         }
-        SoacOp::FlatMap { dest, lam, inputs }
-        | SoacOp::Scatter { dest, lam, inputs }
+        SoacOp::FlatMap {
+            dest, lam, inputs, ..
+        }
+        | SoacOp::Scatter {
+            dest, lam, inputs, ..
+        }
         | SoacOp::BucketScatter {
             dest, lam, inputs, ..
         } => {
@@ -553,6 +557,7 @@ where
             lam,
             emit,
             inputs,
+            ..
         } => {
             f(dest);
             visit_soac_body_children(lam, f);
@@ -667,8 +672,12 @@ where
             visit_soac_body_children_mut(pred, f);
             visit_array_expr_children_mut(input, f);
         }
-        SoacOp::FlatMap { dest, lam, inputs }
-        | SoacOp::Scatter { dest, lam, inputs }
+        SoacOp::FlatMap {
+            dest, lam, inputs, ..
+        }
+        | SoacOp::Scatter {
+            dest, lam, inputs, ..
+        }
         | SoacOp::BucketScatter {
             dest, lam, inputs, ..
         } => {
@@ -683,6 +692,7 @@ where
             lam,
             emit,
             inputs,
+            ..
         } => {
             f(dest);
             visit_soac_body_children_mut(lam, f);
@@ -787,40 +797,58 @@ where
     M: FnMut(Term<C, S>) -> Term<C, S>,
 {
     match soac {
-        SoacOp::Map { lam, inputs } => SoacOp::Map {
+        SoacOp::Map { width, lam, inputs } => SoacOp::Map {
+            width,
             lam: map_soac_body_children(lam, f),
             inputs: inputs.into_iter().map(|ae| map_array_expr_children(ae, f)).collect(),
         },
-        SoacOp::Reduce { op, ne, input } => SoacOp::Reduce {
+        SoacOp::Reduce { width, op, ne, input } => SoacOp::Reduce {
+            width,
             op: map_soac_body_children(op, f),
             ne: Box::new(f(*ne)),
             input: map_array_expr_children(input, f),
         },
-        SoacOp::Scan { op, ne, input } => SoacOp::Scan {
+        SoacOp::Scan { width, op, ne, input } => SoacOp::Scan {
+            width,
             op: map_soac_body_children(op, f),
             ne: Box::new(f(*ne)),
             input: map_array_expr_children(input, f),
         },
-        SoacOp::Filter { pred, input } => SoacOp::Filter {
+        SoacOp::Filter { width, pred, input } => SoacOp::Filter {
+            width,
             pred: map_soac_body_children(pred, f),
             input: map_array_expr_children(input, f),
         },
-        SoacOp::FlatMap { dest, lam, inputs } => SoacOp::FlatMap {
+        SoacOp::FlatMap {
+            width,
+            dest,
+            lam,
+            inputs,
+        } => SoacOp::FlatMap {
+            width,
             dest: Box::new(f(*dest)),
             lam: map_soac_body_children(lam, f),
             inputs: inputs.into_iter().map(|ae| map_array_expr_children(ae, f)).collect(),
         },
-        SoacOp::Scatter { dest, lam, inputs } => SoacOp::Scatter {
+        SoacOp::Scatter {
+            width,
+            dest,
+            lam,
+            inputs,
+        } => SoacOp::Scatter {
+            width,
             dest: Box::new(f(*dest)),
             lam: map_soac_body_children(lam, f),
             inputs: inputs.into_iter().map(|ae| map_array_expr_children(ae, f)).collect(),
         },
         SoacOp::ScatterRanges {
+            width,
             dest,
             lam,
             emit,
             inputs,
         } => SoacOp::ScatterRanges {
+            width,
             emit: map_soac_body_children(emit, f),
             dest: Box::new(f(*dest)),
             lam: map_soac_body_children(lam, f),
@@ -840,12 +868,14 @@ where
             domain_rank,
         },
         SoacOp::ReduceByIndex {
+            width,
             dest,
             op,
             ne,
             indices,
             values,
         } => SoacOp::ReduceByIndex {
+            width,
             dest: Box::new(f(*dest)),
             op: map_soac_body_children(op, f),
             ne: Box::new(f(*ne)),

@@ -37,7 +37,7 @@ pub(super) fn lower(
     args[0] = carry.data;
     scalars.lower_loop(src, b, event, &args, Some(&shape), None, |scope, body, b, _| {
         let row = shape.clone().view(scope.value(src, binder, b)?);
-        lowering.fill_region(body, scope, b, &row, bindings)?;
+        lowering.fill_region(body, scope, b, &row, bindings, None)?;
         Ok(carry.data)
     })
 }

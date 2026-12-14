@@ -48,6 +48,7 @@ fn loop_carry_consumers_wait_for_handle_publication() {
     .into_iter()
     .enumerate()
     .map(|(stage, (reads, writes))| ComputeStage {
+        checks: vec![],
         entry_point: format!("stage{stage}"),
         owner: "main".into(),
         dependencies: vec![],

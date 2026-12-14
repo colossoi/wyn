@@ -1018,14 +1018,18 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
                 }
                 self.visit_soac_body(pred);
             }
-            SoacOp::Scatter { dest, lam, inputs } => {
+            SoacOp::Scatter {
+                dest, lam, inputs, ..
+            } => {
                 self.visit_term(dest);
                 self.visit_soac_body(lam);
                 for input in inputs {
                     self.visit_array_expr(input);
                 }
             }
-            SoacOp::FlatMap { dest, lam, inputs }
+            SoacOp::FlatMap {
+                dest, lam, inputs, ..
+            }
             | SoacOp::ScatterRanges {
                 dest, lam, inputs, ..
             }

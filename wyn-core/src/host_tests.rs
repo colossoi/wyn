@@ -25,6 +25,7 @@ fn result_program(fields: Vec<(&str, crate::types::Type)>, kind: crate::host::Re
         bindings,
         default_total_threads: None,
         stages: vec![ComputeStage {
+            checks: vec![],
             dependencies: vec![],
             entry_point: "main".into(),
             owner: "main".into(),
@@ -192,6 +193,7 @@ fn map_program(input: &str, alias: bool, push_constant: bool) -> Program {
     };
     let pipelines = vec![Pipeline::Compute(ComputePipeline {
         stages: vec![ComputeStage {
+            checks: vec![],
             dependencies: vec![],
             entry_point: "main".into(),
             owner: "main".into(),

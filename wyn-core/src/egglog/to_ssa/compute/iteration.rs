@@ -1,5 +1,5 @@
 //! Bind indexed elements, advance per-lane state, and publish each result in source order.
-use super::super::values::ScalarScope;
+use super::super::values::{Results, ScalarScope};
 use super::array_view::Shape;
 use super::memory::BindingAllocator;
 use super::{ArrayView, Destination, Dimension, Target, TilePass};
@@ -762,22 +762,13 @@ impl TraversalLowering<'_, '_> {
         b: &mut FuncBuilder,
         dest: &ArrayView,
         bindings: &BindingAllocator<'_>,
+        lane: Option<(&Dimension, ValueRef)>,
     ) -> Result<(), OptimizeError> {
-        let value = self.emit_region(body, scope, b, Some(Destination::Row(dest)), bindings)?;
-        dest.copy_from(b, value, scope.arrays.get(&value))
-    }
-
-    pub(super) fn emit_region(
-        &self,
-        body: TermId,
-        scope: &mut ScalarScope,
-        b: &mut FuncBuilder,
-        destination: Option<Destination<'_>>,
-        bindings: &BindingAllocator<'_>,
-    ) -> Result<ValueRef, OptimizeError> {
-        scope.region_with(self.src, body, b, |scope, e, b| {
-            self.region_event(body, scope, e, b, destination, None, bindings, None)
-        })
+        let result = scope.region_with(self.src, body, b, 1, |scope, e, b| {
+            let row = Some(Destination::Row(dest));
+            self.region_event(body, scope, e, b, row, None, bindings, lane)
+        })?[0];
+        dest.copy_from(b, result, scope.arrays.get(&result))
     }
 
     pub(super) fn region_event(
@@ -790,50 +781,36 @@ impl TraversalLowering<'_, '_> {
         allocation: Option<i64>,
         bindings: &BindingAllocator<'_>,
         lane: Option<(&Dimension, ValueRef)>,
-    ) -> Result<ValueRef, OptimizeError> {
+    ) -> Result<Results, OptimizeError> {
         let src = self.src;
         let site = event_number(src.dag, e.id)?;
         if let Some(&plan) = src.physical.memory_loops.get(&(body, site)) {
-            return super::memory_loop::emit(self, plan, e, scope, b, bindings, lane);
+            return Ok(smallvec::smallvec![super::memory_loop::emit(
+                self, plan, e, scope, b, bindings, lane
+            )?]);
         }
         let key = (body, e.op, site, destination.is_some() || allocation.is_some());
-        let Some(&action) = src.physical.region_actions.get(&key) else {
-            if let Some(dest) = destination.filter(|_| allocation == Some(site)) {
-                return self.write_event(scope, b, e, dest, bindings);
-            }
-            return scope.event(src, e, b);
-        };
-        let action = src.app(action)?;
+        let action = src.physical.region_actions.get(&key).map(|&a| src.app(a)).transpose()?;
         let destination = destination.filter(|_| allocation.is_none_or(|assigned| assigned == site));
-        let targets = match (action, destination) {
-            (("ForwardDestination", [f]), Some(Destination::Row(dest))) => {
+        let (fields, dest) = match (action, destination) {
+            (None, Some(dest)) if allocation == Some(site) => (e.types, dest),
+            (None, _) if src.physical.branch_destinations.contains_key(&(e.op, site)) => {
+                (e.types, Destination::Scratch)
+            }
+            (None, _) => return scope.event(src, e, b),
+            (Some(("ForwardDestination", [f])), Some(Destination::Row(dest))) => {
                 let args = scope.operands(src, e.args, b)?;
                 let (mut child, inner) = scope.bind_callback(src, b, *f, &args)?;
-                self.fill_region(inner, &mut child, b, dest, bindings)?;
+                self.fill_region(inner, &mut child, b, dest, bindings, None)?;
                 scope.arrays.insert(dest.data, dest.clone());
-                return Ok(dest.data);
+                return Ok(smallvec::smallvec![dest.data]);
             }
-            (("FillDestination", []), Some(destination)) => {
-                return self.write_event(scope, b, e, destination, bindings);
-            }
-            (("AllocateBuffer", [_]), Some(dest)) if allocation == Some(site) => {
-                return self.write_event(scope, b, e, dest, bindings);
-            }
-            (("AllocateBuffer", [fields]), _) => src
-                .vector(*fields)?
-                .iter()
-                .map(|&t| {
-                    Ok(Target {
-                        ty: src.ty(t)?,
-                        destination: Destination::Scratch,
-                        aliases: None,
-                    })
-                })
-                .collect::<Result<Vec<_>, OptimizeError>>()?,
+            (Some(("FillDestination", [])), Some(dest)) => (e.types, dest),
+            (Some(("AllocateBuffer", [_])), Some(dest)) if allocation == Some(site) => (e.types, dest),
+            (Some(("AllocateBuffer", [fields])), _) => (*fields, Destination::Scratch),
             _ => return Err(invalid("region storage action")),
         };
-        let views = self.emit(e, scope, b, &targets, bindings, None, None)?;
-        super::bind_results(scope, b, &targets, views)
+        self.write_event(scope, b, e, fields, dest, bindings)
     }
 
     fn write_event(
@@ -841,19 +818,101 @@ impl TraversalLowering<'_, '_> {
         scope: &mut ScalarScope,
         b: &mut FuncBuilder,
         event: Event,
+        fields: TermId,
         destination: Destination<'_>,
         bindings: &BindingAllocator<'_>,
-    ) -> Result<ValueRef, OptimizeError> {
-        let [ty] = self.src.vector(event.types)? else {
-            return Err(invalid("writer result type"));
-        };
-        let targets = [Target {
-            ty: self.src.ty(*ty)?,
-            destination,
-            aliases: None,
-        }];
+    ) -> Result<Results, OptimizeError> {
+        let src = self.src;
+        let mut targets = Vec::new();
+        for &t in src.vector(fields)? {
+            targets.push(Target {
+                ty: src.ty(t)?,
+                destination,
+                aliases: None,
+            });
+        }
+        if src.app(event.op)?.0 == "Choose" {
+            return self.choose(event, scope, b, &targets, bindings);
+        }
         let views = self.emit(event, scope, b, &targets, bindings, None, None)?;
-        super::bind_results(scope, b, &targets, views)
+        super::bind_results(scope, b, &targets, views, src.vector(event.types)?.len())
+    }
+
+    /// Execute each arm once. Arrays have a common backing block, while
+    /// scalars and live dimensions are arguments to the merge block.
+    pub(super) fn choose(
+        &self,
+        event: Event,
+        scalars: &mut ScalarScope,
+        b: &mut FuncBuilder,
+        targets: &[Target],
+        bindings: &BindingAllocator<'_>,
+    ) -> Result<Results, OptimizeError> {
+        let src = self.src;
+        let op = event.op;
+        let site = event_number(src.dag, event.id)?;
+        let fields = src.physical.branch_destinations.get(&(op, site));
+        // Reserve only the backing block here. Each arm binds its own live view.
+        let mut blocks = Vec::new();
+        for (i, t) in targets.iter().enumerate() {
+            let axes = fields.and_then(|fs| fs.get(&i));
+            blocks.push(match (t.destination, axes) {
+                (Destination::Scratch, Some(&axes)) => {
+                    let dims = src
+                        .vector(axes)?
+                        .iter()
+                        .map(|&axis| super::extent::count(src, self.params, self.inputs, axis))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut dims = dims.into_iter();
+                    let cells = super::array_view::product(
+                        dims.next().ok_or_else(|| invalid("branch rank"))?,
+                        dims,
+                    );
+                    let decl =
+                        bindings.reserve_buffer(cells, t.storage_element(), InitialContents::Zeroed)?;
+                    Some(Destination::Buffer(bindings.declare(decl)))
+                }
+                (d @ Destination::Row(_), _) | (d, Some(_)) => Some(d),
+                _ => None,
+            });
+        }
+        scalars.choose(src, event, b, |arm, region, b, arity| {
+            let mut direct = vec![false; targets.len()];
+            let mut values = arm.region_with(src, region, b, arity, |scope, e, b| {
+                let w = event_number(src.dag, e.id)?;
+                if let Some(&i) = src.physical.branch_writes.get(&(site, w)) {
+                    direct[i] = true;
+                    let dest = blocks[i].ok_or_else(|| invalid("branch writer destination"))?;
+                    return self.write_event(scope, b, e, e.types, dest, bindings);
+                }
+                self.region_event(region, scope, e, b, None, None, bindings, None)
+            })?;
+            let result = src.schedule(region)?.result;
+
+            for (i, &dest) in blocks.iter().enumerate() {
+                let Some(destination) = dest.filter(|_| !direct[i]) else {
+                    continue;
+                };
+                let term = src.physical.field(result, i, targets.len())?;
+                let value = values[i];
+                let source = arm.arrays.get(&value);
+                let shape = match source {
+                    Some(v) => v.shape.clone(),
+                    None => Shape::operand(src, arm, b, term, value)?
+                        .ok_or_else(|| invalid("branch result shape"))?,
+                };
+                let target = Target {
+                    destination,
+                    ty: targets[i].ty.clone(),
+                    aliases: None,
+                };
+                let view = target.resolve(b, shape, bindings, InitialContents::Zeroed)?;
+                view.copy_from(b, value, source)?;
+                values[i] = view.data;
+                arm.arrays.insert(view.data, view);
+            }
+            Ok(values)
+        })
     }
 
     pub(super) fn emit(
@@ -879,47 +938,6 @@ impl TraversalLowering<'_, '_> {
         };
         let (target, extra) = targets.split_first().ok_or_else(|| invalid("traversal result"))?;
 
-        if let ("Choose", [yes, no]) = src.app(op)? {
-            let [c] = src.vector(event.args)? else {
-                return Err(invalid("branch predicate"));
-            };
-            let cond = scope.value(b, *c)?;
-            let v = if let Destination::Row(v) = target.destination {
-                v.clone()
-            } else {
-                let &axes = src
-                    .physical
-                    .branch_destinations
-                    .get(&(op, site))
-                    .ok_or_else(|| invalid("branch shape"))?;
-                let mut dims = Vec::new();
-                for &axis in src.vector(axes)? {
-                    dims.push(if let ("ArmExtents", [yes, no]) = src.app(axis)? {
-                        let yes = scope.scalar_count(*yes)?;
-                        let no = scope.scalar_count(*no)?;
-                        let a = bindings.dimension(b, yes.clone())?;
-                        let z = bindings.dimension(b, no.clone())?;
-                        let live = b.push_inst(InstKind::select(z.device, a.device, cond), types::u32())?;
-                        Dimension::exact(super::max_capacity(yes, no), live.into())
-                    } else {
-                        bindings.dimension(b, scope.scalar_count(axis)?)?
-                    });
-                }
-                target.resolve(b, Shape::from_axes(dims)?, bindings, InitialContents::Zeroed)?
-            };
-            use crate::ssa::types::Terminator;
-            let (a, z, merge) = b.selection(cond)?;
-            for (block, region) in [(a, *yes), (z, *no)] {
-                b.switch_to_block(block)?;
-                self.fill_region(region, &mut scalars.clone(), b, &v, bindings)?;
-                b.terminate(Terminator::Branch {
-                    target: merge,
-                    args: vec![],
-                })?;
-            }
-            b.switch_to_block(merge)?;
-            return Ok(vec![v]);
-        }
         let element = target.element();
         let traversal = Traversal::prepare(src, op, src.physical.spaces.get(&op), &scope, b)?;
         let publications = traversal.publications;
@@ -1035,19 +1053,7 @@ impl TraversalLowering<'_, '_> {
                     if let Some(dest) = outputs.iter().find_map(|out| out.row_for_step(i)) {
                         let row = dest.row(b, index)?.ok_or_else(|| invalid("row destination"))?;
                         let (mut child, body) = values.bind_callback(src, b, f, args)?;
-                        let result = child.region_with(src, body, b, |scope, e, b| {
-                            self.region_event(
-                                body,
-                                scope,
-                                e,
-                                b,
-                                Some(Destination::Row(&row)),
-                                None,
-                                bindings,
-                                Some((&domain, index)),
-                            )
-                        })?;
-                        row.copy_from(b, result, child.arrays.get(&result))?;
+                        self.fill_region(body, &mut child, b, &row, bindings, Some((&domain, index)))?;
                         let data = row.data;
                         values.to_mut().arrays.insert(data, row);
                         return Ok(Some(data));
