@@ -83,6 +83,7 @@ fn check_publication_facts(fixture: &str) {
     for source in [
         program,
         include_str!("loop_parameters.egg"),
+        include_str!("scalar_safety.egg"),
         super::phases::CANDIDATES,
         super::phases::STORAGE,
         fixture,
@@ -109,6 +110,18 @@ fn schedule_fixture(source: &str) -> super::Program<super::Scheduled> {
     )
     .unwrap();
     schedule(placed).unwrap()
+}
+
+#[test]
+fn sinking_checks_execution_guards_and_discardability_independently() {
+    let program = concat!(
+        include_str!("schema.egg"),
+        include_str!("scalar_safety.egg"),
+        include_str!("loop_dependencies.egg"),
+        include_str!("loop_guarded.egg"),
+        include_str!("tests/guarded_loops.egg")
+    );
+    EGraph::default().parse_and_run_program(None, program).unwrap();
 }
 
 #[test]

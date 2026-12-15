@@ -375,6 +375,7 @@
 (rule ((= x (BinaryValue t op a b))) ((ScalarBinary x op a b)) :ruleset value-types)
 (rule ((ScalarBinary x op a b)) ((StrictScalarOperand x a) (StrictScalarOperand x b)) :ruleset value-types)
 (rule ((= x (ScalarCast t a))) ((StrictScalarOperand x a)) :ruleset value-types)
+(rule ((= x (UnaryValue t op a))) ((StrictScalarOperand x a)) :ruleset value-types)
 (rule ((= e (ScalarCast t a))) ((set (TypeOf e) t)) :ruleset value-types)
 (rule ((= e (I32 n))) ((set (TypeOf e) (TyI32))) :ruleset value-types)
 (rule ((= e (F32 bits))) ((set (TypeOf e) (TyF32))) :ruleset value-types)

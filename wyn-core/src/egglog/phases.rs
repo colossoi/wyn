@@ -10,6 +10,7 @@ use wyn_base::timing;
 
 pub(super) const SCHEMA: &str = concat!(
     include_str!("schema.egg"),
+    include_str!("scalar_safety.egg"),
     include_str!("collection_semantics.egg"),
     include_str!("loop_parameters.egg")
 );
@@ -66,9 +67,10 @@ pub fn optimize_with_policy(
                 "loop-candidates",
                 "loop-fusion",
                 "loop-revisit",
-                "guarded-loop-demand",
+                "guarded-loop-analysis",
                 "guarded-loop-check",
                 "guarded-loop-select",
+                "guarded-loop-apply",
             ],
         )
     })?;
@@ -127,7 +129,6 @@ pub fn place_with_cost_model(
 
 pub(super) const CANDIDATES: &str = concat!(
     include_str!("iteration_domains.egg"),
-    include_str!("scalar_safety.egg"),
     "(unstable-combined-ruleset scalar-planning publication-shapes scalar-safety)",
     include_str!("publication_shapes.egg"),
     include_str!("lane_independence.egg"),
