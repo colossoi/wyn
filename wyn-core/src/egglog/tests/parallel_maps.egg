@@ -1,5 +1,5 @@
 (let $t (TypeRef 0))
-(let $callback (RegionDef (set-empty) (set-empty) (I32 1)))
+(let $callback (RegionDef (set-empty) (set-empty) (I32 1) (set-empty)))
 (set (DefinitionBody (Sym 1)) $callback)
 (set (DefinitionBody (Sym 2)) $callback)
 (set (DefinitionBody (Sym 3)) $callback)

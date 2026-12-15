@@ -32,7 +32,7 @@ impl Frame<'_, '_> {
                 let r = self.operand(scope, b, *right)?;
                 Ok(b.push_inst(crate::ssa::types::InstKind::select(r, l, c), types::u32())?.into())
             }
-            ("CountCast", [ty, arg]) => {
+            ("ScalarCast", [ty, arg]) => {
                 let value = scope.value(self.src, *arg, b)?;
                 Ok(b.integer_cast(value, &self.src.ty(*ty)?)?)
             }

@@ -11,8 +11,8 @@ type TypedTerm = Term<ExplicitClosurePayload, ExplicitCapturesPayload>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CallbackSafety {
     Total,
-    /// A pure binary operation can fail after its total operands are evaluated.
-    MayTrap,
+    /// Keep the operation under the same predicate as its original evaluation.
+    Guarded,
     Unknown,
 }
 
@@ -56,7 +56,7 @@ impl<C: Payload, S: Payload> SafetyAnalysis<'_, C, S> {
                 if op.op.is_speculatable() {
                     Total
                 } else {
-                    MayTrap
+                    Guarded
                 }
             }
             TermKind::UnOp(_) => Total,
@@ -75,7 +75,7 @@ impl<C: Payload, S: Payload> SafetyAnalysis<'_, C, S> {
                         && args.len() == 2
                         && args.iter().all(|a| self.total_value(a, &bound))
                     {
-                        return MayTrap;
+                        return Guarded;
                     }
                 }
                 Unknown
@@ -98,6 +98,11 @@ impl<C: Payload, S: Payload> SafetyAnalysis<'_, C, S> {
                 else_branch,
             } => [cond, then_branch, else_branch].iter().all(|v| self.discardable(v)),
             TermKind::Copy(value) => self.discardable(value),
+            // An unused pure arithmetic result can disappear.
+            // This grants no permission to speculate a live operation.
+            TermKind::App { func, args } if matches!(func.kind, TermKind::BinOp(_) | TermKind::UnOp(_)) => {
+                args.iter().all(|arg| self.discardable(arg))
+            }
             // Normalization binds strict range computations before the map.
             TermKind::Soac(SoacOp::Map { lam, inputs, .. }) => {
                 inputs.iter().all(|a| match a {
@@ -220,7 +225,7 @@ mod tests {
         let mut safety = SafetyAnalysis::default();
         assert_eq!(safety.callback(&lambda(pair)), CallbackSafety::Total);
         assert_eq!(safety.callback(&lambda(mixed)), CallbackSafety::Unknown);
-        assert_eq!(safety.callback(&lambda(quotient)), CallbackSafety::MayTrap);
+        assert_eq!(safety.callback(&lambda(quotient)), CallbackSafety::Guarded);
         let identity = lambda(arg);
         let caller = lambda(call);
         safety.definitions.insert(helper, &identity);

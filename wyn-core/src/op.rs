@@ -60,18 +60,27 @@ pub enum BinaryOperator {
     ShiftRightLogical,
 }
 
+/// Sufficient conditions for evaluating a binary operation outside its original guard.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Speculation {
+    Always,
+    PositiveDivisor,
+    Guarded,
+}
+
 impl BinaryOperator {
-    /// Whether evaluating this operation outside its original control flow is safe.
     pub const fn is_speculatable(self) -> bool {
+        matches!(self.speculation(), Speculation::Always)
+    }
+
+    pub(crate) const fn speculation(self) -> Speculation {
         match self {
-            Self::Divide
-            | Self::Remainder
-            | Self::FloorDivide
-            | Self::FloorRemainder
-            | Self::Power
-            | Self::ShiftLeft
-            | Self::ShiftRight
-            | Self::ShiftRightLogical => false,
+            Self::Divide | Self::Remainder | Self::FloorDivide | Self::FloorRemainder => {
+                Speculation::PositiveDivisor
+            }
+            Self::Power | Self::ShiftLeft | Self::ShiftRight | Self::ShiftRightLogical => {
+                Speculation::Guarded
+            }
             Self::Add
             | Self::Subtract
             | Self::Multiply
@@ -85,7 +94,7 @@ impl BinaryOperator {
             | Self::LogicalOr
             | Self::BitwiseAnd
             | Self::BitwiseOr
-            | Self::BitwiseXor => true,
+            | Self::BitwiseXor => Speculation::Always,
         }
     }
 
@@ -266,6 +275,37 @@ impl<R> PureViewSource<R> {
 }
 
 impl<R, C> OpTag<R, C> {
+    /// May execute on a path where this operation was previously absent.
+    pub(crate) fn is_speculatable(&self) -> bool {
+        match self {
+            Self::BinOp(op) => op.is_speculatable(),
+            Self::Intrinsic { id, overload_idx } => {
+                crate::builtins::by_id(*id).is_speculatable(*overload_idx)
+            }
+            Self::Int(_)
+            | Self::Uint(_)
+            | Self::Float(_)
+            | Self::Bool(_)
+            | Self::Unit
+            | Self::UnaryOp(_)
+            | Self::Tuple
+            | Self::Vector
+            | Self::ArrayLit
+            | Self::Project { .. }
+            | Self::Materialize => true,
+            _ => false,
+        }
+    }
+
+    /// A dominating computation already evaluated these operands under its guard.
+    pub(crate) fn is_reusable(&self) -> bool {
+        match self {
+            Self::BinOp(_) => true,
+            Self::Intrinsic { id, overload_idx } => crate::builtins::by_id(*id).is_reusable(*overload_idx),
+            _ => self.is_speculatable(),
+        }
+    }
+
     /// Resource identity carried directly by this operator, excluding
     /// resource handles represented by ordinary operands.
     pub fn referenced_resource(&self) -> Option<&R> {

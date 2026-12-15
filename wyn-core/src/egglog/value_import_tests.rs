@@ -93,7 +93,7 @@ fn required_atomic_order_survives_erasure_of_the_value_dependency() {
             r#"
         (rewrite (Mul (TyI32) x (I32 0)) (I32 0) :ruleset scalar-folding)
         (run-schedule (saturate scalar-folding))
-        (check (= r (DefinitionBody (Sym 3))) (= r (RegionDef events orders (Result b 0)))
+        (check (= r (DefinitionBody (Sym 3))) (= r (RegionDef events orders (Result b 0) (set-empty)))
                (RunsLast r b) (MustPrecede a b) (set-contains orders (MustPrecede a b)))
     "#,
         )
@@ -344,4 +344,61 @@ fn imported_scalar_literals_keep_integer_limits_and_float_bits() {
         let value = ScalarScope::default().region(&src, term, &mut builder).unwrap();
         assert_eq!(value, ValueRef::Const(expected));
     }
+}
+
+#[test]
+fn protected_division_stays_in_the_taken_block() {
+    use crate::egglog::to_ssa::ScalarScope;
+    use crate::ssa::builder::FuncBuilder;
+    use crate::ssa::types::Terminator;
+    use egglog_engine::CommandOutput;
+
+    let mut graph = EGraph::default();
+    let output = graph
+        .parse_and_run_program(
+            None,
+            concat!(
+                include_str!("schema.egg"),
+                r#"
+        (let $guard-divisor (Param (Sym 1) (TyI32)))
+        (let $guard-quotient (BinaryValue (TyI32) (Binary "/") (I32 12) $guard-divisor))
+        (let $guard-value (Guard (Param (Sym 2) (TyBool)) $guard-quotient (I32 0)))
+        (extract (RegionDef (set-empty) (set-empty) $guard-value (set-empty)))
+        "#
+            ),
+        )
+        .unwrap();
+    let Some(CommandOutput::ExtractBest(dag, _, root)) = output.last() else {
+        panic!("expected guarded region");
+    };
+    let src = Decode {
+        dag,
+        spans: &Default::default(),
+        types: &Interner::new().into_arena(),
+        definitions: &Default::default(),
+        physical: &physical(&mut graph, dag, *root),
+    };
+    let mut b = FuncBuilder::new(vec![types::i32(), types::bool_type()], types::i32());
+    let mut scope = ScalarScope::new(
+        [
+            (SymbolId(1), b.get_param(0).into()),
+            (SymbolId(2), b.get_param(1).into()),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    scope.region(&src, *root, &mut b).unwrap();
+    let f = b.func();
+    let entry = &f.blocks[f.entry];
+    let Terminator::CondBranch {
+        then_target,
+        else_target,
+        ..
+    } = entry.term
+    else {
+        panic!("expected a real branch");
+    };
+    assert!(entry.insts.is_empty());
+    assert_eq!(f.blocks[then_target].insts.len(), 1);
+    assert!(f.blocks[else_target].insts.is_empty());
 }

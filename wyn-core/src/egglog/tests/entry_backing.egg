@@ -1,7 +1,7 @@
 (GeneratedStages)
 (let $t (TypeRef 0))
 (let $xs (Param (Sym 1) $t))
-(let $body (RegionDef (set-empty) (set-empty) $xs))
+(let $body (RegionDef (set-empty) (set-empty) $xs (set-empty)))
 (let $outs (vec-of (StorageOutput $t 0 9 (vec-empty))))
 (ProgramEntry (EntryDef "echo" (KernelBody "echo" (vec-empty) $outs $body)))
 (ProgramEntry (EntryDef "explicit" (KernelBody "explicit" (vec-empty) $outs $body)))

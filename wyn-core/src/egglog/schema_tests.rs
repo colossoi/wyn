@@ -112,15 +112,118 @@ fn schedule_fixture(source: &str) -> super::Program<super::Scheduled> {
 }
 
 #[test]
-#[ignore = "host width uploads can speculate division from an inactive branch"]
+fn certified_motion_preserves_nested_guards() {
+    let program = concat!(
+        include_str!("schema.egg"),
+        include_str!("scalar_safety.egg"),
+        include_str!("tests/certified_motion.egg")
+    );
+    EGraph::default().parse_and_run_program(None, program).unwrap();
+}
+
+#[test]
+fn repeated_ranges_require_a_nonempty_domain() {
+    for source in [
+        "entry f(xs:[]i32,p:i32) []i32 = map(|x| x+length(iota(12/p)),xs)",
+        "entry f(n:i32,p:i32) i32 = loop s=0 for _i<n do s+length(iota(12/p))",
+    ] {
+        let mut program = schedule_fixture(source);
+        super::phases::plan_baseline_storage(&mut program).unwrap();
+        program
+            .graph
+            .parse_and_run_program(
+                None,
+                r#"
+            (check (ComputeEntryRegion name r)
+                   (CheckRange r (Guard (BinaryValue (TyBool) (Binary ">") n (I32 0))
+                        (BinaryValue (TyI32) (Binary "/") (I32 12) divisor) (I32 0))))
+            (fail (check (ComputeEntryRegion name r) (CheckRange r (BinaryValue t (Binary "/") a b))))
+        "#,
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn callback_range_keeps_both_execution_guards() {
+    let mut program = schedule_fixture(
+        "entry f(xs:[]i32,flag:i32,p:i32) []i32 =
+            map(|x| x+(if flag>0 then length(iota(12/p)) else 0),xs)",
+    );
+    super::phases::plan_baseline_storage(&mut program).unwrap();
+    program
+        .graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (ComputeEntryRegion name r)
+               (CheckRange r (Guard (BinaryValue (TyBool) (Binary ">") n (I32 0))
+                  (Guard (BinaryValue (TyBool) (Binary ">") (Param flag t) (I32 0))
+                         (BinaryValue t (Binary "/") (I32 12) (Param p t)) (I32 0)) (I32 0))))
+    "#,
+        )
+        .unwrap();
+}
+
+#[test]
+fn lane_dependent_ranges_stay_in_the_callback() {
+    let mut program = schedule_fixture("entry f(xs:[]i32) []i32 = map(|x| x+length(iota(12/x)),xs)");
+    super::phases::plan_baseline_storage(&mut program).unwrap();
+    program
+        .graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (Certified body x (RangeSize scope)))
+        (fail (check (ComputeEntryRegion name r) (CheckRange r h)))
+    "#,
+        )
+        .unwrap();
+}
+
+#[test]
+fn host_counts_require_a_proof_before_speculation() {
+    let mut program = schedule_fixture("entry main(x:i32) i32=x");
+    program
+        .graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (let $arg (Param (Sym 50001) (TyI32)))
+        (HostParameter (Sym 50001))
+        (let $masked (BinaryValue (TyI32) (Binary "&") $arg (I32 7)))
+        (let $half (BinaryValue (TyI32) (Binary "/") $masked (I32 2)))
+        (let $unknown (BinaryValue (TyI32) (Binary "/") (I32 12) $arg))
+        (let $nested (Add (TyI32) $unknown (I32 1)))
+        (let $shift (BinaryValue (TyI32) (Binary "<<") $arg (I32 99)))
+        (let $cast (ScalarCast (TyI32) (F32 0)))
+        (CountOperand $half) (CountOperand $nested) (CountOperand $shift) (CountOperand $cast)
+        (run-schedule (saturate (seq value-types array-shapes scalar-planning integer-bounds)))
+        (check (= h (EntryCount $half)))
+        (check (= h (HostCount $nested)))
+        (fail (check (= h (EntryCount $nested))))
+        (check (= h (HostCount $shift)))
+        (fail (check (= h (EntryCount $shift))))
+        (check (= h (HostCount $cast)))
+        (fail (check (= h (EntryCount $cast))))
+    "#,
+        )
+        .unwrap();
+}
+
+#[test]
+fn unconditional_unsigned_range_uploads_its_width() {
+    let mut program = schedule_fixture("entry unsigned_range(n:u32) []u32=map(|i:u32|i+1u32,0u32..<n)");
+    super::phases::plan_baseline_storage(&mut program).unwrap();
+    program
+        .graph
+        .parse_and_run_program(None, "(check (= (HostSizedWidth h) (SelectedDomain op)))")
+        .unwrap();
+}
+
+#[test]
 fn inactive_branch_does_not_upload_an_unguarded_division() {
-    // With p == 0 only ys is evaluated. The allocation is guarded, but
-    // HostSizedWidth also uploads the quotient before entering the shader.
-    // Futhark's Internalise/Exps.hs certifies division with a nonzero assertion.
-    // Simplify/Engine.hs (protectIf, makeSafe) guards a hoisted assertion with
-    // !taken || divisor != 0 and makes the hoisted division safe. Operations
-    // without a safe form stay conditional. Either a guarded host expression
-    // or evaluating the width in the selected arm would work here.
+    // Uploads run unconditionally, even when only the other arm is taken.
     let mut program = schedule_fixture(
         "entry f(xs:[]i32,ys:[]i32,p:i32) i32 =
          let a = if p>0 then map(|x|x*x,iota(length(xs)/p)) else map(|y|y+1,ys)
@@ -133,6 +236,8 @@ fn inactive_branch_does_not_upload_an_unguarded_division() {
             None,
             r#"
         (check (BranchDestination (Choose a b) site))
+        (check (= (HostSizedWidth (Guard c (BinaryValue t (Binary "/") n (Param p tp)) (I32 0)))
+                  (SelectedDomain op)))
         (fail (check (= (HostSizedWidth (BinaryValue t (Binary "/") n (Param p tp)))
                         (SelectedDomain op))))
     "#,
@@ -171,7 +276,7 @@ fn mixed_conditional_selects_an_array_writer_and_an_independent_length() {
                (WitnessMember r m id arity site)
                (WitnessSelectedOp m (OperationId (Choose a b)))
                (= axes (BranchShape (Choose a b) site 0))
-               (= (If c (InputElement xs 0) (InputElement ys 0)) (vec-get axes 0)))
+               (= (Guard c (InputElement xs 0) (InputElement ys 0)) (vec-get axes 0)))
         (check (SelectedEntryResult "divided_width" r rv outs)
                (WitnessMember r m id arity site)
                (WitnessSelectedOp m (OperationId (Choose a b)))
@@ -395,7 +500,7 @@ fn row_loop_storage_is_selected_before_ssa() {
             r#"(check (SelectedEntryResult "{name}" entry rv outs)
             (WitnessMember entry m id arity site) (WitnessSelectedOp m (OperationId (Screma w xs steps states pubs)))
             (= (InvokeLane gate f args) (vec-get steps 0)) (ShapeCallbackBody f ps body)
-            (ActiveRegionMember body ev) (= ev (Eval (Ev n) op operands ts))
+            (ActiveRegionMember body ev) (= ev (Eval (Ev n) op operands ts (set-empty)))
             (WitnessMember root (LoopEventId ev) eid arity n) (MemoryBackedge n inner p current seed result 1)
             (= (MemoryLoop p pools initial merges views writers copies commits) (PhysicalLoopFor root n))
             (= merges (set-of (Merge current (SlotNumber 0) spare) (Merge spare (SlotNumber 1) current)))

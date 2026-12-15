@@ -12,7 +12,7 @@
 (relation IndependentCallback (Expr))
 (rule ((= f (Var sym ty)) (= true (LaneIndependent sym)))
       ((IndependentCallback f)) :ruleset lane-independence)
-(rule ((= f (Lambda t ps (RegionDef es ords value))) (= 0 (set-length es)))
+(rule ((= f (Lambda t ps (RegionDef es ords value proofs))) (= 0 (set-length es)))
       ((IndependentCallback f)) :ruleset lane-independence)
 (relation IndependentPrefix (LaneSteps i64))
 (rule ((= op (Screma w inputs steps states outputs)))

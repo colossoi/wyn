@@ -1,0 +1,71 @@
+(ruleset scalar-safety)
+; Import supplies operation policy. Only unconditional bounds can discharge
+; a precondition when moving an expression outside its original branch.
+(relation CanSpeculate (Expr))
+(rule ((= x (I32 i))) ((CanSpeculate x)) :ruleset scalar-safety)
+(rule ((= x (IntLit t i))) ((CanSpeculate x)) :ruleset scalar-safety)
+(rule ((= x (F32 i))) ((CanSpeculate x)) :ruleset scalar-safety)
+(rule ((= x (BoolLit v))) ((CanSpeculate x)) :ruleset scalar-safety)
+(rule ((= x (Param s t))) ((CanSpeculate x)) :ruleset scalar-safety)
+(rule ((= x (TupleProj t a i)) (CanSpeculate a)) ((CanSpeculate x)) :ruleset scalar-safety)
+(rule ((= x (BufferRows s stride))) ((CanSpeculate x)) :ruleset scalar-safety)
+(rule ((= x (CallerDimension s d dims stride))) ((CanSpeculate x)) :ruleset scalar-safety)
+(rule ((= x (ScalarCast t a)) (CanSpeculate a) (SpeculatableCast (TypeOf a) t))
+      ((CanSpeculate x)) :ruleset scalar-safety)
+(rule ((ScalarBinary x op a b) (SpeculatableBinary op) (CanSpeculate a) (CanSpeculate b))
+      ((CanSpeculate x)) :ruleset scalar-safety)
+(rule ((ScalarBinary x op a b) (NeedsPositiveDivisor op) (= (TyI32) (TypeOf x)))
+      ((BoundsDemand (GlobalBounds) b (WholeValue))) :ruleset scalar-safety)
+(rule ((ScalarBinary x op a b) (NeedsPositiveDivisor op) (= (TyI32) (TypeOf x))
+       (CanSpeculate a) (CanSpeculate b) (Bounds (GlobalBounds) b (WholeValue) lo hi) (> lo 0))
+      ((CanSpeculate x)) :ruleset scalar-safety)
+
+(rule ((= x (If c a b)) (CanSpeculate c) (CanSpeculate a) (CanSpeculate b))
+      ((CanSpeculate x)) :ruleset scalar-safety)
+
+; Certificates belong to a particular alternative. Discover the original
+; activation from the unmodified event or result, never from the operand alone.
+(relation Certified (Region Expr Certificate))
+(rule ((= r (RegionDef es os ret proofs)) (= proof (Requires x cert)) (set-contains proofs proof)
+       (= cert (RangeSize scope)) (= scope (RowSite r)))
+      ((Certified r x cert)) :ruleset scalar-safety)
+(rule ((ActiveRegionMember r event) (= event (Eval id op args ts certs))
+       (= cert (OnPath scope)) (set-contains certs cert) (= scope (RowSite r))
+       (= x (Result id i)))
+      ((Certified r x cert)) :ruleset scalar-safety)
+
+; Protect the expression in its own lexical vocabulary. At a call boundary
+; the caller must bind the entire guarded expression, including predicates.
+(datatype Motion (MoveScalar Region Expr Certificate Expr Expr))
+(relation MotionBinding (Motion))
+(relation ProtectedAt (Region Motion Expr))
+(rule ((MotionBinding request) (= request (MoveScalar source x cert value inactive))
+       (Certified source x cert) (CanSpeculate inactive) (= (TypeOf value) (TypeOf inactive)))
+      ((ProtectedAt source request value)) :ruleset scalar-safety)
+
+(relation Activation (Region Region Expr bool))
+(rule ((ActiveRegionMember r (Eval id (Choose a b) args ts certs))
+       (= pred (vec-get args 0)) (= (TyBool) (TypeOf pred)))
+      ((Activation r a pred true) (Activation r b pred false)) :ruleset scalar-safety)
+(rule ((Activation parent child c true) (ProtectedAt child request v)
+       (= request (MoveScalar source x cert value inactive)))
+      ((ProtectedAt parent request (Guard c v inactive))) :ruleset scalar-safety)
+(rule ((Activation parent child c false) (ProtectedAt child request v)
+       (= request (MoveScalar source x cert value inactive)))
+      ((ProtectedAt parent request (Guard c inactive v))) :ruleset scalar-safety)
+
+; A loop has a lexical parent. A callback supplies a separate binding and
+; iteration count for each invocation. Neither may be shared across calls.
+(relation CountedActivation (Region Region Expr))
+(relation CountedMotion (Region Motion Expr Expr))
+(rule ((ActiveRegionMember r (Eval id (ForRange acc idx body) args ts certs)))
+      ((CountedActivation r body (vec-get args 1))) :ruleset scalar-safety)
+(rule ((CountedActivation r body n) (ProtectedAt body request v))
+      ((CountedMotion r request n v)) :ruleset scalar-safety)
+(function ScalarZero (Type) Expr :no-merge)
+(set (ScalarZero (TyI32)) (I32 0))
+(set (ScalarZero (TyU32)) (IntLit (TyU32) "0"))
+(rule ((CountedMotion parent request n v) (= zero (ScalarZero (TypeOf n)))
+       (= request (MoveScalar source x cert value inactive)) (ProtectedAt source request value))
+      ((ProtectedAt parent request (Guard (BinaryValue (TyBool) (Binary ">") n zero) v inactive)))
+      :ruleset scalar-safety)

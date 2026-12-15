@@ -1,7 +1,7 @@
 (ruleset row-loop-allocations)
 (relation ScheduledDeviceLoop (i64 i64))
 (ruleset select-updates)
-(rule ((WitnessMember root event eid count n) (= event (LoopEventId (Eval (Ev n) op args ts))) (TerminalUpdate op n producer acc) (LoopBodyOf op binder body) (= rid (LoopRegionId body))
+(rule ((WitnessMember root event eid count n) (= event (LoopEventId (Eval (Ev n) op args ts certs))) (TerminalUpdate op n producer acc) (LoopBodyOf op binder body) (= rid (LoopRegionId body))
        (WitnessReturnedSlot rid id 0) (WitnessMember rid m id arity w) (WitnessSelectedOp m (OperationId producer)))
       ((set (BaselineLoopFor root n) (UpdateCarry acc))) :ruleset select-updates)
 ; The storage action assigns a block at the event. Whole-view aliases preserve it.
@@ -45,7 +45,7 @@
 (rule ((= plan (BaselineLoopFor root n)) (ArrayField n p seed back out arena) (= offset (ReturnedBlock n back)) (= dims (NextAxes n p rank))
        (= arena (LoopArena n leaf rank))) ((ResultView n back (ViewAt arena offset dims))) :ruleset row-loop-allocations)
 
-(rule ((WitnessMember root event eid count n) (= event (LoopEventId (Eval (Ev n) op args ts))) (LoopBodyOf op binder body))
+(rule ((WitnessMember root event eid count n) (= event (LoopEventId (Eval (Ev n) op args ts certs))) (LoopBodyOf op binder body))
       ((ScheduledDeviceLoop root n)) :ruleset row-loop-allocations)
 
 (rule ((MemoryBackedge n body p incoming seed back rank) (= bounds (BoundPrefix (Result (Ev n) 0) rank)))

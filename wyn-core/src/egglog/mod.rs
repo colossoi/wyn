@@ -1,11 +1,34 @@
 //! The mid-end owns the egglog graph from TLC import through SSA extraction.
 use crate::host::GraphicsInvocation;
 use crate::interface::DrawBufferOperand;
+use crate::op::BinaryOperator;
 use crate::ssa::builder::BuilderError;
 use crate::types::TypeName;
 use crate::{LookupMap, SymbolId};
 use egglog_engine::EGraph;
 use wyn_base::timing;
+
+// Host capabilities and their WHL spellings, shared by import and emission.
+const HOST_BINARY: &[(BinaryOperator, &str)] = &[
+    (BinaryOperator::Add, "add"),
+    (BinaryOperator::Subtract, "sub"),
+    (BinaryOperator::Multiply, "mul"),
+    (BinaryOperator::Divide, "div"),
+    (BinaryOperator::Remainder, "rem"),
+    (BinaryOperator::Equal, "eq"),
+    (BinaryOperator::NotEqual, "ne"),
+    (BinaryOperator::Less, "lt"),
+    (BinaryOperator::LessEqual, "le"),
+    (BinaryOperator::Greater, "gt"),
+    (BinaryOperator::GreaterEqual, "ge"),
+    (BinaryOperator::BitwiseAnd, "and"),
+    (BinaryOperator::LogicalAnd, "and"),
+    (BinaryOperator::BitwiseOr, "or"),
+    (BinaryOperator::LogicalOr, "or"),
+    (BinaryOperator::BitwiseXor, "xor"),
+    (BinaryOperator::ShiftLeft, "shl"),
+    (BinaryOperator::ShiftRight, "shr"),
+];
 
 pub mod cost;
 mod extract;

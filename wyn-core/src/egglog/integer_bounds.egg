@@ -1,8 +1,4 @@
 ; Loop assumptions are local to the body and to one simultaneous candidate.
-(datatype BoundsContext (GlobalBounds) (WhileBounds EventId i64))
-(datatype BoundsProjection (WholeValue) (TupleField i64))
-(relation BoundsDemand (BoundsContext Expr BoundsProjection))
-(relation Bounds (BoundsContext Expr BoundsProjection i64 i64))
 (relation LessThan (BoundsContext Expr Expr))
 (ruleset integer-bounds)
 
@@ -24,8 +20,8 @@
 (rule ((BoundsDemand ctx value field) (= value (If cond yes no)))
       ((BoundsBranches ctx value field yes no)) :ruleset integer-bounds)
 (rule ((BoundsDemand ctx value field) (= value (Result id 0))
-       (= event (Eval id (Choose yes no) args types)) (ActiveRegionMember region event)
-       (= yes (RegionDef ye yo y)) (= no (RegionDef ne no-order n)))
+       (= event (Eval id (Choose yes no) args types certs)) (ActiveRegionMember region event)
+       (= yes (RegionDef ye yo y proofs)) (= no (RegionDef ne no-order n proofs1)))
       ((BoundsBranches ctx value field y n)) :ruleset integer-bounds)
 (rule ((BoundsBranches ctx value field yes no))
       ((BoundsDemand ctx yes field) (BoundsDemand ctx no field)) :ruleset integer-bounds)
@@ -57,7 +53,7 @@
        (= midpoint (Add (TyI32) x (Result div 0))) (LessThan ctx x y)
        (Bounds ctx x (WholeValue) lo xh) (Bounds ctx y (WholeValue) yl hi)
        (<= lo hi) (<= (- hi lo) 2147483647)
-       (= event (Eval div (ApplyBinary (Binary "/")) args types)) (ActiveRegionMember region event)
+       (= event (Eval div (ApplyBinary (Binary "/")) args types certs)) (ActiveRegionMember region event)
        (= 2 (vec-length args)) (= (TyI32) (vec-get types 0))
        (= (Sub (TyI32) y x) (vec-get args 0))
        (= (I32 divisor) (vec-get args 1)) (> divisor 0))

@@ -37,7 +37,7 @@ pub(super) fn count(
             u32::try_from(src.number(*n)?.max(0)).map_err(|_| invalid("dimension"))?,
         ));
     }
-    if let ("If", [c, a, b]) = src.app(term)? {
+    if let ("Guard" | "If", [c, a, b]) = src.app(term)? {
         let yes = count(src, params, inputs, *a)?;
         let no = count(src, params, inputs, *b)?;
         if yes == no {

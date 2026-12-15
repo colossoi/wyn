@@ -25,7 +25,7 @@
 ; Connect the memory rewrite to precisely the loop, body result and writers
 ; present in the selected serial schedule.
 (ruleset loop-memory)
-(rule ((ScheduledLoop root site op initial r) (= ev (Eval (Ev site) op args ts)) (= initial (vec-get args 0))
+(rule ((ScheduledLoop root site op initial r) (= ev (Eval (Ev site) op args ts certs)) (= initial (vec-get args 0))
        (= op (ForRange binder index body)) (= (I32 trips) (vec-get args 1)) (<= trips 0))
       ((set (BaselineLoopFor root site) (ReturnSeed))) :ruleset loop-memory)
 
@@ -70,7 +70,7 @@
 (ruleset fixed-loop-axes)
 (rule ((SelectedArrayField site p seed back out leaf rank) (= n (ArrayDimension back d)) (= n (I32 k))
        (>= k 0) (< d rank))
-      ((set (NextAxis site p d) (CountCast (TyU32) n))) :ruleset fixed-loop-axes)
+      ((set (NextAxis site p d) (ScalarCast (TyU32) n))) :ruleset fixed-loop-axes)
 (function NextAxes (i64 Expr i64) Exprs :no-merge)
 ; Compatible views use the same binding. Each backedge returns the block of
 ; its value, including when several fields return exactly the same value.
@@ -118,7 +118,7 @@
 (rule ((EntryView site src) (AvailableShape site src rank) (= prefix (AxisOperands src d)) (< d rank))
       ((set (BoundOrigins site (AxisLength src d)) (set-of (ViewAxisCapacity src d)))
        (set (BoundOrigins site (ViewCellsCapacity src)) (set-of (ViewCellsCapacity src)))) :ruleset loop-bounds)
-(rule ((= axis (NextAxis site p d)) (= axis (CountCast (TyU32) n)))
+(rule ((= axis (NextAxis site p d)) (= axis (ScalarCast (TyU32) n)))
       ((set (BoundOrigins site axis) (set-of n))) :ruleset loop-bounds)
 (rule ((= axis (NextAxis site p d)) (= xs (BoundOrigins site axis)))
       ((set (BoundOrigins site (AxisLength p d)) xs)) :ruleset loop-bounds)

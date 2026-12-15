@@ -3,7 +3,6 @@
 //! dominating operands need no speculation proof.
 
 use super::ir::{InstPlacement, Substitutions};
-use super::optimize::is_speculatable;
 use super::types::{BlockId, ControlHeader, FuncBody, InstId, InstKind, Terminator, ValueId, ValueRef};
 use crate::builtins::{by_id, lowering::BuiltinLowering, select};
 use crate::op::OpTag;
@@ -200,16 +199,16 @@ fn candidate(body: &FuncBody, header: BlockId, budget: usize) -> Option<Candidat
 
 fn cheap_cost(body: &FuncBody, instruction: InstId) -> Option<usize> {
     let node = &body.inner.insts[instruction];
-    if node.required || !is_speculatable(&node.data) {
+    let InstKind::Op { tag, operands } = &node.data else {
+        return None;
+    };
+    if node.required || !tag.is_speculatable() {
         return None;
     }
     let ty = body.get_value_type(node.result?);
     if !select::supported_type(ty) {
         return None;
     }
-    let InstKind::Op { tag, operands } = &node.data else {
-        return None;
-    };
     if !operands.iter().all(|&value| select::supported_type(&body.value_ref_type(value))) {
         return None;
     }

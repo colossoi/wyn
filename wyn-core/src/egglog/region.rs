@@ -29,10 +29,41 @@ fn set(dag: &TermDag, id: TermId) -> Result<&[TermId], OptimizeError> {
 }
 
 fn region_parts(dag: &TermDag, id: TermId) -> Result<(&[TermId], &[TermId], TermId), OptimizeError> {
-    let ("RegionDef", [events, orders, result]) = app(dag, id)? else {
+    let ("RegionDef", [events, orders, result, _]) = app(dag, id)? else {
         return Err(invalid("region"));
     };
     Ok((set(dag, *events)?, set(dag, *orders)?, *result))
+}
+
+/// Verify the selected alternative, even when no motion was requested.
+/// A replacement body must inherit the original activation or discharge its proofs.
+pub(super) fn validate_scope(
+    dag: &TermDag,
+    region: TermId,
+    site: Option<TermId>,
+) -> Result<(), OptimizeError> {
+    let ("RegionDef", &[events, _, _, proofs]) = app(dag, region)? else {
+        return Err(invalid("region"));
+    };
+    for &proof in set(dag, proofs)? {
+        let ("Requires", &[_, cert]) = app(dag, proof)? else {
+            return Err(invalid("certified result"));
+        };
+        if !matches!(app(dag, cert)?, ("RangeSize", &[scope]) if Some(scope) == site) {
+            return Err(invalid("result certificate from the selected region"));
+        }
+    }
+    for &event in set(dag, events)? {
+        let ("Eval", &[_, _, _, _, certs]) = app(dag, event)? else {
+            return Err(invalid("region member"));
+        };
+        for &cert in set(dag, certs)? {
+            if !matches!(app(dag, cert)?, ("OnPath", &[scope]) if Some(scope) == site) {
+                return Err(invalid("event certificate from the selected region"));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl<'a> Decode<'a> {
@@ -125,7 +156,7 @@ fn record_regions(
         let mut sites = BTreeSet::new();
         let mut events = Vec::with_capacity(members.len());
         for &member in members {
-            let ("Eval", &[id, op, args, types]) = app(dag, member)? else {
+            let ("Eval", &[id, op, args, types, certs]) = app(dag, member)? else {
                 return Err(invalid("region member"));
             };
             if !sites.insert(db.base_to_value(id as i64)) {
@@ -143,7 +174,7 @@ fn record_regions(
             )?;
             if recorded_members.insert(member) {
                 db.add("WitnessSelectedOp", (member as i64, op as i64))?;
-                record_reads(db, dag, member, &[op, args], &mut work)?;
+                record_reads(db, dag, member, &[op, args, certs], &mut work)?;
             }
             events.push(Event { id, op, args, types });
         }
@@ -170,7 +201,7 @@ fn record_regions(
                 (region as i64, *id as i64, number(dag, *slot)?),
             )?;
         }
-        record_reads(db, dag, region, &[result], &mut work)?;
+        record_reads(db, dag, region, &[result, args[3]], &mut work)?;
         schedules.insert(
             region,
             Schedule {

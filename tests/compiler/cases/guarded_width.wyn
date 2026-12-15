@@ -1,0 +1,28 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["spirv", "wgsl"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = [":source-name \"guarded\"", ":source-name \"independent\"", "wyn-i32-checked-size", "wyn-i32-and"]
+
+entry guarded(xs:[]i32,ys:[]i32,p:i32) i32 =
+  let a = if p>0 then map(|x|x*x,iota(length(xs)/p)) else map(|y|y+1,ys)
+  in length(a)+a[0]
+
+entry independent(xs:[]i32,ys:[]i32,p:i32,flag:i32) i32 =
+  let a = if flag>0 then map(|x|x*x,iota(length(xs)/p)) else map(|y|y+1,ys)
+  in length(a)+a[0]
+
+entry masked(n:i32,p:i32,flag:i32) []i32 =
+  if flag>0 then map(|i|i+1,iota((n & 7)/p)) else map(|i|i+9,iota(n & 3))
+
+entry nested(n:i32,p:i32,q:i32,flag:i32) []i32 =
+  if flag>0 then
+    (if n/p>0 then map(|i|i+1,iota(n/q)) else map(|i|i+2,iota(2)))
+  else map(|i|i+3,iota(3))
+
+entry lane_range(xs:[]i32,p:i32) []i32 =
+  map(|x| x+length(iota(12/p)),xs)
+
+entry repeated_range(n:i32,p:i32) i32 =
+  loop s=0 for _i<n do s+length(iota(12/p))

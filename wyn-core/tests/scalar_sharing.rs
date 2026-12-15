@@ -367,7 +367,10 @@ fn batched_scalar_extraction_keeps_entry_contexts_distinct() {
 #[test]
 fn dominating_total_expressions_share_one_evaluation() {
     assert_case_operations(
-        &["entry main(xs:[]i32) i32=let x=xs[0] in (x+1)*(x+1)"],
+        &[
+            "entry main(xs:[]i32) i32=let x=xs[0] in (x+1)*(x+1)",
+            "entry main(xs:[]i32) (i32,i32)=let x=xs[0] in (x+1,(x+1)*x)",
+        ],
         &[OpTag::BinOp(BinaryOperator::Add)],
         1,
     );

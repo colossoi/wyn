@@ -191,6 +191,20 @@ impl Shape {
     ) -> Result<Self, OptimizeError> {
         Self::from_axes(self.axes.into_iter().enumerate().map(|(i, d)| f(i, d)).collect::<Result<_, _>>()?)
     }
+    pub(super) fn set_bounds(
+        &mut self,
+        bounds: &[TermId],
+        count: impl Fn(TermId) -> Result<ScalarExpr, OptimizeError>,
+    ) -> Result<(), OptimizeError> {
+        if self.rank() != bounds.len() {
+            return Err(invalid("allocation bound rank"));
+        }
+        for (axis, &bound) in self.axes.iter_mut().zip(bounds) {
+            axis.capacity = Some(count(bound)?);
+        }
+        Ok(())
+    }
+
     pub(super) fn with_cell_bound(mut self, bound: ScalarExpr) -> Self {
         self.cell_bound = Some(bound);
         self

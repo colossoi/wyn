@@ -9,7 +9,7 @@
 (relation DemandedTextureValue (Expr))
 (relation DiscardTextureRead (EventId))
 
-(rule ((= event (Eval id (Call (Builtin ty builtin overload)) args types))
+(rule ((= event (Eval id (Call (Builtin ty builtin overload)) args types certs))
        (TextureLoadBuiltin builtin) (= 1 (vec-length types)))
       ((HasTextureReads) (set (TextureReadNeeded id) false)) :ruleset texture-read-candidates)
 
@@ -26,7 +26,7 @@
       ((TextureReadValue parent)) :ruleset texture-read-demand)
 (rule ((TextureReadValue base) (= value (TupleProj t base i)))
       ((TextureReadValue value)) :ruleset texture-read-demand)
-(rule ((TextureReadValue value) (= region (RegionDef events orders value)))
+(rule ((TextureReadValue value) (= region (RegionDef events orders value proofs)))
       ((DemandedTextureValue value)) :ruleset texture-read-demand)
 (rule ((TextureReadValue value) (LoopEventInput id i value))
       ((DemandedTextureValue value)) :ruleset texture-read-demand)

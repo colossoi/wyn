@@ -1,4 +1,5 @@
 use super::*;
+use crate::op::BinaryOperator;
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::eliminate_dead_pure_instructions;
 use crate::ssa::ir::LoopScopes;

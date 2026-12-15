@@ -6,28 +6,6 @@ use crate::SymbolId;
 
 type Scalar = (ScalarExpr, ScalarType);
 
-pub(super) fn binary_name(op: BinaryOperator) -> Result<&'static str, OptimizeError> {
-    Ok(match op {
-        BinaryOperator::Add => "add",
-        BinaryOperator::Subtract => "sub",
-        BinaryOperator::Multiply => "mul",
-        BinaryOperator::Divide => "div",
-        BinaryOperator::Remainder => "rem",
-        BinaryOperator::Equal => "eq",
-        BinaryOperator::NotEqual => "ne",
-        BinaryOperator::Less => "lt",
-        BinaryOperator::LessEqual => "le",
-        BinaryOperator::Greater => "gt",
-        BinaryOperator::GreaterEqual => "ge",
-        BinaryOperator::BitwiseAnd | BinaryOperator::LogicalAnd => "and",
-        BinaryOperator::BitwiseOr | BinaryOperator::LogicalOr => "or",
-        BinaryOperator::BitwiseXor => "xor",
-        BinaryOperator::ShiftLeft => "shl",
-        BinaryOperator::ShiftRight => "shr",
-        _ => return Err(invalid("host scalar arithmetic")),
-    })
-}
-
 pub(super) fn lower(
     src: &Decode<'_>,
     events: &[Event],
@@ -186,7 +164,7 @@ impl Region<'_, '_> {
                 let ty = extent::scalar(&src.ty(*ty)?)?;
                 Ok((self.intrinsic(src.usize(*id)?, src.vector(*args)?, ty)?, ty))
             }
-            ("If", [cond, yes, no]) => {
+            ("Guard" | "If", [cond, yes, no]) => {
                 let (yes, ty) = self.value(*yes)?;
                 Ok((
                     ScalarExpr::If {
@@ -197,7 +175,7 @@ impl Region<'_, '_> {
                     ty,
                 ))
             }
-            ("CountCast", [ty, x]) => {
+            ("ScalarCast", [ty, x]) => {
                 let ty = extent::scalar(&src.ty(*ty)?)?;
                 Ok((convert(self.value(*x)?, ty)?, ty))
             }
@@ -216,7 +194,11 @@ impl Region<'_, '_> {
         let (left, ty) = self.value(left)?;
         let right = self.value(right)?.0;
         let result_type = binary_result_type(op, ty);
-        Ok((apply(binary_name(op)?, ty, vec![left, right]), result_type))
+        let &(_, name) = crate::egglog::HOST_BINARY
+            .iter()
+            .find(|(candidate, _)| *candidate == op)
+            .ok_or_else(|| invalid("host scalar arithmetic"))?;
+        Ok((apply(name, ty, vec![left, right]), result_type))
     }
 }
 

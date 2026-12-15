@@ -12,7 +12,7 @@
 (OutputArray 2 $op 0 $dynamic)
 (CollectionRank $dynamic 2)
 (DynamicCollectionAxis $dynamic 1)
-(run-schedule (saturate (seq publication-shapes execution-candidates)))
+(run-schedule (saturate (seq scalar-planning execution-candidates)))
 (check (= (ScratchWords $op 1 0) 72))
 (fail (check (= (ScratchWords $op 2 0) 6)))
 
@@ -31,5 +31,5 @@
 (let $caller (CallerDimension $sym 1 (vec-of -1 -1) 4))
 (set (InputAxis $sym 1) $caller)
 (CountOperand $inner)
-(run-schedule (saturate (seq array-shapes publication-shapes execution-candidates)))
+(run-schedule (saturate (seq array-shapes scalar-planning execution-candidates)))
 (check (= (HostCount $inner) $caller))

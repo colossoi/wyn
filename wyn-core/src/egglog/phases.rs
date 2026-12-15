@@ -127,6 +127,8 @@ pub fn place_with_cost_model(
 
 pub(super) const CANDIDATES: &str = concat!(
     include_str!("iteration_domains.egg"),
+    include_str!("scalar_safety.egg"),
+    "(unstable-combined-ruleset scalar-planning publication-shapes scalar-safety)",
     include_str!("publication_shapes.egg"),
     include_str!("lane_independence.egg"),
     include_str!("execution_candidates.egg")
@@ -153,9 +155,9 @@ pub fn schedule_with_cost_model(
     }
     populate_fixed_storage(&mut program)?;
     program.graph.parse_and_run_program(None, "(run-schedule (saturate select-iteration) destination-boundaries
-                       (saturate (seq value-types collection-semantics row-shapes array-shapes publication-shapes))
-                       (saturate ranked-domains) (saturate publication-shapes)
-                       (saturate (seq axis-bounds publication-shapes integer-bounds)) (saturate branch-uses) (saturate execution-candidates)
+                       (saturate (seq value-types collection-semantics row-shapes array-shapes scalar-planning))
+                       (saturate ranked-domains) (saturate scalar-planning)
+                       (saturate (seq value-types axis-bounds scalar-planning integer-bounds)) (saturate branch-uses) (saturate execution-candidates)
                        (saturate callback-independence) (saturate (seq lane-independence integer-bounds)))")?;
     let selected = timing::time("egglog / select schedule", || {
         extract::select_schedule(&mut program.graph, costs.resident_workgroups)

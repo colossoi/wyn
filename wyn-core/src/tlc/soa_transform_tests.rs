@@ -736,7 +736,7 @@ fn branch_and_loop_copies_stay_in_their_lexical_bodies() {
 }
 
 #[test]
-fn shape_queries_bypass_total_maps_but_preserve_strict_and_live_uses() {
+fn shape_queries_drop_unused_arithmetic_but_preserve_live_uses() {
     for (ty, expr, expected) in [
         ("i32", "length(map(|x|x*x, xs))", 0),
         ("[]i32", "empty_like(map(|x|x+1, map(|x|x*x, xs)))", 0),
@@ -746,7 +746,7 @@ fn shape_queries_bypass_total_maps_but_preserve_strict_and_live_uses() {
             0,
         ),
         ("i32", "length(map2(|x,y|x*y,xs,xs))", 0),
-        ("i32", "length(map(|x|100/x, xs))", 1),
+        ("i32", "length(map(|x|100/x, xs))", 0),
         ("(i32,[]i32)", "let a=map(|x|x*x,xs) in (length(a),a)", 1),
     ] {
         let entry = normalized_entry(&format!("entry main(xs:[]i32) {ty} = {expr}"));

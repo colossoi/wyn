@@ -876,7 +876,7 @@ impl TraversalLowering<'_, '_> {
                 _ => None,
             });
         }
-        scalars.choose(src, event, b, |arm, region, b, arity| {
+        let results = scalars.choose(src, event, b, |arm, region, b, arity| {
             let mut direct = vec![false; targets.len()];
             let mut values = arm.region_with(src, region, b, arity, |scope, e, b| {
                 let w = event_number(src.dag, e.id)?;
@@ -912,6 +912,23 @@ impl TraversalLowering<'_, '_> {
                 arm.arrays.insert(view.data, view);
             }
             Ok(values)
+        })?;
+        // The merge supplies live lengths. The common block's capacity comes
+        // from the guarded plan, even when one arm has no eager host bound.
+        for (&i, &axes) in fields.into_iter().flatten() {
+            let view = results
+                .get(i)
+                .and_then(|v| scalars.arrays.get_mut(v))
+                .ok_or_else(|| invalid("branch result view"))?;
+            self.bind_bounds(&mut view.shape, axes)?;
+        }
+        Ok(results)
+    }
+
+    fn bind_bounds(&self, shape: &mut Shape, axes: TermId) -> Result<(), OptimizeError> {
+        let bounds = self.src.vector(axes)?;
+        shape.set_bounds(bounds, |n| {
+            super::extent::count(self.src, self.params, self.inputs, n)
         })
     }
 
@@ -1857,20 +1874,14 @@ impl TraversalLowering<'_, '_> {
             return self.allocated_shape(scalars, b, *array, None, bindings);
         }
         if let ("LiveWithBounds", [bounds]) = src.app(source)? {
-            let bounds = src.vector(*bounds)?;
             let value = match value {
                 Some(v) => v,
                 None => scalars.value(src, operand, b)?,
             };
-            let shape = Shape::operand(src, scalars, b, operand, value)?
+            let mut shape = Shape::operand(src, scalars, b, operand, value)?
                 .ok_or_else(|| invalid("live allocation shape"))?;
-            if shape.rank() != bounds.len() {
-                return Err(invalid("allocation bound rank"));
-            }
-            return shape.map_axes(|axis, mut d| {
-                d.capacity = Some(super::extent::count(src, params, inputs, bounds[axis])?);
-                Ok(d)
-            });
+            self.bind_bounds(&mut shape, *bounds)?;
+            return Ok(shape);
         }
         Shape::bind_axes(src, scalars, b, (operand, source), value, |b, _, host| {
             let n = host.ok_or_else(|| invalid("host allocation extent"))?;

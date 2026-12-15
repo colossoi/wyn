@@ -15,7 +15,7 @@
 
 (ruleset collection-semantics)
 (relation CollectionLength (Expr Expr))
-(rule ((= ev (Eval id (Call (Builtin ty builtin ov)) args types)) (LengthBuiltin builtin)
+(rule ((= ev (Eval id (Call (Builtin ty builtin ov)) args types certs)) (LengthBuiltin builtin)
        (= array (vec-get args 0)))
       ((CollectionLength (Result id 0) array)) :ruleset collection-semantics)
 (rule ((= value (Intrinsic ty builtin ov args)) (LengthBuiltin builtin) (= array (vec-get args 0)))

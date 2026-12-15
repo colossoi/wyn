@@ -12,7 +12,7 @@ use crate::interface::lowering::{entry_output_arity, AUTO_STORAGE_SET};
 use crate::interface::{
     Attribute, DrawBufferOperand, EntryKind, EntryParamBindingKind, GraphicsStageGroup, IoDecoration,
 };
-use crate::op::BinaryOperator;
+use crate::op::{BinaryOperator, Speculation};
 use crate::ssa::layout::{std430_type_layout, storage_value_type};
 use crate::tlc::callback_safety::{CallbackSafety, SafetyAnalysis};
 use crate::tlc::data::{ExplicitCapturesPayload, ExplicitClosurePayload, PinnedEntry};
@@ -211,12 +211,9 @@ impl Import<'_, '_, '_> {
         let mut last_symbol = None;
 
         for builtin in catalog().defs() {
-            if builtin.raw.purity == crate::builtins::Purity::Pure {
-                for (overload, info) in builtin.overloads().iter().enumerate() {
-                    if info.lowering.is_reusable() && !info.lowering.is_speculatable() {
-                        self.sink
-                            .add("ReusableBuiltin", (builtin.id.as_index() as i64, overload as i64))?;
-                    }
+            for overload in 0..builtin.overloads().len() {
+                if builtin.is_reusable(overload) && !builtin.is_speculatable(overload) {
+                    self.sink.add("ReusableBuiltin", (builtin.id.as_index() as i64, overload as i64))?;
                 }
             }
         }
@@ -235,6 +232,16 @@ impl Import<'_, '_, '_> {
         for builtin in [known.array_with, known.array_with_in_place, known.empty_like] {
             self.sink.add("CopiesExtentBuiltin", builtin.as_index() as i64)?;
         }
+        for &(op, _) in super::HOST_BINARY {
+            let binary = self.sink.add("Binary", op.symbol())?;
+            self.sink.add("HostBinary", binary)?;
+            let fact = match op.speculation() {
+                Speculation::Always => "SpeculatableBinary",
+                Speculation::PositiveDivisor => "NeedsPositiveDivisor",
+                Speculation::Guarded => continue,
+            };
+            self.sink.add(fact, binary)?;
+        }
         let host_types = [
             TypeName::Bool,
             TypeName::Int(32),
@@ -246,6 +253,12 @@ impl Import<'_, '_, '_> {
                 if let Some(id) = catalog().conversion(to, from) {
                     if *to != TypeName::Bool {
                         self.sink.add("ShapeCastBuiltin", id.as_index() as i64)?;
+                        let def = by_id(id);
+                        if (0..def.overloads().len()).all(|i| def.is_speculatable(i)) {
+                            let source = self.ty(&Type::Constructed(from.clone(), vec![]))?;
+                            let target = self.ty(&Type::Constructed(to.clone(), vec![]))?;
+                            self.sink.add("SpeculatableCast", (source, target))?;
+                        }
                     }
                 }
             }
@@ -766,8 +779,9 @@ impl Import<'_, '_, '_> {
                 self.locals.remove(sym);
             }
             let lambda = self.sink.add("Lambda", (ty, binders, full.value))?;
+            let wrapper = self.open_region();
             full = self.finish_region(
-                OpenRegion::default(),
+                wrapper,
                 Operand {
                     value: lambda,
                     latest: None,
@@ -793,14 +807,19 @@ impl Import<'_, '_, '_> {
         Ok(self.sink.add("Sym", i64::from(sym.0))?)
     }
 
+    fn open_region(&mut self) -> OpenRegion {
+        // Reserve the activation before importing any nested bodies.
+        let first_id = self.next_event;
+        self.next_event += 1;
+        OpenRegion {
+            first_id,
+            ..OpenRegion::default()
+        }
+    }
+
     fn scoped(&mut self, term: &TlcTerm) -> Result<(OpenRegion, Operand), OptimizeError> {
-        let parent = mem::replace(
-            &mut self.region,
-            OpenRegion {
-                first_id: self.next_event,
-                ..OpenRegion::default()
-            },
-        );
+        let child = self.open_region();
+        let parent = mem::replace(&mut self.region, child);
         let result = self.term(term);
         let child = mem::replace(&mut self.region, parent);
         self.capture(child.capture);
@@ -824,12 +843,17 @@ impl Import<'_, '_, '_> {
             data: child.orders,
             do_rebuild: true,
         });
-        let region = self.sink.add("RegionDef", (events, orders, result.value))?;
+        let row = self.sink.add("Ev", child.first_id)?;
+        let mut data = BTreeSet::new();
         for n in child.ranges {
-            self.sink.add("RangeExtent", (region, n))?;
+            let cert = self.sink.add("RangeSize", row)?;
+            data.insert(self.sink.add("Requires", (n, cert))?);
         }
-        let row = self.sink.add("Ev", self.next_event)?;
-        self.next_event += 1;
+        let proofs = self.sink.container_to_value(SetContainer {
+            data,
+            do_rebuild: true,
+        });
+        let region = self.sink.add("RegionDef", (events, orders, result.value, proofs))?;
         self.sink.set("RowSite", region, row)?;
         for event in child.events {
             self.sink.add("RegionMember", (region, event))?;
@@ -871,15 +895,42 @@ impl Import<'_, '_, '_> {
         result_ty: &Type,
         span: Span,
     ) -> Result<Operand, OptimizeError> {
+        self.bind_event(op, args, result_ty, span, None)
+    }
+
+    fn path_certificate(&mut self) -> Result<Value, OptimizeError> {
+        let scope = self.sink.add("Ev", self.region.first_id)?;
+        Ok(self.sink.add("OnPath", scope)?)
+    }
+
+    fn guarded_event(
+        &mut self,
+        op: Value,
+        args: Value,
+        result_ty: &Type,
+        span: Span,
+    ) -> Result<Operand, OptimizeError> {
+        let cert = self.path_certificate()?;
+        self.bind_event(op, args, result_ty, span, Some(cert))
+    }
+
+    fn bind_event(
+        &mut self,
+        op: Value,
+        args: Value,
+        result_ty: &Type,
+        span: Span,
+        cert: Option<Value>,
+    ) -> Result<Operand, OptimizeError> {
         if *result_ty == types::unit() {
             let types = self.vector(vec![]);
-            self.emit_event(op, args, types, span)?;
+            self.emit_event(op, args, types, span, cert)?;
             let value = self.sink.add("UnitLit", RawValues(vec![]))?;
             return Ok(Operand { value, latest: None });
         }
         let ty = self.ty(result_ty)?;
         let types = self.vector(vec![ty]);
-        let (n, id) = self.emit_event(op, args, types, span)?;
+        let (n, id) = self.emit_event(op, args, types, span, cert)?;
         Ok(Operand {
             value: self.sink.add("Result", (id, 0_i64))?,
             latest: Some(n),
@@ -892,11 +943,16 @@ impl Import<'_, '_, '_> {
         args: Value,
         types: Value,
         span: Span,
+        cert: Option<Value>,
     ) -> Result<(i64, Value), OptimizeError> {
         let n = self.next_event;
         self.next_event += 1;
         let id = self.sink.add("Ev", n)?;
-        let event = self.sink.add("Eval", (id, op, args, types))?;
+        let certs = self.sink.container_to_value(SetContainer {
+            data: cert.into_iter().collect(),
+            do_rebuild: true,
+        });
+        let event = self.sink.add("Eval", (id, op, args, types, certs))?;
         if let Some(span) = self.source_span(span)? {
             self.sink.set("EventSpan", id, span)?;
         }
@@ -938,7 +994,7 @@ impl Import<'_, '_, '_> {
         let value = self.term(term)?.value;
         match self.safety.callback(term) {
             CallbackSafety::Total => self.sink.add("TotalLaneFunction", value)?,
-            CallbackSafety::MayTrap => self.sink.add("PartialLaneFunction", value)?,
+            CallbackSafety::Guarded => self.sink.add("GuardedLaneFunction", value)?,
             CallbackSafety::Unknown => return Ok(value),
         };
         Ok(value)
@@ -1136,7 +1192,7 @@ impl Import<'_, '_, '_> {
             self.sink.add("ColumnarSeries", (logical.value, id, op, row))?;
         }
         let types = self.vector(columns);
-        self.emit_event(op, args, types, term.span)?;
+        self.emit_event(op, args, types, term.span, None)?;
         Ok(logical)
     }
 
@@ -1227,7 +1283,7 @@ impl Import<'_, '_, '_> {
             &mut |this, column, _, ty| {
                 let op = this.sink.add("IndexAt", RawValues(vec![]))?;
                 let args = this.vector(vec![column, index]);
-                this.event(op, args, ty, span)
+                this.guarded_event(op, args, ty, span)
             },
         )
     }
@@ -1290,7 +1346,8 @@ impl Import<'_, '_, '_> {
         let args = self.vector(vec![cond.value]);
         let types = stmt.outputs.iter().map(|(_, t)| self.ty(t)).collect::<Result<Vec<_>, _>>()?;
         let types = self.vector(types);
-        let (n, id) = self.emit_event(choose, args, types, op.span)?;
+        let cert = self.path_certificate()?;
+        let (n, id) = self.emit_event(choose, args, types, op.span, Some(cert))?;
         let mut fields = Vec::with_capacity(stmt.outputs.len());
         for i in 0..stmt.outputs.len() {
             let value = self.sink.add("Result", (id, i as i64))?;
@@ -1364,7 +1421,7 @@ impl Import<'_, '_, '_> {
                         let op = self.sink.add("Binary", op.op.symbol())?;
                         let op = self.sink.add("ApplyBinary", op)?;
                         let args = self.vector(vec![a.value, b.value]);
-                        return self.event(op, args, &term.ty, term.span);
+                        return self.guarded_event(op, args, &term.ty, term.span);
                     }
                     latest = a.latest.max(b.latest);
                     let (a, b) = (a.value, b.value);
@@ -1402,7 +1459,7 @@ impl Import<'_, '_, '_> {
                     let func = self.term(func)?;
                     let args = self.terms(args)?;
                     let op = self.sink.add("Call", func.value)?;
-                    return self.event(op, args.value, &term.ty, term.span);
+                    return self.guarded_event(op, args.value, &term.ty, term.span);
                 }
             },
             TermKind::Body(body) => {
@@ -1475,7 +1532,7 @@ impl Import<'_, '_, '_> {
                 let no = self.finish_region(b, y)?;
                 let op = self.sink.add("Choose", (yes.value, no.value))?;
                 let args = self.vector(vec![cond.value]);
-                return self.event(op, args, &term.ty, term.span);
+                return self.guarded_event(op, args, &term.ty, term.span);
             }
             TermKind::Tuple(fields) | TermKind::VecLit(fields) => {
                 let fields = self.terms(fields)?;
@@ -1515,7 +1572,7 @@ impl Import<'_, '_, '_> {
                 let target = self.ty(target_ty)?;
                 let op = self.sink.add("ConvertTo", target)?;
                 let args = self.vector(vec![inner.value]);
-                return self.event(op, args, &term.ty, term.span);
+                return self.guarded_event(op, args, &term.ty, term.span);
             }
             TermKind::Index { array, index } => {
                 let array_ty = &array.ty;

@@ -1548,6 +1548,25 @@
       }
     ]
   },
+  "guarded_width": {
+    "source": "tests/compiler/cases/guarded_width.wyn",
+    "both_optimization_modes": true,
+    "targets": ["spirv", "wgsl"],
+    "cases": [
+      {"entry": "lane_range", "inputs": {"xs":[]}, "constants": ["p:i32=0"], "expected": {"lane_range":[]}},
+      {"entry": "lane_range", "inputs": {"xs":[1,3]}, "constants": ["p:i32=3"], "expected": {"lane_range":[5,7]}},
+      {"entry": "repeated_range", "constants": ["n:i32=0","p:i32=0"], "expected": {"repeated_range":0}},
+      {"entry": "repeated_range", "constants": ["n:i32=3","p:i32=2"], "expected": {"repeated_range":18}},
+      {"entry": "nested", "constants": ["n:i32=6","p:i32=0","q:i32=0","flag:i32=0"], "expected": {"nested":[3,4,5]}},
+      {"entry": "nested", "constants": ["n:i32=6","p:i32=7","q:i32=0","flag:i32=1"], "expected": {"nested":[2,3]}},
+      {"entry": "nested", "constants": ["n:i32=6","p:i32=2","q:i32=3","flag:i32=1"], "expected": {"nested":[1,2]}},
+      {"entry": "masked", "constants": ["n:i32=14","p:i32=0","flag:i32=0"], "expected": {"masked":[9,10]}},
+      {"entry": "masked", "constants": ["n:i32=14","p:i32=2","flag:i32=1"], "expected": {"masked":[1,2,3]}},
+      {"entry": "guarded", "inputs": {"xs":[1,2,3,4], "ys":[6,7,8]}, "constants": ["p:i32=0"], "expected": {"guarded":10}},
+      {"entry": "independent", "inputs": {"xs":[1,2,3,4], "ys":[6,7,8]}, "constants": ["p:i32=0","flag:i32=0"], "expected": {"independent":10}},
+      {"entry": "independent", "inputs": {"xs":[1,2,3,4], "ys":[6,7,8]}, "constants": ["p:i32=2","flag:i32=1"], "expected": {"independent":2}}
+    ]
+  },
   "memory_ir_dead_elements": {
     "source": "tests/compiler/cases/memory_ir_dead_elements.wyn",
     "both_optimization_modes": true,

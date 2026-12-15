@@ -86,7 +86,13 @@ pub struct BuiltinDef {
 }
 
 impl BuiltinDef {
-    /// Whether this overload may be duplicated, deferred or eliminated on value operands.
+    /// A previously computed result can be reused with the same operands.
+    pub(crate) fn is_reusable(&self, overload: usize) -> bool {
+        self.raw.purity == Purity::Pure
+            && self.overloads().get(overload).is_some_and(|o| o.lowering.is_reusable())
+    }
+
+    /// Whether this overload can execute outside its original guard.
     pub(crate) fn is_speculatable(&self, overload: usize) -> bool {
         self.raw.purity == Purity::Pure
             && self.overloads().get(overload).is_some_and(|o| o.lowering.is_speculatable())

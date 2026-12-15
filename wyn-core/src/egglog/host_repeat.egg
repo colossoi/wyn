@@ -8,7 +8,7 @@
 (function CoveredSites (i64) WitnessSitesSet :merge (set-union old new))
 (rule ((GeneratedStages) (AutomaticGrid name) (SelectedEntryResult name root rv outs)
        (ScheduledLoop root s op seed ret) (= op (ForRange acc idx body))
-       (WitnessMember root m eid 1 s) (= m (LoopEventId (Eval (Ev s) op args ts)))
+       (WitnessMember root m eid 1 s) (= m (LoopEventId (Eval (Ev s) op args ts certs)))
        (= trips (vec-get args 1)) (= trips (Param trip-name (TyI32))) (HostEntryParameter trip-name))
       ((EntryRepeat root s trips acc idx body) (set (CoveredSites root) (set-empty))) :ruleset host-repeats)
 

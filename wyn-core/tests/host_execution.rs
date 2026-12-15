@@ -818,6 +818,46 @@ fn negative_iota_lengths_fail_before_dispatch_even_when_elements_are_dead() {
 }
 
 #[test]
+fn negative_row_width_is_checked_only_when_the_map_runs() {
+    let program = generated(include_str!(
+        "../../tests/compiler/cases/memory_ir_rectangular_empty_rows.wyn"
+    ));
+    for xs in [&[][..], &[10i32, 20, 30][..]] {
+        let mut backend = Trace::default();
+        let rows = backend.input(xs.iter().copied().flat_map(i32::to_le_bytes).collect());
+        let n = backend.input((-2i32).to_le_bytes().to_vec());
+        let result = program.run("runtime_rows", &[rows, n], &mut backend);
+        if xs.is_empty() {
+            assert!(backend.buffers[&result.unwrap().handle().unwrap()].is_empty());
+        } else {
+            assert!(result.unwrap_err().to_string().contains("negative array length"));
+            assert!(backend.dispatches.is_empty());
+        }
+        assert!(backend.device_reads.is_empty());
+    }
+}
+
+#[test]
+fn callback_range_check_requires_both_a_lane_and_the_selected_branch() {
+    let program = generated(
+        "entry main(xs:[]i32,flag:i32,p:i32) []i32 =
+            map(|x| x+(if flag>0 then length(iota(12/p)) else 0),xs)",
+    );
+    for (len, flag, p) in [(0, 1i32, 0i32), (1, 0, 0), (1, 1, 3), (1, 1, -3)] {
+        let mut backend = Trace::default();
+        let xs = backend.input(vec![0; len * 4]);
+        let args = backend.input([flag.to_le_bytes(), p.to_le_bytes()].concat());
+        let result = program.run("main", &[xs, args], &mut backend);
+        if p < 0 {
+            assert!(result.unwrap_err().to_string().contains("negative array length"));
+            assert!(backend.dispatches.is_empty());
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
 fn unselected_range_does_not_reject_a_negative_length() {
     let program = generated("entry main(n:i32) i32 = if n>0 then length(iota(n)) else 0");
     let mut backend = Trace::default();

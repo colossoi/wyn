@@ -221,6 +221,14 @@ pub(super) fn select_schedule(
             term_ids.push((table, term, extract(term, sort.clone())? as i64));
         }
     }
+    let event_id = sort("EventId")?;
+    let mut scopes = LookupMap::default();
+    for ([region], site) in mappings(graph, "RowSite")? {
+        scopes.insert(
+            extract(region, region_sort.clone())?,
+            extract(site, event_id.clone())?,
+        );
+    }
     let mut ranges = LookupMap::default();
     graph.constructor_enodes("SourceRange", |row| {
         let [module, start, end] = row.children else {
@@ -251,6 +259,9 @@ pub(super) fn select_schedule(
         }
     }
     plan.schedules = plan_schedules(graph, &dag, entries.iter().chain(definitions.values()).copied())?;
+    for &region in plan.schedules.keys() {
+        super::region::validate_scope(&dag, region, scopes.get(&region).copied())?;
+    }
     graph.update(|mut db| {
         use egglog_engine::Write;
         db.add("ResidentGroups", i64::from(resident_groups))?;
@@ -539,7 +550,7 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
             .or_default()
             .push(extract(width, expr_sort.clone())?);
     }
-    for ([x], n) in mappings(graph, "HostCount")? {
+    for ([x], n) in mappings(graph, "EntryCount")? {
         plan.host_counts.insert(extract(x, expr_sort.clone())?, extract(n, expr_sort.clone())?);
     }
     for ([s, f, rank], axes) in mappings(graph, "TailPrefix")? {

@@ -4,9 +4,8 @@ use super::stage::{Elaborated, Optimized};
 use super::types::{
     ConstantValue, FuncBody, InstId, InstKind, PlaceInfo, PlaceOrigin, ValueId, ValueRef, WynFunction,
 };
-use crate::builtins::by_id;
 use crate::host::{Binding, BufferUsage, ModuleInterface, Pipeline, ScalarSource};
-use crate::op::{BinaryOperator, OpTag};
+use crate::op::OpTag;
 use crate::types::{array_view_buffer, is_array_variant_view, is_virtual_array, Type, TypeExt, TypeName};
 use crate::{BindingRef, LookupMap, LookupSet};
 use std::collections::HashMap;
@@ -96,45 +95,6 @@ fn stable_storage(module: &ModuleInterface) -> LookupMap<&str, LookupSet<Binding
         }
     }
     stable
-}
-
-pub(crate) fn is_speculatable(data: &InstKind) -> bool {
-    match data {
-        InstKind::Op {
-            tag: OpTag::Intrinsic { id, overload_idx },
-            ..
-        } => by_id(*id).is_speculatable(*overload_idx),
-        InstKind::Op {
-            tag: OpTag::BinOp(op),
-            ..
-        } => !matches!(
-            op,
-            BinaryOperator::Divide
-                | BinaryOperator::Remainder
-                | BinaryOperator::FloorDivide
-                | BinaryOperator::FloorRemainder
-                | BinaryOperator::Power
-                | BinaryOperator::ShiftLeft
-                | BinaryOperator::ShiftRight
-                | BinaryOperator::ShiftRightLogical
-        ),
-        InstKind::Op {
-            tag:
-                OpTag::Int(_)
-                | OpTag::Uint(_)
-                | OpTag::Float(_)
-                | OpTag::Bool(_)
-                | OpTag::Unit
-                | OpTag::UnaryOp(_)
-                | OpTag::Tuple
-                | OpTag::Vector
-                | OpTag::ArrayLit
-                | OpTag::Project { .. }
-                | OpTag::Materialize,
-            ..
-        } => true,
-        _ => false,
-    }
 }
 
 fn materialize_dynamic_index(
@@ -308,21 +268,18 @@ fn forward_aggregate_reads(body: &mut FuncBody, stable: &LookupSet<BindingRef>) 
                 if !node.required {
                     loaded.insert(result, *place);
                 }
-            } else if matches!(
-                data,
+            } else if match data {
                 InstKind::Op {
                     tag: OpTag::Intrinsic { .. },
                     ..
-                }
-            ) || (!is_speculatable(data)
-                && !matches!(
-                    data,
-                    InstKind::Alloca { .. }
-                        | InstKind::ViewIndex { .. }
-                        | InstKind::PlaceIndex { .. }
-                        | InstKind::OutputSlot { .. }
-                ))
-            {
+                } => true,
+                InstKind::Op { tag, .. } => !tag.is_speculatable(),
+                InstKind::Alloca { .. }
+                | InstKind::ViewIndex { .. }
+                | InstKind::PlaceIndex { .. }
+                | InstKind::OutputSlot { .. } => false,
+                _ => true,
+            } {
                 loaded.clear();
             }
             body.inner.blocks[block].insts.push(instruction);

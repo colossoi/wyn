@@ -19,7 +19,7 @@
 --! [[shader]]
 --! entry = "partial_elements"
 --! targets = ["wgsl"]
---! binary = { Divide = 1 }
+--! binary = { Divide = 0 }
 --! [[shader]]
 --! entry = "branch_length"
 --! targets = ["wgsl"]
@@ -43,7 +43,7 @@
 --! [[shader]]
 --! entry = "partial_branch"
 --! targets = ["wgsl"]
---! binary = { Divide = 1 }
+--! binary = { Divide = 0 }
 --! [[shader]]
 --! entry = "unsigned_length"
 --! targets = ["wgsl"]
@@ -67,7 +67,7 @@ entry dynamic_shape(xs:[]i32) []i32 =
   let b = map(|x| x+2, a) in
   scatter(empty_like(b), iota(length(b)), xs)
 
--- A shape-only use must preserve potentially failing evaluations.
+-- Only the width is live. Dead arithmetic and its checks disappear together.
 entry partial_elements(xs:[]i32) i32 = length(map(|x| 100/x, xs))
 
 entry branch_length(xs:[]i32, p:i32) i32 =

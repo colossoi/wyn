@@ -5,9 +5,9 @@
 (function FirstPlanningBody (Region) PlanningBody :merge old)
 (function PlanningBodyConflict (Region) bool :merge (or old new))
 
-(rule ((PlanningRegionDemand region) (= region (RegionDef events orders result)))
+(rule ((PlanningRegionDemand region) (= region (RegionDef events orders result proofs)))
       ((set (FirstPlanningBody region) (BodyShape events orders result))
        (set (PlanningBodyConflict region) false)) :ruleset planning-bodies)
-(rule ((PlanningRegionDemand region) (= region (RegionDef events orders result))
+(rule ((PlanningRegionDemand region) (= region (RegionDef events orders result proofs))
        (= first (FirstPlanningBody region)) (!= first (BodyShape events orders result)))
       ((set (PlanningBodyConflict region) true)) :ruleset planning-bodies)
