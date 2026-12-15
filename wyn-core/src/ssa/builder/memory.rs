@@ -256,6 +256,9 @@ impl FuncBuilder {
         } else {
             ty
         };
+        if let Some(item) = self.constructor_element(value, index, ty) {
+            return Ok(item);
+        }
         let index = if array.array_variant().is_some_and(types::is_array_variant_virtual) {
             self.integer_cast(index, ty)?
         } else {

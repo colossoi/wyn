@@ -130,6 +130,9 @@ impl FuncBuilder {
         length: ValueRef,
         emit: impl FnOnce(&mut FuncBuilder, ValueRef) -> Result<(), E>,
     ) -> Result<(), E> {
+        if length == ValueRef::u32(1) {
+            return emit(self, ValueRef::u32(0));
+        }
         self.strided_range(length, ValueRef::u32(0), ValueRef::u32(1), emit)
     }
 

@@ -1,7 +1,58 @@
-use super::FuncBuilder;
-use crate::ssa::types::{InstKind, ValueRef};
+use super::{BuilderError, FuncBuilder};
+use crate::op::OpTag;
+use crate::ssa::types::{ConstantValue, InstKind, ValueRef};
 use crate::types;
 use crate::{BindingRef, ResourceAccess};
+
+#[test]
+fn only_known_in_bounds_indices_select_literal_operands() {
+    let ty = types::u32();
+    let mut b = FuncBuilder::new(vec![ty.clone()], ty.clone());
+    let x = b.get_param(0).into();
+    let y = ValueRef::u32(42);
+    let array = b
+        .push_inst(
+            InstKind::Op {
+                tag: OpTag::ArrayLit,
+                operands: vec![x, y],
+            },
+            types::sized_array(2, ty.clone()),
+        )
+        .unwrap()
+        .into();
+    let signed = |i| ValueRef::Const(ConstantValue::I32(i));
+    assert_eq!(b.read_item(array, ValueRef::u32(0), &ty).unwrap(), x);
+    assert_eq!(b.read_item(array, signed(1), &ty).unwrap(), y);
+    assert_eq!(b.func().insts.len(), 1);
+    for index in [x, signed(-1), ValueRef::u32(2)] {
+        let item = b.read_item(array, index, &ty).unwrap();
+        let def = b.func().inst_of_value(item.as_ssa().unwrap()).unwrap();
+        assert!(matches!(&b.func().insts[def].data,
+            InstKind::Op { tag: OpTag::Index, operands } if operands == &[array, index]));
+    }
+}
+
+#[test]
+fn one_element_domain_still_checks_a_dynamic_start() {
+    let mut b = FuncBuilder::new(vec![types::u32()], types::unit());
+    let one = ValueRef::u32(1);
+    let mut indices = Vec::new();
+    b.serial_range(one, |_, i| {
+        indices.push(i);
+        Ok::<_, BuilderError>(())
+    })
+    .unwrap();
+    assert_eq!(indices, [ValueRef::u32(0)]);
+    assert_eq!(b.func().blocks.len(), 1);
+    let start = b.get_param(0).into();
+    b.strided_range(one, start, one, |_, i| {
+        indices.push(i);
+        Ok::<_, BuilderError>(())
+    })
+    .unwrap();
+    assert!(b.func().blocks.len() > 1);
+    assert_ne!(indices[1], ValueRef::u32(0));
+}
 
 #[test]
 fn array_materialization_code_size_is_independent_of_buffer_or_range_length() {

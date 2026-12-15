@@ -83,26 +83,39 @@ impl FuncBuilder {
         self.tuple(values, ty)
     }
 
+    /// Reuse the original operand, including its layout, for a known projection.
+    pub(super) fn constructor_element(
+        &self,
+        value: ValueRef,
+        index: ValueRef,
+        ty: &Type,
+    ) -> Option<ValueRef> {
+        let i = match index.as_const()? {
+            ConstantValue::U32(n) => n as usize,
+            ConstantValue::I32(n) => usize::try_from(n).ok()?,
+            _ => return None,
+        };
+        let func = self.func();
+        let def = func.inst_of_value(value.as_ssa()?)?;
+        let InstKind::Op {
+            tag: OpTag::Tuple | OpTag::ArrayLit,
+            operands,
+        } = &func.insts[def].data
+        else {
+            return None;
+        };
+        let &field = operands.get(i)?;
+        (&func.value_ref_type(field) == ty).then_some(field)
+    }
+
     pub(crate) fn project_field(
         &mut self,
         value: ValueRef,
         index: u32,
         ty: &Type,
     ) -> Result<ValueRef, BuilderError> {
-        // Keep layout metadata attached to the original field of a constructed product.
-        let func = self.func();
-        if let Some(def) = value.as_ssa().and_then(|v| func.inst_of_value(v)) {
-            if let InstKind::Op {
-                tag: OpTag::Tuple,
-                operands,
-            } = &func.insts[def].data
-            {
-                if let Some(&field) = operands.get(index as usize) {
-                    if &func.value_ref_type(field) == ty {
-                        return Ok(field);
-                    }
-                }
-            }
+        if let Some(field) = self.constructor_element(value, ValueRef::u32(index), ty) {
+            return Ok(field);
         }
         Ok(self
             .push_inst(
