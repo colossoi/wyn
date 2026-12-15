@@ -3,6 +3,7 @@ use crate::builtins::catalog;
 use crate::egglog::extract::{event_number, invalid, Decode};
 use crate::egglog::region::Event;
 use crate::egglog::OptimizeError;
+use crate::host::ScalarExpr;
 use crate::op::{BinaryOperator, OpTag, UnaryOperator};
 use crate::ssa::builder::FuncBuilder;
 use crate::ssa::types::{ConstantValue, InstKind, Terminator, ValueRef};
@@ -398,8 +399,9 @@ impl<'a> ScalarScope<'a> {
                                     .physical
                                     .slice_capacities
                                     .get(&site)
-                                    .ok_or_else(|| invalid("slice capacity"))?
-                                    .resolve(&view.shape.outer().capacity),
+                                    .copied()
+                                    .map(ScalarExpr::U32)
+                                    .or_else(|| view.shape.outer().capacity.clone()),
                             };
                             let sub = view.slice(b, *lo, width)?;
                             let result = sub.data;
@@ -466,8 +468,7 @@ impl<'a> ScalarScope<'a> {
         b: &mut FuncBuilder,
         initial: Option<&super::compute::Shape>,
         term: TermId,
-    ) -> Result<crate::host::ScalarExpr, OptimizeError> {
-        use crate::host::ScalarExpr;
+    ) -> Result<ScalarExpr, OptimizeError> {
         let capacity = |s: &super::compute::Shape, axis| {
             s.axes()
                 .get(axis)

@@ -73,3 +73,13 @@
 (run-schedule (saturate scalar-planning) view-widths shader-widths host-widths domain-fallback)
 (check (= (ShaderDomain $columns) (LinearWidth (ExplicitWidth $n))))
 (check (= (SelectedDomain $columns) (HostSizedWidth $n)))
+
+; The same pair of publications can be bound separately or packed together.
+(let $second (Result (Ev 77) 1))
+(Eval (Ev 77) $columns (vec-empty) (vec-of $a $a) (set-empty))
+(MaterializesOutput $columns 75)
+(MaterializesOutput $columns 77)
+(run-schedule (saturate (seq scalar-planning storage-facts)) (saturate shape-vectors)
+              (saturate allocation-sources))
+(check (CapacityView (TupleProj $a $inner 1)))
+(check (CapacityView $second))

@@ -188,7 +188,7 @@ pub(super) fn plan_baseline_storage(program: &mut Program<Scheduled>) -> Result<
     program.graph.parse_and_run_program(
         None,
         "(run-schedule (saturate private-layouts) (saturate private-bounds)
-        fixed-capacities domain-capacities view-widths shader-widths host-widths domain-fallback
+        fixed-capacities view-widths shader-widths host-widths domain-fallback domain-capacities
         private-results (saturate buffer-results) (saturate copy-back-loops))",
     )?;
     program.graph.parse_and_run_program(

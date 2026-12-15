@@ -13,12 +13,6 @@ pub(super) fn invalid(expected: &str) -> OptimizeError {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum CapacityBasis {
-    Fixed(u32),
-    Domain,
-}
-
-#[derive(Clone, Copy)]
 pub(super) enum Publication {
     Each {
         gate: TermId,
@@ -118,8 +112,8 @@ pub(super) struct PhysicalPlan {
     pub(super) output_width: LookupSet<TermId>,
     pub(super) range_extents: LookupMap<TermId, Vec<TermId>>,
     pub(super) host_counts: LookupMap<TermId, TermId>,
-    pub(super) publication_capacities: LookupMap<TermId, CapacityBasis>,
-    pub(super) slice_capacities: LookupMap<i64, CapacityBasis>,
+    pub(super) publication_capacities: LookupMap<TermId, TermId>,
+    pub(super) slice_capacities: LookupMap<i64, u32>,
     pub(super) strict_operands: LookupMap<TermId, Vec<TermId>>,
     pub(super) schedules: LookupMap<TermId, Schedule>,
 }
@@ -517,23 +511,11 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
             .or_default()
             .insert(index(field)?, extract(value, expr_sort.clone())?);
     }
-    let mut bounds = LookupMap::default();
-    graph.constructor_enodes("FixedBound", |row| {
-        if let [n] = row.children {
-            bounds.insert(row.eclass, size(*n).map(CapacityBasis::Fixed));
-        }
-    })?;
-    graph.constructor_enodes("DomainBound", |row| {
-        bounds.insert(row.eclass, Ok(CapacityBasis::Domain));
-    })?;
-    let bound = |n| {
-        bounds.get(&n).and_then(|r| r.as_ref().ok()).copied().ok_or_else(|| invalid("publication bound"))
-    };
     for ([op], n) in mappings(graph, "PublicationCapacity")? {
-        plan.publication_capacities.insert(extract(op, op_sort.clone())?, bound(n)?);
+        plan.publication_capacities.insert(extract(op, op_sort.clone())?, extract(n, expr_sort.clone())?);
     }
     for ([site], n) in mappings(graph, "SliceCapacity")? {
-        plan.slice_capacities.insert(num(site), bound(n)?);
+        plan.slice_capacities.insert(num(site), size(n)?);
     }
     for ([op], d) in mappings(graph, "ShaderDomain")? {
         plan.shader_spaces.insert(extract(op, op_sort.clone())?, extract(d, domain_sort.clone())?);

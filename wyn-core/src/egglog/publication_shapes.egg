@@ -26,14 +26,15 @@
 (rule ((= n (StaticIterationWidth op))) ((set (FixedDomainBound op) n)) :ruleset publication-shapes)
 (rule ((= d (IterationSpace op)) (= d (LinearWidth (OuterLength a))) (= n (FixedAxisCapacity a 0)))
       ((set (FixedDomainBound op) n)) :ruleset publication-shapes)
-(relation OutputArray (i64 Operation i64 Type))
+; Name the array once, whether it occupies a result slot or a packed tuple field.
+(relation OutputArray (i64 Operation i64 Type Expr))
 (rule ((= e (Eval (Ev site) op args ts certs)) (> (vec-length ts) 1) (= x (Result (Ev site) field))
        (= t (vec-get ts field)) (RegularArrayType t))
-      ((OutputArray site op field t)) :ruleset publication-shapes)
+      ((OutputArray site op field t x)) :ruleset publication-shapes)
 (rule ((= e (Eval (Ev site) op args ts certs)) (= t (vec-get ts 0)) (RegularArrayType t))
-      ((OutputArray site op 0 t)) :ruleset publication-shapes)
+      ((OutputArray site op 0 t (Result (Ev site) 0))) :ruleset publication-shapes)
 (rule ((= e (Eval (Ev site) op args ts certs)) (TupleComponent (vec-get ts 0) field t) (RegularArrayType t))
-      ((OutputArray site op field t)) :ruleset publication-shapes)
+      ((OutputArray site op field t (TupleProj t (Result (Ev site) 0) field))) :ruleset publication-shapes)
 ; A symbolic dimension is a host source only when its operands are available
 ; there. Otherwise the value produced by the selected device region is used.
 (relation HostShapePath (Expr))
@@ -82,7 +83,7 @@
 (rule ((= (LinearWidth (ExplicitWidth n)) (IterationSpace op))) ((DomainCount op n)) :ruleset publication-shapes)
 (rule ((= (LinearWidth (OuterLength a)) (IterationSpace op)) (= n (ArrayDimension a 0)))
       ((DomainCount op n)) :ruleset publication-shapes)
-(rule ((DomainCount op n)) ((CountOperand n)) :ruleset publication-shapes)
+(rule ((DomainCount op n)) ((CountOperand n) (BoundsDemand (GlobalBounds) n)) :ruleset publication-shapes)
 (rule ((ActiveRegionMember r (Eval id (ForEach acc idx body) args ts certs))
        (= n (ArrayDimension (vec-get args 1) 0)))
       ((CountedActivation r body n)) :ruleset publication-shapes)
@@ -149,7 +150,7 @@
 (rule ((NeedScalar ctx x) (= x (Result id 0)) (= e (Eval id (Call f) args ts certs)) (ShapeCallbackBody f ps (RegionDef es os r proofs))
        (= v (BoundScalar (CallArguments ps args) r))) ((CountExpression x v)) :ruleset publication-shapes)
 
-(rule ((OutputArray site op field t) (FixedCollectionAxis t d size))
+(rule ((OutputArray site op field t array) (FixedCollectionAxis t d size))
       ((set (ResultDimension site field d) (I32 size))) :ruleset publication-shapes)
 ; Array operands that have a view in this scope can supply a callback-local axis.
 
@@ -176,12 +177,12 @@
 ; supplies the live dimensions, including counts computed by compaction.
 (function HostAxisBound (Expr i64) Expr :merge old)
 (function BranchPrefix (i64 i64 i64) Exprs :no-merge)
-(rule ((OutputArray site (Choose a b) i t)) ((set (BranchPrefix site i 0) (vec-empty))) :ruleset publication-shapes)
-(rule ((= axes (BranchPrefix site i d)) (= n (HostAxisBound (Result (Ev site) i) d)))
+(rule ((OutputArray site (Choose a b) i t array)) ((set (BranchPrefix site i 0) (vec-empty))) :ruleset publication-shapes)
+(rule ((= axes (BranchPrefix site i d)) (OutputArray site (Choose a b) i t array) (= n (HostAxisBound array d)))
       ((set (BranchPrefix site i (+ d 1)) (vec-push axes n))) :ruleset publication-shapes)
 (function BranchShape (Operation i64 i64) Exprs :no-merge)
 (relation BranchReady (Operation i64 i64))
-(rule ((OutputArray site op i t) (= op (Choose a b)) (CollectionRank t rank)
+(rule ((OutputArray site op i t array) (= op (Choose a b)) (CollectionRank t rank)
        (= axes (BranchPrefix site i rank)))
       ((set (BranchShape op site i) axes) (BranchReady op site 0)) :ruleset publication-shapes)
 (rule ((BranchReady op site i) (= axes (BranchShape op site i)))

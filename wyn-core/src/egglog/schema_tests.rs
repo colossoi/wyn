@@ -77,12 +77,12 @@ fn check_publication_facts(fixture: &str) {
         include_str!("loop_dependencies.egg"),
         include_str!("row_shapes.egg"),
         include_str!("array_shapes.egg"),
+        include_str!("loop_parameters.egg"),
         include_str!("integer_bounds.egg")
     );
     let mut graph = EGraph::default();
     for source in [
         program,
-        include_str!("loop_parameters.egg"),
         include_str!("scalar_safety.egg"),
         super::phases::CANDIDATES,
         super::phases::STORAGE,
@@ -586,6 +586,30 @@ fn loop_scratch_requires_a_bounded_writer_even_with_equal_result_dimensions() {
 #[test]
 fn allocations_bound_device_choices_and_split_publications() {
     check_publication_facts(include_str!("tests/allocation_axes.egg"));
+}
+
+#[test]
+fn allocation_bounds_require_both_loop_invariants() {
+    let mut program = schedule_fixture(
+        r#"
+        entry f(limit:i32) []i32 =
+          let (hi,lo) = loop (hi,lo) = (16i32,0i32) while lo < hi do
+            (if lo < limit then hi+1 else hi,lo+1) in
+          map(|i| i*i,iota(lo*2))
+        "#,
+    );
+    program
+        .graph
+        .parse_and_run_program(
+            None,
+            r#"
+            (check (OrderedCarry site x y) (MergeParameter site path seed x next result)
+                   (BoundsDemand (GlobalBounds) result))
+            (fail (check (OrderedCarry site x y) (MergeParameter site path seed x next result)
+                         (Bounds (GlobalBounds) result lo hi)))
+            "#,
+        )
+        .unwrap();
 }
 
 #[test]

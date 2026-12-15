@@ -482,15 +482,6 @@ fn side_extent<T: Clone>(
     }
 }
 
-impl crate::egglog::extract::CapacityBasis {
-    pub(in crate::egglog::to_ssa) fn resolve(self, domain: &Option<ScalarExpr>) -> Option<ScalarExpr> {
-        match self {
-            Self::Fixed(n) => Some(ScalarExpr::U32(n)),
-            Self::Domain => domain.clone(),
-        }
-    }
-}
-
 pub(in crate::egglog::to_ssa) fn local(
     src: &Decode<'_>,
     scalars: &mut ScalarScope,
@@ -1511,11 +1502,10 @@ impl Traversal<'_> {
             },
             (Space::Axes { .. }, _) => Dimension::fixed(1),
         };
-        d.capacity = plan
-            .publication_capacities
-            .get(&op)
-            .ok_or_else(|| invalid("publication capacity"))?
-            .resolve(&d.capacity);
+        if d.capacity.is_none() {
+            d.capacity =
+                plan.publication_capacities.get(&op).map(|&n| scope.scalar_count(n)).transpose()?;
+        }
         Ok(d)
     }
     fn publication<'a>(

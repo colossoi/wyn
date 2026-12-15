@@ -1,4 +1,39 @@
 {
+  "allocation_bounds_search": {
+    "source": "tests/compiler/cases/memory_ir_loop_capacity.wyn",
+    "targets": ["wgsl", "spirv"],
+    "cases": [
+      {
+        "entry": "main",
+        "inputs": {"xs": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]},
+        "constants": ["needle:i32=16"],
+        "expected": {"main": [0, 1, 5, 14, 30, 55, 91, 140, 204, 285, 385, 506, 650, 819, 1015, 1240, 1496, 1785, 2109, 2470, 2870, 3311, 3795, 4324, 4900, 5525, 6201, 6930, 7714, 8555, 9455, 10416, 11440, 12529]}
+      },
+      {
+        "entry": "main",
+        "inputs": {"xs": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]},
+        "constants": ["needle:i32=0"],
+        "expected": {"main": []}
+      }
+    ]
+  },
+  "allocation_bounds_filtered_columns": {
+    "source": "tests/compiler/cases/tuple_array_operations_projected_tuple_2.wyn",
+    "targets": ["wgsl", "spirv"],
+    "args": ["--graphics"],
+    "cases": [
+      {"entry": "projected_tuple_2_kept", "inputs": {"projected_tuple_2_xs": [-2, 3, 0, 5]}, "expected": {"projected_tuple_2_kept": [7, 11]}},
+      {"entry": "projected_tuple_2_kept", "inputs": {"projected_tuple_2_xs": [-1, 0]}, "expected": {"projected_tuple_2_kept": []}}
+    ]
+  },
+  "allocation_bounds_range": {
+    "source": "tests/compiler/cases/runtime_array_branches_allocated_loop_6_main.wyn",
+    "targets": ["wgsl", "spirv"],
+    "cases": [
+      {"entry": "allocated_loop_6_main", "constants": ["allocated_loop_6_n:i32=5"], "expected": {"allocated_loop_6_main": [3, 4, 5]}},
+      {"entry": "allocated_loop_6_main", "constants": ["allocated_loop_6_n:i32=2"], "expected": {"allocated_loop_6_main": []}}
+    ]
+  },
   "soac_subgraphs": {
     "source": "tests/compiler/cases/soac_subgraphs.wyn",
     "targets": ["wgsl", "spirv"],

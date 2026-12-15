@@ -3,7 +3,7 @@
 --! targets = ["spirv", "wgsl"]
 --! [[artifacts]]
 --! path = "output.wynhost"
---! contains = [":source-name \"main\""]
+--! contains = [":source-name \"main\"", ":min-bytes 136"]
 --! [[shader]]
 --! entry = "main"
 --! forbidden_local_array_lengths = [32]

@@ -17,9 +17,9 @@
 (rule ((ScalarBinary x op a b) (SpeculatableBinary op) (CanSpeculate a) (CanSpeculate b))
       ((CanSpeculate x)) :ruleset scalar-safety)
 (rule ((ScalarBinary x op a b) (NeedsPositiveDivisor op) (= (TyI32) (TypeOf x)))
-      ((BoundsDemand (GlobalBounds) b (WholeValue))) :ruleset scalar-safety)
+      ((BoundsDemand (GlobalBounds) b)) :ruleset scalar-safety)
 (rule ((ScalarBinary x op a b) (NeedsPositiveDivisor op) (= (TyI32) (TypeOf x))
-       (CanSpeculate a) (CanSpeculate b) (Bounds (GlobalBounds) b (WholeValue) lo hi) (> lo 0))
+       (CanSpeculate a) (CanSpeculate b) (Bounds (GlobalBounds) b lo hi) (> lo 0))
       ((CanSpeculate x)) :ruleset scalar-safety)
 
 (rule ((= x (If c a b)) (CanSpeculate c) (CanSpeculate a) (CanSpeculate b))

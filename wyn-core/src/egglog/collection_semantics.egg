@@ -20,6 +20,9 @@
       ((CollectionLength (Result id 0) array)) :ruleset collection-semantics)
 (rule ((= value (Intrinsic ty builtin ov args)) (LengthBuiltin builtin) (= array (vec-get args 0)))
       ((CollectionLength value array)) :ruleset collection-semantics)
+; A columnar array reads its shared length from the first column.
+(rule ((CollectionLength n (Tuple t fields)) (CollectionType t) (> (vec-length fields) 0))
+      ((CollectionLength n (vec-get fields 0))) :ruleset collection-semantics)
 (relation TraversalOperation (Operation))
 (rule ((= op (Screma w inputs steps states outputs)))
       ((TraversalOperation op)) :ruleset collection-semantics)
