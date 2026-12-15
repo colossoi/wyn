@@ -792,11 +792,11 @@ impl TraversalLowering<'_, '_> {
         let key = (body, e.op, site, destination.is_some() || allocation.is_some());
         let action = src.physical.region_actions.get(&key).map(|&a| src.app(a)).transpose()?;
         let destination = destination.filter(|_| allocation.is_none_or(|assigned| assigned == site));
-        let (fields, dest) = match (action, destination) {
-            (None, Some(dest)) if allocation == Some(site) => (e.types, dest),
-            (None, _) if src.physical.branch_destinations.contains_key(&(e.op, site)) => {
-                (e.types, Destination::Scratch)
+        let (fields, target) = match (action, destination) {
+            (None | Some(("AllocateBuffer", [_])), Some(dest)) if allocation == Some(site) => {
+                (e.types, Some((0, dest)))
             }
+            (None, _) if src.physical.branch_destinations.contains_key(&(e.op, site)) => (e.types, None),
             (None, _) => return scope.event(src, e, b),
             (Some(("ForwardDestination", [f])), Some(Destination::Row(dest))) => {
                 let args = scope.operands(src, e.args, b)?;
@@ -805,12 +805,11 @@ impl TraversalLowering<'_, '_> {
                 scope.arrays.insert(dest.data, dest.clone());
                 return Ok(smallvec::smallvec![dest.data]);
             }
-            (Some(("FillDestination", [])), Some(dest)) => (e.types, dest),
-            (Some(("AllocateBuffer", [_])), Some(dest)) if allocation == Some(site) => (e.types, dest),
-            (Some(("AllocateBuffer", [fields])), _) => (*fields, Destination::Scratch),
+            (Some(("FillDestination", [i])), Some(dest)) => (e.types, Some((src.usize(*i)?, dest))),
+            (Some(("AllocateBuffer", [fields])), _) => (*fields, None),
             _ => return Err(invalid("region storage action")),
         };
-        self.write_event(scope, b, e, fields, dest, bindings)
+        self.write_event(scope, b, e, fields, target, bindings)
     }
 
     fn write_event(
@@ -819,7 +818,7 @@ impl TraversalLowering<'_, '_> {
         b: &mut FuncBuilder,
         event: Event,
         fields: TermId,
-        destination: Destination<'_>,
+        target: Option<(usize, Destination<'_>)>,
         bindings: &BindingAllocator<'_>,
     ) -> Result<Results, OptimizeError> {
         let src = self.src;
@@ -827,9 +826,15 @@ impl TraversalLowering<'_, '_> {
         for &t in src.vector(fields)? {
             targets.push(Target {
                 ty: src.ty(t)?,
-                destination,
+                destination: Destination::Scratch,
                 aliases: None,
             });
+        }
+        if let Some((i, destination)) = target {
+            let Some(field) = targets.get_mut(i) else {
+                return Err(invalid("region result slot"));
+            };
+            field.destination = destination;
         }
         if src.app(event.op)?.0 == "Choose" {
             return self.choose(event, scope, b, &targets, bindings);
@@ -883,7 +888,7 @@ impl TraversalLowering<'_, '_> {
                 if let Some(&i) = src.physical.branch_writes.get(&(site, w)) {
                     direct[i] = true;
                     let dest = blocks[i].ok_or_else(|| invalid("branch writer destination"))?;
-                    return self.write_event(scope, b, e, e.types, dest, bindings);
+                    return self.write_event(scope, b, e, e.types, Some((0, dest)), bindings);
                 }
                 self.region_event(region, scope, e, b, None, None, bindings, None)
             })?;

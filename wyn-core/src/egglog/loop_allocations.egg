@@ -8,7 +8,7 @@
 (relation AssignedBlock (Region Expr Expr))
 ; The flag records whether lowering also accepts a variable-size buffer destination.
 (relation RowDestination (RegionAction bool))
-(RowDestination (FillDestination) true)
+(RowDestination (FillDestination 0) true)
 (rule ((= action (ForwardDestination f))) ((RowDestination action false)) :ruleset row-loop-allocations)
 (rule ((= action (AllocateBuffer ts)) (= 1 (vec-length ts)) (RegularArrayType (vec-get ts 0)))
       ((RowDestination action true)) :ruleset row-loop-allocations)

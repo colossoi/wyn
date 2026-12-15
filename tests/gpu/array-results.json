@@ -1482,6 +1482,32 @@
       }
     ]
   },
+  "conditional_rows": {
+    "source": "tests/compiler/cases/memory_ir_regular_rows.wyn",
+    "targets": ["spirv", "wgsl"],
+    "both_optimization_modes": true,
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "cases": [
+      {
+        "entry": "same_shape",
+        "inputs": {"xs": [2, 0, -3]},
+        "constants": ["n:i32=3"],
+        "expected": {"same_shape": [2, 3, 4, 0, -1, -2, -3, -4, -5]}
+      },
+      {
+        "entry": "same_shape",
+        "inputs": {"xs": [2, 0, -3]},
+        "constants": ["n:i32=0"],
+        "expected": {"same_shape": []}
+      },
+      {
+        "entry": "second_slot",
+        "inputs": {"xs": [2, 0, -3]},
+        "expected": {"second_slot": [[2, 3], [0, -1], [-3, -4]]}
+      }
+    ]
+  },
   "memory_ir_rectangular_transport": {
     "check_viewer_validation": true,
     "validate_spirv": true,

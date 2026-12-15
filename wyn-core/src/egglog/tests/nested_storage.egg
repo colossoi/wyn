@@ -26,7 +26,7 @@
 (check (= (RegionActionFor $scalar $op 7 (AsValue)) (AllocateBuffer (vec-of $t))))
 (check (RegisterValueType $nested))
 (fail (check (RegisterValueType $with_view)))
-(check (= (RegionActionFor $array $op 7 (IntoDestination)) (FillDestination)))
+(check (= (RegionActionFor $array $op 7 (IntoDestination)) (FillDestination 0)))
 (fail (check (= (RegionActionFor $array $op 7 (AsValue)) (AllocateBuffer (vec-of $t)))))
 (fail (check (= (RegionActionFor $condition $op 7 (AsValue)) (AllocateBuffer (vec-of $t)))))
 
@@ -43,3 +43,12 @@
 (check (BoundedOutput $mixed 11 0 $t))
 (check (BoundedOutput $mixed 11 1 (TyI32)))
 (check (= (RegionActionFor $mixed_region $mixed 11 (AsValue)) (AllocateBuffer (vec-of $t (TyI32)))))
+
+; The array follows the scalar in the join, and only the array escapes.
+(let $row (Tuple (TypeRef 45) (vec-of (I32 1) $x)))
+(let $arm (RegionDef (set-empty) (set-empty) $row (set-empty)))
+(let $choice (Choose $arm $arm))
+(let $branch (Eval (Ev 12) $choice (vec-of (BoolLit true)) (vec-of (TyI32) $t) (set-empty)))
+(let $body (RegionDef (set-of $branch) (set-empty) (Result (Ev 12) 1) (set-empty)))
+(run-schedule (saturate storage-facts))
+(check (= (RegionActionFor $body $choice 12 (IntoDestination)) (FillDestination 1)))
