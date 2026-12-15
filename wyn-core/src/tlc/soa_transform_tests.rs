@@ -557,6 +557,49 @@ fn var(term: &Term) -> crate::SymbolId {
 }
 
 #[test]
+fn short_ranges_bind_the_seed_once_and_unpack_it_simultaneously() {
+    for (bound, swap) in [("0", false), ("1", true)] {
+        let entry = normalized_entry(&format!(
+            "entry f(xs:[4]i32, ys:[4]i32) ([4]i32,[4]i32,i32) =
+                loop (a,b,_k) = (map(|x| x+1,xs),ys,42) for i < {bound} do (b,a,i)"
+        ));
+        let (term, params) = tlc::extract_lambda_params_ref(&entry);
+        let TermKind::Body(body) = &term.kind else {
+            panic!("{term}")
+        };
+        let [seed] = body.statements.as_slice() else {
+            panic!("{term}")
+        };
+        assert!(matches!(seed.operation.kind, TermKind::Soac(_)));
+        let [a, b, k] = body.results.as_slice() else {
+            panic!("{term}")
+        };
+        let (first, second) = if swap { (b, a) } else { (a, b) };
+        assert_eq!(var(first), seed.outputs[0].0);
+        assert_eq!(var(second), params[1].0);
+        assert!(matches!(&k.kind, TermKind::IntLit(n) if n == if swap { "0" } else { "42" }));
+    }
+}
+
+#[test]
+fn only_statically_short_ranges_lose_their_backedge() {
+    for (bound, remains) in [("length([x])", false), ("2", true), ("x", true)] {
+        let entry = normalized_entry(&format!(
+            "entry f(x:i32) i32 = loop acc = x for i < {bound} do acc * acc + i"
+        ));
+        let (term, _) = tlc::extract_lambda_params_ref(&entry);
+        let TermKind::Body(body) = &term.kind else {
+            panic!("{term}")
+        };
+        assert_eq!(
+            body.statements.iter().any(|s| matches!(s.operation.kind, TermKind::Loop { .. })),
+            remains,
+            "{term}"
+        );
+    }
+}
+
+#[test]
 fn direct_and_lifted_copies_use_the_same_operation() {
     for source in [
         "entry copied(xs:[4]i32) [4]i32 = copy(xs)",

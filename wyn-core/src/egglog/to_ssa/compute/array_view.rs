@@ -63,7 +63,14 @@ pub(in crate::egglog::to_ssa) fn product(
 }
 fn cells(b: &mut FuncBuilder, mut n: ValueRef, tail: &[Dimension]) -> Result<ValueRef, OptimizeError> {
     for axis in tail {
-        n = b.binary(BinaryOperator::Multiply, n, axis.device, &types::u32())?;
+        if n == ValueRef::u32(0) || axis.device == ValueRef::u32(0) {
+            return Ok(ValueRef::u32(0));
+        }
+        if n == ValueRef::u32(1) {
+            n = axis.device;
+        } else if axis.device != ValueRef::u32(1) {
+            n = b.binary(BinaryOperator::Multiply, n, axis.device, &types::u32())?;
+        }
     }
     Ok(n)
 }
@@ -326,13 +333,17 @@ impl ArrayView {
         let p = b.element_place(self.data, i)?;
         super::iteration::store_value(b, p, value, view)
     }
+    fn is_known_empty(&self) -> bool {
+        self.shape.axes().iter().any(|axis| axis.device == ValueRef::u32(0))
+    }
+
     pub(super) fn copy_from(
         &self,
         b: &mut FuncBuilder,
         value: ValueRef,
         source: Option<&ArrayView>,
     ) -> Result<(), OptimizeError> {
-        if self.data == value {
+        if self.data == value || self.is_known_empty() {
             return Ok(());
         }
         if source.is_some()
@@ -370,6 +381,9 @@ impl ArrayView {
         columns: &[ArrayView],
         paths: &[Vec<usize>],
     ) -> Result<(), OptimizeError> {
+        if self.is_known_empty() {
+            return Ok(());
+        }
         let ty = b.func().value_ref_type(self.data);
         if self.shape.rank() == 1 || ty.array_variant().is_some_and(types::is_array_variant_view) {
             let width = self.shape.cells(b)?;

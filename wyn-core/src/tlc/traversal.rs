@@ -908,7 +908,7 @@ where
     }
 }
 
-fn map_loop_kind_children<C, S, M>(kind: LoopKind<C, S>, f: &mut M) -> LoopKind<C, S>
+pub(super) fn map_loop_kind_children<C, S, M>(kind: LoopKind<C, S>, f: &mut M) -> LoopKind<C, S>
 where
     C: Payload,
     S: Payload,

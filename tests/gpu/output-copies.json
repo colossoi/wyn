@@ -1,4 +1,15 @@
 {
+  "short_serial_ranges": {
+    "source": "tests/compiler/cases/short_serial_ranges.wyn",
+    "targets": ["wgsl", "spirv"],
+    "check_viewer_validation": true,
+    "validate_spirv": true,
+    "cases": [
+      {"entry": "choose_cell", "inputs": {"xs": [3, 4], "ys": [7]}, "constants": ["p:u32=1"], "expected": {"choose_cell": [3]}, "flat": true},
+      {"entry": "choose_cell", "inputs": {"xs": [3, 4], "ys": [7]}, "constants": ["p:u32=0"], "expected": {"choose_cell": [7]}, "flat": true},
+      {"entry": "fused_step", "inputs": {"xs": [-3, 0, 3]}, "expected": {"fused_step": [4, 1, 16]}}
+    ]
+  },
   "nested_component_copies": {
     "check_viewer_validation": true,
     "validate_spirv": true,

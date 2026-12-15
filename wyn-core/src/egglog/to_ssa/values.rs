@@ -548,15 +548,6 @@ impl<'a> ScalarScope<'a> {
                 })
                 .transpose()?
         };
-        if matches!(condition,LoopCondition::Bound(_,_,ValueRef::Const(ConstantValue::I32(n))) if n<=0) {
-            if let Some(shape) = planned_initial {
-                self.arrays.insert(init, shape.view(init));
-            }
-            return match unpack {
-                Some(f) => f(self, b, init),
-                None => Ok(init),
-            };
-        }
         let blocks = b.create_loop();
         let (acc, mut ty) = src.binder(binder)?;
         let init_ty = b.func().value_ref_type(init);

@@ -1,6 +1,7 @@
 //! Normalize strict expressions into bindings within each independently evaluated body.
 use super::*;
-use crate::tlc::{Body, Dimension, LoopKind, SoacOp, Statement};
+use crate::tlc::traversal::map_loop_kind_children;
+use crate::tlc::{Body, Dimension, LetBinding, LoopKind, SoacOp, Statement};
 use crate::{LookupMap, SymbolId};
 
 type BindingsInScope = LookupMap<SymbolId, Term>;
@@ -87,6 +88,65 @@ impl SoaTransformer<'_, '_> {
                 }
                 return body;
             }
+            TermKind::Loop {
+                loop_var,
+                loop_var_ty,
+                init,
+                init_bindings,
+                kind,
+                body,
+            } => {
+                let init = self.value(*init, env, out);
+                let repeated = matches!(kind, LoopKind::While { .. });
+                let kind = map_loop_kind_children(kind, &mut |v| {
+                    if repeated {
+                        self.region(v, env)
+                    } else {
+                        self.value(v, env, out)
+                    }
+                });
+                // The seed and bound are named. Inline a single step in this
+                // scope so all projections see the same incoming state.
+                if let LoopKind::ForRange { var, var_ty, bound } = &kind {
+                    if let TermKind::IntLit(n) = &bound.kind {
+                        match n.parse::<i32>() {
+                            Ok(..=0) => return init,
+                            Ok(1) => {
+                                let zero = self.scalar(Dimension::Constant(0), bound.span);
+                                let mut bindings = Bindings::new();
+                                let seed = (loop_var, loop_var_ty, init);
+                                let index = (*var, var_ty.clone(), zero);
+                                for (name, name_ty, rhs) in
+                                    [seed].into_iter().chain(init_bindings).chain([index])
+                                {
+                                    bindings.push(LetBinding {
+                                        name,
+                                        name_ty,
+                                        rhs,
+                                        span: term.span,
+                                    });
+                                }
+                                let step = bindings.finish(*body, self.term_ids);
+                                return self.value(step, env, out);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let init_bindings = init_bindings
+                    .into_iter()
+                    .map(|(v, ty, projection)| (v, ty, self.region(projection, env)))
+                    .collect();
+                let kind = TermKind::Loop {
+                    loop_var,
+                    loop_var_ty,
+                    init: Box::new(init),
+                    init_bindings,
+                    kind,
+                    body: Box::new(self.region(*body, env)),
+                };
+                return self.bind_operation(Term { kind, ..term }, out);
+            }
             TermKind::Var(VarRef::Symbol(sym)) if env.contains_key(&sym) => {
                 let mut value = clone_term_with_fresh_ids(&env[&sym], self.term_ids);
                 let dim = Dimension::outer(&value.ty);
@@ -125,18 +185,6 @@ impl SoaTransformer<'_, '_> {
                 else_branch,
                 ..
             } => nested.extend([then_branch.id, else_branch.id]),
-            TermKind::Loop {
-                body,
-                kind,
-                init_bindings,
-                ..
-            } => {
-                nested.push(body.id);
-                nested.extend(init_bindings.iter().map(|(_, _, v)| v.id));
-                if let LoopKind::While { cond } = kind {
-                    nested.push(cond.id);
-                }
-            }
             TermKind::Soac(op) => match op {
                 SoacOp::Map { lam, .. }
                 | SoacOp::Scatter { lam, .. }

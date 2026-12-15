@@ -1,0 +1,63 @@
+--! command = "build"
+--! exit = 0
+--! targets = ["spirv", "wgsl"]
+--! [[artifacts]]
+--! path = "output.wynhost"
+--! contains = ["wyn-i32-mul"]
+--! excludes = ["(do ("]
+--! [[shader]]
+--! entry = "indexed_once"
+--! targets = ["wgsl"]
+--! loop_depths = []
+--! forbidden_local_array_lengths = [2]
+--! [[spirv]]
+--! entry = "indexed_once"
+--! counts = { LoopMerge = 0, Store = 1 }
+--! [[shader]]
+--! entry = "one_cell"
+--! targets = ["wgsl"]
+--! loop_depths = []
+--! [[spirv]]
+--! entry = "one_cell"
+--! counts = { LoopMerge = 0, Store = 1 }
+--! [[shader]]
+--! entry = "choose_cell"
+--! targets = ["wgsl"]
+--! loop_depths = []
+--! [[spirv]]
+--! entry = "choose_cell"
+--! counts = { LoopMerge = 0, Store = 2 }
+--! [[shader]]
+--! entry = "no_cells"
+--! targets = ["wgsl"]
+--! loop_depths = []
+--! [[spirv]]
+--! entry = "no_cells"
+--! counts = { LoopMerge = 0, Store = 0 }
+--! [[shader]]
+--! entry = "fused_step"
+--! targets = ["wgsl"]
+--! parallel = true
+--! loop_depths = [0]
+--! [[spirv]]
+--! entry = "fused_step"
+--! counts = { LoopMerge = 1 }
+
+entry indexed_once(x: i32) i32 =
+  let xs = [x, x+1] in
+  loop acc = x for i < 1 do acc + xs[i]
+
+entry host_once(x: i32) i32 = loop acc = x for i < 1 do acc * acc + i
+
+entry one_cell(x: i32) [1][1]i32 = [[x]]
+
+-- Both branches return a one-cell view of a dynamically sized input.
+entry choose_cell(xs: [][1][1]i32, ys: [][1][1]i32, p: bool) [1][1]i32 =
+  if p then xs[0] else ys[0]
+
+-- The outer axis has three rows, but there are no cells to copy.
+entry no_cells(xs: [3][0]i32) [3][0]i32 = xs
+
+-- The seed and the step can fuse before the compiler chooses a schedule.
+entry fused_step(xs: []i32) []i32 =
+  loop a = map(|x| x+1, xs) for i < 1 do map(|x| x*x+i, a)
