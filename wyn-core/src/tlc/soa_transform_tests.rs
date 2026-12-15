@@ -41,6 +41,18 @@ fn test_soa_type_plain_array() {
 }
 
 #[test]
+fn inline_rows_drop_buffer_variables_and_views_keep_them() {
+    let view = types::view_array_with_size(&i32_ty(), size_ty(4), Type::Variable(1));
+    for variant in [composite_variant(), Type::Variable(2)] {
+        let row = types::make_array1(i32_ty(), variant, size_ty(4), Type::Variable(3));
+        assert_eq!(
+            soa_type(&tuple_ty(vec![row, view.clone()])),
+            tuple_ty(vec![types::sized_array(4, i32_ty()), view.clone()])
+        );
+    }
+}
+
+#[test]
 fn test_soa_type_array_of_tuple() {
     // [4](i32, f32) → ([4]i32, [4]f32)
     let arr = array_ty(tuple_ty(vec![i32_ty(), f32_ty()]), 4);

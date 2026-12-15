@@ -21,7 +21,7 @@ use super::{
 use crate::ast::{Span, TypeName};
 use crate::builtins::catalog;
 use crate::tlc;
-use crate::types::TypeExt;
+use crate::types::{self, TypeExt};
 use crate::SymbolTable;
 use polytype::Type;
 
@@ -54,11 +54,14 @@ pub fn soa_type(ty: &Type<TypeName>) -> Type<TypeName> {
                 return ty.clone();
             };
             let elem = soa_type(tensor.elem);
-            let dims = tensor.dims.to_vec();
-            let variant = match storage.variant {
-                // Resolve unresolved variant variables to Composite when distributing.
-                Type::Variable(_) => Type::Constructed(TypeName::ArrayVariantComposite, vec![]),
-                v => v.clone(),
+            let dims = tensor.dims;
+            // An inline value has no buffer identity. Resolve both slots together
+            // so selecting a row never requires a copy to change a region variable.
+            let (variant, region) = match storage.variant {
+                Type::Variable(_) | Type::Constructed(TypeName::ArrayVariantComposite, _) => {
+                    (types::array_variant_composite(), types::no_buffer())
+                }
+                v => (v.clone(), storage.region.clone()),
             };
 
             // If the element type is a tuple, distribute the array into each component.
@@ -67,18 +70,11 @@ pub fn soa_type(ty: &Type<TypeName>) -> Type<TypeName> {
             if let Type::Constructed(TypeName::Tuple(n), ref component_types) = elem {
                 let distributed: Vec<Type<TypeName>> = component_types
                     .iter()
-                    .map(|ct| {
-                        soa_type(&array_type(
-                            ct.clone(),
-                            variant.clone(),
-                            &dims,
-                            storage.region.clone(),
-                        ))
-                    })
+                    .map(|ct| soa_type(&array_type(ct.clone(), variant.clone(), dims, region.clone())))
                     .collect();
                 Type::Constructed(TypeName::Tuple(n), distributed)
             } else {
-                array_type(elem, variant, &dims, storage.region.clone())
+                array_type(elem, variant, dims, region)
             }
         }
         Type::Constructed(name, args) => {
