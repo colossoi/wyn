@@ -22,7 +22,7 @@ impl Frame<'_, '_> {
         b: &mut FuncBuilder,
         term: TermId,
     ) -> Result<ValueRef, OptimizeError> {
-        if let Some(&value) = scope.substitutions.get(&term) {
+        if let Some(value) = scope.lookup(term) {
             return Ok(value);
         }
         match self.src.app(term)? {
@@ -144,7 +144,7 @@ pub(super) fn emit(
             };
             scope.arrays.insert(value, shape.view(value));
         }
-        scope.substitutions.insert(*seed, value);
+        scope.bind(*seed, value);
     }
     let mut frame = Frame {
         src,
@@ -222,14 +222,14 @@ pub(super) fn emit(
     let bind = |scope: &mut ScalarScope, b: &mut FuncBuilder, state| {
         for (i, &(key, _, _)) in params.iter().enumerate() {
             let value = if params.len() == 1 { state } else { b.field(state, i)? };
-            scope.substitutions.insert(key, value);
+            scope.bind(key, value);
         }
         for &binding in src.set(*views)? {
             let ("BindView", [name, term]) = src.app(binding)? else {
                 return Err(invalid("loop view binding"));
             };
             let view = frame.view(scope, b, *term)?;
-            scope.substitutions.insert(*name, view.data);
+            scope.bind(*name, view.data);
             scope.arrays.insert(view.data, view);
         }
         scope.value(src, *tree, b)

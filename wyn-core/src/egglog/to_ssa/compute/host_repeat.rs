@@ -107,7 +107,7 @@ pub(super) fn lower(
                 .iter()
                 .map(|buffer| buffer.bind(b, &bindings, &mut scope))
                 .collect::<Result<Vec<_>, _>>()?;
-            scope.substitutions.insert(term, b.pack(fields)?);
+            scope.bind(term, b.pack(fields)?);
             Ok(true)
         })?;
         let [ty] = src.vector(event.types)? else {

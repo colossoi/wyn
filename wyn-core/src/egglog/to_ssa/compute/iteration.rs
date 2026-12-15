@@ -1078,7 +1078,9 @@ impl TraversalLowering<'_, '_> {
 
                     if let Some(substitutions) = captures.get(&i) {
                         let (mut child, body) = values.bind_callback(src, b, f, args)?;
-                        child.substitutions.clone_from(substitutions);
+                        for (&term, &value) in substitutions {
+                            child.bind(term, value);
+                        }
                         return Ok(Some(child.region(src, body, b)?));
                     }
                     Ok(None)

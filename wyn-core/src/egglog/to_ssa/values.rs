@@ -9,6 +9,7 @@ use crate::ssa::types::{ConstantValue, InstKind, Terminator, ValueRef};
 use crate::types::{self, Type, TypeExt, TypeName};
 use crate::{LookupMap, SymbolId};
 use egglog_engine::{ast::Literal, Term, TermId};
+use std::cell::RefCell;
 
 pub(super) type Results = smallvec::SmallVec<[ValueRef; 2]>;
 type EventEmitter<'a> =
@@ -19,7 +20,9 @@ pub(in crate::egglog) struct ScalarScope<'a> {
     pub(super) emit_event: Option<&'a EventEmitter<'a>>,
     pub(super) locals: LookupMap<SymbolId, ValueRef>,
     pub(super) arrays: LookupMap<ValueRef, super::compute::ArrayView>,
-    pub(super) substitutions: LookupMap<TermId, ValueRef>,
+    // A child scope inherits dominating definitions. Its own bindings stay local.
+    // Shape and traversal lowering can share values through a borrowed scope.
+    substitutions: RefCell<LookupMap<TermId, ValueRef>>,
     input_choices: LookupMap<ValueRef, (ValueRef, [ValueRef; 2])>,
     pub(super) results: LookupMap<(i64, usize), ValueRef>,
     calls: Vec<TermId>,
@@ -43,12 +46,17 @@ impl<'a> ScalarScope<'a> {
         if args.len() != formals.len() {
             return Err(invalid("callback arity"));
         }
-        let mut child = self.clone();
+        let mut child = Self {
+            emit_event: self.emit_event,
+            arrays: self.arrays.clone(),
+            input_choices: self.input_choices.clone(),
+            results: self.results.clone(),
+            calls: self.calls.clone(),
+            ..Self::default()
+        };
         if let ("Var", [symbol, _]) = src.app(callback)? {
             child.enter_call(*symbol)?;
         }
-        child.substitutions.clear();
-        child.locals.clear();
         for ((sym, ty), value) in formals.into_iter().zip(args.iter().copied()) {
             child.locals.insert(sym, b.decode_storage(value, &ty)?);
         }
@@ -123,22 +131,36 @@ impl<'a> ScalarScope<'a> {
         self.calls.push(symbol);
         Ok(())
     }
+
+    pub(super) fn bind(&self, id: TermId, value: ValueRef) {
+        self.substitutions.borrow_mut().insert(id, value);
+    }
+
+    pub(super) fn lookup(&self, id: TermId) -> Option<ValueRef> {
+        self.substitutions.borrow().get(&id).copied()
+    }
+
     pub(super) fn value(
         &self,
         src: &Decode<'_>,
         id: TermId,
         b: &mut FuncBuilder,
     ) -> Result<ValueRef, OptimizeError> {
-        scalar_value(src, id, b, self, &mut LookupMap::default())
+        match self.lookup(id) {
+            Some(value) => Ok(value),
+            None => emit_scalar(src, id, b, self),
+        }
     }
+
     pub(super) fn operands(
         &self,
         src: &Decode<'_>,
         terms: TermId,
         b: &mut FuncBuilder,
     ) -> Result<Vec<ValueRef>, OptimizeError> {
-        scalar_operands(src, terms, b, self, &mut LookupMap::default())
+        src.vector(terms)?.iter().map(|&id| self.value(src, id, b)).collect()
     }
+
     pub(in crate::egglog) fn region(
         &mut self,
         src: &Decode<'_>,
@@ -688,28 +710,12 @@ enum LoopCondition {
     Region(TermId),
 }
 
-fn scalar_operands(
-    src: &Decode<'_>,
-    terms: TermId,
-    builder: &mut FuncBuilder,
-    scope: &ScalarScope,
-    shared: &mut LookupMap<TermId, ValueRef>,
-) -> Result<Vec<ValueRef>, OptimizeError> {
-    src.vector(terms)?.iter().map(|&id| scalar_value(src, id, builder, scope, shared)).collect()
-}
-
-// The extracted DAG shares subexpressions. Preserve that identity within one
-// expression or operand list, where all parameter and event bindings are fixed.
-fn scalar_value(
+fn emit_scalar(
     src: &Decode<'_>,
     id: TermId,
     builder: &mut FuncBuilder,
     scope: &ScalarScope,
-    shared: &mut LookupMap<TermId, ValueRef>,
 ) -> Result<ValueRef, OptimizeError> {
-    if let Some(&v) = scope.substitutions.get(&id).or_else(|| shared.get(&id)) {
-        return Ok(v);
-    }
     let (inst, ty) = match src.app(id)? {
         ("Param", [sym, _]) => {
             let Some(&value) = scope.locals.get(&src.symbol(*sym)?) else {
@@ -726,12 +732,12 @@ fn scalar_value(
             return Ok(value);
         }
         ("Guard", [c, a, b]) => {
-            let cond = scalar_value(src, *c, builder, scope, shared)?;
+            let cond = scope.value(src, *c, builder)?;
             let (yes, no, merge) = builder.selection(cond)?;
             let mut arm = |block, operand| -> Result<_, OptimizeError> {
                 builder.switch_to_block_unchecked(block);
                 // Arm-local definitions cannot be shared with the sibling or merge.
-                let value = scalar_value(src, operand, builder, scope, &mut LookupMap::default())?;
+                let value = scope.clone().value(src, operand, builder)?;
                 builder.terminate(Terminator::Branch {
                     target: merge,
                     args: vec![value],
@@ -744,20 +750,20 @@ fn scalar_value(
             }
             builder.switch_to_block(merge)?;
             let result = builder.add_block_param(merge, ty).into();
-            shared.insert(id, result);
+            scope.bind(id, result);
             return Ok(result);
         }
         ("If", [c, a, b]) => {
-            let cond = scalar_value(src, *c, builder, scope, shared)?;
-            let yes = scalar_value(src, *a, builder, scope, shared)?;
-            let no = scalar_value(src, *b, builder, scope, shared)?;
+            let cond = scope.value(src, *c, builder)?;
+            let yes = scope.value(src, *a, builder)?;
+            let no = scope.value(src, *b, builder)?;
             (
                 InstKind::select(no, yes, cond),
                 builder.func().value_ref_type(yes),
             )
         }
         ("TupleProj", [ty, tuple, i]) => {
-            let base = scalar_value(src, *tuple, builder, scope, shared)?;
+            let base = scope.value(src, *tuple, builder)?;
             let index = src.u32(*i)?;
             let ty = src.ty(*ty)?;
             let field = if matches!(
@@ -791,7 +797,7 @@ fn scalar_value(
             let Some(def) = catalog().defs().get(src.usize(*id)?) else {
                 return Err(invalid("scalar intrinsic"));
             };
-            let operands: Vec<_> = scalar_operands(src, *args, builder, scope, shared)?;
+            let operands: Vec<_> = scope.operands(src, *args, builder)?;
             let mut ty = src.ty(*ty)?;
             if let Some(v) = scope.array_intrinsic(builder, def.id, &operands, &mut ty)? {
                 return Ok(v);
@@ -861,10 +867,7 @@ fn scalar_value(
                     "Sub" => BinaryOperator::Subtract,
                     _ => BinaryOperator::Multiply,
                 }),
-                operands: vec![
-                    scalar_value(src, *a, builder, scope, shared)?,
-                    scalar_value(src, *b, builder, scope, shared)?,
-                ],
+                operands: vec![scope.value(src, *a, builder)?, scope.value(src, *b, builder)?],
             },
             src.ty(*ty)?,
         ),
@@ -876,10 +879,7 @@ fn scalar_value(
             (
                 InstKind::Op {
                     tag: OpTag::BinOp(op),
-                    operands: vec![
-                        scalar_value(src, *a, builder, scope, shared)?,
-                        scalar_value(src, *b, builder, scope, shared)?,
-                    ],
+                    operands: vec![scope.value(src, *a, builder)?, scope.value(src, *b, builder)?],
                 },
                 src.ty(*ty)?,
             )
@@ -892,13 +892,13 @@ fn scalar_value(
             (
                 InstKind::Op {
                     tag: OpTag::UnaryOp(op),
-                    operands: vec![scalar_value(src, *a, builder, scope, shared)?],
+                    operands: vec![scope.value(src, *a, builder)?],
                 },
                 src.ty(*ty)?,
             )
         }
         ("Tuple", [ty, fields]) => {
-            let operands: Vec<_> = scalar_operands(src, *fields, builder, scope, shared)?;
+            let operands: Vec<_> = scope.operands(src, *fields, builder)?;
             let mut ty = types::strip_existentials(&src.ty(*ty)?).clone();
             if let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) = &mut ty {
                 *fields = operands.iter().map(|v| builder.func().value_ref_type(*v)).collect();
@@ -912,7 +912,7 @@ fn scalar_value(
             )
         }
         ("ArrayLit", [ty, fields]) => {
-            let values = scalar_operands(src, *fields, builder, scope, shared)?;
+            let values = scope.operands(src, *fields, builder)?;
             let ty = src.ty(*ty)?;
             let element = values
                 .first()
@@ -928,7 +928,7 @@ fn scalar_value(
             )
         }
         ("RangeValue", [ty, args]) => {
-            let args = scalar_operands(src, *args, builder, scope, shared)?;
+            let args = scope.operands(src, *args, builder)?;
             (
                 InstKind::Op {
                     tag: OpTag::ArrayRange {
@@ -940,7 +940,7 @@ fn scalar_value(
             )
         }
         ("VecLit", [ty, fields]) => {
-            let operands = scalar_operands(src, *fields, builder, scope, shared)?;
+            let operands = scope.operands(src, *fields, builder)?;
             (
                 InstKind::Op {
                     tag: OpTag::Vector,
@@ -959,7 +959,7 @@ fn scalar_value(
         && matches!(&inst, InstKind::Op {tag, ..} if tag.is_reusable());
     let value = builder.push_inst_with_span(inst, ty, src.spans.get(&id).copied())?.into();
     if reusable {
-        shared.insert(id, value);
+        scope.bind(id, value);
     }
     Ok(value)
 }

@@ -608,7 +608,7 @@ pub(super) fn lower(
             let site = event_number(src.dag, event.id)?;
             if let Some(&(term, ty)) = src.physical.host_loop_bounds.get(&(region, site)) {
                 let value = extent::value(src, &params, &inputs, term)?;
-                scalars.substitutions.insert(term, bindings.upload(builder, &src.ty(ty)?, value)?);
+                scalars.bind(term, bindings.upload(builder, &src.ty(ty)?, value)?);
             }
             if let Some(&plan) = src.physical.memory_loops.get(&(region, site)) {
                 let value =

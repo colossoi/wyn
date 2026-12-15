@@ -97,7 +97,7 @@ impl Shape {
         term: TermId,
         value: ValueRef,
     ) -> Result<Option<Self>, OptimizeError> {
-        if scope.substitutions.get(&term) == Some(&value) {
+        if scope.lookup(term) == Some(value) {
             if let Some(view) = scope.arrays.get(&value) {
                 return Ok(Some(view.shape.clone()));
             }

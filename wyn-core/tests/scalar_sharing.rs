@@ -375,3 +375,31 @@ fn dominating_total_expressions_share_one_evaluation() {
         1,
     );
 }
+
+#[test]
+fn scalar_bindings_follow_lexical_scope() {
+    let sine = intrinsic("f32.sin");
+    assert_case_operations(
+        &[
+            "entry main(xs:[]f32) f32 =
+               let q=f32.sin(xs[0]) in if q>0.0 then q+xs[1] else q-xs[2]",
+            "entry main(xs:[]f32) ([]f32,f32) =
+               let q=f32.sin(xs[0]) in (map(|x|x+q,xs),q)",
+            "entry main(xs:[]f32) (f32,f32) =
+               let q=f32.sin(xs[0]) in (reduce((+),q,[q,q]),q)",
+        ],
+        std::slice::from_ref(&sine),
+        1,
+    );
+    assert_case_operations(
+        &[
+            "entry main(xs:[]f32) f32 =
+               let x=xs[0] in if x>0.0 then f32.sqrt(f32.abs(f32.sin(x))) else f32.sin(x)+xs[1]",
+            "entry main(xs:[]f32) f32 =
+               let x=xs[0] let s=loop a=f32.sin(x) for i<3 do f32.sin(a) in s+f32.sin(x)",
+            "entry main(xs:[]f32) []f32 = map(f32.sin,map(f32.sin,xs))",
+        ],
+        &[sine],
+        2,
+    );
+}
