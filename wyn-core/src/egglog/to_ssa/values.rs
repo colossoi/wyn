@@ -393,7 +393,27 @@ impl<'a> ScalarScope<'a> {
                 )
             }
             (("Call", [callee]), _) => {
-                if src.app(*callee)?.0 == "Var" {
+                if let ("Var", [sym, _]) = src.app(*callee)? {
+                    if let Some(function) = src.callables.get(sym) {
+                        if function.params.len() != args.len() {
+                            return Err(invalid("call arity"));
+                        }
+                        let operands = args
+                            .iter()
+                            .zip(&function.params)
+                            .map(|(&v, t)| super::compute::private_value(b, v, t, |v| self.arrays.get(&v)))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        return Ok(b
+                            .push_evaluation(
+                                InstKind::Op {
+                                    tag: OpTag::Call(function.id),
+                                    operands,
+                                },
+                                function.result.clone(),
+                                src.spans.get(&event.id).copied(),
+                            )?
+                            .into());
+                    }
                     let (mut child, body) = self.bind_callback(src, b, *callee, &args)?;
                     let result = child.region(src, body, b)?;
                     let mut views = Vec::new();

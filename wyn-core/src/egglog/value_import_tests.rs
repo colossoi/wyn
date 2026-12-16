@@ -102,6 +102,7 @@ fn required_atomic_order_survives_erasure_of_the_value_dependency() {
     let arena = types.into_arena();
     let physical = physical(&mut graph, &dag, term);
     let src = Decode {
+        callables: &Default::default(),
         dag: &dag,
         spans: &Default::default(),
         types: &arena,
@@ -184,6 +185,7 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
         let (dag, root, _) = graph.extract_value(&sort, root).unwrap();
         let physical = physical(&mut graph, &dag, root);
         let src = Decode {
+            callables: &Default::default(),
             dag: &dag,
             spans: &Default::default(),
             types: &types,
@@ -262,6 +264,7 @@ fn fundamental_types_round_trip_without_arena_slots() {
     for (value, head, ty) in values {
         let (dag, root, _) = graph.extract_value(sort, value).unwrap();
         let src = Decode {
+            callables: &Default::default(),
             dag: &dag,
             spans: &Default::default(),
             types: &arena,
@@ -334,6 +337,7 @@ fn imported_scalar_literals_keep_integer_limits_and_float_bits() {
         let (dag, term, _) = graph.extract_value(&region_sort, root).unwrap();
         let physical = physical(&mut graph, &dag, term);
         let src = Decode {
+            callables: &Default::default(),
             dag: &dag,
             spans: &Default::default(),
             types: &types,
@@ -372,6 +376,7 @@ fn protected_division_stays_in_the_taken_block() {
         panic!("expected guarded region");
     };
     let src = Decode {
+        callables: &Default::default(),
         dag,
         spans: &Default::default(),
         types: &Interner::new().into_arena(),

@@ -193,6 +193,7 @@ fn mappings<const N: usize>(graph: &EGraph, name: &str) -> Result<Vec<([Value; N
 // Storage recipes are decoded into the same term DAG as the selected entries and definitions.
 pub(super) struct Extracted {
     pub entries: Vec<TermId>,
+    pub functions: Vec<(TermId, Option<String>)>,
     pub definitions: LookupMap<TermId, TermId>,
     pub dag: TermDag,
     pub spans: LookupMap<TermId, Span>,
@@ -234,6 +235,14 @@ pub(super) fn select_schedule(
     let mut definitions = LookupMap::default();
     for ([s], r) in mappings(graph, "DefinitionBody")? {
         definitions.insert(extract(s, symbol_sort.clone())?, extract(r, region_sort.clone())?);
+    }
+    let mut functions = Vec::new();
+    for [s] in facts(graph, "LinkedDefinition")? {
+        functions.push((extract(s, symbol_sort.clone())?, None));
+    }
+    for ([s], name) in mappings(graph, "OutlinedDefinition")? {
+        let name = graph.value_to_base::<egglog_engine::sort::S>(name).to_string();
+        functions.push((extract(s, symbol_sort.clone())?, Some(name)));
     }
     let mut plan = PhysicalPlan::default();
     let mut term_ids = Vec::new();
@@ -412,6 +421,7 @@ pub(super) fn select_schedule(
         }
     }
     Ok(Extracted {
+        functions,
         entries,
         definitions,
         dag,
@@ -1025,7 +1035,14 @@ pub(super) fn read_partial_reuse(graph: &EGraph, selected: &mut Extracted) -> Re
     Ok(())
 }
 
+pub(super) struct Callable {
+    pub id: crate::FunctionId,
+    pub params: Vec<Type>,
+    pub result: Type,
+}
+
 pub(super) struct Decode<'a> {
+    pub callables: &'a LookupMap<TermId, Callable>,
     pub dag: &'a TermDag,
     pub spans: &'a LookupMap<TermId, Span>,
     pub types: &'a wyn_base::IdArena<u32, Type>,
