@@ -38,6 +38,7 @@ pub struct Expectation {
     texture_types: BTreeMap<String, String>,
     result_min_bytes: Option<Vec<u64>>,
     result_layouts: Option<Vec<String>>,
+    error_before_dispatch: Option<String>,
     result_bytes: Option<usize>,
     result_at_least_bytes: Option<usize>,
     result_words: Option<Vec<i32>>,
@@ -319,6 +320,7 @@ pub fn check(source: &str, expectations: &[Expectation]) {
             && expected.allocations.is_none()
             && expected.result_aliases.is_none()
             && expected.draws.is_empty()
+            && expected.error_before_dispatch.is_none()
             && expected.result_bytes.is_none()
             && expected.result_at_least_bytes.is_none()
             && expected.result_words.is_none()
@@ -370,9 +372,14 @@ pub fn check(source: &str, expectations: &[Expectation]) {
             "{}: unused scalar host arguments",
             expected.entry
         );
-        let result = program
-            .run(&expected.entry, &arguments, &mut trace)
-            .unwrap_or_else(|e| panic!("{}: {e}", expected.entry));
+        let result = program.run(&expected.entry, &arguments, &mut trace);
+        if let Some(message) = &expected.error_before_dispatch {
+            let error = result.expect_err("expected host validation to fail");
+            assert!(error.to_string().contains(message), "{}: {error}", expected.entry);
+            assert!(trace.events.is_empty(), "{} submitted GPU work", expected.entry);
+            continue;
+        }
+        let result = result.unwrap_or_else(|e| panic!("{}: {e}", expected.entry));
         if let Some(aliases) = &expected.result_aliases {
             let values = if let Value::List(values) = &result {
                 values.as_slice()

@@ -10,6 +10,10 @@
 --! [[host]]
 --! entry = "cast_size"
 --! inputs = { cast_n = [-1073741824] }
+--! error_before_dispatch = "negative array length"
+--! [[host]]
+--! entry = "cast_size"
+--! inputs = { cast_n = [0] }
 --! result_bytes = 0
 --! [[host]]
 --! entry = "branch_size"
