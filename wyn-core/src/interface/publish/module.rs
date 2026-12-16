@@ -279,7 +279,8 @@ fn connect_stage_buffers(pipeline: &mut ModuleInterface) -> Result<(), Descripto
         }
     }
     let mut frame_graph =
-        FrameGraph::from_selected_pipelines(&pipeline.pipelines, &stage_edges).map_err(DescriptorError)?;
+        FrameGraph::from_selected_results(&pipeline.pipelines, &pipeline.source_results, &stage_edges)
+            .map_err(DescriptorError)?;
     // Concrete aliases are known here, including reads between writes to a render target.
     let mut writers = LookupMap::<(&str, usize), usize>::default();
     let mut readers = LookupMap::<(&str, usize), Vec<usize>>::default();

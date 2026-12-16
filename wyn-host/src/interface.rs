@@ -357,7 +357,17 @@ impl FrameGraph {
         pipelines: &[Pipeline],
         edges: &[((usize, usize), (usize, usize))],
     ) -> Result<Self, String> {
-        let mut graph = Self::build(pipelines)?;
+        Self::from_selected_results(pipelines, &[], edges)
+    }
+
+    /// Host views have no shader stage. Their result declarations identify
+    /// the entry whose input bindings they share.
+    pub fn from_selected_results(
+        pipelines: &[Pipeline],
+        results: &[SourceResultBinding],
+        edges: &[((usize, usize), (usize, usize))],
+    ) -> Result<Self, String> {
+        let mut graph = Self::build(pipelines, results)?;
         let passes: BTreeMap<_, _> = graph
             .passes
             .iter()
@@ -381,6 +391,14 @@ impl FrameGraph {
 
     /// Refresh resource indices after an ABI conversion, retaining every selected edge.
     pub fn refresh_resources(&self, pipelines: &[Pipeline]) -> Result<Self, String> {
+        self.refresh_with_results(pipelines, &[])
+    }
+
+    pub fn refresh_with_results(
+        &self,
+        pipelines: &[Pipeline],
+        results: &[SourceResultBinding],
+    ) -> Result<Self, String> {
         let mut edges = Vec::new();
         for after in &self.passes {
             for &before in &after.depends_on {
@@ -393,17 +411,19 @@ impl FrameGraph {
                 ));
             }
         }
-        Self::from_selected_pipelines(pipelines, &edges)
+        Self::from_selected_results(pipelines, results, &edges)
     }
 
-    fn build(pipelines: &[Pipeline]) -> Result<Self, String> {
+    fn build(pipelines: &[Pipeline], results: &[SourceResultBinding]) -> Result<Self, String> {
         let mut builder = FrameGraphBuilder {
             input_scopes: pipelines
                 .iter()
                 .enumerate()
                 .map(|(index, pipeline)| {
                     let owner = match pipeline {
-                        Pipeline::Compute(p) => p.stages.first().map(|stage| &stage.owner),
+                        Pipeline::Compute(p) => p.stages.first().map(|stage| &stage.owner).or_else(|| {
+                            results.iter().find(|r| r.pipeline_index == index).map(|r| &r.entry)
+                        }),
                         Pipeline::Graphics(p) => p.stages.first().map(|stage| &stage.owner),
                     };
                     owner.map_or(InputScope::Pipeline(index), |owner| {

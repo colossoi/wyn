@@ -630,7 +630,7 @@ fn adapt_host_interface_for_wgsl(
 
     descriptor.frame_graph = descriptor
         .frame_graph
-        .refresh_resources(&descriptor.pipelines)
+        .refresh_with_results(&descriptor.pipelines, &descriptor.source_results)
         .map_err(|error| err_wgsl!("{error}"))?;
     Ok(())
 }
