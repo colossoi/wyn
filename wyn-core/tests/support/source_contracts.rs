@@ -1780,10 +1780,29 @@ entry composite_constant(index: u32) word64 =
             matches!(function.expressions[expression],
         naga::Expression::LocalVariable(local) if rows.contains(&local))
         };
-        let accesses = function.expressions.iter().filter(|(_, expression)|
-        matches!(expression, naga::Expression::Access {base,..} if is_row_pointer(*base))).count();
+        // A view can address the read-only input directly without a local snapshot.
+        let is_input = |base| match function.expressions[base] {
+            naga::Expression::GlobalVariable(global) => {
+                let var = &module.global_variables[global];
+                matches!(var.space, naga::AddressSpace::Storage { access } if access == naga::StorageAccess::LOAD)
+                    && var.binding.as_ref().is_some_and(|b| b.group == 0 && b.binding == 0)
+            }
+            _ => false,
+        };
+        let indices: LookupSet<_> = function
+            .expressions
+            .iter()
+            .filter_map(|(_, expression)| match expression {
+                naga::Expression::Access { base, index }
+                    if is_row_pointer(*base) || (rows.is_empty() && is_input(*base)) =>
+                {
+                    Some(*index)
+                }
+                _ => None,
+            })
+            .collect();
         assert!(
-            accesses >= 2,
+            indices.len() >= 2,
             "both distinctness indices must address stable array storage"
         );
         let mut blocks = vec![(&function.body, 0)];
