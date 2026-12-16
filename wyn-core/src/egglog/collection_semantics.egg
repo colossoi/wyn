@@ -47,3 +47,17 @@
 (rule ((= e (Eval id op args ts certs)) (= op (Call (Builtin ft b ov))) (ViewSliceBuiltin b)
        (RegularArrayType (vec-get ts 0)))
       ((let x (Result id 0)) (ViewOp x op (vec-get args 0)) (StartAt x (vec-get args 1))) :ruleset collection-semantics)
+
+; Reuse the original operand of a tuple literal so its precise shape survives projection.
+(relation ReturnedOperand (Expr))
+(function ReturnedField (Expr i64) Expr :merge old)
+(rule ((= r (RegionDef es os value proofs))) ((ReturnedOperand value)) :ruleset value-types)
+(rule ((ReturnedOperand v) (= v (Tuple t fields)) (TupleComponent t i ft) (< i (vec-length fields)))
+      ((set (ReturnedField v i) (vec-get fields i))) :ruleset value-types)
+(rule ((ReturnedOperand v) (= v (Result id slot)) (= e (Eval id op args ts certs)) (= t (vec-get ts slot))
+       (TupleComponent t i ft)) ((set (ReturnedField v i) (TupleProj ft v i))) :ruleset value-types)
+(rule ((ReturnedOperand v) (= v (Param s t)) (TupleComponent t i ft))
+      ((set (ReturnedField v i) (TupleProj ft v i))) :ruleset value-types)
+(rule ((ReturnedOperand v) (= v (TupleProj t a j)) (TupleComponent t i ft))
+      ((set (ReturnedField v i) (TupleProj ft v i))) :ruleset value-types)
+(rule ((= field (ReturnedField v i))) ((ReturnedOperand field)) :ruleset value-types)

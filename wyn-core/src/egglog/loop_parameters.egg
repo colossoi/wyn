@@ -1,17 +1,5 @@
 ; A path is the parameter's position in the ordered loop state. The two
 ; operands of each parameter refer to the entry and the simultaneous backedge.
-(relation ReturnedOperand (Expr))
-(function ReturnedField (Expr i64) Expr :merge old)
-(rule ((= r (RegionDef es os value proofs))) ((ReturnedOperand value)) :ruleset value-types)
-(rule ((ReturnedOperand v) (= v (Tuple t fields)) (TupleComponent t i ft) (< i (vec-length fields)))
-      ((set (ReturnedField v i) (vec-get fields i))) :ruleset value-types)
-(rule ((ReturnedOperand v) (= v (Result id slot)) (= e (Eval id op args ts certs)) (= t (vec-get ts slot))
-       (TupleComponent t i ft)) ((set (ReturnedField v i) (TupleProj ft v i))) :ruleset value-types)
-(rule ((ReturnedOperand v) (= v (Param s t)) (TupleComponent t i ft))
-      ((set (ReturnedField v i) (TupleProj ft v i))) :ruleset value-types)
-(rule ((ReturnedOperand v) (= v (TupleProj t a j)) (TupleComponent t i ft))
-      ((set (ReturnedField v i) (TupleProj ft v i))) :ruleset value-types)
-(rule ((= field (ReturnedField v i))) ((ReturnedOperand field)) :ruleset value-types)
 (relation LoopState (i64 Binder Region Expr Expr))
 (relation LoopBodyOf (Operation Binder Region))
 (rule ((= op (ForRange acc (Bind i (TyI32)) body))) ((LoopBodyOf op acc body)) :ruleset value-types)
