@@ -622,11 +622,17 @@ impl Program {
                         let #bytes = #target.size();
                     }
                 }
-                Operation::Choose { pipeline, condition, yes, no, .. } => {
+                Operation::Choose { pipeline, condition, yes, no, outputs } => {
                     let condition = self.rust_scalar(*pipeline, condition)?;
                     let yes = self.rust_operations(yes, entry, format, context)?;
                     let no = self.rust_operations(no, entry, format, context)?;
-                    quote!(if #condition { #yes } else { #no })
+                    let names = outputs.iter().map(|id| resource(*id)).collect::<Vec<_>>();
+                    let bytes = outputs.iter().map(|id| format_ident!("resource_{}_bytes",id.0));
+                    let tuple = quote!((#(#names,)*));
+                    quote! {
+                        let #tuple = if #condition { #yes #tuple } else { #no #tuple };
+                        #(let #bytes = #names.size();)*
+                    }
                 }
                 Operation::Loop { pipeline, region, test, body } => {
                     let repeated = &self.interface.dispatch_loops[*region];

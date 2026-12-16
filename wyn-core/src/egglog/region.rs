@@ -15,6 +15,7 @@ pub(super) struct Event {
 }
 
 pub(super) struct Schedule {
+    pub host: super::extract::Body,
     pub events: Vec<Event>,
     pub result: TermId,
     pub returned_writer: Option<TermId>,
@@ -205,6 +206,7 @@ fn record_regions(
         schedules.insert(
             region,
             Schedule {
+                host: Default::default(),
                 events,
                 result,
                 returned_writer: None,

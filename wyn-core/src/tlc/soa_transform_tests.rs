@@ -916,3 +916,26 @@ fn width_substitution_updates_input_and_result_types_and_free_variables() {
     );
     assert_eq!(intact.ty, term.ty);
 }
+
+#[test]
+#[ignore = "Invariant reductions remain inside nonempty maps"]
+fn only_nonempty_maps_share_closed_reductions() {
+    for (shape, source, shared) in [
+        ("[4]i32", "xs", true),
+        ("[]i32", "xs", false),
+        ("[4][4]i32", "p", false),
+    ] {
+        let entry = normalized_entry(&format!(
+            "entry main(xs:{shape}) []i32 = map(|p|reduce((+),0i32,{source}),xs)"
+        ));
+        let (term, _) = tlc::extract_lambda_params_ref(&entry);
+        let TermKind::Body(body) = &term.kind else {
+            panic!("normalized body")
+        };
+        let lifted = body
+            .statements
+            .iter()
+            .any(|stmt| matches!(stmt.operation.kind, TermKind::Soac(tlc::SoacOp::Reduce { .. })));
+        assert_eq!(lifted, shared, "{shape}");
+    }
+}

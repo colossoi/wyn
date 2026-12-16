@@ -445,10 +445,10 @@ fn single_array_repeat_has_one_host_merge() {
             None,
             r#"
         (check (SelectedEntryResult "repeated" root out outs)
-               (= (CountedRepeat out trips idx p body (vec-of (Merge p xs next))) (HostRepeatFor root s))
-               (RepeatDispatch (LoopRegionId body) w next (AxisLength p 0) 64))
+               (HostCode root) (HostLoop root s binders body counts) (StatementResult root s out) (LoopOperands root s trips p (vec-of (Merge p xs next)))
+               (StatementResult (LoopRegionId body) w next) (DeviceOp (LoopRegionId body) w (AxisLength p 0) 64 false))
         (check (SelectedEntryResult "twice" root out outs)
-               (= (CountedRepeat out (I32 2) idx p body fields) (HostRepeatFor root s)))
+               (HostCode root) (HostLoop root s binders body counts) (StatementResult root s out) (LoopOperands root s (I32 2) p fields))
     "#,
         )
         .unwrap();
@@ -461,14 +461,25 @@ fn row_loop_storage_is_selected_before_ssa() {
         "../../../tests/compiler/cases/loop_buffer_selection.wyn"
     ));
     assert!(scheduled.graph.get_function("PhysicalLoopFor").is_none());
-    assert!(!scheduled.stage.0.physical.host_repeats.is_empty());
-    assert!(!scheduled.stage.0.physical.repeat_dispatches.is_empty());
+    assert!(scheduled.stage.0.physical.schedules.values().any(|s| s
+        .host
+        .code
+        .iter()
+        .any(|(_, op)| matches!(op, extract::Instruction::Loop { .. }))));
+    assert!(scheduled
+        .stage
+        .0
+        .physical
+        .schedules
+        .values()
+        .map(|s| &s.host)
+        .any(|r| r.code.iter().any(|(_, op)| matches!(op, extract::Instruction::Kernel { .. }))));
     for name in ["previous_indexed", "previous_only", "after_previous"] {
         let check = format!(
             r#"(check (SelectedEntryResult "{name}" root rv outs)
-            (= (CountedRepeat s trips idx acc body fields) (HostRepeatFor root loop-id))
+            (HostCode root) (HostLoop root loop-id acc-binder body bound) (StatementResult root loop-id s) (LoopOperands root loop-id trips acc fields)
             (= fields (vec-of (Merge a xs b) (Merge b ys mapped)))
-            (RepeatDispatch (LoopRegionId body) w mapped (AxisLength b 0) 64)
+            (StatementResult (LoopRegionId body) w mapped) (DeviceOp (LoopRegionId body) w (AxisLength b 0) 64 false)
             (= 1 (set-length (WitnessSites (LoopRegionId body)))))"#
         );
         scheduled.graph.parse_and_run_program(None, &check).unwrap();
@@ -479,28 +490,37 @@ fn row_loop_storage_is_selected_before_ssa() {
             None,
             r#"
         (check (SelectedEntryResult "dependent_loops" root rv outs)
-               (= (CountedRepeat s t idx acc body fields) (HostRepeatFor root a))
-               (= (CountedRepeat r u j p b (vec-of (Merge k x v) (Merge l y w))) (HostRepeatFor root c))
+               (HostCode root) (HostLoop root a bindera body counta) (StatementResult root a s) (LoopOperands root a t acc fields)
+               (HostCode root) (HostLoop root c binderc b countc) (StatementResult root c r) (LoopOperands root c u p (vec-of (Merge k x v) (Merge l y w)))
                (!= a c) (= x (ReturnedField s 0)) (= y (ReturnedField s 1)))
-        (check (SelectedEntryResult "independent_loops" root rv outs) (= one (HostRepeatFor root a)) (= two (HostRepeatFor root b)) (!= a b))
-        (check (= (CountedRepeat s trips idx acc body fields) (HostRepeatFor root loop-id))
+        (check (SelectedEntryResult "independent_loops" root rv outs) (HostCode root) (HostLoop root a i x n) (HostLoop root b j y t) (!= a b))
+        (check (HostCode root) (HostLoop root loop-id acc-binder body bound) (StatementResult root loop-id s) (LoopOperands root loop-id trips acc fields)
                (= fields (vec-of (Merge a xs u) (Merge b ys v)))
-               (RepeatDispatch (LoopRegionId body) k u (AxisLength a 0) 64)
-               (RepeatDispatch (LoopRegionId body) j v (AxisLength b 0) 64) (!= k j))
-        (check (= (CountedRepeat s trips idx acc body fields) (HostRepeatFor root loop-id))
-               (RepeatDispatch (LoopRegionId body) k u (AxisLength a 0) 64)
-               (RepeatDispatch (LoopRegionId body) j v (AxisLength u 0) 64)
+               (StatementResult (LoopRegionId body) k u) (DeviceOp (LoopRegionId body) k (AxisLength a 0) 64 false)
+               (StatementResult (LoopRegionId body) j v) (DeviceOp (LoopRegionId body) j (AxisLength b 0) 64 false) (!= k j))
+        (check (HostCode root) (HostLoop root loop-id acc-binder body bound) (StatementResult root loop-id s) (LoopOperands root loop-id trips acc fields)
+               (StatementResult (LoopRegionId body) k u) (DeviceOp (LoopRegionId body) k (AxisLength a 0) 64 false)
+               (StatementResult (LoopRegionId body) j v) (DeviceOp (LoopRegionId body) j (AxisLength u 0) 64 false)
                (!= j k))
-        (check (SelectedEntryResult "after_previous" root rv outs) (= (CountedRepeat s trips idx acc body fields) (HostRepeatFor root loop-id))
+        (check (SelectedEntryResult "after_previous" root rv outs) (HostCode root) (HostLoop root loop-id acc-binder body bound) (StatementResult root loop-id s) (LoopOperands root loop-id trips acc fields)
                (= fields (vec-of (Merge a xs b) (Merge b ys mapped)))
-               (RepeatDispatch (LoopRegionId body) w mapped (AxisLength b 0) 64) (= x (ReturnedField s 0)) (RepeatDispatch root j result (AxisLength x 0) 64))
-        (fail (check (SelectedEntryResult "read_after_writer" root rv outs) (= repeat (HostRepeatFor root site))))
+               (StatementResult (LoopRegionId body) w mapped) (DeviceOp (LoopRegionId body) w (AxisLength b 0) 64 false) (= x (ReturnedField s 0)) (StatementResult root j result) (DeviceOp root j (AxisLength x 0) 64 false))
+        (fail (check (SelectedEntryResult "read_after_writer" root rv outs) (HostCode root)))
         "#,
         )
         .unwrap();
-    let repeats = scheduled.stage.0.physical.host_repeats.clone();
+    let repeats = scheduled
+        .stage
+        .0
+        .physical
+        .schedules
+        .iter()
+        .map(|(r, p)| (*r, p.host.code.len()))
+        .collect::<Vec<_>>();
     phases::plan_baseline_storage(&mut scheduled).unwrap();
-    assert_eq!(scheduled.stage.0.physical.host_repeats, repeats);
+    for (r, loops) in repeats {
+        assert_eq!(scheduled.stage.0.physical.schedules[&r].host.code.len(), loops);
+    }
     let baseline = scheduled.graph.get_size("BaselineLoopFor");
     scheduled
         .graph
@@ -1098,6 +1118,279 @@ fn parallel_scatter_requires_distinct_keys() {
             r#"
         (check (SelectedEntryResult "write" r v outs) (IndexedGrid r w 64))
         (fail (check (SelectedEntryResult "collide" r v outs) (IndexedGrid r w lanes)))
+    "#,
+        )
+        .unwrap();
+}
+
+fn check_placement(source: &str, check: &str, reads: usize) {
+    let mut p = schedule_fixture(source);
+    p.graph
+        .parse_and_run_program(
+            None,
+            &format!("(check (SelectedEntryResult name r rv outs) (HostCode r) {check})"),
+        )
+        .unwrap_or_else(|e| panic!("{source}: {e}"));
+    assert_eq!(
+        p.stage.0.physical.schedules.values().map(|s| &s.host).map(|p| p.reads.len()).sum::<usize>(),
+        reads
+    );
+}
+
+#[test]
+fn independent_device_results_need_no_host_reads() {
+    check_placement(
+        "entry main(xs:[]i32,ys:[]i32) (i32,i32)=(reduce((+),0,xs),reduce((+),0,ys))",
+        "(StatementResult r a x) (DeviceOp r a n lanes true) (StatementResult r b y) (DeviceOp r b m other true) (!= a b)",
+        0,
+    );
+}
+
+#[test]
+fn branch_writers_return_independent_blocks() {
+    let mut p = schedule_fixture(
+        // A common domain selects a host branch. Distinct domains can
+        // instead select a single kernel with a conditional launch size.
+        "entry main(b:bool,xs:[]i32) []i32 =
+           if b then map(|x|x+1,xs) else map(|y|y*2,xs)",
+    );
+    super::phases::plan_baseline_storage(&mut p).unwrap();
+    p.graph
+        .parse_and_run_program(
+            None,
+            "
+        (check (HostCode r) (HostBranch r s test x y v)
+               (= (ArrayIn left l) (BindingOf x))
+               (= (ArrayIn right m) (BindingOf y)) (!= left right)
+               (Declared (Alloc left (Device) a)) (Declared (Alloc right (Device) b)))",
+        )
+        .unwrap();
+}
+
+#[test]
+fn captured_reductions_share_a_cut_in_a_nested_loop() {
+    let mut p = schedule_fixture(
+        "entry main(xs:[]i32,ys:[]i32,k:i32) []i32 =
+           let a=reduce((+),0,xs) let b=reduce((+),0,ys) in
+           loop x=xs for i<k do loop y=x for j<a+b do map(|v|v+j,y)",
+    );
+    p.graph
+        .parse_and_run_program(
+            None,
+            "
+        (check (NestedBody r s child) (HostCode child)
+               (ScalarKernel child j n) (ReadOnHost child n)
+               (LoopOperands child j n state fields))",
+        )
+        .unwrap();
+}
+
+#[test]
+fn shared_fold_allocations() {
+    let p = schedule_fixture(include_str!(
+        "../../../tests/compiler/cases/shared_fold_components.wyn"
+    ));
+    super::phases::prepare_interfaces(p).unwrap();
+}
+
+#[test]
+fn scalar_merge_combines_device_results_at_body_exit() {
+    check_placement(
+        "entry main(xs:[]i32,ys:[]i32,n:i32) ([]i32,i32) =
+           loop (x,k)=(xs,0) for i<n do
+              (map(|v|v+i+k,x), reduce((+),0,x)+reduce((+),0,ys))",
+        "(NestedBody r s child) (ScalarMergeOperand r s p t a b)
+         (ScalarKernel child s b) (ReadOnHost child b)",
+        1,
+    );
+}
+
+#[test]
+fn independent_loop_precedes_a_sequential_device_consumer() {
+    check_placement(
+        "entry main(xs:[]i32,n:i32) []i32 =
+           let a=loop x=xs for i<n do map(|v|v+i,x) in filter(|v|v>0,a)",
+        "(LoopStatement r s n state fields a) (EntryKernel r) (= false (Separate r j))",
+        0,
+    );
+}
+
+#[test]
+fn combine_reductions_before_reading_a_loop_bound() {
+    check_placement(
+        "entry main(xs:[]i32,ys:[]i32) []i32=let n=reduce((+),0,xs)+reduce((+),0,ys) in loop a=xs for i<n do map(|x|x+i,a)",
+        "(ScalarKernel r s n) (ReadOnHost r n) (LoopOperands r k n state fields)",
+        1,
+    );
+}
+
+#[test]
+fn host_regions_compose_device_bound() {
+    check_placement(
+        include_str!(
+            "../../../tests/compiler/library/runtime_array_joins_wait_for_producers_in_branch_arms.wyn"
+        ),
+        "(StatementResult r w count) (DeviceOp r w width lanes true) (ReadOnHost r count) (LoopOperands r s count state fields)",
+        1,
+    );
+}
+#[test]
+fn host_regions_compose_independent_fold() {
+    check_placement(
+        include_str!("../../../tests/compiler/library/successive_host_loops.wyn"),
+        "(LoopOperands r a k p (vec-of (Merge p xs next))) (StageInput r a xs 8)
+          (StatementResult r a first) (LoopOperands r b k q (vec-of (Merge q first back)))
+          (StatementResult r w result) (DeviceOp r w width lanes true) (SelectedEntryOutput name r 1 result t)",
+        0,
+    );
+}
+#[test]
+fn host_regions_compose_nested() {
+    check_placement(
+        "entry main(xs:[]i32,k:i32) []i32=loop a=xs for i<k do loop b=a for j<2 do map(|x|x+j,b)",
+        "(HostLoop r s a outer n) (= child (LoopRegionId outer)) (HostCode child)
+          (HostLoop child w b inner m) (HostCode (LoopRegionId inner))",
+        0,
+    );
+}
+
+#[test]
+#[ignore = "AccumulateAt currently records OtherUse on the seed instead of the reducer"]
+fn indexed_reduction_prevents_specializing_a_shared_fold_operator() {
+    check_publication_facts(
+        r#"
+        (let reducer (Var (Sym 1) (TypeRef 1)))
+        (let seed (Param (Sym 2) (TypeRef 2)))
+        (let other (Param (Sym 3) (TypeRef 2)))
+        (let fold (CarryStep (FullDomain) seed reducer (vec-empty) (IndexedElement 0)))
+        (let update (AccumulateAt (IndexedElement 0) (IndexedElement 1) other reducer (vec-empty)))
+        (run-schedule (saturate select-iteration))
+        (check (= uses (FoldInputs reducer)) (set-contains uses (CombineWith seed)))
+        (check (= uses (FoldInputs reducer)) (set-contains uses (OtherUse)))
+        "#,
+    );
+}
+
+#[test]
+#[ignore = "Map lifting currently separates virtual columns from the scan"]
+fn virtual_columns_stay_in_the_scan_producer() {
+    let mut p = schedule_fixture(
+        "entry composed() [](i32,i32) =
+           scan(|a,b|(a.0*b.0,a.1*b.0+b.1),(1,0),
+                map(|i|(if i%5==0 then 0 else 1,i),iota(1025)))",
+    );
+    p.graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (WitnessMember r m site arity n)
+               (WitnessSelectedOp m (OperationId (Screma w xs steps states pubs)))
+               (= 1 (vec-length steps)) (= 1 (vec-length states))
+               (WitnessOrderedTiles r width lanes groups passes))
+    "#,
+        )
+        .unwrap();
+}
+
+#[test]
+fn growing_repeat_uses_the_current_extent() {
+    let mut scheduled = schedule_fixture(
+        "entry repeated(xs:[]i32,n:i32) []i32=loop ys=map(|x|x,xs) for i<n do map(|j|if j<length(ys) then ys[j]+1 else i,iota(length(ys)+1))",
+    );
+    scheduled
+        .graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (HostCode root) (HostLoop root s acc body count) (LoopOperands root s trips p (vec-of (Merge p seed next)))
+               (StatementResult root w seed) (KernelWidth root w op (AxisLength xs 0)) (DeviceOp root w width 64 false)
+               (StatementResult (LoopRegionId body) n next) (DeviceOp (LoopRegionId body) n (Add (TyI32) (AxisLength p 0) (I32 1)) 64 false))
+    "#,
+        )
+        .unwrap();
+}
+
+#[test]
+fn repeat_orders_prefixes_within_a_workgroup() {
+    let mut p = schedule_fixture(
+        "entry prefix_rows(xs:[][16]i32) [][16]i32=loop ys=xs for i<2 do scan(|a,b|map(|(x,y)|x+y,zip(a,b)),replicate(16,0i32),ys)",
+    );
+    p.graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (HostCode root) (HostLoop root s acc body count) (LoopOperands root s trips p fields)
+               (= rid (LoopRegionId body)) (WitnessMember rid m id 1 w)
+               (WitnessSelectedOp m (OperationId op)) (CarryPublications op w pubs 1 words 1)
+               (StatementResult rid w result))
+    "#,
+        )
+        .unwrap();
+}
+
+#[test]
+#[ignore = "Fixed replacement chains still use a memory loop"]
+fn local_updates_keep_small_loop_state_private() {
+    let mut p = schedule_fixture(
+        "entry update_pairs(input: [32]vec4f32, pairs: []vec2i32) [32]vec4f32 =
+        loop positions = map(|p| p,input) for k < length(pairs) do
+          let a = pairs[k].x in
+          let b = pairs[k].y in
+          let next = positions with [a] = positions[a] + 1.0 in
+          next with [b] = positions[b] - 1.0",
+    );
+    super::phases::plan_baseline_storage(&mut p).unwrap();
+    p.graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (LoopState s binder body seed back) (= (CopyAs t) (LoopFieldLayout s (vec-empty))))
+        (fail (check (= plan (BaselineLoopFor root s))))
+    "#,
+        )
+        .unwrap();
+}
+
+#[test]
+fn while_schedule_carries_a_host_scalar() {
+    let mut p = schedule_fixture("entry repeated(xs:[]i32,n:i32) ([]i32,i32)=loop (ys,i)=(map(|x|x,xs),0) while i<n do (map(|x|x+1,ys),i+1)");
+    p.graph.parse_and_run_program(None, r#"
+        (check (HostCode root) (LoopOperands root s limit acc fields) (StatementResult root s out) (= (Merge counter (I32 0) step) (vec-get fields 1)) (ScalarMergeOperand root s counter (TyI32) init next)
+               (SelectedEntryOutput name root 1 x ty) (= x (ReturnedField out 1)))
+    "#).unwrap();
+}
+
+#[test]
+#[ignore = "A device result cannot yet size a subsequent range dispatch"]
+fn range_from_reduction() {
+    let mut p = schedule_fixture("entry indices(xs:[]u32) []u32=0u32..<reduce((+),0u32,xs)");
+    p.graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (SelectedEntryResult "indices" root result outs)
+               (= result (RangeValue t (vec-of start (Sub (TyU32) (Result (Ev w) 0) start))))
+               (HostCode root) (StatementResult root w producer) (StatementResult root j result) (!= j w))
+    "#,
+        )
+        .unwrap();
+}
+
+#[test]
+#[ignore = "Private storage still requires a bound for the virtual inner axis"]
+fn range_rows_need_only_outer_storage() {
+    use super::*;
+    let mut p = schedule_fixture(include_str!(
+        "../../../tests/compiler/cases/memory_ir_loop_carries.wyn"
+    ));
+    phases::plan_baseline_storage(&mut p).unwrap();
+    p.graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (LocalExecution op s) (= op (ApplyWrites d xs steps dest action))
+               (CollectionRank (TypeOf dest) 2)
+               (= (FixedCapacity (vec-of (I32 2)) (vec-of (I32 2))) (PrivateCapacity op s 0)))
     "#,
         )
         .unwrap();

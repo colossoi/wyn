@@ -119,6 +119,76 @@ fn loop_results_keep_the_whole_array_capacity() {
 }
 
 #[test]
+fn captured_reductions_share_one_read_per_iteration() {
+    let program = generated(
+        "entry main(xs:[]i32,ys:[]i32,k:i32) []i32 =
+           let a=reduce((+),0,xs) let b=reduce((+),0,ys) in
+           loop x=xs for i<k do loop y=x for j<a+b do map(|v|v+j,y)",
+    );
+    for n in [0_i32, 1] {
+        let mut backend = Trace::default();
+        let args = [
+            backend.input(vec![0; 16]),
+            backend.input(vec![0; 12]),
+            backend.input(n.to_le_bytes().to_vec()),
+        ];
+        program.run("main", &args, &mut backend).unwrap();
+        assert_eq!(backend.device_reads.len(), n as usize);
+    }
+}
+
+#[test]
+fn scalar_merge_reads_the_combined_value_after_the_body() {
+    let program = generated(
+        "entry main(xs:[]i32,ys:[]i32,n:i32) ([]i32,i32) =
+           loop (x,k)=(xs,0) for i<n do
+              (map(|v|v+i+k,x), reduce((+),0,x)+reduce((+),0,ys))",
+    );
+    let mut backend = Trace::default();
+    let args = [
+        backend.input(vec![0; 16]),
+        backend.input(vec![0; 12]),
+        backend.input(2_i32.to_le_bytes().to_vec()),
+    ];
+    program.run("main", &args, &mut backend).unwrap();
+    assert_eq!(backend.device_reads.len(), 2);
+}
+
+#[test]
+fn branch_buffers_escape_only_the_selected_arm() {
+    let program = generated(
+        "entry main(xs:[]i32,b:bool) []i32 =
+           if b then map(|v|v+1,xs) else map(|v|v*2,xs)",
+    );
+    for flag in [0_i32, 1] {
+        let mut backend = Trace::default();
+        let args = [
+            backend.input(vec![0; 16]),
+            backend.input(flag.to_le_bytes().to_vec()),
+        ];
+        let result = program.run("main", &args, &mut backend).unwrap();
+        assert_eq!(backend.buffers[&result.handle().unwrap()].len(), 16);
+        assert_eq!(backend.dispatches.len(), 1);
+    }
+}
+
+#[test]
+fn two_device_reductions_feed_one_host_read() {
+    let program = generated(
+        "entry main(xs:[]i32,ys:[]i32) []i32 =
+           let n = reduce((+),0,xs) + reduce((+),0,ys)
+           in loop a=xs for i<n do map(|x|x+i,a)",
+    );
+    let mut backend = Trace::default();
+    let args = [backend.input(vec![0; 16]), backend.input(vec![0; 12])];
+    let result = program.run("main", &args, &mut backend).unwrap();
+    // Trace leaves the sum zero. Only the reductions and their sum run.
+    assert_eq!(backend.dispatches.len(), 3);
+    assert_eq!(backend.device_reads.len(), 1);
+    assert_eq!(backend.buffers[&result.handle().unwrap()].len(), 16);
+}
+
+#[test]
 fn counted_loop_results_survive_releasing_temporary_buffers() {
     let program = generated(
         "entry counted(limit:i32) ([4]i32,[4]i32,i32) =
@@ -142,6 +212,21 @@ fn counted_loop_results_survive_releasing_temporary_buffers() {
     }
 }
 
+// Trace does not execute shaders. Simulate a single u32 result in the
+// dispatch's only scalar buffer that wasn't uploaded by the host.
+fn publish_scalar(trace: &mut Trace, args: &[Value], value: u32) -> Result<u64> {
+    let mut published = None;
+    let options = Options::parse(&args[1..], &[":groups", ":args"])?;
+    for arg in options.get(":args")?.list()? {
+        let id = arg.handle()?;
+        if trace.buffers[&id].len() == 4 && !trace.scalar_writes.iter().any(|&(dst, _)| dst == id) {
+            assert!(published.replace(id).is_none());
+            trace.buffers.get_mut(&id).unwrap().copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    Ok(published.expect("scalar output"))
+}
+
 #[test]
 fn branch_output_shape_is_read_before_temporary_storage_is_freed() {
     // The kernel publishes the selected length. Simulate that one write
@@ -155,16 +240,7 @@ fn branch_output_shape_is_read_before_temporary_storage_is_freed() {
         fn call(&mut self, program: &Program, name: &str, args: &[Value]) -> Result<Value> {
             let result = self.trace.call(program, name, args)?;
             if name == "gpu-dispatch" {
-                let options = Options::parse(&args[1..], &[":groups", ":args"])?;
-                for arg in options.get(":args")?.list()? {
-                    let id = arg.handle()?;
-                    if self.trace.buffers[&id].len() == 4
-                        && !self.trace.scalar_writes.iter().any(|&(dst, _)| dst == id)
-                    {
-                        assert!(self.published.replace(id).is_none());
-                        self.trace.buffers.get_mut(&id).unwrap().copy_from_slice(&self.width.to_le_bytes());
-                    }
-                }
+                self.published = Some(publish_scalar(&mut self.trace, args, self.width)?);
             }
             Ok(result)
         }
@@ -669,11 +745,17 @@ fn generated_draw_buffers_supply_their_logical_counts() {
     struct DrawTrace {
         trace: Trace,
         counts: Vec<u32>,
+        reduction: Option<u32>,
     }
     impl Backend for DrawTrace {
         fn call(&mut self, program: &Program, name: &str, args: &[Value]) -> Result<Value> {
             match name {
                 "gpu-texture-view" => Ok(args[0].clone()),
+                "gpu-dispatch" if self.reduction.is_some() => {
+                    let result = self.trace.call(program, name, args)?;
+                    publish_scalar(&mut self.trace, args, self.reduction.take().unwrap())?;
+                    Ok(result)
+                }
                 "gpu-draw" => {
                     let options = Options::parse(
                         &args[1..],
@@ -687,7 +769,15 @@ fn generated_draw_buffers_supply_their_logical_counts() {
                             ":draw",
                         ],
                     )?;
-                    self.counts.push(options.get(":draw")?.list()?[3].u32()?);
+                    let draw = options.get(":draw")?.list()?;
+                    let indices = draw[1].handle()?;
+                    let count = draw[3].u32()?;
+                    assert!(self.trace.buffers[&indices].len() >= count as usize * 4);
+                    if !self.trace.device_reads.is_empty() {
+                        assert_eq!(self.trace.dispatches.len(), 2, "produce indices before drawing");
+                        assert_eq!(self.trace.device_reads.len(), 1, "share the count readback");
+                    }
+                    self.counts.push(count);
                     Ok(Value::Nil)
                 }
                 _ => self.trace.call(program, name, args),
@@ -718,7 +808,10 @@ fn generated_draw_buffers_supply_their_logical_counts() {
             let entry = program.entry("main").unwrap();
             assert_eq!(entry.parameters.len(), expected_parameters, "{indices}");
             for n in [0i32, 3, 17] {
-                let mut backend = DrawTrace::default();
+                let mut backend = DrawTrace {
+                    reduction: gpu_count.then_some(n as u32),
+                    ..Default::default()
+                };
                 let arguments = entry
                     .parameters
                     .iter()
@@ -726,7 +819,7 @@ fn generated_draw_buffers_supply_their_logical_counts() {
                         let bytes = if parameter.kind == ":texture" {
                             vec![]
                         } else if parameter.source_name() == "xs" {
-                            vec![0; 12]
+                            [n, 0, 0].into_iter().flat_map(i32::to_le_bytes).collect()
                         } else {
                             n.to_le_bytes().to_vec()
                         };
@@ -734,16 +827,7 @@ fn generated_draw_buffers_supply_their_logical_counts() {
                     })
                     .collect::<Vec<_>>();
                 program.run("main", &arguments, &mut backend).unwrap();
-                assert_eq!(
-                    backend.counts,
-                    [if gpu_count {
-                        0
-                    } else if parameters.is_empty() {
-                        3
-                    } else {
-                        n as u32
-                    }]
-                );
+                assert_eq!(backend.counts, [if parameters.is_empty() { 3 } else { n as u32 }]);
                 assert_eq!(backend.trace.device_reads.is_empty(), !gpu_count);
             }
         }
@@ -1297,5 +1381,36 @@ fn dynamic_domains_launch_from_the_source_extent() {
             assert_eq!(backend.dispatches.len(), 1);
             assert_eq!(backend.dispatches[0].1, [n.div_ceil(width), 1, 1]);
         }
+    }
+}
+
+#[test]
+fn while_dispatch_returns_the_final_induction_value() {
+    let program = generated(
+        "entry repeated(xs:[]i32,n:i32) ([]i32,i32) =
+           loop (ys,i)=(map(|x|x,xs),0) while i<n do (map(|x|x+i,ys),i+1)",
+    );
+    for n in [-2i32, 0, 1, 3] {
+        let mut trace = Trace::default();
+        let args = [trace.input(vec![0; 12]), trace.input(n.to_le_bytes().to_vec())];
+        let result = program.run("repeated", &args, &mut trace).unwrap();
+        let pair = result.list().unwrap();
+        assert_eq!(trace.buffers[&pair[0].handle().unwrap()].len(), 12);
+        assert_eq!(trace.buffers[&pair[1].handle().unwrap()], n.max(0).to_le_bytes());
+        assert_eq!(trace.dispatches.len(), 1 + n.max(0) as usize);
+        assert!(trace.device_reads.is_empty());
+    }
+}
+
+#[test]
+fn nested_host_loops_repeat_the_inner_dispatch() {
+    let program = generated(
+        "entry main(xs:[]i32,k:i32) []i32=loop a=xs for i<k do loop b=a for j<2 do map(|x|x+i+j,b)",
+    );
+    for k in [0_i32, 1, 3] {
+        let mut trace = Trace::default();
+        let args = [trace.input(vec![0; 16]), trace.input(k.to_le_bytes().to_vec())];
+        program.run("main", &args, &mut trace).unwrap();
+        assert_eq!(trace.dispatches.len(), 2 * k as usize);
     }
 }

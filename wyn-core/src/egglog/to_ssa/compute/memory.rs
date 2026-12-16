@@ -162,6 +162,20 @@ impl<'a> BindingAllocator<'a> {
         Ok((binding.into(), table))
     }
 
+    pub(super) fn upload_scalar(
+        &self,
+        b: &mut FuncBuilder,
+        value: (ScalarExpr, ScalarType),
+    ) -> Result<ValueRef, OptimizeError> {
+        let ty = match value.1 {
+            ScalarType::I32 => types::i32(),
+            ScalarType::U32 => types::u32(),
+            ScalarType::Bool => types::bool_type(),
+            ScalarType::F32 => types::f32(),
+        };
+        self.upload(b, &ty, value)
+    }
+
     pub(super) fn upload(
         &self,
         b: &mut FuncBuilder,

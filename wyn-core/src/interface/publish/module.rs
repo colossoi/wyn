@@ -23,6 +23,7 @@ impl ModulePublisher {
         &mut self,
         phases: Vec<super::ComputePhase>,
         mut loops: Vec<DispatchLoop>,
+        mut branches: Vec<crate::host::DispatchBranch>,
         outputs: Vec<(crate::host::ScalarSource, crate::host::BufferSource)>,
     ) -> Result<(), DescriptorError> {
         let pipeline = self.module.pipelines.len();
@@ -40,6 +41,10 @@ impl ModulePublisher {
             }
         }));
         self.module.dispatch_loops.extend(loops);
+        for branch in &mut branches {
+            branch.pipeline = pipeline;
+        }
+        self.module.dispatch_branches.extend(branches);
         Ok(())
     }
 

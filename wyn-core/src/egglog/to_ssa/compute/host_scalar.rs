@@ -17,10 +17,29 @@ pub(super) fn lower(
         src,
         params,
         inputs,
+        lookup: None,
         arguments: Default::default(),
         results: Default::default(),
     }
     .lower_events(events, result)
+}
+
+/// Resolve scalar results and live extents in the enclosing statement scope.
+pub(super) fn scoped(
+    lowering: &TraversalLowering,
+    events: &[Event],
+    id: TermId,
+    lookup: &dyn Fn(TermId) -> Option<Scalar>,
+) -> Result<Scalar, OptimizeError> {
+    Region {
+        src: lowering.src,
+        params: lowering.params,
+        inputs: lowering.inputs,
+        arguments: Default::default(),
+        results: Default::default(),
+        lookup: Some(lookup),
+    }
+    .lower_events(events, id)
 }
 
 #[derive(Clone)]
@@ -28,6 +47,7 @@ struct Region<'a, 'src> {
     src: &'a Decode<'src>,
     params: &'a [(SymbolId, Type)],
     inputs: &'a [EntryInput],
+    lookup: Option<&'a dyn Fn(TermId) -> Option<Scalar>>,
     arguments: LookupMap<SymbolId, Scalar>,
     results: LookupMap<TermId, Scalar>,
 }
@@ -136,6 +156,9 @@ impl Region<'_, '_> {
 
     fn value(&self, id: TermId) -> Result<Scalar, OptimizeError> {
         let src = self.src;
+        if let Some(value) = self.lookup.and_then(|lookup| lookup(id)) {
+            return Ok(value);
+        }
         match src.app(id)? {
             ("Param", [sym, _]) if self.arguments.contains_key(&src.symbol(*sym)?) => {
                 Ok(self.arguments[&src.symbol(*sym)?].clone())

@@ -99,8 +99,6 @@
 (rule ((= t (TypeOf v)) (RegularArrayType t) (CollectionRank t rank))
       ((set (IsView v) false) (set (LayoutRank v) rank)) :ruleset layout-roots)
 (rule ((= v (Intrinsic t b ov args)) (FreshArrayBuiltin b)) ((Contiguous v)) :ruleset layout-roots)
-; The host repeat schedule passes whole linear buffers between dispatches.
-(rule ((DispatchArray v)) ((set (IsView v) false) (set (LayoutRank v) 1) (Contiguous v)) :ruleset layout-roots)
 (rule ((= v (RangeValue t args))) ((Contiguous v)) :ruleset layout-roots)
 (rule ((= input (RectangularInput storage t bytes ns))) ((NeedRank (vec-length ns))) :ruleset layout-strides)
 (relation RootPrefix (Expr i64 Exprs Exprs))
@@ -190,3 +188,29 @@
 (function ViewBinding (i64) ArrayBinding :no-merge)
 (rule ((ViewOp x op a) (= x (Result (Ev s) 0)) (= binding (BindingOf x)))
       ((set (ArrayBindingFor op s 0) binding) (set (ViewBinding s) binding)) :ruleset layout-actions)
+
+(ruleset port-storage)
+(constructor TransferBlock (Expr) Expr)
+(relation PortBlock (i64 i64 Expr Expr))
+(relation PortShape (Expr Exprs))
+(rule ((JoinedPort v) (RegularArrayType (TypeOf v))) ((Contiguous v)) :ruleset port-storage)
+(rule ((= ev (Eval (Ev s) op args ts cs))) ((set (LocalEvent s) true)) :ruleset port-storage)
+; Fusion can give several producer sites the same result. The port owns
+; the block for every spelling of that value.
+(rule ((KernelPort r s i v w) (OutputArray j op f t v)) ((set (LocalEvent j) false)) :ruleset port-storage)
+(rule ((KernelPort r s i v w))
+      ((set (LocalEvent s) false) (PortBlock r s v (BlockOf v))) :ruleset port-storage)
+(rule ((KernelPort r s i v w) (SharedScalar (TypeOf v)))
+      ((Declared (Alloc (BlockOf v) (Device) (CapacityProduct (vec-of (I32 1)))))) :ruleset port-storage)
+(rule ((KernelPort r s i v w) (RegularArrayType (TypeOf v)))
+      ((Contiguous v) (PortShape v (vec-of w))) :ruleset port-storage)
+(rule ((PortShape v axes) (FixedCollectionAxis (TypeOf v) (vec-length axes) k))
+      ((PortShape v (vec-push axes (I32 k)))) :ruleset port-storage)
+(rule ((PortShape v axes) (CollectionRank (TypeOf v) (vec-length axes)))
+      ((Declared (Alloc (BlockOf v) (Device) (CapacityProduct axes)))) :ruleset port-storage)
+(rule ((StageInput r s v k))
+      ((PortBlock r s v (TransferBlock v)) (Declared (Alloc (TransferBlock v) (Device) (I32 k)))) :ruleset port-storage)
+
+(rule ((ScalarExpression r s v t))
+      ((PortBlock r s v (BlockOf v))
+       (Declared (Alloc (BlockOf v) (Device) (CapacityProduct (vec-of (I32 1)))))) :ruleset port-storage)

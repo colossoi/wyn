@@ -274,7 +274,7 @@ impl Import<'_, '_, '_> {
                 }
             }
             // Functional array updates depend only on their operands. In-place writes remain serial.
-            if builtin.id != known.array_with
+            if ![known.array_with, known.length, known.storage_index].contains(&builtin.id)
                 && (builtin.raw.purity == Purity::Effectful
                     || builtin.raw.kind == BuiltinKind::InternalIntrinsic)
             {

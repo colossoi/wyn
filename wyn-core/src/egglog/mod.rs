@@ -33,6 +33,7 @@ pub mod cost;
 mod extract;
 mod from_tlc;
 mod loop_benchmark;
+mod migration;
 mod optimization;
 mod phases;
 pub use phases::*;

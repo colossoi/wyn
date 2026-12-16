@@ -124,7 +124,8 @@ pub struct DispatchBranch {
     pub yes: std::ops::Range<usize>,
     pub no: std::ops::Range<usize>,
     pub condition: ScalarExpr,
-    pub outputs: Vec<ScalarSource>,
+    /// Result binding and the incoming bindings from the true and false arms.
+    pub outputs: Vec<[ScalarSource; 3]>,
 }
 
 #[derive(Debug, Clone)]

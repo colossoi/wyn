@@ -551,8 +551,20 @@ impl Program {
             }
             Ok::<_, HostError>(())
         };
+        // Check definitions before expanding branch results into two lexical joins.
+        let mut defined = BTreeSet::new();
+        for branch in &program.interface.dispatch_branches {
+            for [dst, _, _] in &branch.outputs {
+                if !defined.insert(program.scalar_resource(branch.pipeline, dst)?) {
+                    return Err(HostError::Invalid("branch redefines a binding".into()));
+                }
+            }
+        }
         for join in &program.interface.buffer_joins {
             let target = program.scalar_resource(join.pipeline, &join.binding)?;
+            if !defined.insert(target) {
+                return Err(HostError::Invalid("buffer join redefines a binding".into()));
+            }
             publish(
                 &mut program.interface.frame_graph.passes,
                 join.pipeline,
@@ -737,15 +749,26 @@ impl Program {
                     keys.sort_by_key(|stage| positions[stage]);
                     self.structured_operations(&keys, operations, positions, emitted, enclosing)
                 };
-                let yes = lower(branch.yes.clone())?;
-                let no = lower(branch.no.clone())?;
+                let mut yes = lower(branch.yes.clone())?;
+                // Pipeline result joins follow the complete conditional, even
+                // when its final dispatch belongs to the second arm.
+                let (joins, mut no): (Vec<_>, Vec<_>) = lower(branch.no.clone())?
+                    .into_iter()
+                    .partition(|op| matches!(op, Operation::JoinBuffer { .. }));
                 enclosing.remove(&id);
                 let condition = self.resolved_scalar(key.0, &branch.condition)?;
-                let outputs = branch
-                    .outputs
-                    .iter()
-                    .map(|slot| self.scalar_resource(key.0, slot))
-                    .collect::<Result<_, _>>()?;
+                let mut outputs = Vec::new();
+                for [dst, x, y] in &branch.outputs {
+                    let target = self.scalar_resource(key.0, dst)?;
+                    outputs.push(target);
+                    for (arm, source) in [(&mut yes, x), (&mut no, y)] {
+                        arm.push(Operation::JoinBuffer {
+                            pipeline: key.0,
+                            target,
+                            source: BufferSource::Binding(source.clone()),
+                        });
+                    }
+                }
                 result.push(Operation::Choose {
                     pipeline: key.0,
                     condition,
@@ -753,6 +776,7 @@ impl Program {
                     yes,
                     no,
                 });
+                result.extend(joins);
                 continue;
             }
             if !emitted.insert(key) {
@@ -986,9 +1010,7 @@ impl Program {
         for op in walk_operations(&entry.operations) {
             dependencies.extend(self.operation_dependencies(op)?);
             if let Operation::JoinBuffer { target, .. } = op {
-                if !joined.insert(*target) {
-                    return Err(HostError::Invalid("buffer join redefines a binding".into()));
-                }
+                joined.insert(*target);
             }
             let Some(pipeline) = op.pipeline() else { continue };
             if !pipelines.insert(pipeline) {
@@ -1189,6 +1211,7 @@ impl Program {
                         )));
                     }
                 }
+                available.extend(required.writes.iter().copied());
             } else if let Operation::Loop {
                 pipeline,
                 region,
@@ -1285,7 +1308,7 @@ impl Program {
                 ..
             } => {
                 dependencies.scalar(condition, ScalarSource::resource)?;
-                dependencies.resources.extend(outputs.iter().copied());
+
                 dependencies.writes.extend(outputs.iter().copied());
                 for member in walk_operations(yes).chain(walk_operations(no)) {
                     let nested = self.operation_dependencies(member)?;

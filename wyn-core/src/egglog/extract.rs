@@ -68,11 +68,6 @@ pub(super) struct TileSchedule {
     pub(super) private_initializer: Option<i64>,
 }
 
-pub(super) struct RepeatDispatch {
-    pub(super) execution: StageExecution,
-    pub(super) result: TermId,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HandleMode {
     Value,
@@ -96,13 +91,9 @@ pub(super) struct BranchField {
 #[derive(Default)]
 pub(super) struct PhysicalPlan {
     pub(super) atomic_writes: LookupMap<i64, crate::ssa::types::AtomicOp>,
-    pub(super) host_repeats: LookupMap<TermId, LookupMap<i64, TermId>>,
-    pub(super) repeat_dispatches: LookupMap<(TermId, i64), RepeatDispatch>,
     pub(super) view_entries: LookupSet<String>,
     pub(super) compute_outputs: LookupMap<String, TermId>,
     pub(super) host_captures: LookupMap<i64, Vec<(usize, TermId, TermId, TermId)>>,
-    pub(super) host_prefixes: LookupMap<TermId, (usize, i64, TermId)>,
-    pub(super) host_loop_bounds: LookupMap<(TermId, i64), (TermId, TermId)>,
     pub(super) host_entries: LookupMap<String, LookupSet<TermId>>,
     pub(super) identity_views: LookupMap<i64, TermId>,
     pub(super) write_roles: LookupMap<TermId, WriteRoles>,
@@ -164,7 +155,41 @@ pub(super) enum IntermediateStorage {
     Input(crate::BindingRef),
 }
 
+#[derive(Default)]
+pub(super) struct Body {
+    pub code: Vec<(Vec<super::region::Event>, Instruction)>,
+    pub captures: LookupMap<i64, LookupSet<TermId>>,
+    pub reads: LookupSet<TermId>,
+    pub merges: LookupMap<(i64, TermId), (TermId, TermId, TermId)>,
+    pub blocks: LookupMap<TermId, TermId>,
+}
+pub(super) enum Instruction {
+    Scalar(TermId),
+    Kernel {
+        execution: StageExecution,
+        tile: Option<TileSchedule>,
+        results: Vec<TermId>,
+        types: TermId,
+    },
+    Loop {
+        result: TermId,
+        condition: TermId,
+        state: TermId,
+        fields: TermId,
+    },
+    Branch {
+        test: TermId,
+        yes: TermId,
+        no: TermId,
+        result: TermId,
+    },
+    Entry,
+}
+
 impl PhysicalPlan {
+    fn host_mut(&mut self, r: TermId) -> Result<&mut Body, OptimizeError> {
+        self.schedules.get_mut(&r).map(|s| &mut s.host).ok_or_else(|| invalid("host region"))
+    }
     pub(super) fn field(&self, value: TermId, i: usize, count: usize) -> Result<TermId, OptimizeError> {
         if count == 1 {
             return Ok(value);
@@ -200,6 +225,44 @@ pub(super) struct Extracted {
     pub dag: TermDag,
     pub spans: LookupMap<TermId, Span>,
     pub physical: PhysicalPlan,
+}
+
+fn decode_tiles(graph: &EGraph, p: Value) -> Result<TileSchedule, OptimizeError> {
+    let tile_sort = graph.get_sort_by_name("TileSchedule").ok_or_else(|| invalid("tile schedule"))?;
+    let (terms, root, _) = graph.extract_value(&tile_sort, p)?;
+    let ("TilePipeline", [storage, dispatches]) = app(&terms, root)? else {
+        return Err(invalid("tile pipeline"));
+    };
+    let partial_per_group = match app(&terms, *storage)? {
+        ("NoPartials", []) => false,
+        ("OnePartialPerGroup", []) => true,
+        _ => return Err(invalid("partial storage")),
+    };
+    let mut passes = Vec::new();
+    for &dispatch in vector(&terms, *dispatches)? {
+        let (grid, [kernel]) = app(&terms, dispatch)? else {
+            return Err(invalid("tile dispatch"));
+        };
+        let grid = match grid {
+            "OneGroup" => TileGrid::OneGroup,
+            "GroupGrid" => TileGrid::GroupGrid,
+            _ => return Err(invalid("tile grid")),
+        };
+        let pass = match app(&terms, *kernel)? {
+            ("WholeTile", []) => TilePass::Whole,
+            ("ChunkTotals", []) => TilePass::Chunks,
+            ("FoldTotals", []) => TilePass::Fold,
+            ("PrefixTotals", []) => TilePass::Prefix,
+            ("ScanWithGroupPrefix", []) => TilePass::SeededPrefixes,
+            _ => return Err(invalid("tile kernel")),
+        };
+        passes.push((pass, grid));
+    }
+    Ok(TileSchedule {
+        partial_per_group,
+        passes,
+        private_initializer: None,
+    })
 }
 
 pub(super) fn select_schedule(
@@ -308,12 +371,12 @@ pub(super) fn select_schedule(
         }
         Ok(())
     })?;
+    super::migration::register(graph)?;
     graph.parse_and_run_program(None, super::phases::SELECT_LAUNCH)?;
     let index = |v| usize::try_from(graph.value_to_base::<i64>(v)).map_err(|_| invalid("witness index"));
     for [r] in facts(graph, "WitnessSingleInvocation")? {
         plan.stages.insert(index(r)?, StageExecution::SingleInvocation);
     }
-    let tile_sort = graph.get_sort_by_name("TileSchedule").ok_or_else(|| invalid("tile schedule"))?;
     for [r, w, n, g, p] in facts(graph, "WitnessOrderedTiles")? {
         let lanes = u32::try_from(index(n)?).map_err(|_| invalid("workgroup size"))?;
         plan.stages.insert(
@@ -324,43 +387,7 @@ pub(super) fn select_schedule(
                 groups: index(g)? as u32,
             },
         );
-        let (terms, root, _) = graph.extract_value(&tile_sort, p)?;
-        let ("TilePipeline", [storage, dispatches]) = app(&terms, root)? else {
-            return Err(invalid("tile pipeline"));
-        };
-        let partial_per_group = match app(&terms, *storage)? {
-            ("NoPartials", []) => false,
-            ("OnePartialPerGroup", []) => true,
-            _ => return Err(invalid("partial storage")),
-        };
-        let mut passes = Vec::new();
-        for &dispatch in vector(&terms, *dispatches)? {
-            let (grid, [kernel]) = app(&terms, dispatch)? else {
-                return Err(invalid("tile dispatch"));
-            };
-            let grid = match grid {
-                "OneGroup" => TileGrid::OneGroup,
-                "GroupGrid" => TileGrid::GroupGrid,
-                _ => return Err(invalid("tile grid")),
-            };
-            let pass = match app(&terms, *kernel)? {
-                ("WholeTile", []) => TilePass::Whole,
-                ("ChunkTotals", []) => TilePass::Chunks,
-                ("FoldTotals", []) => TilePass::Fold,
-                ("PrefixTotals", []) => TilePass::Prefix,
-                ("ScanWithGroupPrefix", []) => TilePass::SeededPrefixes,
-                _ => return Err(invalid("tile kernel")),
-            };
-            passes.push((pass, grid));
-        }
-        plan.tiles.insert(
-            index(r)?,
-            TileSchedule {
-                partial_per_group,
-                passes,
-                private_initializer: None,
-            },
-        );
+        plan.tiles.insert(index(r)?, decode_tiles(graph, p)?);
     }
     for [region, seed] in facts(graph, "WitnessPrivateInitializer")? {
         let tile = plan.tiles.get_mut(&index(region)?).ok_or_else(|| invalid("initializer schedule"))?;
@@ -393,37 +420,190 @@ pub(super) fn select_schedule(
         plan.schedules.get_mut(&index(r)?).ok_or_else(|| invalid("writer region"))?.returned_writer =
             Some(index(site)?);
     }
-    if graph.get_size("RepeatDispatch") != 0 || graph.get_size("HostRepeatFor") != 0 {
-        let expr_sort = graph.get_sort_by_name("Expr").ok_or_else(|| invalid("expression"))?;
-        let repeat_sort = graph.get_sort_by_name("HostRepeat").ok_or_else(|| invalid("host repeat"))?;
-        let extractor = Extractor::compute_costs_from_rootsorts(
-            Some(vec![repeat_sort.clone(), expr_sort.clone()]),
-            graph,
-            TreeAdditiveCostModel::default(),
+    let mut kernels = LookupMap::default();
+    for [r, s, p] in facts(graph, "KernelTiles")? {
+        kernels.insert(
+            (index(r)?, graph.value_to_base::<i64>(s)),
+            decode_tiles(graph, p)?,
         );
-        let mut extract = |v, sort| {
-            extractor
-                .extract_best_with_sort(graph, &mut dag, v, sort)
-                .map(|(_, id)| id)
-                .ok_or_else(|| invalid("repeat schedule operand"))
+    }
+    let expr = graph.get_sort_by_name("Expr").ok_or_else(|| invalid("expression"))?;
+    let merges = graph.get_sort_by_name("MergeList").ok_or_else(|| invalid("merge list"))?;
+    let ty = graph.get_sort_by_name("Type").ok_or_else(|| invalid("merge type"))?;
+    let extractor = Extractor::compute_costs_from_rootsorts(
+        Some(vec![expr.clone(), merges.clone(), ty.clone()]),
+        graph,
+        TreeAdditiveCostModel::default(),
+    );
+    let mut event_types = LookupMap::default();
+    for (&r, body) in &plan.schedules {
+        for e in &body.events {
+            event_types.insert((r, event_number(&dag, e.id)?), e.types);
+        }
+    }
+    let mut operand = |v, sort| {
+        extractor
+            .extract_best_with_sort(graph, &mut dag, v, sort)
+            .map(|(_, id)| id)
+            .ok_or_else(|| invalid("kernel operand"))
+    };
+    let num = |v| graph.value_to_base::<i64>(v);
+    let mut statements = LookupMap::default();
+    let mut outputs: LookupMap<_, std::collections::BTreeMap<_, _>> = LookupMap::default();
+    for [r, s, i, v, _] in facts(graph, "KernelPort")? {
+        outputs.entry((index(r)?, num(s))).or_default().insert(index(i)?, operand(v, expr.clone())?);
+    }
+    let mut sites = LookupSet::default();
+    for [r, s] in facts(graph, "ScheduledSite")? {
+        sites.insert((index(r)?, num(s)));
+    }
+    let mut bodies = LookupSet::default();
+    for [r] in facts(graph, "HostCode")? {
+        bodies.insert(index(r)?);
+    }
+    for [r, s, v] in facts(graph, "HostBinding")? {
+        statements.insert(
+            (index(r)?, num(s)),
+            Instruction::Scalar(operand(v, expr.clone())?),
+        );
+    }
+    let mut prefixes = LookupMap::default();
+    for [r, s, v, t] in facts(graph, "ScalarExpression")? {
+        let site = (index(r)?, num(s));
+        let key = (site.0, event_types.contains_key(&site).then_some(site.1));
+        prefixes
+            .entry(key)
+            .or_insert_with(std::collections::BTreeSet::new)
+            .insert((operand(v, expr.clone())?, operand(t, ty.clone())?));
+    }
+    let mut migrated = LookupSet::default();
+    for [r, s, v] in facts(graph, "ScalarKernel")? {
+        migrated.insert((index(r)?, num(s), operand(v, expr.clone())?));
+    }
+    for [r, s, w, n, ordered] in facts(graph, "DeviceOp")? {
+        let key = (index(r)?, num(s));
+        if !sites.contains(&key) {
+            continue;
+        }
+        let width = operand(w, expr.clone())?;
+        let lanes = u32::try_from(num(n)).map_err(|_| invalid("kernel lanes"))?;
+        let tile = kernels.remove(&key);
+        let execution = if graph.value_to_base::<bool>(ordered) {
+            if tile.is_none() {
+                return Err(invalid("ordered passes"));
+            }
+            StageExecution::OrderedTiles {
+                width,
+                lanes,
+                groups: 1,
+            }
+        } else {
+            StageExecution::GridStride { width, lanes }
         };
-        for ([root, site], repeat) in mappings(graph, "HostRepeatFor")? {
-            plan.host_repeats.entry(index(root)?).or_default().insert(
-                graph.value_to_base::<i64>(site),
-                extract(repeat, repeat_sort.clone())?,
+        let Some(fields) = outputs.remove(&key) else {
+            return Err(invalid("kernel outputs"));
+        };
+        let types = *event_types.get(&key).ok_or_else(|| invalid("kernel event"))?;
+        statements.insert(
+            key,
+            Instruction::Kernel {
+                types,
+                execution,
+                tile,
+                results: fields.into_values().collect(),
+            },
+        );
+    }
+    for [r, s, n, state, fields, result] in facts(graph, "LoopStatement")? {
+        if !sites.contains(&(index(r)?, num(s))) {
+            continue;
+        }
+        let key = (index(r)?, num(s));
+        statements.insert(
+            key,
+            Instruction::Loop {
+                result: operand(result, expr.clone())?,
+                condition: operand(n, expr.clone())?,
+                state: operand(state, expr.clone())?,
+                fields: operand(fields, merges.clone())?,
+            },
+        );
+    }
+    for [r, s, c, x, y, v] in facts(graph, "HostBranch")? {
+        if !sites.contains(&(index(r)?, num(s))) {
+            continue;
+        }
+        statements.insert(
+            (index(r)?, num(s)),
+            Instruction::Branch {
+                test: operand(c, expr.clone())?,
+                yes: operand(x, expr.clone())?,
+                no: operand(y, expr.clone())?,
+                result: operand(v, expr.clone())?,
+            },
+        );
+    }
+    for [r, s, p, t, x, y] in facts(graph, "ScalarMergeOperand")? {
+        if sites.contains(&(index(r)?, num(s))) {
+            plan.host_mut(index(r)?)?.merges.insert(
+                (num(s), operand(p, expr.clone())?),
+                (
+                    operand(t, ty.clone())?,
+                    operand(x, expr.clone())?,
+                    operand(y, expr.clone())?,
+                ),
             );
         }
-        for [region, site, result, width, lanes] in facts(graph, "RepeatDispatch")? {
-            plan.repeat_dispatches.insert(
-                (index(region)?, graph.value_to_base::<i64>(site)),
-                RepeatDispatch {
-                    execution: StageExecution::GridStride {
-                        width: extract(width, expr_sort.clone())?,
-                        lanes: u32::try_from(index(lanes)?).map_err(|_| invalid("workgroup size"))?,
-                    },
-                    result: extract(result, expr_sort.clone())?,
-                },
-            );
+    }
+    for [r, x] in facts(graph, "ReadOnHost")? {
+        plan.host_mut(index(r)?)?.reads.insert(operand(x, expr.clone())?);
+    }
+    for [r, s, x] in facts(graph, "CaptureScalar")? {
+        plan.host_mut(index(r)?)?.captures.entry(num(s)).or_default().insert(operand(x, expr.clone())?);
+    }
+    let entry_kernels = facts::<1>(graph, "EntryKernel")?
+        .into_iter()
+        .map(|[r]| index(r))
+        .collect::<Result<LookupSet<_>, _>>()?;
+    for (&r, schedule) in &mut plan.schedules {
+        if !bodies.contains(&r) && !entry_kernels.contains(&r) {
+            continue;
+        }
+        let mut events = Vec::new();
+        let mut emitted = LookupSet::default();
+        let scalar_kernel = |v, types| Instruction::Kernel {
+            execution: StageExecution::SingleInvocation,
+            tile: None,
+            results: vec![v],
+            types,
+        };
+        let mut add_scalars = |site, code: &mut Vec<_>, dag: &mut TermDag| {
+            for (v, t) in prefixes.remove(&(r, site)).into_iter().flatten() {
+                if emitted.insert(v) {
+                    let types = dag.app("vec-of".into(), vec![t]);
+                    code.push((vec![], scalar_kernel(v, types)));
+                }
+            }
+        };
+        for &event in &schedule.events {
+            let key = (r, event_number(&dag, event.id)?);
+            add_scalars(Some(key.1), &mut schedule.host.code, &mut dag);
+            if let Some(mut stmt) = statements.remove(&key) {
+                if let Instruction::Scalar(v) = stmt {
+                    if migrated.contains(&(r, key.1, v)) {
+                        stmt = scalar_kernel(v, event.types);
+                    }
+                }
+                schedule.host.code.push((vec![event], stmt));
+            } else if entry_kernels.contains(&r) {
+                events.push(event);
+            } else {
+                return Err(invalid("scheduled statement"));
+            }
+        }
+        add_scalars(None, &mut schedule.host.code, &mut dag);
+        if entry_kernels.contains(&r) {
+            schedule.host.code.push((events, Instruction::Entry));
         }
     }
     Ok(Extracted {
@@ -483,6 +663,11 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     };
     let num = |v| graph.value_to_base::<i64>(v);
     let index = |v| usize::try_from(num(v)).map_err(|_| invalid("plan index"));
+    for [r, _, x, b] in facts(graph, "PortBlock")? {
+        plan.host_mut(index(r)?)?
+            .blocks
+            .insert(extract(x, expr_sort.clone())?, extract(b, expr_sort.clone())?);
+    }
     for [region, width, lanes] in facts(graph, "IndexedGrid")? {
         let width = extract(width, expr_sort.clone())?;
         let lanes = u32::try_from(num(lanes)).map_err(|_| invalid("workgroup size"))?;
@@ -551,15 +736,6 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
         plan.compute_outputs.insert(
             graph.value_to_base::<egglog_engine::sort::S>(entry).to_string(),
             extract(outs, sort("StorageResults")?.clone())?,
-        );
-    }
-    for [region, site, term, ty] in facts(graph, "HostLoopBound")? {
-        plan.host_loop_bounds.insert(
-            (extract(region, region_sort.clone())?, num(site)),
-            (
-                extract(term, expr_sort.clone())?,
-                extract(ty, sort("Type")?.clone())?,
-            ),
         );
     }
     for [site, step, term, actual, ty] in facts(graph, "HostCapture")? {
@@ -895,14 +1071,6 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
         };
         Ok(dag.app("RegionDef".into(), parts.to_vec()))
     };
-    let mut host_prefixes = Vec::new();
-    for [body, consumer, export, result] in facts(graph, "HostPrefix")? {
-        let region = host_body(dag, body)?;
-        let (_, result) = extractor
-            .extract_best_with_sort(graph, dag, result, expr_sort.clone())
-            .ok_or_else(|| invalid("host prefix export"))?;
-        host_prefixes.push((region as i64, num(consumer), num(export), result as i64));
-    }
     for [name, body] in facts(graph, "ExecuteOnHost")? {
         let region = host_body(dag, body)?;
         let (_, name) = extractor
@@ -916,9 +1084,6 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     graph.update(|mut db| {
         use egglog_engine::Write;
         Ok((|| -> Result<(), OptimizeError> {
-            for prefix in host_prefixes {
-                db.add("WitnessHostCandidate", prefix)?;
-            }
             for w in words {
                 db.add("WitnessFootprint", w)?;
             }
@@ -947,9 +1112,6 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     })??;
     graph.parse_and_run_program(None, super::phases::SELECT_STORAGE)?;
     let n = |v| graph.value_to_base::<i64>(v);
-    for [r, len, export, result] in facts(graph, "WitnessHostPrefix")? {
-        plan.host_prefixes.insert(n(r) as usize, (n(len) as usize, n(export), n(result) as usize));
-    }
     for [r, s] in facts(graph, "WitnessBorrow")? {
         plan.intermediate.insert((n(r) as usize, n(s), 0), IntermediateStorage::Borrow);
     }

@@ -59,10 +59,16 @@ pub(super) fn count(
         let binding = inputs[i].storage_binding().ok_or_else(|| invalid("array input binding"))?;
         return super::super::inputs::input_axis(src, term, binding);
     }
-    let (value, ty) = value(src, params, inputs, term)?;
-    match ty {
-        ScalarType::U32 => Ok(value),
-        ScalarType::I32 => Ok(apply(
+    nonnegative_count(value(src, params, inputs, term)?)
+}
+
+pub(super) fn nonnegative_count(
+    (value, ty): (ScalarExpr, ScalarType),
+) -> Result<ScalarExpr, OptimizeError> {
+    match (ty, value) {
+        (ScalarType::U32, value) => Ok(value),
+        (ScalarType::I32, ScalarExpr::I32(n)) => Ok(ScalarExpr::U32(n.max(0) as u32)),
+        (ScalarType::I32, value) => Ok(apply(
             "to-u32",
             ty,
             vec![apply("max", ty, vec![value, ScalarExpr::I32(0)])],

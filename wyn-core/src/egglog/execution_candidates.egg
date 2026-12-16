@@ -130,7 +130,7 @@
 (rule ((LoopBodyOf op binder body) (= body (RegionDef es os ret proofs)))
       ((LoopRegion body) (LoopBodyResult ret)) :ruleset lane-independence)
 (rule ((LoopRegion body) (ActiveRegionMember body e) (= e (Eval id op args ts certs)))
-      ((LaunchOperation op)) :ruleset lane-independence)
+      ((LoopEvent e) (LaunchOperation op)) :ruleset lane-independence)
 ; Entry storage planning uses these identities to follow only the selected body.
 (rule ((ComputeEntryRegion name r) (= r (RegionDef es os ret proofs)))
       ((LoopRegion r) (LoopBodyResult ret)) :ruleset lane-independence)
@@ -147,7 +147,6 @@
 (rule ((ScheduledLoop root site op initial r)) ((SelectedLeaf r (vec-empty) r) (SelectedLeaf initial (vec-empty) initial)) :ruleset selected-loop-fields)
 (rule ((SelectedLeaf r path p) (= field (ReturnedField p i)))
       ((SelectedLeaf r (vec-push path i) field)) :ruleset selected-loop-fields)
-(relation DispatchArray (Expr))
 (relation SelectedArrayField (i64 Expr Expr Expr Expr Type i64))
 (rule ((SelectedMergeField site seed p back out t) (RegularArrayType t)
        (CollectionRank t rank) (RectangularLeaf t leaf))
@@ -196,3 +195,11 @@
        (CarryPublications inner site pubs count words 1) (= inner (Screma (OuterLength input) xs steps states pubs))
        (= t (TypeOf input)) (FixedCollectionAxis t 0 n) (> n 256))
       ((set (SerialSegment inner) true)) :ruleset lane-independence)
+
+(rule ((= ev (Eval id (Choose a b) args ts cs)) (= a (RegionDef es os x ps)) (= b (RegionDef fs qs y rs)))
+      ((LoopEvent ev) (LoopRegion a) (LoopRegion b) (LoopBodyResult x) (LoopBodyResult y)) :ruleset lane-independence)
+(relation JoinedPort (Expr))
+(relation KernelPort (i64 i64 i64 Expr Expr))
+(relation StageInput (i64 i64 Expr i64))
+(function LocalEvent (i64) bool :merge (and old new))
+(relation ScalarExpression (i64 i64 Expr Type))

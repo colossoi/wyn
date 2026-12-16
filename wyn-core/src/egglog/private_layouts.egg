@@ -88,9 +88,9 @@
 (rule ((= d (IterationSpace op)) (OutputArray s op f t v)) ((set (LocalWriter op s) false)) :ruleset private-bounds)
 (rule ((LocalExecution op s)) ((set (LocalWriter op s) true)) :ruleset private-bounds)
 (ruleset writer-allocations)
-(rule ((= true (LocalWriter op s)) (= cap (PrivateCapacity op s f)) (= (ArrayIn block l) (ArrayBindingFor op s f)))
+(rule ((= true (LocalEvent s)) (= true (LocalWriter op s)) (= cap (PrivateCapacity op s f)) (= (ArrayIn block l) (ArrayBindingFor op s f)))
       ((Declared (Alloc block (Private) cap))) :ruleset writer-allocations)
-(rule ((= false (LocalWriter op s)) (OutputArray s op f t v) (= (ArrayIn block l) (ArrayBindingFor op s f)))
+(rule ((= true (LocalEvent s)) (= false (LocalWriter op s)) (OutputArray s op f t v) (= (ArrayIn block l) (ArrayBindingFor op s f)))
       ((Declared (Alloc block (Device) (ViewCellsCapacity v)))) :ruleset writer-allocations)
 ; Keep a single private replacement as a functional update. SSA ownership
 ; can reuse the local array when no observer needs the old contents.
@@ -106,7 +106,7 @@
       ((set (PrivateInitFor s) (ReplacePrivate (CopyInto a dst) index item))) :ruleset writer-allocations)
 (rule ((LocalExecution op s) (= op (ApplyWrites d xs steps a act)) (= dst (ArrayBindingFor op s 0)))
       ((set (PrivateInitFor s) (SeedPrivate (CopyInto a dst)))) :ruleset private-inits)
-(rule ((= ev (Eval (Ev s) op args ts certs)) (= d (IterationSpace op))) ((LocalFields op s 0)) :ruleset private-bounds)
+(rule ((= true (LocalEvent s)) (= ev (Eval (Ev s) op args ts certs)) (= d (IterationSpace op))) ((LocalFields op s 0)) :ruleset private-bounds)
 (rule ((LocalFields op s i) (= op (Screma w xs steps states pubs)) (< i (vec-length pubs))
        (= (FinalValue k) (vec-get pubs i))) ((LocalFields op s (+ i 1))) :ruleset private-bounds)
 (rule ((LocalFields op s i) (= cap (PrivateCapacity op s i))) ((LocalFields op s (+ i 1))) :ruleset private-bounds)

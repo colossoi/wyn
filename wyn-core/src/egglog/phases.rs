@@ -136,8 +136,13 @@ pub(super) const ORDER_EVENTS: &str =
 pub(super) const SELECT_LAUNCH: &str = concat!(
     include_str!("launch_witnesses.egg"),
     include_str!("selected_entries.egg"),
-    include_str!("host_repeat.egg"),
-    "(run-schedule selected-writer-ranks selected-writer-numbers selected-writers (saturate selected-entries) (saturate selected-launches) (saturate serial-stages) (saturate selected-loop-bodies) (saturate selected-loop-fields) (saturate host-repeats))");
+    include_str!("host_scalar.egg"),
+    include_str!("kernels.egg"),
+    "(run-schedule selected-writer-ranks selected-writer-numbers selected-writers (saturate selected-entries) (saturate selected-launches) (saturate serial-stages) (saturate selected-loop-bodies) (saturate selected-loop-fields)
+        (saturate (seq kernel-extraction host-planning value-types array-shapes publication-shapes))
+        (saturate kernel-partition) (saturate kernel-bindings) (saturate loop-dependencies)
+        (saturate (seq kernel-uses value-reads)) (saturate scalar-graph) (saturate migrate)
+        (saturate (seq transfer-uses kernel-uses value-reads)))");
 
 pub fn schedule(program: Program<Placed>) -> Result<Program<Scheduled>, OptimizeError> {
     schedule_with_cost_model(program, false, cost::CostModel::default())
@@ -178,7 +183,7 @@ pub(super) fn plan_baseline_storage(program: &mut Program<Scheduled>) -> Result<
     program.graph.parse_and_run_program(None, STORAGE)?;
     program.graph.parse_and_run_program(
         None,
-        "(run-schedule (saturate storage-facts) (saturate shape-vectors) complete-shapes
+        "(run-schedule (saturate port-storage) (saturate storage-facts) (saturate shape-vectors) complete-shapes
         (saturate layout-roots) (saturate (seq layout-views layout-strides)) layout-formals
         (saturate (seq layout-views layout-strides)) (saturate layout-actions)
         (saturate allocation-sources) (saturate (seq loop-memory layout-strides)) fixed-loop-axes (saturate (seq number-loop-members layout-strides))
@@ -196,7 +201,7 @@ pub(super) fn plan_baseline_storage(program: &mut Program<Scheduled>) -> Result<
     program.graph.parse_and_run_program(
         None,
         concat!(
-            include_str!("host_scalar.egg"),
+            include_str!("host_captures.egg"),
             "(run-schedule (saturate (seq host-planning value-reads)) capture-defaults host-captures)"
         ),
     )?;
