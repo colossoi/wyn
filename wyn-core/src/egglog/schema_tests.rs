@@ -889,6 +889,7 @@ fn loop_merge_operands_precede_storage_planning() {
 fn segmented_schedule_separates_rows_from_collective_width() {
     let mut p = schedule_fixture(
         "entry short_rows(xs:[][4]i32) [][4]i32=map(|row|scan((+),0,row),xs)
+    entry updated(xs:[][17]i32) []i32=map(|row|let ys=row with [0]=0 in reduce((+),0,ys),xs)
     entry ranges(xs:[4]i32,n:i32) []i32=map(|x|reduce((+),0,map(|y|x+y,iota(n))),xs)
     entry pairs(xs:[][17]i32) [](i32,i32)=map(|row|reduce(|a,b|(a.0+b.0,a.1+b.1),(0,0),map(|x|(x,x*x),row)),xs)
     entry siblings(xs:[][513]i32) ([]i32,[][513]i32)=(map(|row|reduce((+),0,row),xs),map(|row|scan((+),0,row),xs))
@@ -901,7 +902,7 @@ fn segmented_schedule_separates_rows_from_collective_width() {
             (= (GridStride w 128) (WitnessStagePlan root)))"#,
         )
         .unwrap();
-    for name in ["nested", "ranges", "siblings", "pairs"] {
+    for name in ["nested", "ranges", "siblings", "pairs", "updated"] {
         p.graph
             .parse_and_run_program(
                 None,

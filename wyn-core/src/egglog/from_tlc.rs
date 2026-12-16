@@ -273,7 +273,10 @@ impl Import<'_, '_, '_> {
                     )?;
                 }
             }
-            if builtin.raw.purity == Purity::Effectful || builtin.raw.kind == BuiltinKind::InternalIntrinsic
+            // Functional array updates depend only on their operands. In-place writes remain serial.
+            if builtin.id != known.array_with
+                && (builtin.raw.purity == Purity::Effectful
+                    || builtin.raw.kind == BuiltinKind::InternalIntrinsic)
             {
                 self.sink.add("SerialBuiltin", builtin.id.as_index() as i64)?;
             }
