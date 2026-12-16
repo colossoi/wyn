@@ -531,7 +531,19 @@ pub(super) fn lower(
         return Ok(module.add_host_views(owner, &inputs, outputs)?);
     }
     let execution = *src.physical.stages.get(&region).ok_or_else(|| invalid("stage execution"))?;
-    let count = |w| extent::count(src, &params, &inputs, w);
+    let host_entry = src.physical.host_entries.get(name).is_some_and(|regions| regions.contains(&region));
+    let mut checks = Vec::new();
+    for &n in src.physical.range_extents.get(&region).into_iter().flatten() {
+        let (v, ty) = extent::value(src, &params, &inputs, n)?;
+        match v {
+            ScalarExpr::I32(k) if k < 0 => {
+                return Err(OptimizeError::Output("negative array length".into()))
+            }
+            ScalarExpr::I32(_) | ScalarExpr::U32(_) => (),
+            _ => checks.push((n, host_scalar::apply("checked-size", ty, vec![v]))),
+        }
+    }
+
     let fixed = src.physical.grids.get(&region).copied();
     let mut grid = if let Some([x, y, z, n]) = fixed {
         if n != 1
@@ -550,7 +562,21 @@ pub(super) fn lower(
             explicit: true,
         }
     } else {
-        execution.grid(count)?
+        execution.grid(|width| {
+            // A live dispatch can check its own range as it computes the grid.
+            // Replaced dispatches still need their independent checks.
+            if !host_entry
+                && matches!(
+                    execution,
+                    StageExecution::GridStride { .. } | StageExecution::Segmented { .. }
+                )
+            {
+                if let Some(i) = checks.iter().position(|(n, _)| *n == width) {
+                    return Ok(checks.remove(i).1);
+                }
+            }
+            extent::count(src, &params, &inputs, width)
+        })?
     };
     // Even an empty traversal must publish its independent scalar outputs.
     if matches!(execution, StageExecution::GridStride { .. })
@@ -614,33 +640,31 @@ pub(super) fn lower(
         };
         scalars.emit_event = Some(&emit);
         let returned = schedule.returned_writer;
-        let host_result =
-            if src.physical.host_entries.get(name).is_some_and(|regions| regions.contains(&region)) {
-                let [target] = targets.as_slice() else {
-                    return Err(invalid("host scalar target"));
-                };
-                let (value, ty) =
-                    host_scalar::lower(src, &schedule.events, schedule.result, &params, &inputs)?;
-                let binding = target.binding()?;
-                published = Some(vec![target.resolve(
-                    src,
-                    src.scalar_binding()?,
-                    builder,
-                    Shape::fixed(1),
-                    &bindings,
-                    crate::host::InitialContents::Uninitialized,
-                )?]);
-                Some(crate::host::ScalarTask {
-                    stage: shader_name.clone(),
-                    destination: binding.into(),
-                    offset: 0,
-                    value,
-                    ty,
-                    replaces_dispatch: true,
-                })
-            } else {
-                None
+        let host_result = if host_entry {
+            let [target] = targets.as_slice() else {
+                return Err(invalid("host scalar target"));
             };
+            let (value, ty) = host_scalar::lower(src, &schedule.events, schedule.result, &params, &inputs)?;
+            let binding = target.binding()?;
+            published = Some(vec![target.resolve(
+                src,
+                src.scalar_binding()?,
+                builder,
+                Shape::fixed(1),
+                &bindings,
+                crate::host::InitialContents::Uninitialized,
+            )?]);
+            Some(crate::host::ScalarTask {
+                stage: shader_name.clone(),
+                destination: binding.into(),
+                offset: 0,
+                value,
+                ty,
+                replaces_dispatch: true,
+            })
+        } else {
+            None
+        };
         let mut events = schedule.events.as_slice();
         if host_result.is_some() {
             events = &[];
@@ -800,16 +824,7 @@ pub(super) fn lower(
         let dispatch = if one_group { StageExecution::groups_x(1) } else { grid.clone() };
         let mut stage = execution.stage(&shader_name, owner, dispatch);
         if i == 0 {
-            for &n in src.physical.range_extents.get(&region).into_iter().flatten() {
-                let (v, ty) = extent::value(src, &params, &inputs, n)?;
-                match v {
-                    ScalarExpr::I32(k) if k < 0 => {
-                        return Err(OptimizeError::Output("negative array length".into()))
-                    }
-                    ScalarExpr::I32(_) | ScalarExpr::U32(_) => (),
-                    _ => stage.checks.push(host_scalar::apply("checked-size", ty, vec![v])),
-                }
-            }
+            stage.checks.extend(checks.drain(..).map(|(_, check)| check));
         }
         phases.push(phase.finish(stage, ids.next_id(), outputs, (storage_bindings, tasks))?);
     }
