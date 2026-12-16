@@ -186,7 +186,7 @@
       ((set (BoundScalar ctx x) v)) :ruleset array-shapes)
 ; Substitution can construct fresh arithmetic after dependency analysis has finished.
 (rule ((NeedScalar ctx x) (StrictScalarOperand x a)) ((NeedScalar ctx a)) :ruleset array-shapes)
-(rule ((NeedScalar ctx (If c a b))) ((NeedScalar ctx c) (NeedScalar ctx a) (NeedScalar ctx b)) :ruleset array-shapes)
+(rule ((NeedScalar ctx x) (RowChoice x c a b)) ((NeedScalar ctx c) (NeedScalar ctx a) (NeedScalar ctx b)) :ruleset array-shapes)
 (rule ((NeedScalar ctx x) (= x (Add t a b)) (= va (BoundScalar ctx a)) (= vb (BoundScalar ctx b)))
       ((set (BoundScalar ctx x) (Add t va vb))) :ruleset array-shapes)
 (rule ((NeedScalar ctx x) (= x (Sub t a b)) (= va (BoundScalar ctx a)) (= vb (BoundScalar ctx b)))
@@ -195,7 +195,7 @@
       ((set (BoundScalar ctx x) (Mul t va vb))) :ruleset array-shapes)
 (rule ((NeedScalar ctx x) (= x (Eq t a b)) (= va (BoundScalar ctx a)) (= vb (BoundScalar ctx b)))
       ((set (BoundScalar ctx x) (Eq t va vb))) :ruleset array-shapes)
-(rule ((NeedScalar ctx x) (= x (If c a b)) (= vc (BoundScalar ctx c)) (= va (BoundScalar ctx a)) (= vb (BoundScalar ctx b)))
+(rule ((NeedScalar ctx x) (RowChoice x c a b) (= vc (BoundScalar ctx c)) (= va (BoundScalar ctx a)) (= vb (BoundScalar ctx b)))
       ((set (BoundScalar ctx x) (If vc va vb))) :ruleset array-shapes)
 ; The upper bound may have been simplified to a constant or to the length
 ; of an earlier array with the same outer extent.
