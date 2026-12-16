@@ -31,3 +31,9 @@
       ((ParallelOutputs r site width (+ i 1))) :ruleset selected-launches)
 (rule ((ParallelOutputs r site width n) (SelectedEntryResult name r v outs) (= n (vec-length outs)))
       ((set (WitnessStagePlan r) (GridStride width 64))) :ruleset selected-launches)
+
+; Preserve the authored grid for every group-parallel pass. Partial storage
+; has one element per workgroup, irrespective of the number of launch axes.
+(relation WitnessFixedGrid (i64 i64 i64 i64 i64))
+(rule ((SelectedEntryResult name r v outs) (= (Grid x y z) (AuthoredGrid name)))
+      ((WitnessFixedGrid r x y z (* x (* y z)))) :ruleset selected-launches)

@@ -18,6 +18,7 @@ type EventEmitter<'a> =
 
 #[derive(Clone, Default)]
 pub(in crate::egglog) struct ScalarScope<'a> {
+    pub(super) grid: Option<[u32; 4]>,
     pub(super) segment: Option<(i64, u32)>,
     pub(super) emit_event: Option<&'a EventEmitter<'a>>,
     pub(super) locals: LookupMap<SymbolId, ValueRef>,

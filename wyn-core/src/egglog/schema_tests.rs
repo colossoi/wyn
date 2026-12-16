@@ -953,3 +953,29 @@ fn fold_formals_share_the_seed_capacity() {
         )
         .unwrap();
 }
+
+#[test]
+fn authored_grid_preserves_axes_and_partial_count() {
+    use super::*;
+    let mut tlc =
+        crate::compile_thru_tlc(include_str!("../../../tests/compiler/library/dispatch_grid.wyn")).unwrap();
+    for def in &mut tlc.defs {
+        if let crate::tlc::DefMeta::EntryPoint(entry) = &mut def.meta {
+            entry.declaration.compute_dispatch =
+                Some(crate::interface::ComputeDispatchGrid { x: 2, y: 3, z: 4 });
+        }
+    }
+    let optimized = optimize(fuse(from_tlc(&tlc).unwrap()).unwrap()).unwrap();
+    let mut p = schedule(place(optimized, crate::PipelineTopologyPolicy::AllowGenerated).unwrap()).unwrap();
+    for name in ["mapped", "reduced", "scanned"] {
+        p.graph
+            .parse_and_run_program(
+                None,
+                &format!(
+                    r#"(check (SelectedEntryResult "{name}" r result outs)
+          (WitnessFixedGrid r 2 3 4 24))"#
+                ),
+            )
+            .unwrap();
+    }
+}

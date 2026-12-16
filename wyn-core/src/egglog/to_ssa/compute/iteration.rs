@@ -235,13 +235,38 @@ impl Lane<'_, '_, '_> {
     }
 }
 
+// Flatten the authored grid with x varying fastest. All stages use the
+// same linear group number to address their partials.
+fn group_range(b: &mut FuncBuilder, scope: &ScalarScope) -> Result<(ValueRef, ValueRef), OptimizeError> {
+    let known = crate::builtins::catalog().known();
+    let uint = types::u32();
+    let id = gpu_index(b, known.workgroup_id)?;
+    let x = b.project_field(id, 0, &uint)?;
+    let Some([nx, ny, _, count]) = scope.grid else {
+        return Ok((x, gpu_index(b, known.num_workgroups)?));
+    };
+    let y = b.project_field(id, 1, &uint)?;
+    let z = b.project_field(id, 2, &uint)?;
+    let mut group = z;
+    for (step, index) in [(ny, y), (nx, x)] {
+        let base = b.binary(BinaryOperator::Multiply, group, ValueRef::u32(step), &uint)?;
+        group = b.binary(BinaryOperator::Add, base, index, &uint)?;
+    }
+    Ok((group, ValueRef::u32(count)))
+}
+
 fn gpu_index(b: &mut FuncBuilder, id: crate::builtins::BuiltinId) -> Result<ValueRef, OptimizeError> {
+    let ty = if id == crate::builtins::catalog().known().workgroup_id {
+        types::vec(3, types::u32())
+    } else {
+        types::u32()
+    };
     Ok(b.push_inst(
         InstKind::Op {
             tag: crate::op::OpTag::Intrinsic { id, overload_idx: 0 },
             operands: vec![],
         },
-        types::u32(),
+        ty,
     )?
     .into())
 }
@@ -1694,10 +1719,7 @@ impl Traversal<'_> {
         let one = ValueRef::u32(1);
         let zero = ValueRef::u32(0);
         let totals = bindings.map(|x| x.carry_totals(b, &ty)).transpose()?.flatten();
-        let known = crate::builtins::catalog().known();
-        let grid = gpu_index(b, known.num_workgroups)?;
-        let global = gpu_index(b, known.thread_id)?;
-        let group = b.binary(Divide, global, ValueRef::u32(lanes), &uint)?;
+        let (group, grid) = group_range(b, scope.scalars)?;
         // All phases use the same contiguous partition, including a short final group.
         let (start, length) = if matches!(pass, TilePass::Whole) {
             (zero, width)
@@ -1987,24 +2009,26 @@ impl Traversal<'_> {
                 visit(b, i, items, &values)
             };
             if let Some(StageExecution::Segmented { .. }) = execution {
-                let known = crate::builtins::catalog().known();
-                let group = b.push_inst(
-                    InstKind::Op {
-                        tag: crate::op::OpTag::Intrinsic {
-                            id: known.workgroup_id,
-                            overload_idx: 0,
-                        },
-                        operands: vec![],
-                    },
-                    types::vec(3, types::u32()),
-                )?;
-                let first = b.project_field(group.into(), 0, &types::u32())?;
-                let stride = gpu_index(b, known.num_workgroups)?;
+                let (first, stride) = group_range(b, scope.scalars)?;
                 b.strided_range(width, first, stride, element)?;
             } else if let Some(StageExecution::GridStride { lanes, .. }) = execution {
                 let known = crate::builtins::catalog().known();
-                let first = gpu_index(b, known.thread_id)?;
-                let groups = gpu_index(b, known.num_workgroups)?;
+                let (first, groups) = if scope.scalars.grid.is_some() {
+                    let (group, count) = group_range(b, scope.scalars)?;
+                    let base = b.binary(
+                        BinaryOperator::Multiply,
+                        group,
+                        ValueRef::u32(lanes),
+                        &types::u32(),
+                    )?;
+                    let lane = gpu_index(b, known.local_id)?;
+                    (b.binary(BinaryOperator::Add, base, lane, &types::u32())?, count)
+                } else {
+                    (
+                        gpu_index(b, known.thread_id)?,
+                        gpu_index(b, known.num_workgroups)?,
+                    )
+                };
                 let stride = b.binary(
                     BinaryOperator::Multiply,
                     groups,

@@ -112,6 +112,7 @@ pub(super) struct PhysicalPlan {
     pub(super) side_extents: LookupMap<(TermId, usize), TermId>,
     pub(super) tiles: LookupMap<TermId, TileSchedule>,
     pub(super) row_folds: LookupMap<(TermId, i64), i64>,
+    pub(super) grids: LookupMap<TermId, [u32; 4]>,
     pub(super) stages: LookupMap<TermId, StageExecution>,
     pub(super) private_inits: LookupMap<i64, TermId>,
     pub(super) local_execution: LookupSet<(TermId, i64)>,
@@ -374,6 +375,10 @@ pub(super) fn select_schedule(
         let width = index(w)?;
         let lanes = u32::try_from(index(n)?).map_err(|_| invalid("workgroup size"))?;
         plan.stages.insert(index(r)?, StageExecution::Segmented { width, lanes });
+    }
+    for [r, x, y, z, n] in facts(graph, "WitnessFixedGrid")? {
+        let dim = |v| u32::try_from(index(v)?).map_err(|_| invalid("dispatch extent"));
+        plan.grids.insert(index(r)?, [dim(x)?, dim(y)?, dim(z)?, dim(n)?]);
     }
     for [r, w, n] in facts(graph, "WitnessGridStride")? {
         let width = index(w)?;
@@ -959,15 +964,17 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
             let Term::Lit(Literal::String(entry_name)) = dag.get(*name) else {
                 return Err(invalid("entry name"));
             };
-            if !graph.read(|db| db.contains("AutomaticGrid", entry_name.as_str()))? {
-                return Err(OptimizeError::Unsupported("authored traversal grid"));
-            }
             let mut region = *root;
             loop {
                 let schedule = plan.schedules.get(&region).ok_or_else(|| invalid("kernel region"))?;
                 if let ("Lambda", [_, _, inner]) = app(dag, schedule.result)? {
                     region = *inner;
                     continue;
+                }
+                if !plan.grids.contains_key(&region)
+                    && !graph.read(|db| db.contains("AutomaticGrid", entry_name.as_str()))?
+                {
+                    return Err(invalid("authored grid plan"));
                 }
                 if schedule.returned_writer.is_none() {
                     let outputs = vector(

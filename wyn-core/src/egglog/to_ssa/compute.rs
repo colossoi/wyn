@@ -532,7 +532,26 @@ pub(super) fn lower(
     }
     let execution = *src.physical.stages.get(&region).ok_or_else(|| invalid("stage execution"))?;
     let count = |w| extent::count(src, &params, &inputs, w);
-    let mut grid = execution.grid(count)?;
+    let fixed = src.physical.grids.get(&region).copied();
+    let mut grid = if let Some([x, y, z, n]) = fixed {
+        if n != 1
+            && (execution.lanes().is_none()
+                || src.physical.tiles.get(&region).is_some_and(|p| !p.partial_per_group))
+        {
+            return Err(OptimizeError::Unsupported("multiple groups for a serial stage"));
+        }
+        if n.checked_mul(execution.lanes().unwrap_or(1)).is_none() {
+            return Err(invalid("dispatch size"));
+        }
+        DispatchSize::Fixed {
+            x,
+            y,
+            z,
+            explicit: true,
+        }
+    } else {
+        execution.grid(count)?
+    };
     // Even an empty traversal must publish its independent scalar outputs.
     if matches!(execution, StageExecution::GridStride { .. })
         && targets.iter().any(|t| !types::strip_existentials(&t.ty).is_array())
@@ -548,13 +567,16 @@ pub(super) fn lower(
         _ => None,
     };
     let passes = tile.map_or(&[][..], |recipe| recipe.passes.as_slice());
+    let fixed_count = fixed.map(|[_, _, _, n]| Expr::Integer(n.into()));
     let partials = if tile.is_some_and(|recipe| recipe.partial_per_group) {
-        let DispatchSize::Computed { groups, .. } = &grid else {
-            return Err(invalid("partial grid"));
+        let length = match (&grid, &fixed_count) {
+            (DispatchSize::Computed { groups, .. }, _) => &groups[0],
+            (_, Some(n)) => n,
+            _ => return Err(invalid("partial grid")),
         };
         let slot = BindingRef::new(crate::interface::lowering::AUTO_STORAGE_SET, *next);
         *next = next.checked_add(1).ok_or_else(|| invalid("partial binding"))?;
-        Some((slot, &groups[0]))
+        Some((slot, length))
     } else {
         None
     };
@@ -563,10 +585,20 @@ pub(super) fn lower(
     for i in 0..passes.len().max(1) {
         let pass = passes.get(i).map(|&(kernel, _)| kernel);
         let last = i + 1 >= passes.len();
-        let shader_name = if last { format!("{name}_compute") } else { format!("{name}_compute_{i}") };
+        let shader_name = if fixed.is_some() && matches!(pass, Some(TilePass::SeededPrefixes)) {
+            format!("{name}_offsets")
+        } else if last {
+            format!("{name}_compute")
+        } else {
+            format!("{name}_compute_{i}")
+        };
         let mut phase = StageBuilder::new(&inputs);
         let bindings = BindingAllocator::new(&shader_name, next, &dimensions, partials);
         let mut scalars = phase.bind(&lowering, &[region], &input_axes, &bindings)?;
+        let one_group = matches!(passes.get(i), Some((_, TileGrid::OneGroup)));
+        if !one_group {
+            scalars.grid = fixed;
+        }
         let builder = &mut phase.shader;
         if pass.is_some() {
             for input in &inputs {
@@ -765,11 +797,7 @@ pub(super) fn lower(
         }
         let (storage_bindings, mut tasks) = bindings.finish();
         tasks.extend(host_result);
-        let dispatch = if matches!(passes.get(i), Some((_, TileGrid::OneGroup))) {
-            StageExecution::groups_x(1)
-        } else {
-            grid.clone()
-        };
+        let dispatch = if one_group { StageExecution::groups_x(1) } else { grid.clone() };
         let mut stage = execution.stage(&shader_name, owner, dispatch);
         if i == 0 {
             for &n in src.physical.range_extents.get(&region).into_iter().flatten() {
