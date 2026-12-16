@@ -62,7 +62,9 @@
       ((CarryPublications op site pubs (+ i 1) words 1)) :ruleset lane-independence)
 (function WorkgroupLanes (i64) i64 :merge (max old new))
 (rule ((AccumulatorWords t words) (> words 0) (<= words 2048)) ((set (WorkgroupLanes words) 2)) :ruleset lane-independence)
-(rule ((= lanes (WorkgroupLanes words)) (< lanes 256) (<= (* (* 2 lanes) words) 4096))
+; Target 8 KiB of shared state. Retain a subgroup where the 16 KiB limit permits.
+(rule ((= lanes (WorkgroupLanes words)) (< lanes 256)
+       (<= (* (* 2 lanes) words) (min 4096 (max 2048 (* 32 words)))))
       ((set (WorkgroupLanes words) (* 2 lanes))) :ruleset lane-independence)
 (relation CooperativeCarry (Operation i64 Expr i64 i64))
 (rule ((GeneratedStages) (CarryPublications op site pubs i words prefixes) (> i 0) (= i (vec-length pubs))

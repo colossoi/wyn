@@ -979,3 +979,15 @@ fn authored_grid_preserves_axes_and_partial_count() {
             .unwrap();
     }
 }
+
+#[test]
+fn collective_width_respects_shared_state_budget() {
+    let mut p = schedule_fixture(include_str!(
+        "../../../tests/compiler/cases/memory_ir_collective_widths.wyn"
+    ));
+    for (words, lanes) in [(8, 256), (9, 128), (32, 64), (65, 32)] {
+        p.graph
+            .parse_and_run_program(None, &format!("(check (= (WorkgroupLanes {words}) {lanes}))"))
+            .unwrap();
+    }
+}
