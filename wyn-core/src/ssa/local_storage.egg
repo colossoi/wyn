@@ -44,7 +44,6 @@
 
 ; An initializer's place is reusable only if no subsequent reachable access
 ; (including derived element pointers and backedges) can observe its mutation.
-; Only selected single-origin webs can reuse an allocation; other loads need no reachability proof.
 (rule ((Reuse root) (OriginLoad v place after) (= root (Web v))
        (= false (MultipleOrigins root)) (Allocation place))
       ((AfterOrigin v after) (PlaceAlias place place) (set (AccessedLater v) false)) :ruleset storage-existing)
@@ -61,6 +60,26 @@
       ((set (AccessedLater v) true)) :ruleset storage-existing)
 (rule ((OriginLoad v base start) (AfterOrigin v point) (PlaceUse point p) (PlaceAlias base p))
       ((set (AccessedLater v) true)) :ruleset storage-existing)
+; Several initializers of one web can target the same fresh allocation.
+; From allocation to the defining load, no other version may occupy the
+; destination, including a competing initializer that is still being built.
+(relation StorageDefinition (SourceValue i64))
+(relation Building (i64 SourceValue))
+(function InitializeIn (i64) i64 :no-merge)
+(rule ((OriginLoad v p after) (= root (Web v)) (Reuse root) (= true (MultipleOrigins root))
+       (= true (AllocationBoundary point p)))
+      ((Building v point) (AfterOrigin v after) (PlaceAlias p p) (set (AccessedLater v) false)) :ruleset storage-existing)
+(rule ((Building v point)) ((set (FlowKilled point v) false)) :ruleset storage-existing)
+(rule ((Building v point) (FlowNext point next) (= false (FlowKilled point v)))
+      ((Building v next)) :ruleset storage-existing)
+(rule ((Building v point) (FlowLive point x) (= root (Web v)) (= root (Web x)))
+      ((set (AccessedLater v) true)) :ruleset storage-existing)
+(rule ((Building v point) (StorageDefinition point x) (!= v x) (= root (Web v)) (= root (Web x)))
+      ((set (AccessedLater v) true)) :ruleset storage-existing)
+(rule ((Building v point) (Building x point) (!= v x) (= root (Web v)) (= root (Web x)))
+      ((set (AccessedLater v) true)) :ruleset storage-existing)
+(rule ((Building v point) (OriginLoad v p after) (= false (AccessedLater v)))
+      ((set (InitializeIn v) p)) :ruleset storage-allocation)
 (rule ((Updated v)) ((StorageCandidate v)) :ruleset storage-select)
 ; Locally materialized rows can be indexed through their existing allocation.
 ; Constants and interface memory retain their backend-specific addressing.
@@ -89,7 +108,6 @@
 
 ; Initialization is proved on selected version webs before physical allocation.
 (relation StorageEntry (SourceValue i64))
-(relation StorageDefinition (SourceValue i64))
 (relation StorageUninitialized (i64))
 (ruleset storage-initialization)
 (rule ((StorageEntry entry offset) (Reuse root))

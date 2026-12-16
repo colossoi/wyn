@@ -203,7 +203,7 @@ fn bufferize(name: &str, body: &mut FuncBody) -> Result<()> {
     timing::time("ssa storage / rewrite", || {
         rewrite(body, &analysis, &places, &reused)
     })?;
-    if !analysis.layouts.is_empty() {
+    if !analysis.layouts.is_empty() || !analysis.initializers.is_empty() {
         remove_unused_loads(body);
     }
     Ok(())
@@ -259,6 +259,7 @@ struct Analysis {
     origins: LookupMap<ValueId, Vec<ValueId>>,
     candidates: Vec<ValueId>,
     existing: LookupMap<ValueId, PlaceId>,
+    initializers: LookupMap<ValueId, PlaceId>,
     layouts: LookupMap<ValueId, slices::Layout>,
 }
 
@@ -448,6 +449,7 @@ fn analyze(body: &FuncBody) -> Result<Analysis> {
     let mut roots = LookupMap::default();
     let mut candidates = Vec::new();
     let mut existing = LookupMap::default();
+    let mut initializers = LookupMap::default();
     for (id, &v) in values.iter().enumerate() {
         let Some(root) = graph.read(|r| r.lookup("Web", (id as i64,))).map_err(map_error)? else {
             return Err(invalid("array has no planned version web"));
@@ -459,6 +461,9 @@ fn analyze(body: &FuncBody) -> Result<Analysis> {
                 return Err(invalid("promoted array is read before initialization"));
             }
             candidates.push(v);
+        }
+        if let Some(p) = graph.read(|r| r.lookup("InitializeIn", (id as i64,))).map_err(map_error)? {
+            initializers.insert(v, places[graph.value_to_base::<i64>(p) as usize]);
         }
         if let Some(p) = graph.read(|r| r.lookup("Existing", (id as i64,))).map_err(map_error)? {
             existing.insert(v, places[graph.value_to_base::<i64>(p) as usize]);
@@ -473,6 +478,7 @@ fn analyze(body: &FuncBody) -> Result<Analysis> {
         origins,
         candidates,
         existing,
+        initializers,
         layouts: LookupMap::default(),
     };
     let proposals = slices::plan(body, &analysis);
@@ -602,6 +608,31 @@ fn allocate(
             reused.insert(sources[0]);
         }
         places.insert(root, place);
+    }
+    // Redirect element addresses only for scratch arrays whose sole whole
+    // array use is the defining load. Slice webs have their own offsets.
+    let mut redirects = LookupMap::default();
+    for (&v, &source) in &analysis.initializers {
+        let root = analysis.roots[&v];
+        let Some(&dest) = places.get(&root) else { continue };
+        if layouts.contains_key(&root)
+            || body.inner.insts.values().any(|node| {
+                node.data.place_uses().contains(&source)
+                    && !matches!(node.data, InstKind::PlaceIndex { .. })
+                    && node.result != Some(v)
+            })
+        {
+            continue;
+        }
+        redirects.insert(source, dest);
+        reused.insert(v);
+    }
+    for node in body.inner.insts.values_mut() {
+        if let InstKind::PlaceIndex { place, .. } = &mut node.data {
+            if let Some(&dest) = redirects.get(place) {
+                *place = dest;
+            }
+        }
     }
     Ok((places, reused))
 }

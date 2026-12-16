@@ -262,3 +262,24 @@ fn allocation_reachability_is_limited_to_eligible_webs_and_respects_backedges() 
     let accessed = graph.read(|r| r.lookup("AccessedLater", (5i64,))).unwrap().unwrap();
     assert!(graph.value_to_base::<bool>(accessed));
 }
+
+#[test]
+fn scratch_initialization_cannot_overwrite_a_live_version_or_another_initializer() {
+    for (extra, safe) in [("",true), ("(FlowUse (FlowNode 1) 2)",false),
+        ("(Allocation 20) (set (AllocationBoundary (FlowNode 1) 20) true) (OriginLoad 2 20 (FlowNode 5))",false),
+        ("(PlaceUse (FlowNode 4) 10)",false)] {
+        let mut graph = EGraph::default();
+        graph.parse_and_run_program(None, concat!(include_str!("../tlc/dataflow/flow.egg"),"\n",include_str!("local_storage.egg"))).unwrap();
+        graph.parse_and_run_program(None,r#"
+            (Array 1) (Array 2) (Link 1 2) (Origin 1) (Origin 2) (Updated 1)
+            (Allocation 10) (set (AllocationBoundary (FlowNode 0) 10) true)
+            (FlowNext (FlowNode 0) (FlowNode 1)) (FlowNext (FlowNode 1) (FlowNode 2))
+            (FlowNext (FlowNode 2) (FlowNode 3)) (FlowNext (FlowNode 3) (FlowNode 4))
+            (StorageDefinition (FlowNode 2) 1) (set (FlowKilled (FlowNode 2) 1) true)
+            (OriginLoad 1 10 (FlowNode 3))
+        "#).unwrap();
+        graph.parse_and_run_program(None,extra).unwrap();
+        graph.parse_and_run_program(None,ANALYSIS_SCHEDULE).unwrap();
+        assert_eq!(graph.read(|r|r.lookup("InitializeIn",(1i64,))).unwrap().is_some(),safe,"{extra}");
+    }
+}
