@@ -14,6 +14,11 @@ pub fn eliminate_dead_pure_instructions(body: &mut FuncBody) {
     super::ir::eliminate_dead_values(&mut body.inner, is_discardable);
 }
 
+pub(crate) fn is_read_only_builtin(id: crate::builtins::BuiltinId) -> bool {
+    let known = catalog().known();
+    id == known.texture_load || id == known.texture_sample || id == known.storage_len || id == known.length
+}
+
 pub(crate) fn is_discardable(instruction: &InstKind) -> bool {
     if let InstKind::Op {
         tag: OpTag::Intrinsic { id, overload_idx },
@@ -33,13 +38,7 @@ pub(crate) fn is_discardable(instruction: &InstKind) -> bool {
             // can write through a storage view. Only allow known read-only
             // texture operations and length metadata from the opaque backend
             // dispatch family.
-            BuiltinLowering::ByBuiltinId => {
-                let known = catalog().known();
-                *id == known.texture_load
-                    || *id == known.texture_sample
-                    || *id == known.storage_len
-                    || *id == known.length
-            }
+            BuiltinLowering::ByBuiltinId => is_read_only_builtin(*id),
             BuiltinLowering::LinkedSpirv(_) | BuiltinLowering::NotLowered => false,
         };
     }

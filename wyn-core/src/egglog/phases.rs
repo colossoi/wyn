@@ -86,11 +86,8 @@ pub fn optimize_with_policy(
     program.graph.parse_and_run_program(
         None,
         concat!(
-            include_str!("texture_reads.egg"),
             include_str!("active_dependencies.egg"),
-            "(run-schedule texture-read-candidates texture-read-projections
-                       (saturate texture-read-demand) texture-read-elision
-                       (saturate loop-dependencies) (saturate active-dependencies))"
+            "(run-schedule (saturate loop-dependencies) (saturate active-dependencies))"
         ),
     )?;
     Ok(program.advance(|_| Optimized))

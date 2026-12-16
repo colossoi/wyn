@@ -471,12 +471,14 @@ impl<'a> ScalarScope<'a> {
                 )));
             }
         };
-        Ok(b.push_evaluation(
-            InstKind::Op { tag, operands: args },
-            ty,
-            src.spans.get(&event.id).copied(),
-        )?
-        .into())
+        // Preserve the scheduled position of a read while allowing SSA
+        // liveness to remove it when all consumers disappear.
+        let read = matches!(&tag, OpTag::Intrinsic {id,..} if crate::ssa::uses::is_read_only_builtin(*id));
+        let inst = InstKind::Op { tag, operands: args };
+        let span = src.spans.get(&event.id).copied();
+        let value =
+            if read { b.push_inst_with_span(inst, ty, span)? } else { b.push_evaluation(inst, ty, span)? };
+        Ok(value.into())
     }
 
     pub(super) fn loop_capacity(

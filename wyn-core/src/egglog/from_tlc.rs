@@ -227,7 +227,6 @@ impl Import<'_, '_, '_> {
         for builtin in [known.array_with, known.array_with_in_place] {
             self.sink.add("ArrayUpdateBuiltin", builtin.as_index() as i64)?;
         }
-        self.sink.add("TextureLoadBuiltin", known.texture_load.as_index() as i64)?;
         for builtin in [known.array_with, known.array_with_in_place, known.empty_like] {
             self.sink.add("CopiesExtentBuiltin", builtin.as_index() as i64)?;
         }
