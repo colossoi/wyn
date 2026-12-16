@@ -144,24 +144,55 @@ fn counted_loop_results_survive_releasing_temporary_buffers() {
 
 #[test]
 fn branch_output_shape_is_read_before_temporary_storage_is_freed() {
+    // The kernel publishes the selected length. Simulate that one write
+    // at dispatch so the host must read it from a live temporary.
+    struct BranchTrace {
+        trace: Trace,
+        width: u32,
+        published: Option<u64>,
+    }
+    impl Backend for BranchTrace {
+        fn call(&mut self, program: &Program, name: &str, args: &[Value]) -> Result<Value> {
+            let result = self.trace.call(program, name, args)?;
+            if name == "gpu-dispatch" {
+                let options = Options::parse(&args[1..], &[":groups", ":args"])?;
+                for arg in options.get(":args")?.list()? {
+                    let id = arg.handle()?;
+                    if self.trace.buffers[&id].len() == 4
+                        && !self.trace.scalar_writes.iter().any(|&(dst, _)| dst == id)
+                    {
+                        assert!(self.published.replace(id).is_none());
+                        self.trace.buffers.get_mut(&id).unwrap().copy_from_slice(&self.width.to_le_bytes());
+                    }
+                }
+            }
+            Ok(result)
+        }
+    }
     for source in [
         include_str!("../../testfiles/regressions/triangulation_runtime_array_branch.wyn"),
         include_str!("../../testfiles/regressions/triangulation_runtime_array_zip_map.wyn"),
     ] {
         let source = source.replacen("length(xs)>10", "xs[0]>10", 1);
         let program = generated(&source);
-        let mut backend = Trace::default();
-        let input = backend.input(vec![0; 48]);
-        let result = program.run("main", &[input], &mut backend).unwrap();
-        // Trace leaves the GPU predicate false: the selected result retains the input shape.
-        assert_eq!(backend.buffers[&result.handle().unwrap()].len(), 48);
-        let locations = backend.device_reads.iter().copied().collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(
-            locations.len(),
-            1,
-            "only the GPU branch predicate requires readback"
-        );
-        assert!(locations.iter().all(|(buffer, _)| backend.freed.contains(buffer)));
+        for (first, width) in [(10i32, 12u32), (11, 0)] {
+            let mut backend = BranchTrace {
+                trace: Trace::default(),
+                width,
+                published: None,
+            };
+            let mut bytes = vec![0; 48];
+            bytes[..4].copy_from_slice(&first.to_le_bytes());
+            let input = backend.trace.input(bytes);
+            let result = program.run("main", &[input], &mut backend).unwrap();
+            let temporary = backend.published.unwrap();
+            assert_eq!(backend.trace.device_reads, [(temporary, 0)]);
+            assert!(backend.trace.freed.contains(&temporary));
+            assert_eq!(
+                backend.trace.buffers[&result.handle().unwrap()].len(),
+                width as usize * 4
+            );
+        }
     }
 }
 
