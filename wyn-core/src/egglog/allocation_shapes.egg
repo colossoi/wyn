@@ -157,6 +157,3 @@
 (ruleset domain-capacities)
 (rule ((= (LinearWidth (OuterLength a)) (SelectedDomain op)) (= bound (HostAxisBound a 0)))
       ((set (PublicationCapacity op) bound)) :ruleset domain-capacities)
-(rule ((= (LinearWidth (ExplicitWidth n)) (SelectedDomain op))
-       (Bounds (GlobalBounds) n lo hi) (>= lo 0))
-      ((set (PublicationCapacity op) (I32 hi))) :ruleset domain-capacities)
