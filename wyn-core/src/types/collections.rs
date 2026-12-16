@@ -12,16 +12,16 @@ pub(crate) fn rectangular_axes(ty: &Type) -> (Vec<&Type>, &Type) {
     (axes, ty)
 }
 
-pub(crate) fn fixed_collection_size(ty: &Type) -> Option<usize> {
+pub(crate) fn collection_size(ty: &Type) -> Option<&Type> {
     if let Some(fields) = types::as_soa_tuple(ty) {
-        let size = fixed_collection_size(&fields[0])?;
-        return fields
-            .iter()
-            .skip(1)
-            .all(|field| fixed_collection_size(field) == Some(size))
-            .then_some(size);
+        let size = collection_size(&fields[0])?;
+        return fields.iter().skip(1).all(|field| collection_size(field) == Some(size)).then_some(size);
     }
-    if let Some(Type::Constructed(TypeName::Size(size), _)) = ty.array_size() {
+    ty.array_size()
+}
+
+pub(crate) fn fixed_collection_size(ty: &Type) -> Option<usize> {
+    if let Some(Type::Constructed(TypeName::Size(size), _)) = collection_size(ty) {
         return Some(*size);
     }
     None

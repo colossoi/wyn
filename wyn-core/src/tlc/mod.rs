@@ -875,7 +875,9 @@ impl<C: Payload, S: Payload> ArrayExpr<C, S> {
 
     pub(crate) fn dimension(&self) -> Option<Dimension> {
         match self {
-            Self::Var(_, ty) => Dimension::outer(ty),
+            Self::Var(_, ty) => {
+                Dimension::from_size(types::collection_size(types::strip_existentials(ty))?)
+            }
             Self::Zip(xs) => xs.first()?.dimension(),
             Self::Literal(xs) => Some(Dimension::Constant(xs.len().try_into().ok()?)),
             Self::Range { len, .. } if len.ty != types::i32() => None,
@@ -1048,7 +1050,11 @@ pub enum Dimension {
 
 impl Dimension {
     pub fn outer(ty: &Type<TypeName>) -> Option<Self> {
-        match types::array_size(types::strip_existentials(ty))? {
+        Self::from_size(types::array_size(types::strip_existentials(ty))?)
+    }
+
+    fn from_size(size: &Type<TypeName>) -> Option<Self> {
+        match size {
             Type::Constructed(TypeName::Size(n), _) => Some(Self::Constant((*n).try_into().ok()?)),
             Type::Constructed(TypeName::SizeValue(v), _) => Some(Self::Scalar(*v)),
             _ => None,

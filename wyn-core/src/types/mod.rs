@@ -7,7 +7,9 @@
 
 pub mod checker;
 mod collections;
-pub(crate) use collections::{collection_element, fixed_collection_size, rectangular_axes};
+pub(crate) use collections::{
+    collection_element, collection_size, fixed_collection_size, rectangular_axes,
+};
 pub mod patterns;
 pub mod run;
 pub(crate) mod size;
