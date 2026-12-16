@@ -434,6 +434,27 @@ fn soac_subgraphs_preserve_scheduled_uses_and_order() {
 }
 
 #[test]
+fn single_array_repeat_has_one_host_merge() {
+    let mut scheduled = schedule_fixture(
+        "entry repeated(xs:[]i32,n:i32) []i32=loop ys=xs for i<n do map(|x|x+i,ys)
+         entry twice(xs:[]i32) []i32=loop ys=xs for i<2 do map(|x|x+i,ys)",
+    );
+    scheduled
+        .graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (SelectedEntryResult "repeated" root out outs)
+               (= (CountedRepeat out trips idx p body (vec-of (Merge p xs next))) (HostRepeatFor root s))
+               (RepeatDispatch (LoopRegionId body) w next (AxisLength p 0) 64))
+        (check (SelectedEntryResult "twice" root out outs)
+               (= (CountedRepeat out (I32 2) idx p body fields) (HostRepeatFor root s)))
+    "#,
+        )
+        .unwrap();
+}
+
+#[test]
 fn row_loop_storage_is_selected_before_ssa() {
     use super::*;
     let mut scheduled = schedule_fixture(include_str!(

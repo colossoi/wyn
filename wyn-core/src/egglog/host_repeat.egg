@@ -9,7 +9,7 @@
 (rule ((GeneratedStages) (AutomaticGrid name) (SelectedEntryResult name root rv outs)
        (ScheduledLoop root s op seed ret) (= op (ForRange acc idx body))
        (WitnessMember root m eid 1 s) (= m (LoopEventId (Eval (Ev s) op args ts certs)))
-       (= trips (vec-get args 1)) (= trips (Param trip-name (TyI32))) (HostEntryParameter trip-name))
+       (= trips (EntryCount (vec-get args 1))))
       ((EntryRepeat root s trips acc idx body) (set (CoveredSites root) (set-empty))) :ruleset host-repeats)
 
 (rule ((HostRepeatFor root s) (SelectedArrayField s p seed back out leaf 1))
@@ -34,13 +34,14 @@
 (function HostCarryPrefix (i64 i64) HostCarries :no-merge)
 (rule ((EntryRepeat root s trips acc idx body)) ((set (HostCarryPrefix s 0) (vec-empty))) :ruleset host-repeats)
 (rule ((EntryRepeat root s trips acc idx body) (= carries (HostCarryPrefix s i))
-       (MergeParameter s (vec-of i) seed p back out) (SelectedArrayField s p seed back out leaf 1)
+       (= acc (Bind sym t)) (LoopSlots t path i count)
+       (MergeParameter s path seed p back out) (SelectedArrayField s p seed back out leaf 1)
        (RepeatSeed root seed) (DispatchOperand (LoopRegionId body) back))
       ((set (HostCarryPrefix s (+ i 1)) (vec-push carries (Merge p seed back)))) :ruleset host-repeats)
 ; Complete the loop's own schedule before binding any consumer of its results.
 (function ScheduledRepeat (i64) HostRepeat :no-merge)
-(rule ((EntryRepeat root s trips acc idx body) (= acc (Bind sym t)) (= fields (ProductMembers t))
-       (= carries (HostCarryPrefix s (vec-length fields))) (= rid (LoopRegionId body))
+(rule ((EntryRepeat root s trips acc idx body) (= acc (Bind sym t)) (LoopSlots t path 0 count)
+       (= carries (HostCarryPrefix s count)) (= rid (LoopRegionId body))
        (= (CoveredSites rid) (WitnessSites rid)))
       ((set (ScheduledRepeat s) (CountedRepeat (Result (Ev s) 0) trips idx (Param sym t) body carries))) :ruleset host-repeats)
 

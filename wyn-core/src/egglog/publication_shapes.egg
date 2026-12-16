@@ -39,6 +39,8 @@
 (rule ((= p (Param s t)) (HostParameter s)) ((HostShapePath p)) :ruleset publication-shapes)
 (rule ((= p (TupleProj t a i)) (HostShapePath a)) ((HostShapePath p)) :ruleset publication-shapes)
 (relation CountOperand (Expr))
+(rule ((= e (Eval id (ForRange acc index body) args ts certs)))
+      ((CountOperand (vec-get args 1))) :ruleset publication-shapes)
 (relation ArmExtent (Expr Expr))
 (relation CheckRange (Region Expr))
 (rule ((Activation r arm c taken)) ((CountOperand c)) :ruleset publication-shapes)
@@ -351,7 +353,7 @@
 (relation GrowingAxis (i64 i64 Expr i64))
 (rule ((CarryAxis site acc init back d) (= x (ArrayDimension back d)) (LengthIncrement x len k)
        (CarryLength len acc d) (= e (Eval (Ev site) (ForRange binder index body) args ts certs)) (= trips (vec-get args 1)))
-      ((GrowingAxis site d trips k) (CountOperand trips)) :ruleset publication-shapes)
+      ((GrowingAxis site d trips k)) :ruleset publication-shapes)
 
 (ruleset axis-bounds)
 (rule ((ReadStep ev p (InvokeLane g f refs)) (= ev (Eval id op args ts certs))
