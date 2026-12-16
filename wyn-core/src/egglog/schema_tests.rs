@@ -1022,3 +1022,19 @@ fn counted_axis_reserves_seed_and_index_without_fixing_live_width() {
         )
         .unwrap();
 }
+
+#[test]
+fn conditional_private_update_keeps_the_value_handle() {
+    let mut p = schedule_fixture(include_str!(
+        "../../../tests/compiler/cases/local_storage_20_0.wyn"
+    ));
+    super::phases::plan_baseline_storage(&mut p).unwrap();
+    p.graph
+        .parse_and_run_program(
+            None,
+            r#"(check
+        (= (JoinArray (ValueHandle) updated original words) (JoinFor s 0))
+        (PrivateOrigin updated original) (BranchStorage op s 0 dst true))"#,
+        )
+        .unwrap();
+}

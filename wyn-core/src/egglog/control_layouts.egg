@@ -60,3 +60,16 @@
       ((set (JoinFor s i) (JoinArray mode a b words))) :ruleset join-bindings)
 (rule ((JoinEdges s i a b rank) (= (RangeHandle) (JoinMode s i)))
       ((set (JoinFor s i) (JoinArray (RangeHandle) a b (vec-empty)))) :ruleset join-bindings)
+
+; A functional replacement returns the same private value representation.
+; Arms with a common private origin can join directly as SSA values.
+(relation PrivateOrigin (Expr Expr))
+(rule ((MergeParameter site path seed p back out) (> (vec-length path) 0)
+       (= (CopyWidth n) (LoopFieldLayout site path)))
+      ((PrivateOrigin p p)) :ruleset private-inits)
+(rule ((= (ReplacePrivate (CopyInto a dst) index item) (PrivateInitFor w)) (PrivateOrigin a p))
+      ((PrivateOrigin (Result (Ev w) 0) p)) :ruleset private-inits)
+(rule ((RowChoice (Result (Ev site) i) c a b) (PrivateOrigin a p) (PrivateOrigin b p)
+       (BranchDestination op site))
+      ((set (ForwardBranchInput op site i) true)
+       (set (JoinMode site i) (ValueHandle))) :ruleset private-inits)

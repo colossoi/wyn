@@ -187,12 +187,12 @@ pub(super) fn plan_baseline_storage(program: &mut Program<Scheduled>) -> Result<
         (saturate allocation-sources) (saturate (seq loop-memory layout-strides)) fixed-loop-axes (saturate (seq number-loop-members layout-strides))
         (saturate loop-bounds) (saturate rewrite-memory-loops) (saturate loop-allocation) (saturate (seq size-loop-slots rewrite-memory-loops)) (saturate (seq publish-memory-loops allocation-sources))
         (saturate allocation-sources) range-shapes preferred-shape-source (saturate other-shape-source)
-        bounded-allocation (saturate other-shape-source)
-        (saturate join-edges) (saturate join-words) (saturate join-bindings))",
+        bounded-allocation (saturate other-shape-source))",
     )?;
     program.graph.parse_and_run_program(
         None,
-        "(run-schedule (saturate private-layouts) (saturate (seq private-bounds layout-strides)) writer-allocations private-inits
+        "(run-schedule (saturate private-layouts) (saturate (seq private-bounds layout-strides)) writer-allocations (saturate private-inits)
+        (saturate join-edges) (saturate join-words) (saturate join-bindings)
         fixed-capacities view-widths shader-widths host-widths domain-fallback domain-capacities
         private-results (saturate buffer-results) (saturate copy-back-loops))",
     )?;
