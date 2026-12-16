@@ -95,6 +95,7 @@ pub(super) struct BranchField {
 
 #[derive(Default)]
 pub(super) struct PhysicalPlan {
+    pub(super) atomic_writes: LookupMap<i64, crate::ssa::types::AtomicOp>,
     pub(super) host_repeats: LookupMap<TermId, LookupMap<i64, TermId>>,
     pub(super) repeat_dispatches: LookupMap<(TermId, i64), RepeatDispatch>,
     pub(super) view_entries: LookupSet<String>,
@@ -482,6 +483,22 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     };
     let num = |v| graph.value_to_base::<i64>(v);
     let index = |v| usize::try_from(num(v)).map_err(|_| invalid("plan index"));
+    for [region, site, width, lanes, operator] in facts(graph, "AtomicLaunch")? {
+        use crate::ssa::types::AtomicOp;
+        let op = match graph.value_to_base::<egglog_engine::sort::S>(operator).to_string().as_str() {
+            "+" => AtomicOp::Add,
+            "&" => AtomicOp::And,
+            "|" => AtomicOp::Or,
+            "^" => AtomicOp::Xor,
+            "max" => AtomicOp::SignedMax,
+            "*" => AtomicOp::CompareExchange,
+            _ => return Err(invalid("atomic reduction")),
+        };
+        let width = extract(width, expr_sort.clone())?;
+        let lanes = u32::try_from(num(lanes)).map_err(|_| invalid("workgroup size"))?;
+        plan.stages.insert(index(region)?, StageExecution::GridStride { width, lanes });
+        plan.atomic_writes.insert(num(site), op);
+    }
     for ([value], binding) in mappings(graph, "MaterializedBinding")? {
         plan.value_bindings.insert(
             extract(value, expr_sort.clone())?,

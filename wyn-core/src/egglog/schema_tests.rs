@@ -1038,3 +1038,25 @@ fn conditional_private_update_keeps_the_value_handle() {
         )
         .unwrap();
 }
+
+#[test]
+fn indexed_reductions_require_independent_in_place_writers() {
+    let mut p = schedule_fixture(
+        "entry indexed(dest:*[3]i32,xs:[5]i32) [3]i32=reduce_by_index(dest,(+),0i32,map(|x|x%3,xs),xs)
+         entry combine(dest:*[3]i32,xs:[5]i32) [3]i32=reduce_by_index(dest,|a,b|a+b,0i32,map(|x|x%3,xs),xs)
+         entry product(dest:*[3]i32,xs:[5]i32) [3]i32=reduce_by_index(dest,|a,b|a*b,1i32,map(|x|x%3,xs),xs)
+         entry ordered(dest:*[3]i32,xs:[5]i32) [3]i32=reduce_by_index(dest,|a,b|a-b,0i32,map(|x|x%3,xs),xs)"
+    );
+    super::phases::plan_baseline_storage(&mut p).unwrap();
+    p.graph
+        .parse_and_run_program(
+            None,
+            r#"
+      (check (SelectedEntryResult "indexed" r v outs) (AtomicLaunch r n w 64 "+"))
+      (check (SelectedEntryResult "combine" r v outs) (AtomicLaunch r n w 64 "+"))
+      (check (SelectedEntryResult "product" r v outs) (AtomicLaunch r n w 64 "*"))
+      (fail (check (SelectedEntryResult "ordered" r v outs) (AtomicLaunch r n w lanes k)))
+    "#,
+        )
+        .unwrap();
+}

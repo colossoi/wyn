@@ -12,8 +12,8 @@ use crate::host::{InitialContents, ScalarExpr};
 use crate::interface::publish::EntryInput;
 use crate::op::BinaryOperator;
 use crate::ssa::builder::FuncBuilder;
+use crate::ssa::types::{AtomicOp, InstKind, PlaceId};
 use crate::ssa::types::{ConstantValue, ValueRef};
-use crate::ssa::types::{InstKind, PlaceId};
 use crate::types::{self, Type, TypeExt, TypeName};
 use crate::types::{collection_element, fixed_collection_size};
 use crate::{LookupMap, SymbolId};
@@ -1145,6 +1145,10 @@ impl TraversalLowering<'_, '_> {
                 side_outputs.push(view);
                 Ok(data)
             })?;
+            let aux = match src.physical.atomic_writes.get(&site) {
+                Some(&op) => Aux::Atomic(op),
+                None => aux,
+            };
             Some((action, destination, aux, side_outputs))
         } else {
             None
@@ -1310,6 +1314,47 @@ impl Lane<'_, '_, '_> {
                     }
                     let place = dest.element(b, key, element)?;
                     if let ("AccumulateAt", [_, _, _, f, captures]) = src.app(action)? {
+                        if let Aux::Atomic(AtomicOp::CompareExchange) = aux {
+                            // An unsuccessful weak exchange supplies the next expected
+                            // value. Recompute only the pure reducer on each retry.
+                            let blocks = b.create_loop();
+                            let expected = b.add_block_param(blocks.header, element.clone()).into();
+                            blocks.enter(b, vec![ValueRef::Const(ConstantValue::I32(0))])?;
+                            let next = self.scope.invoke(b, *f, vec![expected, value])?;
+                            let pair = b
+                                .push_inst(
+                                    InstKind::Atomic {
+                                        place,
+                                        op: AtomicOp::CompareExchange,
+                                        values: vec![expected, next],
+                                    },
+                                    types::tuple(vec![element.clone(), types::bool_type()]),
+                                )?
+                                .into();
+                            let observed = b.field(pair, 0)?;
+                            let success = b.field(pair, 1)?;
+                            let retry = b.binary(
+                                BinaryOperator::Equal,
+                                success,
+                                ValueRef::Const(ConstantValue::Bool(false)),
+                                &types::bool_type(),
+                            )?;
+                            blocks.enter_body(b, retry)?;
+                            blocks.enter_continuing(b)?;
+                            blocks.finish(b, vec![observed])?;
+                            return Ok(());
+                        }
+                        if let Aux::Atomic(op) = aux {
+                            b.push_inst(
+                                InstKind::Atomic {
+                                    place,
+                                    op: *op,
+                                    values: vec![value],
+                                },
+                                element.clone(),
+                            )?;
+                            return Ok(());
+                        }
                         let old = b.load(place)?;
                         let mut args = vec![b.storage_cast(old, element)?, value];
                         for &t in src.vector(*captures)? {
@@ -1534,6 +1579,7 @@ fn copy_private(b: &mut FuncBuilder, view: &ArrayView, ty: &Type) -> Result<Valu
 
 enum Aux {
     None,
+    Atomic(AtomicOp),
     Rows {
         records: Vec<SideArray>,
         cursor: PlaceId,

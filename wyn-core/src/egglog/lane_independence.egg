@@ -17,6 +17,8 @@
 (relation IndependentPrefix (LaneSteps i64))
 (rule ((= op (Screma w inputs steps states outputs)))
       ((IndependentPrefix steps 0)) :ruleset lane-independence)
+(rule ((= op (ApplyWrites d inputs steps dest action)))
+      ((IndependentPrefix steps 0)) :ruleset lane-independence)
 (rule ((IndependentPrefix steps i) (< i (vec-length steps))
        (= (InvokeLane (FullDomain) f refs) (vec-get steps i)) (IndependentCallback f) (TotalLaneFunction f))
       ((IndependentPrefix steps (+ i 1))) :ruleset lane-independence)

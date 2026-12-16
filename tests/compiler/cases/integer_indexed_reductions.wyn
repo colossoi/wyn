@@ -23,6 +23,10 @@
 --! [[shader]]
 --! entry = "atomic_reduce_4_main"
 --! workgroup_size = [64, 1, 1]
+--! atomic = "Max"
+--! [[shader]]
+--! entry = "atomic_product"
+--! workgroup_size = [64, 1, 1]
 --! atomic = "Exchange"
 --! [[artifacts]]
 --! path = "output.wynhost"
@@ -46,6 +50,10 @@ entry atomic_reduce_2_main(atomic_reduce_2_dest:*[3]i32,atomic_reduce_2_xs:[137]
 entry atomic_reduce_3_main(atomic_reduce_3_dest:*[3]i32,atomic_reduce_3_xs:[137]i32) [3]i32=reduce_by_index(atomic_reduce_3_dest,|a:i32,b:i32|a^b,0,map(|x:i32|x%3,atomic_reduce_3_xs),atomic_reduce_3_xs)
 
 entry atomic_reduce_4_main(atomic_reduce_4_dest:*[3]i32,atomic_reduce_4_xs:[137]i32) [3]i32=reduce_by_index(atomic_reduce_4_dest,|a:i32,b:i32|max(a,b),0,map(|x:i32|x%3,atomic_reduce_4_xs),atomic_reduce_4_xs)
+
+-- Multiplication has no native atomic instruction and requires compare-exchange.
+entry atomic_product(dest:*[3]i32,xs:[137]i32) [3]i32 =
+  reduce_by_index(dest,|a,b|a*b,1i32,map(|x|x%3,xs),xs)
 
 -- ranked_bucket_scatter_writes_through_nested_storage
 entry ranked_bucket_scatter_writes_through_nested_storage_0_main(ranked_bucket_scatter_writes_through_nested_storage_dest: *[2][2]i32) ([2][2]i32, [2]u32, u32) =

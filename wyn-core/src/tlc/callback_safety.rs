@@ -156,6 +156,12 @@ impl<C: Payload, S: Payload> SafetyAnalysis<'_, C, S> {
                     TermKind::Var(VarRef::Builtin { id, overload_idx }) => {
                         by_id(*id).is_speculatable(*overload_idx)
                     }
+                    TermKind::BinOp(op)
+                        if matches!(op.op.speculation(), crate::op::Speculation::PositiveDivisor) =>
+                    {
+                        matches!(args.as_slice(), [_, divisor] if matches!(&divisor.kind,
+                            TermKind::IntLit(n) if n.parse::<i32>().is_ok_and(|n| n > 0)))
+                    }
                     _ => self.callback(func) == CallbackSafety::Total,
                 };
                 safe && args.iter().all(|v| self.total_value(v, bound))
