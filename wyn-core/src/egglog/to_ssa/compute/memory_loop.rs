@@ -16,79 +16,48 @@ struct Frame<'a, 'db> {
 }
 
 impl Frame<'_, '_> {
-    fn operand(
-        &self,
-        scope: &ScalarScope,
-        b: &mut FuncBuilder,
-        term: TermId,
-    ) -> Result<ValueRef, OptimizeError> {
-        if let Some(value) = scope.lookup(term) {
-            return Ok(value);
-        }
-        match self.src.app(term)? {
-            ("ChooseWord", [condition, left, right]) => {
-                let c = scope.value(self.src, *condition, b)?;
-                let l = self.operand(scope, b, *left)?;
-                let r = self.operand(scope, b, *right)?;
-                Ok(b.push_inst(crate::ssa::types::InstKind::select(r, l, c), types::u32())?.into())
-            }
-            ("ScalarCast", [ty, arg]) => {
-                let value = scope.value(self.src, *arg, b)?;
-                Ok(b.integer_cast(value, &self.src.ty(*ty)?)?)
-            }
-            ("SlotNumber", [i]) => Ok(ValueRef::u32(self.src.u32(*i)?)),
-            ("AxisLength", [a, d]) => {
-                let value = scope.value(self.src, *a, b)?;
-                scope
-                    .arrays
-                    .get(&value)
-                    .and_then(|v| v.shape.axes().get(self.src.usize(*d).ok()?))
-                    .map(|d| d.device)
-                    .ok_or_else(|| invalid("physical operand extent"))
-            }
-            _ => scope.value(self.src, term, b),
-        }
-    }
-
     fn view(
         &self,
         scope: &ScalarScope,
         b: &mut FuncBuilder,
         term: TermId,
     ) -> Result<ArrayView, OptimizeError> {
-        if let ("ResultDescriptor", [result]) = self.src.app(term)? {
-            let value = scope.value(self.src, *result, b)?;
-            return scope.arrays.get(&value).cloned().ok_or_else(|| invalid("produced loop view"));
-        }
-        let ("ViewAt", [key, slot, axes]) = self.src.app(term)? else {
-            return Err(invalid("planned view"));
+        let binding = self.src.array_binding(term)?;
+        let (key, slot) = match self.src.app(binding.block)? {
+            ("BlockOf", [result]) => {
+                let value = scope.value(self.src, *result, b)?;
+                let base = scope.arrays.get(&value).ok_or_else(|| invalid("bound array"))?;
+                return base.apply_binding(self.src, scope, b, binding);
+            }
+            ("PoolSlot", [pool, slot]) => (*pool, *slot),
+            _ => return Err(invalid("pool array binding")),
         };
-        let (allocation, slot) = match self.allocations.get(&(*key, Some(*slot))) {
-            Some(body_block) => (body_block, ValueRef::u32(0)),
+        let (allocation, slot) = match self.allocations.get(&(key, Some(slot))) {
+            Some(block) => (block, ValueRef::u32(0)),
             None => (
-                self.allocations.get(&(*key, None)).ok_or_else(|| invalid("view allocation"))?,
-                self.operand(scope, b, *slot)?,
+                self.allocations.get(&(key, None)).ok_or_else(|| invalid("view allocation"))?,
+                scope.value(self.src, slot, b)?,
             ),
         };
-        let offset = b.binary(
+        let (shape, relative, strides) =
+            binding.layout.view(self.src, scope, b, Some(&allocation.bounds))?;
+        let mut offset = b.binary(
             crate::op::BinaryOperator::Multiply,
             slot,
             allocation.stride.device,
             &types::u32(),
         )?;
-        let axes = self.src.vector(*axes)?;
-        if axes.len() != allocation.bounds.len() {
-            return Err(invalid("planned view rank"));
+        if relative != ValueRef::u32(0) {
+            offset = b.binary(crate::op::BinaryOperator::Add, offset, relative, &types::u32())?;
         }
-        let shape = Shape::from_axes(
-            axes.iter()
-                .zip(&allocation.bounds)
-                .map(|(&axis, bound)| Ok(Dimension::exact(bound.clone(), self.operand(scope, b, axis)?)))
-                .collect::<Result<_, OptimizeError>>()?,
-        )?
-        .with_cell_bound(allocation.stride.capacity.clone().ok_or_else(|| invalid("slot capacity"))?);
+        let shape = shape
+            .with_cell_bound(allocation.stride.capacity.clone().ok_or_else(|| invalid("slot capacity"))?);
         let cells = shape.cells(b)?;
-        Ok(shape.view(b.subview(allocation.data, offset, cells)?))
+        Ok(shape.bind(
+            b.subview(allocation.data, offset, cells)?,
+            strides,
+            binding.layout.contiguous,
+        ))
     }
 
     fn copies(
@@ -102,7 +71,7 @@ impl Frame<'_, '_> {
                 return Err(invalid("planned copy"));
             };
             let source = scope.value(self.src, *source, b)?;
-            self.view(scope, b, *target)?.copy_from(b, source, scope.arrays.get(&source))?;
+            self.view(scope, b, *target)?.copy_value(b, source, scope)?;
         }
         Ok(())
     }
@@ -123,9 +92,6 @@ pub(super) fn emit(
     else {
         return match src.app(plan)? {
             ("ReturnSeed", []) => Ok(scope.operands(src, event.args, b)?[0]),
-            ("UpdateCarry", [binder]) => {
-                super::array_loop::lower(lowering, *binder, event, scope, b, bindings)
-            }
             _ => Err(invalid("physical loop")),
         };
     };
@@ -142,7 +108,7 @@ pub(super) fn emit(
             } else {
                 lowering.allocated_shape(scope, b, *seed, Some(value), bindings)?
             };
-            scope.arrays.insert(value, shape.view(value));
+            scope.arrays.insert(value, ArrayView::from_value(src, b, *seed, value, shape)?);
         }
         scope.bind(*seed, value);
     }
@@ -152,7 +118,7 @@ pub(super) fn emit(
     };
     let allocate = |scope: &ScalarScope,
                     b: &mut FuncBuilder,
-                    (ty, count, stride, axes)|
+                    (key, ty, count, stride, axes)|
      -> Result<Allocation, OptimizeError> {
         let count = src.u32(count)?;
         let leaf = src.ty(ty)?;
@@ -179,7 +145,11 @@ pub(super) fn emit(
         let length = size.cells(b)?;
         let data = b.storage_view(binding, &leaf, length)?;
         let data = match lane {
-            Some((_, index)) => size.view(data).row(b, index)?.ok_or_else(|| invalid("lane storage"))?.data,
+            Some((_, index)) => {
+                let &id = src.physical.lane_bindings.get(&key).ok_or_else(|| invalid("lane binding"))?;
+                let view = src.array_binding(id)?.layout.allocate(src, b, data, size)?;
+                view.row(b, index)?.ok_or_else(|| invalid("lane storage"))?.data
+            }
             None => data,
         };
         let bounds = src
@@ -197,14 +167,17 @@ pub(super) fn emit(
     };
     let mut body_allocs = Vec::new();
     for &alloc in src.set(*allocs)? {
-        let ("BlockArray", [key, ty, count, stride, axes]) = src.app(alloc)? else {
-            return Err(invalid("loop allocation"));
+        let (key, "Device", capacity) = src.decode_allocation(alloc)? else {
+            return Err(invalid("loop allocation space"));
         };
-        let spec = (*ty, *count, *stride, *axes);
-        if let ("BodyBlock", [arena, name]) = src.app(*key)? {
+        let ("SlotCapacity", [ty, count, stride, axes]) = src.app(capacity)? else {
+            return Err(invalid("loop slot capacity"));
+        };
+        let spec = (key, *ty, *count, *stride, *axes);
+        if let ("PoolSlot", [arena, name]) = src.app(key)? {
             body_allocs.push(((*arena, Some(*name)), spec));
         } else {
-            frame.allocations.insert((*key, None), allocate(scope, b, spec)?);
+            frame.allocations.insert((key, None), allocate(scope, b, spec)?);
         }
     }
     frame.copies(scope, b, *entry)?;
@@ -217,7 +190,7 @@ pub(super) fn emit(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let initial =
-        params.iter().map(|&(_, value, _)| frame.operand(scope, b, value)).collect::<Result<_, _>>()?;
+        params.iter().map(|&(_, value, _)| scope.value(src, value, b)).collect::<Result<_, _>>()?;
     args[0] = b.pack(initial)?;
     let bind = |scope: &mut ScalarScope, b: &mut FuncBuilder, state| {
         for (i, &(key, _, _)) in params.iter().enumerate() {
@@ -230,6 +203,7 @@ pub(super) fn emit(
             };
             let view = frame.view(scope, b, *term)?;
             scope.bind(*name, view.data);
+            scope.bind(*term, view.data);
             scope.arrays.insert(view.data, view);
         }
         scope.value(src, *tree, b)
@@ -240,7 +214,7 @@ pub(super) fn emit(
         let id = args.first().ok_or_else(|| invalid("writer id"))?;
         destinations.insert(src.number(*id)?, term);
     }
-    scope.lower_loop(src, b, event, &args, None, Some(&bind), |scope, body, b, _| {
+    scope.lower_loop(src, b, event, &args, Some(&bind), |scope, body, b| {
         let mut body_frame = frame.clone();
         for &(key, spec) in &body_allocs {
             body_frame.allocations.insert(key, allocate(scope, b, spec)?);
@@ -251,15 +225,22 @@ pub(super) fn emit(
             let view;
             let dest = match destinations.get(&site).map(|&term| src.app(term)).transpose()? {
                 Some(("WriteInto", [_, term])) => {
-                    view = frame.view(scope, b, *term)?;
+                    view = match scope.lookup(*term).and_then(|data| scope.arrays.get(&data)) {
+                        Some(bound) => bound.clone(),
+                        None => frame.view(scope, b, *term)?,
+                    };
                     Some(Destination::Row(&view))
                 }
-                Some(("WriteBlock", [_, arena, slot])) => {
+                Some(("WriteBlock", [_, term])) => {
+                    let binding = src.array_binding(*term)?;
+                    let ("PoolSlot", [arena, slot]) = src.app(binding.block)? else {
+                        return Err(invalid("writer block name"));
+                    };
                     let block = frame
                         .allocations
                         .get(&(*arena, Some(*slot)))
                         .ok_or_else(|| invalid("writer block"))?;
-                    Some(Destination::Block(block.data))
+                    Some(Destination::Block(block.data, *term))
                 }
                 None => None,
                 _ => return Err(invalid("writer destination")),
@@ -269,7 +250,7 @@ pub(super) fn emit(
             lowering.region_event(body, scope, e, b, dest, allocation, bindings, lane)
         })?;
         // Snapshot operands and view descriptors while the old parameters are still readable.
-        let next = params.iter().map(|&(_, _, v)| frame.operand(scope, b, v)).collect::<Result<_, _>>()?;
+        let next = params.iter().map(|&(_, _, v)| scope.value(src, v, b)).collect::<Result<_, _>>()?;
         let mut transfers = Vec::new();
         for &copy in src.set(*copies)?.iter().chain(src.set(*commits)?) {
             let ("CopyView", [source, target]) = src.app(copy)? else {
@@ -278,7 +259,7 @@ pub(super) fn emit(
             transfers.push((frame.view(scope, b, *source)?, frame.view(scope, b, *target)?));
         }
         for (source, target) in transfers {
-            target.copy_from(b, source.data, Some(&source))?;
+            target.copy_from(b, &source)?;
         }
         Ok(b.pack(next)?)
     })

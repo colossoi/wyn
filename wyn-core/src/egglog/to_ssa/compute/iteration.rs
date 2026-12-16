@@ -268,15 +268,9 @@ fn init_carries(
         let value = scope.bound(*seed)?;
         let storage =
             src.physical.accumulator_storage.get(&state).ok_or_else(|| invalid("accumulator storage"))?;
-        let place = match src.app(*storage)? {
-            ("OwnedCarry", [ty]) => {
-                let place = b.alloca(src.ty(*ty)?)?;
-                store_value(b, place, value, |v| scope.scalars.arrays.get(&v))?;
-                place
-            }
-            ("SeedCarry", []) => b.variable(value)?,
-            _ => return Err(invalid("accumulator storage")),
-        };
+        let ty = src.private_type(*storage, &b.func().value_ref_type(value))?;
+        let place = b.alloca(ty)?;
+        store_value(b, place, value, |v| scope.scalars.arrays.get(&v))?;
         let captures =
             src.vector(*captures)?.iter().map(|t| scope.bound(*t)).collect::<Result<Vec<_>, _>>()?;
         carries.push(Carry {
@@ -302,9 +296,7 @@ impl Carry {
         args.extend(&self.captures);
         let (value, views) = scope.callback_result(b, self.callback, args)?;
         let ty = b.place_elem_ty(self.place).clone();
-        Ok(b.storage_cast_with(value, &ty, &|b, item, ty| {
-            views.iter().find(|v| v.data == item).map(|v| private_array(b, v, ty)).transpose()
-        })?)
+        private_value(b, value, &ty, |item| views.iter().find(|v| v.data == item))
     }
     fn advance(&self, b: &mut FuncBuilder, lane: &Lane) -> Result<(), OptimizeError> {
         lane.gated(b, self.gate, |b| {
@@ -430,21 +422,33 @@ impl<'a> Traversal<'a> {
     }
 }
 
-struct PrivateLayout(Vec<(usize, bool)>);
-impl PrivateLayout {
-    fn for_field(src: &Decode<'_>, op: TermId, site: i64, field: usize) -> Result<Self, OptimizeError> {
-        let term = src.physical.private_layouts.get(&(op, site, field)).ok_or_else(|| {
-            OptimizeError::Output(format!("no bounded private layout at site {site}, field {field}"))
-        })?;
-        let axes = src
-            .vector(*term)?
+/// Fixed capacities determine the SSA composite type. A varying live
+/// extent needs an extra length field in that type.
+struct LocalStorage(Vec<(usize, bool)>);
+impl LocalStorage {
+    fn for_field(src: &Decode, op: TermId, site: i64, field: usize) -> Result<Self, OptimizeError> {
+        let binding = src.field_binding(op, site, field)?;
+        let ("Private", capacity) = src.allocation(binding.block)? else {
+            return Err(invalid("private allocation space"));
+        };
+        let ("FixedCapacity", [caps, axes]) = src.app(capacity)? else {
+            return Err(invalid("private block size"));
+        };
+        let caps = src.vector(*caps)?;
+        let ns = src.vector(*axes)?;
+        if caps.len() != ns.len() {
+            return Err(invalid("one private capacity per axis"));
+        }
+        let axes = caps
             .iter()
-            .map(|&a| match src.app(a)? {
-                ("ExactAxis", [n]) => Ok((src.usize(*n)?, false)),
-                ("BoundedAxis", [n]) => Ok((src.usize(*n)?, true)),
-                _ => Err(invalid("private storage axis")),
+            .zip(ns)
+            .map(|(&cap, &n)| {
+                let ("I32", [size]) = src.app(cap)? else {
+                    return Err(invalid("private capacity"));
+                };
+                Ok((src.usize(*size)?, cap != n))
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<_, OptimizeError>>()?;
         Ok(Self(axes))
     }
     fn outer(&self) -> Result<(usize, bool), OptimizeError> {
@@ -504,23 +508,38 @@ pub(in crate::egglog::to_ssa) fn local(
     let action = traversal.write;
     let domain = traversal.domain(&scope, b, op, None, None)?;
     let width = domain.device;
-    let write = if let Some((initial, action, roles)) = action {
-        let layout = PrivateLayout::for_field(src, op, site, 0)?;
+    let write = if let Some((_, action, roles)) = action {
+        let layout = LocalStorage::for_field(src, op, site, 0)?;
         let (cap, bounded_dest) = layout.outer()?;
         let (result_ty, fields) = fields.split_first().ok_or_else(|| invalid("write destination field"))?;
         let leaf = types::rectangular_axes(result_ty).1;
         let elem = layout.ty(1, leaf);
-        let (place, n, initial_shape) = if let Some(&length) = src.physical.fresh_lengths.get(&initial) {
-            let n = scope.value(b, length)?;
+        let init =
+            src.physical.private_inits.get(&site).ok_or_else(|| invalid("private initialization"))?;
+        let (kind, args) = src.app(*init)?;
+        let (place, n, initial_shape) = if let ("EmptyPrivate", [length]) = (kind, args) {
+            let n = scope.value(b, *length)?;
             (b.allocate_local(cap, &elem)?, b.extent_u32(n)?, None)
         } else {
-            let value = scope.value(b, initial)?;
-            let shape = scalars.arrays.get(&value);
-            let ty = layout.ty(0, leaf);
-            let data = match shape {
-                Some(view) => private_array(b, view, &ty)?,
-                None => b.storage_cast(value, &ty)?,
+            let ("CopyInto", [seed, target]) = src.app(args[0])? else {
+                return Err(invalid("private copy"));
             };
+            let value = scope.value(b, *seed)?;
+            let source = ArrayView::operand(src, scalars, b, *seed, value)?;
+            let ty = layout.ty(0, leaf);
+            let data = private_value(b, value, &ty, |_| source.as_ref())?;
+            if let ("ReplacePrivate", [_, index, item]) = (kind, args) {
+                let item = private_value(b, scope.bound(*item)?, &elem, |v| scalars.arrays.get(&v))?;
+                let id = crate::builtins::catalog().known().array_with;
+                let tag = crate::op::OpTag::Intrinsic { id, overload_idx: 0 };
+                let operands = vec![data, scope.bound(*index)?, item];
+                let result = b.push_inst(InstKind::Op { tag, operands }, ty)?.into();
+                if let Some(view) = source {
+                    let binding = src.array_binding(*target)?;
+                    scalars.arrays.insert(result, binding.layout.allocate(src, b, result, view.shape)?);
+                }
+                return Ok(result);
+            }
             let backing = if bounded_dest {
                 b.project_field(data, 0, &types::sized_array(cap, elem.clone()))?
             } else {
@@ -529,7 +548,7 @@ pub(in crate::egglog::to_ssa) fn local(
             (
                 b.variable(backing)?,
                 b.array_length(data)?,
-                shape.map(|v| v.shape.clone()),
+                source.map(|v| v.shape),
             )
         };
         let mut side = Vec::new();
@@ -537,7 +556,7 @@ pub(in crate::egglog::to_ssa) fn local(
             let ty = &fields[i];
             let len = side_extent(src, action, i + 1, &width, &n, ValueRef::u32(1))?;
             let (count, bounded, elem) = if let Some(elem) = collection_element(ty) {
-                let (size, bounded) = PrivateLayout::for_field(src, op, site, i + 1)?.outer()?;
+                let (size, bounded) = LocalStorage::for_field(src, op, site, i + 1)?.outer()?;
                 (size, bounded, elem)
             } else {
                 (1, false, ty.clone())
@@ -545,7 +564,7 @@ pub(in crate::egglog::to_ssa) fn local(
             let place = b.allocate_local(count, &elem)?;
             let data = SideArray::Local(place);
             let result = if ty.is_array() { place } else { data.element(b, ValueRef::u32(0))? };
-            side.push((result, bounded.then_some(len)));
+            side.push((result, bounded.then_some(len), ty.is_array().then_some(len)));
             Ok(data)
         })?;
         Some((place, n, elem, action, aux, side, bounded_dest, initial_shape))
@@ -556,7 +575,7 @@ pub(in crate::egglog::to_ssa) fn local(
     for (i, &output) in outputs.iter().enumerate() {
         let ty = fields.get(i).ok_or_else(|| invalid("local publication field"))?;
         publications.push(traversal.publication(src, b, output, None, &[], |b| {
-            let layout = PrivateLayout::for_field(src, op, site, i)?;
+            let layout = LocalStorage::for_field(src, op, site, i)?;
             let (capacity, bounded) = layout.outer()?;
             let (axes, leaf) = crate::types::rectangular_axes(ty);
             let tail = result_tail(&scope, b, site, i, ty, None)?;
@@ -590,14 +609,41 @@ pub(in crate::egglog::to_ssa) fn local(
         },
     )?;
     let mut values = Vec::new();
+    let bind_local = |b: &mut FuncBuilder, field, value, shape| {
+        let binding = src.field_binding(op, site, field)?;
+        binding.layout.allocate(src, b, value, shape)
+    };
     if let Some((dest, width, _, _, _, side, bounded_dest, shape)) = write {
         let value = b.local_value(dest, bounded_dest.then_some(width))?;
-        if let Some(shape) = shape {
-            scalars.arrays.insert(value, shape.view(value));
-        }
+        let shape = match shape {
+            Some(shape) => shape,
+            None => {
+                let tail = result_tail(&scope, b, site, 0, &fields[0], None)?;
+                Shape::new(
+                    Dimension {
+                        device: width,
+                        capacity: None,
+                    },
+                    tail,
+                )
+            }
+        };
+        scalars.arrays.insert(value, bind_local(b, 0, value, shape)?);
         values.push(value);
-        for (place, length) in side {
-            values.push(b.local_value(place, length)?);
+        for (place, length, extent) in side {
+            let value = b.local_value(place, length)?;
+            if let Some(device) = extent {
+                let shape = Shape::new(
+                    Dimension {
+                        device,
+                        capacity: None,
+                    },
+                    vec![],
+                );
+                let view = bind_local(b, values.len(), value, shape)?;
+                scalars.arrays.insert(value, view);
+            }
+            values.push(value);
         }
     }
     for output in publications {
@@ -622,7 +668,8 @@ pub(in crate::egglog::to_ssa) fn local(
                 if let Some(n) = len {
                     outer.device = n;
                 }
-                scalars.arrays.insert(value, Shape::new(outer, tail).view(value));
+                let view = bind_local(b, values.len(), value, Shape::new(outer, tail))?;
+                scalars.arrays.insert(value, view);
                 value
             }
             Publication::LocalFinal(p) => b.load(p)?,
@@ -688,18 +735,20 @@ impl Items {
                 store_value(b, target, value, |v| scope.arrays.get(&v))?;
             }
             Items::Views(views, paths) => {
-                if views.len() > 1 && b.func().value_ref_type(value).is_array() {
+                let source = scope.arrays.get(&value);
+                if views.len() > 1 && (source.is_some() || b.func().value_ref_type(value).is_array()) {
                     let columns = views
                         .iter()
                         .map(|view| {
                             view.row(b, position)?.ok_or_else(|| invalid("array field destination"))
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    columns[0].shape.clone().view(value).split_rows(b, &columns, paths)?;
+                    let source = source.ok_or_else(|| invalid("array publication binding"))?;
+                    source.split_rows(b, &columns, paths)?;
                 } else {
                     for (i, view) in views.iter().enumerate() {
                         let item = b.field_path(value, &paths[i])?;
-                        view.write(b, position, item, |v| scope.arrays.get(&v))?;
+                        view.write_value(b, position, item, scope)?;
                     }
                 }
             }
@@ -759,7 +808,7 @@ impl TraversalLowering<'_, '_> {
             let row = Some(Destination::Row(dest));
             self.region_event(body, scope, e, b, row, None, bindings, lane)
         })?[0];
-        dest.copy_from(b, result, scope.arrays.get(&result))
+        dest.copy_value(b, result, scope)
     }
 
     pub(super) fn region_event(
@@ -784,11 +833,14 @@ impl TraversalLowering<'_, '_> {
         let action = src.physical.region_actions.get(&key).map(|&a| src.app(a)).transpose()?;
         let destination = destination.filter(|_| allocation.is_none_or(|assigned| assigned == site));
         let (fields, target) = match (action, destination) {
-            (None | Some(("AllocateBuffer", [_])), Some(dest)) if allocation == Some(site) => {
+            (None | Some(("AllocateBuffer", [_]) | ("BorrowArray", [])), Some(dest))
+                if allocation == Some(site) =>
+            {
                 (e.types, Some((0, dest)))
             }
             (None, _) if src.physical.branch_destinations.contains_key(&(e.op, site)) => (e.types, None),
             (None, _) => return scope.event(src, e, b),
+            (Some(("BorrowArray", [])), _) => (e.types, Some((0, Destination::Borrow))),
             (Some(("ForwardDestination", [f])), Some(Destination::Row(dest))) => {
                 let args = scope.operands(src, e.args, b)?;
                 let (mut child, inner) = scope.bind_callback(src, b, *f, &args)?;
@@ -818,7 +870,7 @@ impl TraversalLowering<'_, '_> {
             targets.push(Target {
                 ty: src.ty(t)?,
                 destination: Destination::Scratch,
-                aliases: None,
+                output: None,
             });
         }
         if let Some((i, destination)) = target {
@@ -851,11 +903,12 @@ impl TraversalLowering<'_, '_> {
         // Reserve only the backing block here. Each arm binds its own live view.
         let mut blocks = Vec::new();
         for (i, t) in targets.iter().enumerate() {
-            let axes = fields.and_then(|fs| fs.get(&i));
-            blocks.push(match (t.destination, axes) {
-                (Destination::Scratch, Some(&axes)) => {
+            let field = fields.and_then(|fs| fs.get(&i));
+            blocks.push(match (t.destination, field) {
+                (Destination::Scratch, Some(field)) if field.borrow => None,
+                (Destination::Scratch, Some(field)) => {
                     let dims = src
-                        .vector(axes)?
+                        .vector(src.branch_bounds(field)?)?
                         .iter()
                         .map(|&axis| super::extent::count(src, self.params, self.inputs, axis))
                         .collect::<Result<Vec<_>, _>>()?;
@@ -900,10 +953,24 @@ impl TraversalLowering<'_, '_> {
                 let target = Target {
                     destination,
                     ty: targets[i].ty.clone(),
-                    aliases: None,
+                    output: None,
                 };
-                let view = target.resolve(b, shape, bindings, InitialContents::Zeroed)?;
-                view.copy_from(b, value, source)?;
+                let view = match destination {
+                    Destination::Row(row) => row.clone(),
+                    _ => {
+                        let field =
+                            fields.and_then(|fs| fs.get(&i)).ok_or_else(|| invalid("branch binding"))?;
+                        target.resolve(
+                            src,
+                            src.array_binding(field.binding)?,
+                            b,
+                            shape,
+                            bindings,
+                            InitialContents::Zeroed,
+                        )?
+                    }
+                };
+                view.copy_value(b, value, arm)?;
                 values[i] = view.data;
                 arm.arrays.insert(view.data, view);
             }
@@ -911,12 +978,14 @@ impl TraversalLowering<'_, '_> {
         })?;
         // The merge supplies live lengths. The common block's capacity comes
         // from the guarded plan, even when one arm has no eager host bound.
-        for (&i, &axes) in fields.into_iter().flatten() {
-            let view = results
-                .get(i)
-                .and_then(|v| scalars.arrays.get_mut(v))
-                .ok_or_else(|| invalid("branch result view"))?;
-            self.bind_bounds(&mut view.shape, axes)?;
+        for (&i, field) in fields.into_iter().flatten() {
+            let value = if results.len() == 1 && targets.len() > 1 {
+                b.field(results[0], i)?
+            } else {
+                *results.get(i).ok_or_else(|| invalid("branch result slot"))?
+            };
+            let view = scalars.arrays.get_mut(&value).ok_or_else(|| invalid("branch result view"))?;
+            self.bind_bounds(&mut view.shape, src.branch_bounds(field)?)?;
         }
         Ok(results)
     }
@@ -941,6 +1010,13 @@ impl TraversalLowering<'_, '_> {
         let Self { src, params, inputs } = *self;
         let op = event.op;
         let site = event_number(src.dag, event.id)?;
+        if let Some(&id) = src.physical.views.get(&site) {
+            let binding = src.array_binding(id)?;
+            let [target] = targets else {
+                return Err(invalid("array binding arity"));
+            };
+            return Ok(vec![target.bind_array(src, scalars, b, site, binding, bindings)?]);
+        }
         let bound = strict_operands(src, scalars, b, op)?;
         let scope = Scope {
             src,
@@ -962,6 +1038,10 @@ impl TraversalLowering<'_, '_> {
         let domain = traversal.domain(&scope, b, op, row, Some(bindings))?;
         let width = domain.device;
         let mut outputs = Vec::new();
+        let writer = |b: &mut FuncBuilder, i: usize, shape, contents| {
+            let t = &targets[i];
+            t.resolve(src, t.writer(src, op, site, i)?, b, shape, bindings, contents)
+        };
         // A single tuple-valued publication can occupy several physical targets.
         if publications.len() > 1 && targets.len() != publications.len() {
             return Err(invalid("publication target count"));
@@ -972,19 +1052,13 @@ impl TraversalLowering<'_, '_> {
             outputs.push(traversal.publication(src, b, publication, step, fields, |b| {
                 let mut views = Vec::new();
                 for (i, t) in fields.iter().enumerate() {
-                    let view = match t.destination {
-                        Destination::Row(v) => v.clone(),
-                        _ => {
-                            let tail = result_tail(&scope, b, site, field + i, &t.ty, Some(bindings))?;
-                            t.resolve(
-                                b,
-                                Shape::new(domain.clone(), tail),
-                                bindings,
-                                InitialContents::Zeroed,
-                            )?
-                        }
-                    };
-                    views.push(view);
+                    if let Destination::Row(v) = t.destination {
+                        views.push(v.clone());
+                        continue;
+                    }
+                    let tail = result_tail(&scope, b, site, field + i, &t.ty, Some(bindings))?;
+                    let shape = Shape::new(domain.clone(), tail);
+                    views.push(writer(b, field + i, shape, InitialContents::Zeroed)?);
                 }
                 let paths = (0..views.len())
                     .map(|i| {
@@ -1007,21 +1081,29 @@ impl TraversalLowering<'_, '_> {
             } else {
                 Some(scope.value(b, initial)?)
             };
-            let destination = if let Destination::Row(row) = target.destination {
-                row.clone()
+            // An owned destination preserves its complete binding, including
+            // the offset and strides. Only a new destination needs a copy.
+            let destination = if let (Destination::Input(_), Some(value)) = (target.destination, seed) {
+                ArrayView::operand(src, scalars, b, initial, value)?
+                    .ok_or_else(|| invalid("consumed array binding"))?
             } else {
-                let shape = self.allocated_shape(scalars, b, initial, seed, bindings)?;
-                target.resolve(
-                    b,
-                    shape,
-                    bindings,
-                    if seed.is_none() { InitialContents::Uninitialized } else { InitialContents::Zeroed },
-                )?
+                let dest = if let Some(row) = row {
+                    row.clone()
+                } else {
+                    let shape = self.allocated_shape(scalars, b, initial, seed, bindings)?;
+                    let contents = if seed.is_some() {
+                        InitialContents::Zeroed
+                    } else {
+                        InitialContents::Uninitialized
+                    };
+                    writer(b, 0, shape, contents)?
+                };
+                if let Some(value) = seed {
+                    dest.copy_value(b, value, scalars)?;
+                }
+                dest
             };
             let output_width = destination.width();
-            if let Some(value) = seed.filter(|_| !matches!(target.destination, Destination::Input(_))) {
-                destination.copy_from(b, value, scalars.arrays.get(&value))?;
-            }
             let mut side_outputs = Vec::new();
             let aux = Aux::allocate(b, roles, extra.len(), output_width, |b, i| {
                 let extent = side_extent(
@@ -1032,8 +1114,7 @@ impl TraversalLowering<'_, '_> {
                     destination.shape.outer(),
                     Dimension::fixed(1),
                 )?;
-                let view =
-                    extra[i].resolve(b, Shape::new(extent, vec![]), bindings, InitialContents::Zeroed)?;
+                let view = writer(b, i + 1, Shape::new(extent, vec![]), InitialContents::Zeroed)?;
                 let data = SideArray::View(view.data);
                 side_outputs.push(view);
                 Ok(data)
@@ -1128,6 +1209,7 @@ impl TraversalLowering<'_, '_> {
                 }
                 Publication::Final { place, targets, seed } => {
                     let value = b.load(place)?;
+                    let field = results.len();
                     results.extend(self.publish_value(
                         scalars,
                         seed,
@@ -1137,6 +1219,7 @@ impl TraversalLowering<'_, '_> {
                         bindings,
                         pass,
                         &[],
+                        Some((op, site, field)),
                     )?);
                 }
             }
@@ -1154,7 +1237,10 @@ enum WriteTarget<'a> {
 impl WriteTarget<'_> {
     fn element(self, b: &mut FuncBuilder, index: ValueRef, ty: &Type) -> Result<PlaceId, OptimizeError> {
         match self {
-            Self::Storage(view) => Ok(b.element_place(view.data, index)?),
+            Self::Storage(view) => {
+                let offset = view.offset(b, index)?;
+                Ok(b.element_place(view.data, offset)?)
+            }
             Self::Local(place) => Ok(b.place_index(place, index, ty)?),
         }
     }
@@ -1190,9 +1276,9 @@ impl Lane<'_, '_, '_> {
                                     self.scope.scalars.bind_callback(src, b, *f, &args)?;
                                 child.arrays.insert(row.data, row.clone());
                                 value = child.region(src, body, b)?;
-                                return row.copy_from(b, value, child.arrays.get(&value));
+                                return row.copy_value(b, value, &child);
                             }
-                            return row.copy_from(b, value, self.scope.scalars.arrays.get(&value));
+                            return row.copy_value(b, value, self.scope.scalars);
                         }
                     }
                     let place = dest.element(b, key, element)?;
@@ -1247,16 +1333,19 @@ impl Lane<'_, '_, '_> {
                             Some(view) => view.row(b, j)?,
                             None => None,
                         };
-                        let value = match &sub {
-                            Some(view) => view.data,
-                            None => b.read_item(row, j, element)?,
+                        let value = match (&sub, src_row) {
+                            (Some(view), _) => view.data,
+                            (None, Some(view)) => view.read(b, j, element)?,
+                            (None, None) => b.read_item(row, j, element)?,
                         };
                         match dest {
-                            WriteTarget::Storage(view) => view.write(b, at, value, |item| {
-                                sub.as_ref()
-                                    .filter(|row| row.data == item)
-                                    .or_else(|| self.scope.scalars.arrays.get(&item))
-                            }),
+                            WriteTarget::Storage(view) => {
+                                if let Some(src) = sub {
+                                    let row = view.row(b, at)?.ok_or_else(|| invalid("destination row"))?;
+                                    return row.copy_from(b, &src);
+                                }
+                                view.write_value(b, at, value, self.scope.scalars)
+                            }
                             WriteTarget::Local(_) => {
                                 let p = dest.element(b, at, element)?;
                                 store_value(b, p, value, |v| sub.as_ref().filter(|row| row.data == v))
@@ -1294,7 +1383,7 @@ impl Lane<'_, '_, '_> {
                             let row = view.row(b, key)?.ok_or_else(|| invalid("bucket row shape"))?;
                             bounded(b, offset, row.width(), *flag, |b| {
                                 let value = self.value(b, *item)?;
-                                row.write(b, offset, value, |item| self.scope.scalars.arrays.get(&item))
+                                row.write_value(b, offset, value, self.scope.scalars)
                             })
                         }
                         WriteTarget::Local(_) => {
@@ -1366,28 +1455,30 @@ pub(super) fn store_value<'a>(
     view: impl Fn(ValueRef) -> Option<&'a ArrayView>,
 ) -> Result<(), OptimizeError> {
     let ty = b.place_elem_ty(place).clone();
-    let value = b.storage_cast_with(value, &ty, &|b, item, ty| {
-        view(item).map(|v| private_array(b, v, ty)).transpose()
-    })?;
+    let value = private_value(b, value, &ty, view)?;
     Ok(b.store(place, value)?)
 }
 
-fn private_array(b: &mut FuncBuilder, view: &ArrayView, ty: &Type) -> Result<ValueRef, OptimizeError> {
-    if &b.func().value_ref_type(view.data) == ty
-        && ty
-            .array_variant()
-            .is_some_and(|v| types::is_array_variant_composite(v) || types::is_array_variant_bounded(v))
-    {
-        return Ok(view.data);
-    }
+pub(in crate::egglog::to_ssa) fn private_value<'a>(
+    b: &mut FuncBuilder,
+    value: ValueRef,
+    ty: &Type,
+    view: impl Fn(ValueRef) -> Option<&'a ArrayView>,
+) -> Result<ValueRef, OptimizeError> {
+    b.storage_cast_with(value, ty, &|b, item, ty| {
+        view(item).map(|v| copy_private(b, v, ty)).transpose()
+    })
+}
+
+fn copy_private(b: &mut FuncBuilder, view: &ArrayView, ty: &Type) -> Result<ValueRef, OptimizeError> {
     let capacity =
         fixed_collection_size(ty).ok_or(OptimizeError::Unsupported("unbounded private array"))?;
     let elem = collection_element(ty).ok_or_else(|| invalid("private array element"))?;
     let bounded = ty.array_variant().is_some_and(types::is_array_variant_bounded);
     b.build_private(capacity, &elem, view.width(), bounded, |b, i| {
         match view.row(b, i)? {
-            Some(row) => private_array(b, &row, &elem),
-            None => Ok(b.read_item(view.data, i, &elem)?),
+            Some(row) => copy_private(b, &row, &elem),
+            None => view.read(b, i, &elem),
         }
     })
 }
@@ -1442,6 +1533,43 @@ fn bounded(
     let valid = b.binary(BinaryOperator::Less, i, n, &types::bool_type())?;
     b.guard_if(valid, body)
 }
+
+impl ArrayView {
+    fn write_value(
+        &self,
+        b: &mut FuncBuilder,
+        index: ValueRef,
+        item: ValueRef,
+        scope: &ScalarScope,
+    ) -> Result<(), OptimizeError> {
+        if let Some(row) = self.row(b, index)? {
+            return row.copy_value(b, item, scope);
+        }
+        self.store(b, index, item, |v| scope.arrays.get(&v))
+    }
+
+    // A product of arrays has one binding per column. Index each through
+    // its own layout, just as when supplying arguments to a traversal.
+    pub(super) fn copy_value(
+        &self,
+        b: &mut FuncBuilder,
+        value: ValueRef,
+        scope: &ScalarScope,
+    ) -> Result<(), OptimizeError> {
+        if self.is_known_empty() {
+            return Ok(());
+        }
+        if let Some(source) = scope.arrays.get(&value) {
+            return self.copy_from(b, source);
+        }
+        b.serial_range(self.width(), |b, i| {
+            let mut values = Cow::Borrowed(scope);
+            let item = coordinates(b, &mut values, value, &[0], &[i])?;
+            self.write_value(b, i, item, &values)
+        })
+    }
+}
+
 fn coordinates(
     b: &mut FuncBuilder,
     values: &mut Cow<'_, ScalarScope>,
@@ -1449,13 +1577,15 @@ fn coordinates(
     axes: &[usize],
     coords: &[ValueRef],
 ) -> Result<ValueRef, OptimizeError> {
-    if let Some(fields) = types::as_soa_tuple(&b.func().value_ref_type(xs)) {
-        let mut items = Vec::with_capacity(fields.len());
-        for (i, ty) in fields.iter().enumerate() {
-            let component = b.project_field(xs, i as u32, ty)?;
-            items.push(coordinates(b, values, component, axes, coords)?);
+    if let Type::Constructed(types::TypeName::Tuple(_), fields) = b.func().value_ref_type(xs) {
+        if !values.arrays.contains_key(&xs) {
+            let mut items = Vec::with_capacity(fields.len());
+            for (i, ty) in fields.iter().enumerate() {
+                let component = b.project_field(xs, i as u32, ty)?;
+                items.push(coordinates(b, values, component, axes, coords)?);
+            }
+            return Ok(b.pack(items)?);
         }
-        return Ok(b.pack(items)?);
     }
     for &axis in axes {
         let i = *coords.get(axis).ok_or_else(|| invalid("input axis"))?;
@@ -1466,9 +1596,12 @@ fn coordinates(
                 continue;
             }
         }
-        let elem = collection_element(&b.func().value_ref_type(xs))
-            .ok_or_else(|| invalid("indexed element type"))?;
-        xs = b.read_item(xs, i, &elem)?;
+        let view = values.arrays.get(&xs);
+        let elem = ArrayView::element_type(b, xs, view)?;
+        xs = match view {
+            Some(view) => view.read(b, i, &elem)?,
+            None => b.read_item(xs, i, &elem)?,
+        };
     }
     Ok(xs)
 }
@@ -1896,6 +2029,7 @@ impl TraversalLowering<'_, '_> {
         bindings: &BindingAllocator<'_>,
         pass: Option<TilePass>,
         direct: &[Option<ArrayView>],
+        writer: Option<(TermId, i64, usize)>,
     ) -> Result<Vec<ArrayView>, OptimizeError> {
         let src = self.src;
         let mut results = Vec::new();
@@ -1911,19 +2045,22 @@ impl TraversalLowering<'_, '_> {
             } else {
                 let operand = src.physical.field(result, i, targets.len())?;
                 if matches!(target.destination, Destination::Input(_)) {
-                    let Some(shape) = Shape::operand(src, scalars, b, operand, value)? else {
-                        return Err(invalid("returned input shape"));
-                    };
-                    results.push(shape.view(value));
+                    let view = ArrayView::operand(src, scalars, b, operand, value)?
+                        .ok_or_else(|| invalid("returned input binding"))?;
+                    results.push(view);
                     continue;
                 }
                 self.allocated_shape(scalars, b, operand, Some(value), bindings)?
             };
-            let source = shape.clone().view(value);
-            let dest = target.resolve(b, shape, bindings, InitialContents::Zeroed)?;
+            let binding = match writer {
+                Some((op, site, first)) => target.writer(src, op, site, first + i)?,
+                None if is_array => target.output_binding(src)?,
+                None => src.scalar_binding()?,
+            };
+            let dest = target.resolve(src, binding, b, shape, bindings, InitialContents::Zeroed)?;
             let write = |b: &mut FuncBuilder| {
                 if is_array {
-                    dest.copy_from(b, value, Some(&source))
+                    dest.copy_value(b, value, scalars)
                 } else {
                     let place = b.element_place(dest.data, ValueRef::u32(0))?;
                     Ok(b.store(place, value)?)

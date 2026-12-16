@@ -32,6 +32,25 @@
 (rule ((PublicationShape x op (WriteEach (FullDomain) source)) (= op (Screma (ExplicitWidth n) arrays steps states outs)))
       ((set (ArrayDimension x 0) n)) :ruleset array-shapes)
 (relation ShapeSuffix (Expr i64 Expr i64))
+(relation InheritedAxis (Expr i64 Expr i64))
+; Rearranging axes preserves each source extent. A reshape combines the
+; live extents of its prefix, leaving trailing array elements intact.
+(relation LayoutSource (Expr LayoutChange Expr))
+(rule ((ViewOp x (ChangeLayout layout) a)) ((LayoutSource x layout a)) :ruleset array-shapes)
+(rule ((LayoutSource x (Permute axes) a) (= n (vec-length axes)))
+      ((ShapeSuffix x n a n)) :ruleset array-shapes)
+(rule ((LayoutSource x (Permute axes) a) (= n (ArrayDimension a d)) (< d (vec-length axes))
+       (= k (vec-get axes d)) (= extent (ArrayDimension a k)))
+      ((set (ArrayDimension x d) extent) (InheritedAxis x d a k)) :ruleset array-shapes)
+(rule ((LayoutSource x (Collapse k) a))
+      ((ShapeSuffix x 1 a k)) :ruleset array-shapes)
+(relation AxisProduct (Expr i64 Expr))
+(rule ((LayoutSource x (Collapse k) a) (= n (ArrayDimension a 0)))
+      ((AxisProduct x 1 n)) :ruleset array-shapes)
+(rule ((LayoutSource x (Collapse k) a) (AxisProduct x d p) (< d k) (= n (ArrayDimension a d)))
+      ((AxisProduct x (+ d 1) (Mul (TyI32) p n))) :ruleset array-shapes)
+(rule ((LayoutSource x (Collapse k) a) (AxisProduct x k n))
+      ((set (ArrayDimension x 0) n)) :ruleset array-shapes)
 (rule ((PublicationShape x op (FinalValue i)) (= op (Screma w arrays steps states outs))
        (= (CarryStep g seed f refs v) (vec-get states i)))
       ((ShapeSuffix x 0 seed 0)) :ruleset array-shapes)
@@ -207,7 +226,6 @@
 
 ; An inherited axis identifies its source even when the source's scalar length
 ; cannot be evaluated until entry to a loop.
-(relation InheritedAxis (Expr i64 Expr i64))
 (rule ((OuterExtentFrom x a)) ((InheritedAxis x 0 a 0)) :ruleset array-shapes)
 (rule ((ShapeSuffix x i a j) (= t (TypeOf x)) (CollectionRank t rank) (< i rank))
       ((InheritedAxis x i a j)) :ruleset array-shapes)

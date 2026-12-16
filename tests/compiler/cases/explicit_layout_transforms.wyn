@@ -9,6 +9,29 @@
 --! entry = "generated"
 --! maximum_entries = 1
 --! [[shader]]
+--! entry = "with_length"
+--! maximum_entry_loops = 2
+--! [[shader]]
+--! entry = "restored_update"
+--! maximum_entry_loops = 1
+--! [[shader]]
+--! entry = "fixed_columns"
+--! forbidden_local_array_lengths = [6]
+--! [[shader]]
+--! entry = "fixed_restored"
+--! maximum_entry_loops = 1
+--! forbidden_local_array_lengths = [6]
+--! [[shader]]
+--! entry = "fixed_restored"
+--! targets = ["wgsl"]
+--! forbidden_local_array_lengths = [2, 3]
+--! [[spirv]]
+--! entry = "fixed_direct"
+--! array_traffic = [2, 2, 2]
+--! [[spirv]]
+--! entry = "fixed_restored"
+--! array_traffic = [2, 2, 2]
+--! [[shader]]
 --! entry = "literal_flatten"
 --! [[shader]]
 --! entry = "literal_transpose"
@@ -39,7 +62,76 @@
 --! inputs = {xs = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}
 --! result_bytes = 64
 
+-- A restored layout can feed the private update directly.
+entry restored_update(xs: []i32) []i32 =
+    map(|x| let a = [[x,2,3],[4,5,6]] in
+            let b = transpose(transpose(a)) with [1]=[x,7,8] in b[1][0], xs)
+
+entry update_column(xs: [][3]i32) ([]i32,i32) =
+    let col = transpose(xs)[1] in
+    let edited = col with [1]=10 in (edited,col[1])
+
+entry update_row(xs: [2][3]i32) [3]i32 =
+    let row = xs[1] in row with [1]=10
+
+entry update_slice(xs: [4]i32) [2]i32 =
+    let part = xs[1..3] in part with [0]=10
+
+entry transposed_pairs(xs: [][3]i32) [3][](i32,i32) =
+    transpose(map(|r| map(|v| (v,v+1), r), xs))
+
+entry tile_pairs(xs: [][2][3]i32) [][3][2](i32,i32) =
+    map(|tile| transpose(map(|r| map(|v| (v,v+1), r), tile)), xs)
+
 entry transposed(xs: [][3]i32) [3][]i32 = transpose(xs)
+
+entry column(xs: [][3]i32) []i32 =
+    let cols = transpose(xs) in map(|v| 2*v, cols[1])
+
+entry sliced_columns(xs: [][3]i32) []i32 =
+    let cols = transpose(xs) in flatten(cols[1..3])
+
+entry with_length(xs: [][3]i32) (i32, []i32) =
+    (length(xs), flatten(transpose(xs)))
+
+entry fixed_columns(xs: [2][3]i32) [6]i32 = flatten(transpose(xs))
+
+entry fixed_mapped(xs: [2][3]i32) [2]i32 = map(|v| v+1, transpose(xs)[1])
+
+-- SPIR-V indexes a composite parameter through a local matrix and a row.
+-- Cancelling permutations must cost no more than the plain flatten.
+entry fixed_direct(xs: [2][3]i32) [6]i32 = flatten(xs)
+
+entry fixed_restored(xs: [2][3]i32) [6]i32 = flatten(transpose(transpose(xs)))
+
+entry published_and_reused(xs: [][3]i32) ([3][]i32, []i32) =
+    let ys = transpose(xs) in (ys, map(|i| i+1, flatten(transpose(ys))))
+
+entry fixed_and_transposed(xs: [2][3]i32) (i32, i32) =
+    let ys = transpose(xs) in (ys[2][1], xs[0][2])
+
+entry contiguous(xs: [][3]i32) []i32 = flatten(xs)
+
+entry used_columns(xs: [][3]i32) []i32 = map(|x| 2*x, flatten(transpose(xs)))
+
+entry restored_rows(xs: [][3]i32) []i32 = map(|x| 2*x, flatten(transpose(transpose(xs))))
+
+entry restored_view(xs: [][3]i32) []i32 = flatten(transpose(transpose(xs)))
+
+entry restored_matrix(xs: [][3]i32) [][3]i32 = transpose(transpose(xs))
+
+entry shifted_view(xs: [][3]i32) []i32 = flatten(transpose(transpose(xs[1..length(xs)])))
+
+entry tile_columns(xs: [][2][3]i32) [][6]i32 =
+    map(|tile| flatten(transpose(tile)), xs)
+
+entry tile_sums(xs: [][2][3]i32) []i32 =
+    map(|tile| reduce(|a,b| a+b, 0, flatten(transpose(tile))), xs)
+
+def columns(tile: [2][3]i32) [6]i32 = flatten(transpose(tile))
+
+entry mixed_tiles(xs: [][2][3]i32, ys: [2][2][3]i32) ([][6]i32, [2][6]i32) =
+    (map(columns, xs), map(columns, ys))
 
 def flatten_rows<[r], [c]>(xs: [r][c]i32) [r * c]i32 = flatten(xs)
 

@@ -5,6 +5,7 @@ use crate::host::{BufferSource, DispatchLoopControl, InitialContents, LoopCarry,
 
 #[derive(Clone)]
 struct Buffer {
+    array: TermId,
     storage: StorageBindingDecl,
     length: ScalarExpr,
 }
@@ -12,6 +13,7 @@ struct Buffer {
 impl Buffer {
     fn bind(
         &self,
+        src: &Decode,
         phase: &mut FuncBuilder,
         bindings: &BindingAllocator,
         scope: &mut ScalarScope,
@@ -22,7 +24,11 @@ impl Buffer {
             &self.storage.elem_ty,
             dim.device,
         )?;
-        scope.arrays.insert(data, Shape::new(dim, vec![]).view(data));
+        let binding = src.value_binding(self.array)?;
+        scope.arrays.insert(
+            data,
+            binding.layout.allocate(src, phase, data, Shape::new(dim, vec![]))?,
+        );
         Ok(data)
     }
 
@@ -51,7 +57,7 @@ pub(super) fn lower(
     plans: &LookupMap<i64, TermId>,
     name: &str,
     owner: &str,
-    input_axes: &[Vec<ScalarExpr>],
+    input_axes: &[(TermId, Vec<ScalarExpr>)],
     targets: &[Target<'_>],
     ids: &mut wyn_base::IdSource<EntryId>,
     module: &mut ModulePublisher,
@@ -105,7 +111,7 @@ pub(super) fn lower(
             };
             let fields = buffers
                 .iter()
-                .map(|buffer| buffer.bind(b, &bindings, &mut scope))
+                .map(|buffer| buffer.bind(lowering.src, b, &bindings, &mut scope))
                 .collect::<Result<Vec<_>, _>>()?;
             scope.bind(term, b.pack(fields)?);
             Ok(true)
@@ -122,12 +128,13 @@ pub(super) fn lower(
         let target = Target {
             ty,
             destination: Destination::Buffer(bindings.declare(storage.clone())),
-            aliases: None,
+            output: None,
         };
         lowering.emit(*event, &scope, b, &[target], &bindings, Some(execution), None)?;
         stages.values.insert(
             dispatch.result,
             vec![Buffer {
+                array: dispatch.result,
                 storage,
                 length: width,
             }],
@@ -170,7 +177,7 @@ pub(super) fn lower(
                     (
                         inputs[i].storage_binding().ok_or_else(|| invalid("loop seed binding"))?,
                         rectangular_axes(&params[i].1).1,
-                        input_axes[i][0].clone(),
+                        input_axes[i].1[0].clone(),
                     )
                 }
                 _ => {
@@ -189,7 +196,11 @@ pub(super) fn lower(
                 index: seeds.len(),
             };
             bindings.declare(storage.clone());
-            let buffer = Buffer { storage, length };
+            let buffer = Buffer {
+                array: *param,
+                storage,
+                length,
+            };
             state_fields.push(buffer.clone());
             stages.values.insert(*param, vec![buffer]);
             fields_in_order.push((*param, initial, *back, out));

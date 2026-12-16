@@ -15,7 +15,7 @@
 ; A repeated return of the same slot owns one destination. Other occurrences
 ; are ordinary reads, just like later consumers of the same array.
 (rule ((SelectedEntryOutput name r i (Result (Ev site) f) t)
-       (WitnessMember r m id arity site) (> arity 1) (< f arity))
+       (WitnessMember r m id arity site) (< f arity))
       ((set (OutputSlotFor r site f) i)) :ruleset selected-entries)
 
 ; A single dense traversal may return its slots in any order alongside

@@ -1,6 +1,6 @@
 //! Scalar expressions and storage operations shared by entry and lane bodies.
 use crate::builtins::catalog;
-use crate::egglog::extract::{event_number, invalid, Decode};
+use crate::egglog::extract::{event_number, invalid, Decode, HandleMode};
 use crate::egglog::region::Event;
 use crate::egglog::OptimizeError;
 use crate::host::ScalarExpr;
@@ -83,9 +83,6 @@ impl<'a> ScalarScope<'a> {
             };
             for (&i, &field) in fields {
                 let ty = types.get(i).ok_or_else(|| invalid("return field index"))?;
-                if !ty.is_array() && !src.physical.returned_fields.contains_key(&field) {
-                    continue;
-                }
                 let value = b.project_field(value, i as u32, ty)?;
                 self.result_views(src, field, value, b, views)?;
             }
@@ -117,10 +114,6 @@ impl<'a> ScalarScope<'a> {
             {
                 Ok(Some(*v))
             }
-            [v, _, _] if id == known.array_with || id == known.array_with_in_place => {
-                *ty = b.func().value_ref_type(*v);
-                Ok(None)
-            }
             _ => Ok(None),
         }
     }
@@ -151,6 +144,17 @@ impl<'a> ScalarScope<'a> {
             Some(value) => Ok(value),
             None => emit_scalar(src, id, b, self),
         }
+    }
+
+    pub(super) fn array(
+        &self,
+        src: &Decode,
+        term: TermId,
+        b: &mut FuncBuilder,
+    ) -> Result<super::compute::ArrayView, OptimizeError> {
+        let value = self.value(src, term, b)?;
+        super::compute::ArrayView::operand(src, self, b, term, value)?
+            .ok_or_else(|| invalid("bound array operand"))
     }
 
     pub(super) fn operands(
@@ -241,35 +245,38 @@ impl<'a> ScalarScope<'a> {
         b: &mut FuncBuilder,
         mut emit: impl FnMut(&mut Self, TermId, &mut FuncBuilder, usize) -> Result<Results, OptimizeError>,
     ) -> Result<Results, OptimizeError> {
-        use super::compute::Shape;
+        use super::compute::ArrayView;
         let (("Choose", [yes, no]), [c]) = (src.app(event.op)?, src.vector(event.args)?) else {
             return Err(invalid("conditional plan"));
         };
         let cond = self.value(src, *c, b)?;
         let (a, z, merge) = b.selection(cond)?;
-        let slots = src.vector(event.types)?;
-        let mut arm = |block, region| -> Result<_, OptimizeError> {
+        let site = event_number(src.dag, event.id)?;
+        let arity = src.vector(event.types)?.len();
+        let slots = src.result_fields(event.types)?;
+        let packed = arity == 1 && slots.len() > 1;
+        let mut arm = |block, region, edge: usize| -> Result<_, OptimizeError> {
             b.switch_to_block_unchecked(block);
             let mut scope = self.clone();
             let values = emit(&mut scope, region, b, slots.len())?;
             let mut fields = Vec::new();
-            for (i, (&t, v)) in slots.iter().zip(values).enumerate() {
-                let shape = if let Some(view) = scope.arrays.get(&v) {
-                    Some(view.shape.clone())
-                } else if types::strip_existentials(&src.ty(t)?).is_array() {
-                    let operand = src.physical.field(src.schedule(region)?.result, i, slots.len())?;
-                    Shape::operand(src, &scope, b, operand, v)?
+            for (i, (t, v)) in slots.iter().zip(values).enumerate() {
+                if types::strip_existentials(t).is_array() {
+                    let plan = src.physical.joins.get(&(site, i)).ok_or_else(|| invalid("array join"))?;
+                    let mut view = ArrayView::operand(src, &scope, b, plan.incoming[edge], v)?
+                        .ok_or_else(|| invalid("conditional array operand"))?;
+                    fields.push((view.edge_handle(plan.mode, b)?, Some(view)));
                 } else {
-                    None
-                };
-                fields.push((v, shape));
+                    fields.push((v, None));
+                }
             }
             Ok((b.current_block().ok_or_else(|| invalid("branch exit"))?, fields))
         };
-        let (left, xs) = arm(a, *yes)?;
-        let (right, ys) = arm(z, *no)?;
+        let (left, xs) = arm(a, *yes, 0)?;
+        let (right, ys) = arm(z, *no, 1)?;
+        b.switch_to_block_unchecked(merge);
         let (mut l, mut r, mut results) = (Vec::new(), Vec::new(), Results::new());
-        for ((&t, (x, sx)), (y, sy)) in slots.iter().zip(xs).zip(ys) {
+        for (i, ((t, (x, sx)), (y, sy))) in slots.iter().zip(xs).zip(ys).enumerate() {
             let (tx, ty) = (b.func().value_ref_type(x), b.func().value_ref_type(y));
             let mut join = |x, y, ty| -> ValueRef {
                 if x == y {
@@ -280,8 +287,7 @@ impl<'a> ScalarScope<'a> {
                 b.add_block_param(merge, ty).into()
             };
             let buffers = types::array_view_buffer(&tx).zip(types::array_view_buffer(&ty));
-            // A common storage view survives a join of different live lengths.
-            // The length travels as a separate merge operand.
+            // Merge the handle first, then the live extents and strides.
             let merged = match (buffers, tx.elem_type()) {
                 _ if tx == ty => tx.clone(),
                 (Some((a, b)), Some(elem)) if a == b && ty.elem_type() == Some(elem) => {
@@ -291,25 +297,28 @@ impl<'a> ScalarScope<'a> {
                         types::buffer_tag(a),
                     )
                 }
-                _ => src.ty(t)?,
+                _ => t.clone(),
             };
             let result = join(x, y, merged);
-            if buffers.is_some_and(|(a, b)| a != b)
-                && [x, y].iter().all(|v| self.locals.values().chain(self.results.values()).any(|u| u == v))
-            {
-                self.input_choices.insert(result, (cond, [x, y]));
-            }
-            if let (Some(sx), Some(sy)) = (sx, sy) {
-                let shape = sx.map_axes(|i, mut d| {
-                    let other = sy.axes().get(i).ok_or_else(|| invalid("branch rank"))?;
-                    d.device = join(d.device, other.device, types::u32());
-                    d.capacity = d
-                        .capacity
-                        .zip(other.capacity.clone())
-                        .map(|(x, y)| super::compute::max_capacity(x, y));
-                    Ok(d)
-                })?;
-                self.arrays.insert(result, shape.view(result));
+            if let (Some(mut sx), Some(sy)) = (sx, sy) {
+                let plan = &src.physical.joins[&(site, i)];
+                for &(d, _) in &plan.axes {
+                    let x = &mut sx.shape.axes[d];
+                    let y = sy.dimension(d)?;
+                    x.capacity =
+                        x.capacity.take().zip(y.capacity).map(|(a, b)| super::compute::max_capacity(a, b));
+                    x.device = join(x.device, y.device, types::u32());
+                }
+                if plan.dense.is_none() {
+                    for (d, x) in sx.strides.iter_mut().enumerate() {
+                        *x = join(*x, sy.stride(d)?, types::u32());
+                    }
+                }
+                sx.merge(src, b, plan, result)?;
+                if plan.mode == HandleMode::Inputs {
+                    self.input_choices.insert(result, (cond, [x, y]));
+                }
+                self.arrays.insert(result, sx);
             }
             results.push(result);
         }
@@ -318,6 +327,9 @@ impl<'a> ScalarScope<'a> {
             b.terminate(Terminator::Branch { target: merge, args })?;
         }
         b.switch_to_block(merge)?;
+        if packed {
+            return Ok(smallvec::smallvec![b.pack(results.into_vec())?]);
+        }
         Ok(results)
     }
 
@@ -353,6 +365,23 @@ impl<'a> ScalarScope<'a> {
             return Err(OptimizeError::Unsupported("scalar event arity"));
         };
         let mut ty = src.ty(*ty)?;
+        if let Some(&base) = src.physical.identity_views.get(&site) {
+            return self.value(src, base, b);
+        }
+        if let Some(&id) = src.physical.views.get(&site) {
+            let binding = src.array_binding(id)?;
+            if let ("BlockOf", [operand]) = src.app(binding.block)? {
+                let operand = *operand;
+                let base = self.value(src, operand, b)?;
+                let source = super::compute::ArrayView::operand(src, self, b, operand, base)?;
+                if let Some(view) = source {
+                    let sub = view.apply_binding(src, self, b, binding)?;
+                    let value = sub.data;
+                    self.arrays.insert(value, sub);
+                    return Ok(value);
+                }
+            }
+        }
         let args = self.operands(src, event.args, b)?;
         let tag = match (src.app(event.op)?, args.as_slice()) {
             (("ApplyBinary", [op]), [_, _]) => {
@@ -378,37 +407,8 @@ impl<'a> ScalarScope<'a> {
                 let Some(def) = catalog().defs().get(src.usize(*id)?) else {
                     return Err(invalid("builtin"));
                 };
-                let known = catalog().known();
                 if let Some(value) = self.array_intrinsic(b, def.id, &args, &mut ty)? {
                     return Ok(value);
-                }
-                if def.id == known.slice {
-                    if let [base, lo, hi] = args.as_slice() {
-                        let base_term = src.vector(event.args)?[0];
-                        if let Some(shape) = super::compute::Shape::operand(src, self, b, base_term, *base)?
-                        {
-                            let view = shape.view(*base);
-                            if src.physical.full_slices.contains(&site) {
-                                return Ok(*base);
-                            }
-                            let delta = b.binary(BinaryOperator::Subtract, *hi, *lo, &types::i32())?;
-                            let device = b.extent_u32(delta)?;
-                            let width = super::compute::Dimension {
-                                device,
-                                capacity: src
-                                    .physical
-                                    .slice_capacities
-                                    .get(&site)
-                                    .copied()
-                                    .map(ScalarExpr::U32)
-                                    .or_else(|| view.shape.outer().capacity.clone()),
-                            };
-                            let sub = view.slice(b, *lo, width)?;
-                            let result = sub.data;
-                            self.arrays.insert(result, sub);
-                            return Ok(result);
-                        }
-                    }
                 }
                 OpTag::Intrinsic {
                     id: def.id,
@@ -430,11 +430,7 @@ impl<'a> ScalarScope<'a> {
                     return Ok(b.add_block_param(merge, ty).into());
                 }
                 if let Some(view) = self.arrays.get(array) {
-                    if let Some(row) = view.row(b, *index)? {
-                        let data = row.data;
-                        self.arrays.insert(data, row);
-                        return Ok(data);
-                    }
+                    return view.read(b, *index, &ty);
                 }
                 return Ok(b.read_item(*array, *index, &ty)?);
             }
@@ -444,7 +440,7 @@ impl<'a> ScalarScope<'a> {
             }
             (("ConvertTo", [_]), [value]) => return Ok(b.integer_cast(*value, &ty)?),
             (("ForRange" | "WhileLoop", _), _) => {
-                return self.lower_loop(src, b, event, &args, None, None, |scope, body, b, _| {
+                return self.lower_loop(src, b, event, &args, None, |scope, body, b| {
                     scope.region(src, body, b)
                 });
             }
@@ -469,49 +465,48 @@ impl<'a> ScalarScope<'a> {
         initial: Option<&super::compute::Shape>,
         term: TermId,
     ) -> Result<ScalarExpr, OptimizeError> {
-        let capacity = |s: &super::compute::Shape, axis| {
-            s.axes()
-                .get(axis)
-                .and_then(|d: &super::compute::Dimension| d.capacity.clone())
-                .ok_or_else(|| invalid("loop axis capacity"))
-        };
-        match src.app(term)? {
-            ("InitialAxisCapacity", [d]) => capacity(
-                initial.ok_or_else(|| invalid("initial loop shape"))?,
-                src.usize(*d)?,
-            ),
+        self.capacity(src, b, initial, term)?.ok_or_else(|| invalid("loop axis capacity"))
+    }
+
+    pub(super) fn capacity(
+        &self,
+        src: &Decode,
+        b: &mut FuncBuilder,
+        initial: Option<&super::compute::Shape>,
+        term: TermId,
+    ) -> Result<Option<ScalarExpr>, OptimizeError> {
+        let bound = |b: &mut FuncBuilder, n| self.capacity(src, b, initial, n);
+        Ok(match src.app(term)? {
+            ("InitialAxisCapacity", [d]) => initial
+                .ok_or_else(|| invalid("initial loop shape"))?
+                .axes()
+                .get(src.usize(*d)?)
+                .ok_or_else(|| invalid("loop axis"))?
+                .capacity
+                .clone(),
+            ("BoundedExtent", [_, upper]) => bound(b, *upper)?,
             ("CapacityProduct", [axes]) => {
-                let mut bounds = src
-                    .vector(*axes)?
-                    .iter()
-                    .map(|&n| self.loop_capacity(src, b, initial, n))
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_iter();
-                Ok(super::compute::product(
-                    bounds.next().ok_or_else(|| invalid("array rank"))?,
-                    bounds,
+                let mut dims = Vec::new();
+                for &axis in src.vector(*axes)? {
+                    let Some(n) = bound(b, axis)? else { return Ok(None) };
+                    dims.push(n);
+                }
+                let mut dims = dims.into_iter();
+                Some(super::compute::product(
+                    dims.next().ok_or_else(|| invalid("array rank"))?,
+                    dims,
                 ))
             }
-            ("ViewCellsCapacity", [a]) => {
-                let value = self.value(src, *a, b)?;
-                self.arrays
-                    .get(&value)
-                    .ok_or_else(|| invalid("loop allocation input"))?
-                    .shape
-                    .leaf_capacity()
-            }
+            ("ViewCellsCapacity", [a]) => Some(self.array(src, *a, b)?.shape.leaf_capacity()?),
             ("ViewAxisCapacity" | "AxisLength", [a, d]) => {
-                let value = self.value(src, *a, b)?;
-                let view = self.arrays.get(&value).ok_or_else(|| invalid("loop capacity input"))?;
-                capacity(&view.shape, src.usize(*d)?)
+                self.array(src, *a, b)?.dimension(src.usize(*d)?)?.capacity
             }
-            ("MaxAxisCapacity", [a, c]) => Ok(super::compute::max_capacity(
-                self.loop_capacity(src, b, initial, *a)?,
-                self.loop_capacity(src, b, initial, *c)?,
-            )),
-            ("I32", [n]) => Ok(ScalarExpr::U32(src.u32(*n)?)),
-            _ => Err(invalid("planned loop capacity")),
-        }
+            ("MaxAxisCapacity", [a, c]) => {
+                bound(b, *a)?.zip(bound(b, *c)?).map(|(x, y)| super::compute::max_capacity(x, y))
+            }
+            ("I32", [n]) => Some(ScalarExpr::U32(src.u32(*n)?)),
+            _ => return Err(invalid("planned axis capacity")),
+        })
     }
 
     pub(super) fn lower_loop(
@@ -520,9 +515,8 @@ impl<'a> ScalarScope<'a> {
         b: &mut FuncBuilder,
         event: Event,
         args: &[ValueRef],
-        reserved: Option<&super::compute::Shape>,
         unpack: Option<&dyn Fn(&mut Self, &mut FuncBuilder, ValueRef) -> Result<ValueRef, OptimizeError>>,
-        step: impl FnOnce(&mut Self, TermId, &mut FuncBuilder, ValueRef) -> Result<ValueRef, OptimizeError>,
+        step: impl FnOnce(&mut Self, TermId, &mut FuncBuilder) -> Result<ValueRef, OptimizeError>,
     ) -> Result<ValueRef, OptimizeError> {
         let site = event_number(src.dag, event.id)?;
         let (binder, init, body, condition) = match (src.app(event.op)?, args) {
@@ -535,32 +529,30 @@ impl<'a> ScalarScope<'a> {
             }
             _ => return Err(invalid("loop operands")),
         };
-        let planned_initial = if unpack.is_some() {
-            None
-        } else if let Some(shape) = reserved {
-            Some(shape.clone())
-        } else {
-            src.physical
-                .loop_initial
-                .get(&site)
-                .map(|&operand| {
-                    super::compute::Shape::operand(src, self, b, operand, init)?
-                        .ok_or_else(|| invalid("planned initial loop shape"))
-                })
-                .transpose()?
-        };
-        let blocks = b.create_loop();
         let (acc, mut ty) = src.binder(binder)?;
+        let plan = if unpack.is_none() && types::strip_existentials(&ty).is_array() {
+            Some(src.physical.joins.get(&(site, 0)).ok_or_else(|| invalid("array loop join"))?)
+        } else {
+            None
+        };
+        let mut initial_view = if let Some(p) = plan.filter(|p| p.mode != HandleMode::Range) {
+            let mut view = super::compute::ArrayView::operand(src, self, b, p.incoming[0], init)?
+                .ok_or_else(|| invalid("planned initial loop shape"))?;
+            view.edge_handle(p.mode, b)?;
+            Some((p, view))
+        } else {
+            None
+        };
+        let init = initial_view.as_ref().map_or(init, |(_, v)| v.data);
+        let blocks = b.create_loop();
         let init_ty = b.func().value_ref_type(init);
-        let mut range_carry = false;
-        let mut fixed_fields = false;
-        if unpack.is_some() {
-            ty = init_ty.clone();
-        } else if let Some(fields) = src.physical.loop_fields.get(&site) {
+        let fields = src.physical.loop_fields.get(&site).filter(|_| unpack.is_none() && plan.is_none());
+        if unpack.is_some() || plan.is_some() {
+            ty = init_ty;
+        } else if let Some(fields) = fields {
             for &(path, layout) in fields {
-                let path = src.vector(path)?;
                 let (mut dst, mut seed) = (&mut ty, &init_ty);
-                for &field in path {
+                for &field in src.vector(path)? {
                     let i = src.usize(field)?;
                     let (Type::Constructed(_, fields), Type::Constructed(_, initial)) = (dst, seed) else {
                         return Err(invalid("loop parameter path"));
@@ -568,42 +560,15 @@ impl<'a> ScalarScope<'a> {
                     dst = fields.get_mut(i).ok_or_else(|| invalid("loop parameter field"))?;
                     seed = initial.get(i).ok_or_else(|| invalid("loop seed field"))?;
                 }
-                *dst = match src.app(layout)? {
-                    ("SeedStorage", []) => {
-                        range_carry |= path.is_empty();
-                        seed.clone()
-                    }
-                    ("FixedWidth", [n]) => {
-                        fixed_fields = true;
-                        if seed.array_variant().is_some_and(types::is_array_variant_composite) {
-                            seed.clone()
-                        } else {
-                            let element = types::collection_element(seed)
-                                .ok_or_else(|| invalid("loop array element"))?;
-                            types::sized_array(src.usize(*n)?, element)
-                        }
-                    }
-                    _ => return Err(invalid("loop field layout")),
-                };
+                *dst = src.private_type(layout, seed)?;
             }
         }
-        if planned_initial.is_some()
-            && init_ty.array_variant().is_some_and(|v| {
-                types::is_array_variant_view(v)
-                    || types::is_array_variant_bounded(v)
-                    || (types::is_array_variant_composite(v)
-                        && src.physical.invariant_axes.contains(&(site, 0)))
-            })
-        {
-            ty = init_ty.clone();
-        }
-        let init =
-            if matches!(&ty, Type::Constructed(TypeName::Tuple(_), _)) && init_ty != ty && fixed_fields {
-                b.storage_cast(init, &ty)?
-            } else {
-                init
-            };
-        let state = b.add_block_param(blocks.header, ty).into();
+        let transfer = |b: &mut FuncBuilder, scope: &Self, value| match fields {
+            Some(_) => super::compute::private_value(b, value, &ty, |v| scope.arrays.get(&v)),
+            None => Ok(value),
+        };
+        let init = transfer(b, self, init)?;
+        let state = b.add_block_param(blocks.header, ty.clone()).into();
         let mut scope = self.clone();
         scope.locals.insert(acc, state);
         let mut initial = vec![init];
@@ -618,32 +583,28 @@ impl<'a> ScalarScope<'a> {
         } else {
             None
         };
-        let carried = if let Some(initial_shape) = planned_initial.filter(|_| !range_carry) {
-            let view = initial_shape
-                .clone()
-                .map_axes(|axis, mut d| {
-                    if src.physical.invariant_axes.contains(&(site, axis)) {
-                        return Ok(d);
-                    }
-                    if reserved.is_none() {
-                        let &bound = src
-                            .physical
-                            .loop_capacities
-                            .get(&(site, axis))
-                            .ok_or(OptimizeError::Unsupported("unbounded loop-carried axis"))?;
-                        d.capacity = Some(self.loop_capacity(src, b, Some(&initial_shape), bound)?);
-                    }
-                    initial.push(d.device);
-                    d.device = b.add_block_param(blocks.header, types::u32()).into();
-                    Ok(d)
-                })?
-                .view(state);
-            scope.arrays.insert(state, view.clone());
-            Some(view)
-        } else {
-            None
-        };
+        if let Some((plan, view)) = &mut initial_view {
+            let seed = view.shape.clone();
+            for &(d, bound) in &plan.axes {
+                let axis = &mut view.shape.axes[d];
+                if let Some(bound) = bound {
+                    axis.capacity = Some(self.loop_capacity(src, b, Some(&seed), bound)?);
+                }
+                initial.push(axis.device);
+                axis.device = b.add_block_param(blocks.header, types::u32()).into();
+            }
+            if plan.dense.is_none() {
+                for stride in &mut view.strides {
+                    initial.push(*stride);
+                    *stride = b.add_block_param(blocks.header, types::u32()).into();
+                }
+            }
+        }
         blocks.enter(b, initial)?;
+        if let Some((plan, view)) = &mut initial_view {
+            view.merge(src, b, plan, state)?;
+            scope.arrays.insert(state, view.clone());
+        }
         if let Some(f) = unpack {
             let logical = f(&mut scope, b, state)?;
             scope.locals.insert(acc, logical);
@@ -661,28 +622,25 @@ impl<'a> ScalarScope<'a> {
             _ => return Err(invalid("scalar loop condition")),
         };
         blocks.enter_body(b, cond)?;
-        let next = step(&mut scope, body, b, state)?;
+        let next = step(&mut scope, body, b)?;
+        let next = transfer(b, &scope, next)?;
         blocks.enter_continuing(b)?;
         let mut back = vec![next];
         if let Some(i) = index {
             let one = ValueRef::Const(ConstantValue::I32(1));
             back.push(b.binary(BinaryOperator::Add, i, one, &types::i32())?);
         }
-        if let Some(v) = carried {
-            let changing =
-                (0..v.shape.rank()).filter(|&axis| !src.physical.invariant_axes.contains(&(site, axis)));
-            if changing.clone().next().is_some() {
-                let shape = if reserved.is_some() {
-                    scope.arrays.get(&next).map(|view| view.shape.clone())
-                } else {
-                    super::compute::Shape::operand(src, &scope, b, src.schedule(body)?.result, next)?
-                }
+        if let Some((plan, view)) = initial_view {
+            let mut next_view = super::compute::ArrayView::operand(src, &scope, b, plan.incoming[1], next)?
                 .ok_or_else(|| invalid("loop result view"))?;
-                for axis in changing {
-                    back.push(shape.axes().get(axis).ok_or_else(|| invalid("planned loop axis"))?.device);
-                }
+            back[0] = next_view.edge_handle(plan.mode, b)?;
+            for &(d, _) in &plan.axes {
+                back.push(next_view.dimension(d)?.device);
             }
-            self.arrays.insert(state, v);
+            if plan.dense.is_none() {
+                back.extend(next_view.strides);
+            }
+            self.arrays.insert(state, view);
         }
         blocks.finish(b, back)?;
         match unpack {
@@ -709,6 +667,26 @@ fn emit_scalar(
     scope: &ScalarScope,
 ) -> Result<ValueRef, OptimizeError> {
     let (inst, ty) = match src.app(id)? {
+        ("SlotNumber", [i]) => return Ok(ValueRef::u32(src.u32(*i)?)),
+        ("ChooseWord", [condition, left, right]) => {
+            let c = scope.value(src, *condition, builder)?;
+            let l = scope.value(src, *left, builder)?;
+            let r = scope.value(src, *right, builder)?;
+            (InstKind::select(r, l, c), types::u32())
+        }
+        ("BoundedExtent", [n, _]) => {
+            let value = scope.value(src, *n, builder)?;
+            return Ok(builder.extent_u32(value)?);
+        }
+        ("ScalarCast", [ty, arg]) => {
+            let value = scope.value(src, *arg, builder)?;
+            return Ok(builder.integer_cast(value, &src.ty(*ty)?)?);
+        }
+        (name @ ("AxisLength" | "AxisStride"), [a, d]) => {
+            let view = scope.array(src, *a, builder)?;
+            let d = src.usize(*d)?;
+            return if name == "AxisStride" { view.stride(d) } else { Ok(view.dimension(d)?.device) };
+        }
         ("Param", [sym, _]) => {
             let Some(&value) = scope.locals.get(&src.symbol(*sym)?) else {
                 return Err(invalid("bound value"));
@@ -771,10 +749,12 @@ fn emit_scalar(
         ("Intrinsic", [ty, _, _, _]) if src.physical.fresh_lengths.contains_key(&id) => {
             let logical = src.ty(*ty)?;
             let mut ty = types::rectangular_axes(&logical).1.clone();
-            let source =
-                src.physical.live_shapes.get(&id).ok_or_else(|| invalid("private scratch shape"))?;
-            let ("EvaluateAxes", [axes]) = src.app(*source)? else {
-                return Err(invalid("private scratch axes"));
+            let binding = src.value_binding(id)?;
+            let ("Private", size) = src.allocation(binding.block)? else {
+                return Err(invalid("private scratch space"));
+            };
+            let ("FixedCapacity", [axes, _]) = src.app(size)? else {
+                return Err(invalid("private scratch capacity"));
             };
             for &axis in src.vector(*axes)?.iter().rev() {
                 let ("I32", [n]) = src.app(axis)? else {

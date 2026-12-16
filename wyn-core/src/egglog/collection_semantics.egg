@@ -1,6 +1,7 @@
 (function ArrayDimension (Expr i64) Expr :merge old)
 (relation CollectionType (Type))
 (relation FreshArrayBuiltin (i64))
+(function FreshArrayLength (Expr) Expr :no-merge)
 (relation SizedArrayBuiltin (i64))
 (relation CopiesExtentBuiltin (i64))
 (relation HostEntryParameter (SymbolId))
@@ -30,3 +31,15 @@
       ((TraversalOperation op)) :ruleset collection-semantics)
 (relation RegularArrayType (Type))
 (relation TupleComponent (Type i64 Type))
+
+; Only the logical source is known before scheduling. A view may alias its
+; source until explicit allocation decides whether it needs a copy.
+(relation ViewOp (Expr Operation Expr))
+(relation StartAt (Expr Expr))
+(rule ((= e (Eval id (ChangeLayout layout) args ts certs)))
+      ((ViewOp (Result id 0) (ChangeLayout layout) (vec-get args 0))) :ruleset collection-semantics)
+(rule ((= e (Eval id (IndexAt) args ts certs)) (RegularArrayType (vec-get ts 0)))
+      ((let x (Result id 0)) (ViewOp x (IndexAt) (vec-get args 0)) (StartAt x (vec-get args 1))) :ruleset collection-semantics)
+(rule ((= e (Eval id op args ts certs)) (= op (Call (Builtin ft b ov))) (ViewSliceBuiltin b)
+       (RegularArrayType (vec-get ts 0)))
+      ((let x (Result id 0)) (ViewOp x op (vec-get args 0)) (StartAt x (vec-get args 1))) :ruleset collection-semantics)

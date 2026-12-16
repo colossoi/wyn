@@ -6,7 +6,6 @@ use crate::ssa::builder::BuilderError;
 use crate::types::TypeName;
 use crate::{LookupMap, SymbolId};
 use egglog_engine::EGraph;
-use wyn_base::timing;
 
 // Host capabilities and their WHL spellings, shared by import and emission.
 const HOST_BINARY: &[(BinaryOperator, &str)] = &[

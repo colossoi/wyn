@@ -13,6 +13,16 @@
        (= (I32 0) (vec-get args 1)))
       ((PrefixSource r (Result id 0) (vec-get args 0))) :ruleset entry-storage)
 
+; Publishing a view copies it at the entry boundary. Consumers inside
+; the region must still see its original block and strides.
+(ruleset layout-slots)
+(rule ((WitnessField r i site op 0) (= (ArrayIn (BlockOf a) l) (ArrayBindingFor (ChangeLayout change) site 0))
+       (!= a (Result (Ev site) 0)))
+      ((set (WitnessFieldSpace r i) (BorrowedSlot))) :ruleset layout-slots)
+(rule ((BackingEvent r (Eval (Ev s) op args ts certs)) (= x (Result (Ev s) 0))
+       (= (ArrayIn (BlockOf base) (LMAD (I32 0) ns ss)) (ArrayBindingFor op s 0)) (!= base x) (Contiguous x))
+      ((PrefixSource r x base)) :ruleset entry-storage)
+
 ; Computing the length of an already bound array only reads its descriptor.
 ; Compound arguments can themselves evaluate element reads.
 (ruleset metadata-reads)
@@ -125,6 +135,12 @@
        (InputBacking r (Result (Ev n) 0) s (Param s t)) (ViewBound (vec-get args 2))
        (WitnessMember r m id arity n))
       ((set (ViewSites r) (set-of id))) :ruleset assign-entry-storage)
+(rule ((BackingEvent r (Eval (Ev n) (ChangeLayout change) args ts certs))
+       (InputBacking r (Result (Ev n) 0) s (Param s t)) (WitnessMember r m id arity n))
+      ((set (ViewSites r) (set-of id))) :ruleset assign-entry-storage)
+(rule ((BackingEvent r (Eval (Ev n) op args ts certs)) (WitnessMember r m id arity n)
+       (= (ArrayIn (BlockOf (Param s t)) layout) (ArrayBindingFor op n 0)) (StorageShaderParameter s))
+      ((set (ViewSites r) (set-of id))) :ruleset assign-entry-storage)
 (relation HostViews (String i64 i64))
 (relation EntryViewsOnly (String))
 (rule ((SelectedEntryResult name r v outs) (= sites (ViewSites r)) (= sites (WitnessSites r)))
@@ -139,6 +155,16 @@
 ; Only proven aliases replace slots in the ordered output vector.
 (ruleset preserve-entry-outputs)
 (function ResultSlot (String i64) StorageResult :merge old)
+; An ABI slot supplies the block. Its axes are filled in by the writer.
+(constructor ExternalBlock (i64 i64) Expr)
+(function InputBinding (Parameter) ArrayBinding :no-merge)
+(rule ((= p (ShaderParam name t (RectangularInput (StorageInput set slot) leaf bytes ns)))
+       (= axes (FreshAxes (vec-length ns))) (= layout (RowMajor axes)))
+      ((set (InputBinding p) (ArrayIn (ExternalBlock set slot) layout))) :ruleset preserve-entry-outputs)
+(function OutputBinding (StorageResult) ArrayBinding :no-merge)
+(rule ((= result (StorageOutput t set slot fields)) (RegularArrayType t)
+       (CollectionRank t rank) (= axes (FreshAxes rank)) (= layout (RowMajor axes)))
+      ((set (OutputBinding result) (ArrayIn (ExternalBlock set slot) layout))) :ruleset preserve-entry-outputs)
 (relation GatherOutputs (String StorageResults i64 StorageResults))
 (function EntryResultStorage (String) StorageResults :no-merge)
 (rule ((ProgramEntry (EntryDef name (KernelBody owner inputs outs root))))

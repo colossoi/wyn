@@ -12,6 +12,8 @@
        (= trips (vec-get args 1)) (= trips (Param trip-name (TyI32))) (HostEntryParameter trip-name))
       ((EntryRepeat root s trips acc idx body) (set (CoveredSites root) (set-empty))) :ruleset host-repeats)
 
+(rule ((HostRepeatFor root s) (SelectedArrayField s p seed back out leaf 1))
+      ((DispatchArray p) (DispatchArray out)) :ruleset host-repeats)
 (relation DispatchOperand (i64 Expr))
 (relation RepeatSeed (i64 Expr))
 (rule ((EntryRepeat root s trips acc idx body) (SelectedArrayField s p seed back out leaf 1)

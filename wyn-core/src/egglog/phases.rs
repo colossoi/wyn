@@ -129,7 +129,7 @@ pub fn place_with_cost_model(
 
 pub(super) const CANDIDATES: &str = concat!(
     include_str!("iteration_domains.egg"),
-    "(unstable-combined-ruleset scalar-planning publication-shapes scalar-safety)",
+    "(unstable-combined-ruleset scalar-planning publication-shapes scalar-safety result-slots)",
     include_str!("publication_shapes.egg"),
     include_str!("lane_independence.egg"),
     include_str!("execution_candidates.egg")
@@ -155,7 +155,7 @@ pub fn schedule_with_cost_model(
         program.graph.parse_and_run_program(None, source)?;
     }
     populate_fixed_storage(&mut program)?;
-    program.graph.parse_and_run_program(None, "(run-schedule (saturate select-iteration) destination-boundaries
+    program.graph.parse_and_run_program(None, "(run-schedule (saturate select-iteration) (saturate destination-boundaries)
                        (saturate (seq value-types collection-semantics row-shapes array-shapes scalar-planning))
                        (saturate ranked-domains) (saturate scalar-planning)
                        (saturate (seq value-types axis-bounds scalar-planning integer-bounds)) (saturate branch-uses) (saturate execution-candidates)
@@ -168,26 +168,31 @@ pub fn schedule_with_cost_model(
 
 pub(super) const STORAGE: &str = concat!(
     include_str!("allocation_shapes.egg"),
+    include_str!("array_layouts.egg"),
     include_str!("private_layouts.egg"),
     include_str!("region_storage.egg"),
-    include_str!("merge_storage.egg")
+    include_str!("merge_storage.egg"),
+    include_str!("control_layouts.egg")
 );
 pub(super) const SELECT_STORAGE: &str =
-    "(run-schedule input-slots storage-costs zero-costs (saturate selected-storage))";
+    "(run-schedule layout-slots input-slots storage-costs zero-costs (saturate selected-storage))";
 
 pub(super) fn plan_baseline_storage(program: &mut Program<Scheduled>) -> Result<(), OptimizeError> {
     program.graph.parse_and_run_program(None, STORAGE)?;
     program.graph.parse_and_run_program(
         None,
         "(run-schedule (saturate storage-facts) (saturate shape-vectors) complete-shapes
-        (saturate allocation-sources) (saturate loop-memory) fixed-loop-axes (saturate number-loop-members)
+        (saturate layout-roots) (saturate (seq layout-views layout-strides)) layout-formals
+        (saturate (seq layout-views layout-strides)) (saturate layout-actions)
+        (saturate allocation-sources) (saturate (seq loop-memory layout-strides)) fixed-loop-axes (saturate (seq number-loop-members layout-strides))
         (saturate loop-bounds) (saturate rewrite-memory-loops) (saturate loop-allocation) (saturate (seq size-loop-slots rewrite-memory-loops)) (saturate (seq publish-memory-loops allocation-sources))
         (saturate allocation-sources) range-shapes preferred-shape-source (saturate other-shape-source)
-        bounded-allocation (saturate other-shape-source))",
+        bounded-allocation (saturate other-shape-source)
+        (saturate join-edges) (saturate join-words) (saturate join-bindings))",
     )?;
     program.graph.parse_and_run_program(
         None,
-        "(run-schedule (saturate private-layouts) (saturate private-bounds)
+        "(run-schedule (saturate private-layouts) (saturate (seq private-bounds layout-strides)) writer-allocations private-inits
         fixed-capacities view-widths shader-widths host-widths domain-fallback domain-capacities
         private-results (saturate buffer-results) (saturate copy-back-loops))",
     )?;
@@ -209,7 +214,7 @@ pub(super) fn plan_baseline_storage(program: &mut Program<Scheduled>) -> Result<
         None,
         concat!(
             include_str!("loop_allocations.egg"),
-            "(run-schedule select-updates (saturate (seq row-loop-allocations loop-memory)))"
+            "(run-schedule (saturate (seq select-updates loop-memory layout-strides)) (saturate (seq row-loop-allocations loop-memory layout-strides)))"
         ),
     )?;
     Ok(())
@@ -223,7 +228,7 @@ pub fn prepare_interfaces(
         None,
         concat!(
             include_str!("double_buffer.egg"),
-            "(run-schedule inspect-loop-views (saturate double-buffer) (saturate pack-hoisted-blocks) apply-double-buffer)"
+            "(run-schedule inspect-loop-views (saturate double-buffer) (saturate pack-hoisted-blocks) apply-double-buffer lane-bindings)"
         ),
     )?;
     extract::plan_storage(&mut program.graph, &mut program.stage.0)?;
@@ -272,13 +277,9 @@ fn populate_fixed_storage(program: &mut Program<Placed>) -> Result<(), OptimizeE
 fn fixed_value_storage(ty: &Type) -> Option<Type> {
     let ty = types::strip_existentials(ty);
     if ty.is_array() {
-        let (axes, leaf) = types::rectangular_axes(ty);
-        return axes.into_iter().rev().try_fold(fixed_value_storage(leaf)?, |elem, axis| {
-            let Type::Constructed(TypeName::Size(n), _) = axis else {
-                return None;
-            };
-            Some(types::sized_array(*n, elem))
-        });
+        let n = types::fixed_collection_size(ty)?;
+        let elem = fixed_value_storage(&types::collection_element(ty)?)?;
+        return Some(types::sized_array(n, elem));
     }
     if let Type::Constructed(name @ (TypeName::Tuple(_) | TypeName::Record(_)), fields) = ty {
         return Some(Type::Constructed(

@@ -28,12 +28,10 @@
       ((set (FixedDomainBound op) n)) :ruleset publication-shapes)
 ; Name the array once, whether it occupies a result slot or a packed tuple field.
 (relation OutputArray (i64 Operation i64 Type Expr))
-(rule ((= e (Eval (Ev site) op args ts certs)) (> (vec-length ts) 1) (= x (Result (Ev site) field))
+(rule ((= e (Eval (Ev site) op args ts certs)) (OutputSlotIndex ts field)
        (= t (vec-get ts field)) (RegularArrayType t))
-      ((OutputArray site op field t x)) :ruleset publication-shapes)
-(rule ((= e (Eval (Ev site) op args ts certs)) (= t (vec-get ts 0)) (RegularArrayType t))
-      ((OutputArray site op 0 t (Result (Ev site) 0))) :ruleset publication-shapes)
-(rule ((= e (Eval (Ev site) op args ts certs)) (TupleComponent (vec-get ts 0) field t) (RegularArrayType t))
+      ((OutputArray site op field t (Result (Ev site) field))) :ruleset publication-shapes)
+(rule ((= e (Eval (Ev site) op args ts certs)) (= 1 (vec-length ts)) (TupleComponent (vec-get ts 0) field t) (RegularArrayType t))
       ((OutputArray site op field t (TupleProj t (Result (Ev site) 0) field))) :ruleset publication-shapes)
 ; A symbolic dimension is a host source only when its operands are available
 ; there. Otherwise the value produced by the selected device region is used.

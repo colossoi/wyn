@@ -2,7 +2,7 @@
 use super::region::{plan_schedules, Schedule};
 use super::{OptimizeError, FUNDAMENTAL_TYPES};
 use crate::ast::Span;
-use crate::types::Type;
+use crate::types::{self, Type};
 use crate::{LookupMap, LookupSet, SymbolId};
 use egglog_engine::extract::{Extractor, TreeAdditiveCostModel};
 use egglog_engine::{ast::Literal, EGraph, Read, Term, TermDag, TermId, Value};
@@ -69,6 +69,26 @@ pub(super) struct RepeatDispatch {
     pub(super) result: TermId,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HandleMode {
+    Value,
+    Offset,
+    Inputs,
+    Range,
+}
+
+pub(super) struct ArrayJoin {
+    pub mode: HandleMode,
+    pub incoming: [TermId; 2],
+    pub axes: Vec<(usize, Option<TermId>)>,
+    pub dense: Option<TermId>,
+}
+
+pub(super) struct BranchField {
+    pub(super) binding: TermId,
+    pub(super) borrow: bool,
+}
+
 #[derive(Default)]
 pub(super) struct PhysicalPlan {
     pub(super) host_repeats: LookupMap<TermId, LookupMap<i64, TermId>>,
@@ -79,19 +99,28 @@ pub(super) struct PhysicalPlan {
     pub(super) host_prefixes: LookupMap<TermId, (usize, i64, TermId)>,
     pub(super) host_loop_bounds: LookupMap<(TermId, i64), (TermId, TermId)>,
     pub(super) host_entries: LookupMap<String, LookupSet<TermId>>,
-    pub(super) full_slices: LookupSet<i64>,
+    pub(super) identity_views: LookupMap<i64, TermId>,
     pub(super) write_roles: LookupMap<TermId, WriteRoles>,
     pub(super) publications: LookupMap<TermId, Publication>,
     pub(super) fresh_lengths: LookupMap<TermId, TermId>,
     pub(super) allocations: LookupMap<TermId, TermId>,
-    pub(super) private_layouts: LookupMap<(TermId, i64, usize), TermId>,
     pub(super) accumulator_storage: LookupMap<TermId, TermId>,
     pub(super) side_extents: LookupMap<(TermId, usize), TermId>,
     pub(super) tiles: LookupMap<TermId, TileSchedule>,
     pub(super) stages: LookupMap<TermId, StageExecution>,
+    pub(super) private_inits: LookupMap<i64, TermId>,
     pub(super) local_execution: LookupSet<(TermId, i64)>,
     pub(super) region_actions: LookupMap<(TermId, TermId, i64, bool), TermId>,
     pub(super) memory_loops: LookupMap<(TermId, i64), TermId>,
+    pub(super) value_bindings: LookupMap<TermId, TermId>,
+    pub(super) external_bindings: LookupMap<TermId, TermId>,
+    scalar_binding: Option<TermId>,
+    pub(super) lane_bindings: LookupMap<TermId, TermId>,
+    pub(super) row_major: LookupSet<TermId>,
+    pub(super) views: LookupMap<i64, TermId>,
+    pub(super) block_allocations: LookupMap<TermId, TermId>,
+    pub(super) block_copies: LookupMap<(i64, TermId), TermId>,
+    pub(super) array_bindings: LookupMap<(TermId, i64, usize), TermId>,
     pub(super) intermediate: LookupMap<(TermId, i64, usize), IntermediateStorage>,
     pub(super) input_axes: LookupMap<(TermId, usize), TermId>,
     pub(super) live_shapes: LookupMap<TermId, TermId>,
@@ -100,26 +129,25 @@ pub(super) struct PhysicalPlan {
     pub(super) column_paths: LookupMap<(TermId, usize), Vec<usize>>,
     pub(super) direct_rows: LookupMap<(TermId, i64, usize), usize>,
     pub(super) branch_writes: LookupMap<(i64, i64), usize>,
-    pub(super) branch_destinations: LookupMap<(TermId, i64), LookupMap<usize, TermId>>,
+    pub(super) branch_destinations: LookupMap<(TermId, i64), LookupMap<usize, BranchField>>,
+    pub(super) writers: LookupSet<(TermId, i64)>,
     pub(super) allocation_tails: LookupMap<(i64, usize, usize), TermId>,
     pub(super) reused_partials: LookupMap<i64, i64>,
     pub(super) loop_fields: LookupMap<i64, Vec<(TermId, TermId)>>,
-    pub(super) loop_initial: LookupMap<i64, TermId>,
-    pub(super) invariant_axes: LookupSet<(i64, usize)>,
-    pub(super) loop_capacities: LookupMap<(i64, usize), TermId>,
+    pub(super) joins: LookupMap<(i64, usize), ArrayJoin>,
     pub(super) shader_spaces: LookupMap<TermId, TermId>,
     pub(super) spaces: LookupMap<TermId, TermId>,
     pub(super) output_width: LookupSet<TermId>,
     pub(super) range_extents: LookupMap<TermId, Vec<TermId>>,
     pub(super) host_counts: LookupMap<TermId, TermId>,
     pub(super) publication_capacities: LookupMap<TermId, TermId>,
-    pub(super) slice_capacities: LookupMap<i64, u32>,
     pub(super) strict_operands: LookupMap<TermId, Vec<TermId>>,
     pub(super) schedules: LookupMap<TermId, Schedule>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum IntermediateStorage {
+    Borrow,
     Output(usize),
     Scratch,
     Workgroup {
@@ -327,6 +355,9 @@ pub(super) fn select_schedule(
         let lanes = u32::try_from(index(n)?).map_err(|_| invalid("workgroup size"))?;
         plan.stages.insert(index(r)?, StageExecution::GridStride { width, lanes });
     }
+    for [op, site] in facts(graph, "WitnessWriterOp")? {
+        plan.writers.insert((index(op)?, graph.value_to_base::<i64>(site)));
+    }
     for [r, site] in facts(graph, "WitnessReturnedWriter")? {
         plan.schedules.get_mut(&index(r)?).ok_or_else(|| invalid("writer region"))?.returned_writer =
             Some(index(site)?);
@@ -390,6 +421,7 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
         Some(vec![
             sort("HostBody")?.clone(),
             sort("StorageResults")?.clone(),
+            sort("Parameter")?.clone(),
             op_sort.clone(),
             region_sort.clone(),
             symbol_sort.clone(),
@@ -397,12 +429,16 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
             sort("Dimensions")?.clone(),
             sort("ShapeSource")?.clone(),
             sort("PublishedAxis")?.clone(),
-            sort("PrivateAxes")?.clone(),
-            sort("CarryStorage")?.clone(),
+            sort("PrivateStorage")?.clone(),
             sort("RegionAction")?.clone(),
             sort("SideExtent")?.clone(),
             sort("PhysicalLoop")?.clone(),
-            sort("LoopFieldStorage")?.clone(),
+            sort("ArrayBinding")?.clone(),
+            sort("ArrayCopy")?.clone(),
+            sort("PrivateInit")?.clone(),
+            sort("ArrayJoin")?.clone(),
+            sort("Allocation")?.clone(),
+            sort("Layout")?.clone(),
         ]),
         graph,
         TreeAdditiveCostModel::default(),
@@ -415,7 +451,49 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     };
     let num = |v| graph.value_to_base::<i64>(v);
     let index = |v| usize::try_from(num(v)).map_err(|_| invalid("plan index"));
-    let size = |v| u32::try_from(num(v)).map_err(|_| invalid("plan size"));
+    for ([value], binding) in mappings(graph, "MaterializedBinding")? {
+        plan.value_bindings.insert(
+            extract(value, expr_sort.clone())?,
+            extract(binding, sort("ArrayBinding")?.clone())?,
+        );
+    }
+    for (table, key) in [("InputBinding", "Parameter"), ("OutputBinding", "StorageResult")] {
+        for ([slot], binding) in mappings(graph, table)? {
+            plan.external_bindings.insert(
+                extract(slot, sort(key)?.clone())?,
+                extract(binding, sort("ArrayBinding")?.clone())?,
+            );
+        }
+    }
+    for ([], binding) in mappings(graph, "ScalarBinding")? {
+        plan.scalar_binding = Some(extract(binding, sort("ArrayBinding")?.clone())?);
+    }
+    for ([block], binding) in mappings(graph, "LaneBinding")? {
+        plan.lane_bindings.insert(
+            extract(block, expr_sort.clone())?,
+            extract(binding, sort("ArrayBinding")?.clone())?,
+        );
+    }
+    for ([site], binding) in mappings(graph, "ViewBinding")? {
+        plan.views.insert(num(site), extract(binding, sort("ArrayBinding")?.clone())?);
+    }
+    for ([_], layout) in mappings(graph, "RowMajor")? {
+        plan.row_major.insert(extract(layout, sort("Layout")?.clone())?);
+    }
+    let mut declarations = Vec::new();
+    for [allocation] in facts(graph, "Declared")? {
+        declarations.push(extract(allocation, sort("Allocation")?.clone())?);
+    }
+    for ([site, block], value) in mappings(graph, "CopyTo")? {
+        plan.block_copies.insert(
+            (num(site), extract(block, expr_sort.clone())?),
+            extract(value, sort("ArrayCopy")?.clone())?,
+        );
+    }
+    for ([op, site, field], binding) in mappings(graph, "ArrayBindingFor")? {
+        let key = (extract(op, op_sort.clone())?, num(site), index(field)?);
+        plan.array_bindings.insert(key, extract(binding, sort("ArrayBinding")?.clone())?);
+    }
     for [entry] in facts(graph, "EntryViewsOnly")? {
         plan.view_entries.insert(graph.value_to_base::<egglog_engine::sort::S>(entry).to_string());
     }
@@ -442,8 +520,8 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
             extract(ty, sort("Type")?.clone())?,
         ));
     }
-    for [site] in facts(graph, "FullSliceSite")? {
-        plan.full_slices.insert(num(site));
+    for ([site], value) in mappings(graph, "IdentityView")? {
+        plan.identity_views.insert(num(site), extract(value, expr_sort.clone())?);
     }
     let action_sort = sort("WriteAction")?;
     let mut roles = LookupMap::default();
@@ -469,13 +547,7 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     for ([state], storage) in mappings(graph, "AccumulatorStorage")? {
         plan.accumulator_storage.insert(
             extract(state, sort("StateUpdate")?.clone())?,
-            extract(storage, sort("CarryStorage")?.clone())?,
-        );
-    }
-    for ([op, s, f], layout) in mappings(graph, "PrivateLayout")? {
-        plan.private_layouts.insert(
-            (extract(op, op_sort.clone())?, num(s), index(f)?),
-            extract(layout, sort("PrivateAxes")?.clone())?,
+            extract(storage, sort("PrivateStorage")?.clone())?,
         );
     }
     for ([a, f], extent) in mappings(graph, "SideOutputExtent")? {
@@ -513,9 +585,6 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     }
     for ([op], n) in mappings(graph, "PublicationCapacity")? {
         plan.publication_capacities.insert(extract(op, op_sort.clone())?, extract(n, expr_sort.clone())?);
-    }
-    for ([site], n) in mappings(graph, "SliceCapacity")? {
-        plan.slice_capacities.insert(num(site), size(n)?);
     }
     for ([op], d) in mappings(graph, "ShaderDomain")? {
         plan.shader_spaces.insert(extract(op, op_sort.clone())?, extract(d, domain_sort.clone())?);
@@ -561,15 +630,14 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     for [op, s] in facts(graph, "BranchDestination")? {
         plan.branch_destinations.entry((extract(op, op_sort.clone())?, num(s))).or_default();
     }
-    for ([op, s, field], axes) in mappings(graph, "BranchShape")? {
-        if let Some(fields) = plan.branch_destinations.get_mut(&(extract(op, op_sort.clone())?, num(s))) {
-            fields.insert(index(field)?, extract(axes, axes_sort.clone())?);
-        }
-    }
-    for [op, s, field] in facts(graph, "ForwardBranchInput")? {
-        if let Some(fields) = plan.branch_destinations.get_mut(&(extract(op, op_sort.clone())?, num(s))) {
-            fields.remove(&index(field)?);
-        }
+    for [op, s, field, binding, borrow] in facts(graph, "BranchStorage")? {
+        let key = (extract(op, op_sort.clone())?, num(s));
+        let binding = extract(binding, sort("ArrayBinding")?.clone())?;
+        let borrow = graph.value_to_base::<bool>(borrow);
+        plan.branch_destinations
+            .entry(key)
+            .or_default()
+            .insert(index(field)?, BranchField { binding, borrow });
     }
     let mut allocated_fields = LookupMap::default();
     for [s, op, f, rank] in facts(graph, "AllocatesSeries")? {
@@ -587,17 +655,22 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     for ([s, path], layout) in mappings(graph, "LoopFieldLayout")? {
         plan.loop_fields.entry(num(s)).or_default().push((
             extract(path, sort("Dimensions")?.clone())?,
-            extract(layout, sort("LoopFieldStorage")?.clone())?,
+            extract(layout, sort("PrivateStorage")?.clone())?,
         ));
     }
-    for ([s], v) in mappings(graph, "LoopShapeInitial")? {
-        plan.loop_initial.insert(num(s), extract(v, expr_sort.clone())?);
+    let mut dense = LookupMap::default();
+    for ([s, i], l) in mappings(graph, "CommonLayout")? {
+        dense.insert((num(s), index(i)?), extract(l, sort("Layout")?.clone())?);
     }
-    for [s, d] in facts(graph, "InvariantAxis")? {
-        plan.invariant_axes.insert((num(s), index(d)?));
+    let mut joins = Vec::new();
+    for ([site, field], join) in mappings(graph, "JoinFor")? {
+        joins.push((
+            (num(site), index(field)?),
+            extract(join, sort("ArrayJoin")?.clone())?,
+        ));
     }
-    for ([s, d], n) in mappings(graph, "LoopCapacity")? {
-        plan.loop_capacities.insert((num(s), index(d)?), extract(n, expr_sort.clone())?);
+    for ([s], init) in mappings(graph, "PrivateInitFor")? {
+        plan.private_inits.insert(num(s), extract(init, sort("PrivateInit")?.clone())?);
     }
     for [op, s] in facts(graph, "LocalExecution")? {
         plan.local_execution.insert((extract(op, op_sort.clone())?, num(s)));
@@ -636,16 +709,103 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
             extract(layout, sort("PhysicalLoop")?.clone())?,
         );
     }
+    // Check the selected result types independently of the layout rules.
+    // A missing OutputArray must not silently turn into a dense SSA value.
+    let mut array_fields = LookupMap::<TermId, Vec<usize>>::default();
     let mut type_fields = LookupMap::default();
-    for [t, i, _] in facts(graph, "TupleComponent")? {
+    for [t, i, field] in facts(graph, "TupleComponent")? {
+        let t = extract(t, sort("Type")?.clone())?;
+        if array_types.contains(&extract(field, sort("Type")?.clone())?) {
+            array_fields.entry(t).or_default().push(index(i)?);
+        }
         let len = index(i)? + 1;
-        type_fields
-            .entry(extract(t, sort("Type")?.clone())?)
-            .and_modify(|n: &mut usize| *n = (*n).max(len))
-            .or_insert(len);
+        type_fields.entry(t).and_modify(|n: &mut usize| *n = (*n).max(len)).or_insert(len);
+    }
+    for (key, id) in joins {
+        let ("JoinArray", [mode, a, b, words]) = app(dag, id)? else {
+            return Err(invalid("array join"));
+        };
+        let mode = match app(dag, *mode)?.0 {
+            "ValueHandle" => HandleMode::Value,
+            "OffsetHandle" => HandleMode::Offset,
+            "InputChoice" => HandleMode::Inputs,
+            "RangeHandle" => HandleMode::Range,
+            _ => return Err(invalid("array handle mode")),
+        };
+        let axis = |d| usize::try_from(number(dag, d)?).map_err(|_| invalid("join axis"));
+        let axes = vector(dag, *words)?
+            .iter()
+            .map(|&word| match app(dag, word)? {
+                ("JoinExtent", [d]) => Ok((axis(*d)?, None)),
+                ("BoundedExtentArg", [d, bound]) => Ok((axis(*d)?, Some(*bound))),
+                _ => Err(invalid("array join operand")),
+            })
+            .collect::<Result<_, OptimizeError>>()?;
+        let join = ArrayJoin {
+            mode,
+            incoming: [*a, *b],
+            axes,
+            dense: dense.remove(&key),
+        };
+        plan.joins.insert(key, join);
+    }
+    for id in declarations {
+        let ("Alloc", [block, _, _]) = app(dag, id)? else {
+            return Err(invalid("named allocation"));
+        };
+        if plan.block_allocations.insert(*block, id).is_some() {
+            return Err(invalid("multiple allocations for one block"));
+        }
+    }
+    for (&(_, block), &copy) in &plan.block_copies {
+        let ("CopyInto", [source, target]) = app(dag, copy)? else {
+            return Err(invalid("array copy"));
+        };
+        let ("ArrayIn", [dest, _]) = app(dag, *target)? else {
+            return Err(invalid("copy destination"));
+        };
+        let &id = plan.block_allocations.get(&block).ok_or_else(|| invalid("copy allocation"))?;
+        let ("Alloc", [_, space, size]) = app(dag, id)? else {
+            return Err(invalid("named allocation"));
+        };
+        if *dest != block
+            || app(dag, *space)?.0 != "Device"
+            || !matches!(app(dag, *size)?, ("ViewCellsCapacity", [v]) if v == source)
+        {
+            return Err(invalid("copy allocation binding"));
+        }
     }
     for schedule in plan.schedules.values() {
         for event in &schedule.events {
+            let site = event_number(dag, event.id)?;
+            let require = |field| {
+                let key = (event.op, site, field);
+                let Some(&binding) = plan.array_bindings.get(&key) else {
+                    return Err(OptimizeError::Output(format!(
+                        "missing array binding at site {site}, field {field} ({})",
+                        dag.to_string(event.op)
+                    )));
+                };
+                let ("ArrayIn", [block, _]) = app(dag, binding)? else {
+                    return Err(invalid("array result binding"));
+                };
+                if plan.spaces.contains_key(&event.op) && !plan.block_allocations.contains_key(block) {
+                    return Err(OptimizeError::Output(format!(
+                        "missing writer allocation at site {site}, field {field}"
+                    )));
+                }
+                Ok(())
+            };
+            let slots = vector(dag, event.types)?;
+            for (i, t) in slots.iter().enumerate() {
+                if array_types.contains(t) {
+                    require(i)?;
+                } else if slots.len() == 1 {
+                    for &field in array_fields.get(t).into_iter().flatten() {
+                        require(field)?;
+                    }
+                }
+            }
             match app(dag, event.op)? {
                 ("Screma", [_, _, _, _, fields]) => {
                     for &field in vector(dag, *fields)? {
@@ -713,9 +873,7 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
                         continue;
                     }
                     let s = event_number(dag, event.id)?;
-                    if !plan.spaces.contains_key(&event.op)
-                        && !plan.branch_destinations.contains_key(&(event.op, s))
-                    {
+                    if !plan.writers.contains(&(event.op, s)) {
                         continue;
                     }
                     let count = match vector(dag, event.types)? {
@@ -735,6 +893,9 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     let n = |v| graph.value_to_base::<i64>(v);
     for [r, len, export, result] in facts(graph, "WitnessHostPrefix")? {
         plan.host_prefixes.insert(n(r) as usize, (n(len) as usize, n(export), n(result) as usize));
+    }
+    for [r, s] in facts(graph, "WitnessBorrow")? {
+        plan.intermediate.insert((n(r) as usize, n(s), 0), IntermediateStorage::Borrow);
     }
     for [r, s, f, output] in facts(graph, "WitnessOutputPlacement")? {
         plan.intermediate.insert(
@@ -797,6 +958,12 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
                         if !array_types.contains(t) {
                             continue;
                         }
+                        if !plan.external_bindings.contains_key(&out) {
+                            return Err(OptimizeError::Output(format!(
+                                "{}: missing array binding for output {i}",
+                                dag.to_string(*name)
+                            )));
+                        }
                         let operand = plan.field(schedule.result, i, outputs.len())?;
                         if !plan.allocations.contains_key(&operand) {
                             return Err(OptimizeError::Output(format!(
@@ -850,7 +1017,104 @@ pub(super) struct Decode<'a> {
     pub physical: &'a PhysicalPlan,
 }
 
+/// An array names storage and supplies a linear memory access descriptor.
+/// Every coordinate contributes index * stride to the offset in leaf elements.
+#[derive(Clone, Copy)]
+pub(super) struct ArrayBinding<'a> {
+    pub(super) block: TermId,
+    pub(super) layout: Lmad<'a>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Lmad<'a> {
+    pub(super) offset: TermId,
+    pub(super) extents: &'a [TermId],
+    pub(super) contiguous: bool,
+    pub(super) strides: &'a [TermId],
+}
+
 impl Decode<'_> {
+    pub(super) fn array_binding(&self, term: TermId) -> Result<ArrayBinding<'_>, OptimizeError> {
+        let ("ArrayIn", [block, layout]) = self.app(term)? else {
+            return Err(invalid("array binding"));
+        };
+        Ok(ArrayBinding {
+            block: *block,
+            layout: self.layout(*layout)?,
+        })
+    }
+
+    pub(super) fn layout(&self, layout: TermId) -> Result<Lmad<'_>, OptimizeError> {
+        let ("LMAD", [offset, ns, ss]) = self.app(layout)? else {
+            return Err(invalid("linear memory access descriptor"));
+        };
+        let (extents, strides) = (self.vector(*ns)?, self.vector(*ss)?);
+        if extents.len() != strides.len() || extents.is_empty() {
+            return Err(invalid("one stride per array axis"));
+        }
+        Ok(Lmad {
+            offset: *offset,
+            extents,
+            strides,
+            contiguous: self.physical.row_major.contains(&layout),
+        })
+    }
+
+    pub(super) fn allocation(&self, block: TermId) -> Result<(&str, TermId), OptimizeError> {
+        let Some(&allocation) = self.physical.block_allocations.get(&block) else {
+            return Err(invalid("allocation of named block"));
+        };
+        let (_, space, capacity) = self.decode_allocation(allocation)?;
+        Ok((space, capacity))
+    }
+
+    pub(super) fn decode_allocation(&self, id: TermId) -> Result<(TermId, &str, TermId), OptimizeError> {
+        let ("Alloc", [block, space, capacity]) = self.app(id)? else {
+            return Err(invalid("block allocation"));
+        };
+        Ok((*block, self.app(*space)?.0, *capacity))
+    }
+
+    pub(super) fn branch_bounds(&self, field: &BranchField) -> Result<TermId, OptimizeError> {
+        let binding = self.array_binding(field.binding)?;
+        let ("Device", size) = self.allocation(binding.block)? else {
+            return Err(invalid("branch allocation space"));
+        };
+        let ("CapacityProduct", [bounds]) = self.app(size)? else {
+            return Err(invalid("branch capacity"));
+        };
+        Ok(*bounds)
+    }
+
+    pub(super) fn value_binding(&self, value: TermId) -> Result<ArrayBinding<'_>, OptimizeError> {
+        let &binding =
+            self.physical.value_bindings.get(&value).ok_or_else(|| invalid("array operand binding"))?;
+        self.array_binding(binding)
+    }
+
+    pub(super) fn external_binding(&self, slot: TermId) -> Result<ArrayBinding<'_>, OptimizeError> {
+        self.array_binding(
+            *self.physical.external_bindings.get(&slot).ok_or_else(|| invalid("entry array binding"))?,
+        )
+    }
+
+    pub(super) fn scalar_binding(&self) -> Result<ArrayBinding<'_>, OptimizeError> {
+        self.array_binding(self.physical.scalar_binding.ok_or_else(|| invalid("scalar slot binding"))?)
+    }
+
+    pub(super) fn field_binding(
+        &self,
+        op: TermId,
+        site: i64,
+        field: usize,
+    ) -> Result<ArrayBinding<'_>, OptimizeError> {
+        let &binding = self
+            .physical
+            .array_bindings
+            .get(&(op, site, field))
+            .ok_or_else(|| invalid("array result binding"))?;
+        self.array_binding(binding)
+    }
     pub(super) fn callback_body(
         &self,
         callback: TermId,
@@ -885,6 +1149,18 @@ impl Decode<'_> {
                 params.push(self.binder(binder)?);
             }
             region = *inner;
+        }
+    }
+
+    pub(super) fn private_type(&self, plan: TermId, seed: &Type) -> Result<Type, OptimizeError> {
+        match self.app(plan)? {
+            ("SeedStorage", []) => Ok(seed.clone()),
+            ("CopyAs", [ty]) => self.ty(*ty),
+            ("CopyWidth", [n]) => {
+                let element = types::collection_element(seed).ok_or_else(|| invalid("private array"))?;
+                Ok(types::sized_array(self.usize(*n)?, element))
+            }
+            _ => Err(invalid("private storage")),
         }
     }
 

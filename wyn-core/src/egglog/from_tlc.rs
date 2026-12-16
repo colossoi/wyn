@@ -263,9 +263,6 @@ impl Import<'_, '_, '_> {
                 }
             }
         }
-        for id in [known.transpose, known.flatten] {
-            self.sink.add("LayoutTransformBuiltin", id.as_index() as i64)?;
-        }
         for builtin in catalog().defs() {
             for (overload, signature) in builtin.overloads().iter().enumerate() {
                 if (builtin.id == known.max
@@ -1264,11 +1261,12 @@ impl Import<'_, '_, '_> {
         Ok(Some(self.sink.add("ProductLayout", (ty, fields))?))
     }
 
-    fn index_columns(
+    fn column_event(
         &mut self,
         array: Value,
         array_ty: &Type,
-        index: Value,
+        op: Value,
+        index: Option<Value>,
         row_ty: &Type,
         span: Span,
     ) -> Result<Operand, OptimizeError> {
@@ -1281,8 +1279,7 @@ impl Import<'_, '_, '_> {
                 this.project(t, base, i)
             },
             &mut |this, column, _, ty| {
-                let op = this.sink.add("IndexAt", RawValues(vec![]))?;
-                let args = this.vector(vec![column, index]);
+                let args = this.vector(std::iter::once(column).chain(index).collect());
                 this.guarded_event(op, args, ty, span)
             },
         )
@@ -1442,6 +1439,20 @@ impl Import<'_, '_, '_> {
                     let op = self.sink.add("Unary", op.op.symbol())?;
                     self.sink.add("UnaryValue", (ty, op, arg.value))?
                 }
+                (TermKind::Var(VarRef::Builtin { id, .. }), [array])
+                    if *id == catalog().known().transpose || *id == catalog().known().flatten =>
+                {
+                    let layout = if *id == catalog().known().transpose {
+                        let axes = [1i64, 0].map(|i| self.sink.base_to_value(i));
+                        let permutation = self.vector(axes.into());
+                        self.sink.add("Permute", permutation)?
+                    } else {
+                        self.sink.add("Collapse", 2i64)?
+                    };
+                    let op = self.sink.add("ChangeLayout", layout)?;
+                    let input = self.term(array)?;
+                    return self.column_event(input.value, &array.ty, op, None, &term.ty, term.span);
+                }
                 (TermKind::Var(VarRef::Builtin { id, overload_idx }), args)
                     if by_id(*id).is_speculatable(*overload_idx)
                         || [catalog().known().scratch_alloc, catalog().known().empty_like].contains(id)
@@ -1578,7 +1589,15 @@ impl Import<'_, '_, '_> {
                 let array_ty = &array.ty;
                 let array = self.term(array)?;
                 let index = self.term(index)?;
-                return self.index_columns(array.value, array_ty, index.value, &term.ty, term.span);
+                let op = self.sink.add("IndexAt", RawValues(vec![]))?;
+                return self.column_event(
+                    array.value,
+                    array_ty,
+                    op,
+                    Some(index.value),
+                    &term.ty,
+                    term.span,
+                );
             }
             TermKind::Extern(name) => {
                 let signature = self.ty(&linked_value_type(&term.ty))?;

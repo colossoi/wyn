@@ -3,7 +3,7 @@ use super::inputs::{bind_inputs, input};
 use super::values::ScalarScope;
 use crate::ast::Span;
 use crate::egglog::extract::{
-    event_number, invalid, Decode, IntermediateStorage, StageExecution, TileGrid, TilePass,
+    event_number, invalid, ArrayBinding, Decode, IntermediateStorage, StageExecution, TileGrid, TilePass,
 };
 use crate::egglog::OptimizeError;
 use crate::flow::ExecutionModel;
@@ -25,7 +25,6 @@ use crate::{BindingRef, EntryId, LookupMap};
 use egglog_engine::TermId;
 use memory::{bytes, BindingAllocator};
 
-mod array_loop;
 mod array_view;
 pub(super) use array_view::product;
 pub(super) use array_view::ArrayView;
@@ -35,7 +34,7 @@ mod extent;
 mod host_repeat;
 mod host_scalar;
 mod iteration;
-pub(super) use iteration::local as emit_private;
+pub(super) use iteration::{local as emit_private, private_value};
 mod memory;
 mod memory_loop;
 use iteration::TraversalLowering;
@@ -55,8 +54,9 @@ fn allocation_count(count: ScalarExpr) -> ScalarExpr {
 
 #[derive(Clone, Copy)]
 enum Destination<'a> {
+    Borrow,
     Row(&'a ArrayView),
-    Block(ValueRef),
+    Block(ValueRef, TermId),
     Scratch,
     Buffer(BindingRef),
     Input(BindingRef),
@@ -69,21 +69,42 @@ enum Destination<'a> {
 struct Target<'a> {
     ty: Type,
     destination: Destination<'a>,
-    aliases: Option<TermId>,
+    output: Option<TermId>,
 }
 impl Target<'_> {
     fn binding(&self) -> Result<BindingRef, OptimizeError> {
         match self.destination {
             Destination::Buffer(binding) | Destination::Input(binding) => Ok(binding),
-            Destination::Scratch
+            Destination::Borrow
+            | Destination::Scratch
             | Destination::Workgroup { .. }
             | Destination::Row(_)
-            | Destination::Block(_) => Err(invalid("external result binding")),
+            | Destination::Block(..) => Err(invalid("external result binding")),
         }
+    }
+
+    fn output_binding<'d>(&self, src: &'d Decode) -> Result<ArrayBinding<'d>, OptimizeError> {
+        let output = self.output.ok_or_else(|| invalid("entry output"))?;
+        src.external_binding(output)
+    }
+
+    fn writer<'d>(
+        &self,
+        src: &'d Decode,
+        op: TermId,
+        site: i64,
+        field: usize,
+    ) -> Result<ArrayBinding<'d>, OptimizeError> {
+        if !types::strip_existentials(&self.ty).is_array() {
+            return src.scalar_binding();
+        }
+        src.field_binding(op, site, field)
     }
 
     fn resolve(
         &self,
+        src: &Decode,
+        plan: ArrayBinding<'_>,
         b: &mut FuncBuilder,
         shape: Shape,
         bindings: &BindingAllocator,
@@ -91,22 +112,25 @@ impl Target<'_> {
     ) -> Result<ArrayView, OptimizeError> {
         let element = self.storage_element();
         let binding = match self.destination {
-            Destination::Row(row) => return Ok(shape.view(row.data)),
-            Destination::Block(data) => {
+            Destination::Borrow => return Err(invalid("allocation for borrowed block")),
+            Destination::Row(row) => return Ok(row.clone()),
+            Destination::Block(data, term) => {
                 let cells = shape.cells(b)?;
-                return Ok(shape.view(b.subview(data, ValueRef::u32(0), cells)?));
+                let data = b.subview(data, ValueRef::u32(0), cells)?;
+                return src.array_binding(term)?.layout.allocate(src, b, data, shape);
             }
             Destination::Workgroup { id, words } => {
-                return Ok(shape.view(b.fixed_scratch(element, id, words)?))
+                let data = b.fixed_scratch(element, id, words)?;
+                return plan.layout.allocate(src, b, data, shape);
             }
             Destination::Buffer(binding) | Destination::Input(binding) => binding,
             Destination::Scratch => bindings.intermediate(&shape, element, contents)?,
         };
         let length = shape.cells(b)?;
-        Ok(ArrayView {
-            initial_contents: contents,
-            ..shape.view(b.storage_view(binding, element, length)?)
-        })
+        let data = b.storage_view(binding, element, length)?;
+        let mut view = plan.layout.allocate(src, b, data, shape)?;
+        view.initial_contents = contents;
+        Ok(view)
     }
 
     fn bind(
@@ -230,7 +254,7 @@ impl<'a> StageBuilder<'a> {
         &mut self,
         lowering: &TraversalLowering,
         roots: &[TermId],
-        axes: &[Vec<ScalarExpr>],
+        axes: &[(TermId, Vec<ScalarExpr>)],
         bindings: &BindingAllocator,
     ) -> Result<ScalarScope<'s>, OptimizeError> {
         let (locals, accesses) = bind_inputs(
@@ -242,14 +266,19 @@ impl<'a> StageBuilder<'a> {
         )?;
         self.accesses = accesses;
         let mut scope = ScalarScope::new(locals);
-        for ((sym, _), axes) in lowering.params.iter().zip(axes) {
+        for ((sym, _), (param, axes)) in lowering.params.iter().zip(axes) {
             if let Some(&data) = scope.locals.get(sym).filter(|_| !axes.is_empty()) {
                 let dimensions = axes
                     .iter()
                     .cloned()
                     .map(|n| bindings.dimension(&mut self.shader, n))
                     .collect::<Result<_, _>>()?;
-                scope.arrays.insert(data, Shape::from_axes(dimensions)?.view(data));
+                let shape = Shape::from_axes(dimensions)?;
+                let layout = lowering.src.external_binding(*param)?.layout;
+                scope.arrays.insert(
+                    data,
+                    layout.allocate(lowering.src, &mut self.shader, data, shape)?,
+                );
             }
         }
         Ok(scope)
@@ -399,11 +428,12 @@ fn shaped_output(
             stride,
         };
     }
-    let Some(aliases) = target.aliases else {
+    let output = target.output.ok_or_else(|| invalid("entry result"))?;
+    let (_, [_, _, _, aliases]) = src.app(output)? else {
         return Err(invalid("entry result aliases"));
     };
     let mut fields = Vec::new();
-    for &alias in src.vector(aliases)? {
+    for &alias in src.vector(*aliases)? {
         let ("SourceField", [ordinal, label, kind]) = src.app(alias)? else {
             return Err(invalid("source result"));
         };
@@ -459,13 +489,13 @@ pub(super) fn lower(
     let (inputs, input_axes): (Vec<EntryInput>, Vec<_>) = src
         .vector(inputs)?
         .iter()
-        .map(|id| input(src, *id))
+        .map(|&id| input(src, id).map(|(param, axes)| (param, (id, axes))))
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .unzip();
     let mut targets = Vec::new();
     for &out in src.vector(outputs)? {
-        let (kind, [ty, set, slot, aliases]) = src.app(out)? else {
+        let (kind, [ty, set, slot, _]) = src.app(out)? else {
             return Err(invalid("storage output"));
         };
         let binding = BindingRef::new(src.u32(*set)?, src.u32(*slot)?);
@@ -476,7 +506,7 @@ pub(super) fn lower(
                 "StorageOutput" => Destination::Buffer(binding),
                 _ => return Err(invalid("entry result backing")),
             },
-            aliases: Some(*aliases),
+            output: Some(out),
         });
     }
     let lowering = TraversalLowering {
@@ -573,6 +603,8 @@ pub(super) fn lower(
                     host_scalar::lower(src, &schedule.events, schedule.result, &params, &inputs)?;
                 let binding = target.binding()?;
                 published = Some(vec![target.resolve(
+                    src,
+                    src.scalar_binding()?,
                     builder,
                     Shape::fixed(1),
                     &bindings,
@@ -616,14 +648,11 @@ pub(super) fn lower(
                 scalars.results.insert((site, 0), value);
                 continue;
             }
-            let op = if src.physical.spaces.contains_key(&event.op)
-                || src.physical.branch_destinations.contains_key(&(event.op, site))
-            {
-                event.op
-            } else {
+            let op = event.op;
+            if !src.physical.writers.contains(&(op, site)) {
                 scalars.bind_event(src, event, builder, |scope, b| scope.event(src, event, b))?;
                 continue;
-            };
+            }
             let returned = returned == Some(event.id);
             if tile.and_then(|recipe| recipe.private_initializer) == Some(site) {
                 let v = emit_private(src, &mut scalars, builder, op, site, event.types)?;
@@ -645,17 +674,24 @@ pub(super) fn lower(
                             .get(&(region, site, field))
                             .ok_or_else(|| invalid("intermediate placement"))?;
                         let destination = match *placement {
-                            IntermediateStorage::Output(i) => targets[i].destination,
+                            IntermediateStorage::Output(i) => {
+                                return Ok(Target {
+                                    ty,
+                                    destination: targets[i].destination,
+                                    output: targets[i].output,
+                                })
+                            }
                             IntermediateStorage::Workgroup { id, words } => {
                                 Destination::Workgroup { id, words }
                             }
+                            IntermediateStorage::Borrow => Destination::Borrow,
                             IntermediateStorage::Scratch => Destination::Scratch,
                             IntermediateStorage::Input(binding) => Destination::Input(binding),
                         };
                         Ok(Target {
                             ty,
                             destination,
-                            aliases: None,
+                            output: None,
                         })
                     })
                     .collect::<Result<Vec<_>, OptimizeError>>()?;
@@ -704,6 +740,7 @@ pub(super) fn lower(
                 &bindings,
                 None,
                 &direct,
+                None,
             )?
         };
         let mut counts: LookupMap<ValueRef, ScalarExpr> = LookupMap::default();

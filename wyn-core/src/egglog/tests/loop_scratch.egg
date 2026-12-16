@@ -43,6 +43,9 @@
           (MaxAxisCapacity (InitialAxisCapacity 0)
                            (MaxAxisCapacity (InitialAxisCapacity 0) (ViewAxisCapacity $ys 0)))))
 (fail (check (InvariantAxis 5 0)))
+(run-schedule (saturate join-edges) (saturate join-words) (saturate join-bindings))
+(check (= (JoinFor 5 0) (JoinArray (ValueHandle) (vec-get $args 0) $pick
+          (vec-of (BoundedExtentArg 0 (LoopCapacity 5 0))))))
 
 ; A slice can shrink on each iteration. Only the capacity is inherited.
 (ViewSliceBuiltin 100)
@@ -95,10 +98,10 @@
 (WitnessMember 10 201 200 1 1)
 (WitnessSelectedOp 201 100)
 (ScheduledDeviceLoop 10 3)
-(run-schedule (saturate (seq row-loop-allocations loop-memory)))
+(run-schedule (saturate (seq row-loop-allocations loop-memory layout-strides)))
 (check (= plan (BaselineLoopFor 10 3)))
 (check (DeviceAllocation 3 $body-a (BlockOf (Result (Ev 1) 0)) (ViewCellsCapacity (vec-get $args 0)))
-       (ResultView 3 (Result (Ev 1) 0) (ViewAt (BlockOf (Result (Ev 1) 0)) (SlotNumber 0) (vec-of (AxisLength (Result (Ev 1) 0) 0)))))
+       (ResultView 3 (Result (Ev 1) 0) (ArrayIn (PoolSlot (BlockOf (Result (Ev 1) 0)) (SlotNumber 0)) (LMAD (I32 0) (vec-of (AxisLength (Result (Ev 1) 0) 0)) (vec-of $unit-stride)))))
 (fail (check (= plan (PhysicalLoopFor 10 3))))
 ; A scatter/update producer with two lanes gets a distinct allocation just like a map.
 (let $scatter (ApplyWrites (LinearWidth (ExplicitWidth (I32 2))) (vec-empty) (vec-empty) $xs
@@ -116,7 +119,7 @@
 (WitnessSelectedOp 301 102)
 (ScheduledDeviceLoop 10 51)
 (run-schedule (saturate (seq value-types array-shapes scalar-planning storage-facts))
-              (saturate copy-back-loops) (saturate (seq row-loop-allocations loop-memory)))
+              (saturate copy-back-loops) (saturate (seq row-loop-allocations loop-memory layout-strides)))
 (check (DeviceAllocation 51 $scatter-body (BlockOf $scattered) cap))
 ; A projection remains the selected region return. Allocation is attached to
 ; the earlier scheduled event, even when no event directly produces that return.
@@ -146,10 +149,10 @@
 (set (RegionActionFor $body-81 $scatter 50 (IntoDestination)) (AllocateBuffer (vec-of $t)))
 (ScheduledDeviceLoop 10 81)
 (InvariantAxes 81 1)
-(run-schedule (saturate value-types) (saturate storage-facts) (saturate (seq row-loop-allocations loop-memory)))
+(run-schedule (saturate value-types) (saturate storage-facts) (saturate (seq row-loop-allocations loop-memory layout-strides)))
 (check (= plan (BaselineLoopFor 10 80))
-       (ResultView 80 $first (ViewAt (BlockOf $scattered) (SlotNumber 0) live)))
-(check (ResultView 81 $second (ViewAt (BlockOf $xs) (SlotNumber 0) live)))
+       (ResultView 80 $first (ArrayIn (PoolSlot (BlockOf $scattered) (SlotNumber 0)) (LMAD (I32 0) live pitches))))
+(check (ResultView 81 $second (ArrayIn (PoolSlot (BlockOf $xs) (SlotNumber 0)) (LMAD (I32 0) live pitches))))
 (fail (check (= plan (BaselineLoopFor 10 81))))
 ; Mutate one premise at a time, using the same body and array result.
 (let $src (vec-get $args 0))
@@ -161,37 +164,37 @@
 (ScheduledDeviceLoop 10 60)
 (MemoryBackedge 60 $body-a $xs (BlockOf $xs) $src $result 1)
 (MemoryBackedge 60 $body-a $ys (BlockOf $xs) $src $result 1)
-(ResultView 60 $result (ViewAt $block (SlotNumber 0) $dims))
+(ResultView 60 $result (ArrayIn (PoolSlot $block (SlotNumber 0)) (LMAD (I32 0) $dims (vec-of $unit-stride))))
 (DeviceAllocation 60 $body-a $block $capacity)
 (InvariantAxes 60 1)
 ; size
 (ScheduledDeviceLoop 10 61)
 (MemoryBackedge 61 $body-a $xs (BlockOf $xs) $src $result 1)
-(ResultView 61 $result (ViewAt $block (SlotNumber 0) $dims))
+(ResultView 61 $result (ArrayIn (PoolSlot $block (SlotNumber 0)) (LMAD (I32 0) $dims (vec-of $unit-stride))))
 (DeviceAllocation 61 $body-a $block (ViewCellsCapacity $result))
 (InvariantAxes 61 1)
 ; layout
 (ScheduledDeviceLoop 10 62)
 (MemoryBackedge 62 $body-a $xs (BlockOf $xs) $src $result 1)
-(ResultView 62 $result (ViewAt $block (AxisLength $xs 0) $dims))
+(ResultView 62 $result (ArrayIn (PoolSlot $block (AxisLength $xs 0)) (LMAD (I32 0) $dims (vec-of $unit-stride))))
 (DeviceAllocation 62 $body-a $block $capacity)
 (InvariantAxes 62 1)
 ; forwarded
 (ScheduledDeviceLoop 10 63)
 (MemoryBackedge 63 $body-a $xs (BlockOf $xs) $src $result 1)
-(ResultView 63 $result (ViewAt (BlockOf $xs) (SlotNumber 0) $dims))
+(ResultView 63 $result (ArrayIn (PoolSlot (BlockOf $xs) (SlotNumber 0)) (LMAD (I32 0) $dims (vec-of $unit-stride))))
 (DeviceAllocation 63 $body-a $block $capacity)
 (InvariantAxes 63 1)
 ; owner
 (ScheduledDeviceLoop 10 64)
 (MemoryBackedge 64 $body-a $xs (BlockOf $xs) $src $result 1)
-(ResultView 64 $result (ViewAt $block (SlotNumber 0) $dims))
+(ResultView 64 $result (ArrayIn (PoolSlot $block (SlotNumber 0)) (LMAD (I32 0) $dims (vec-of $unit-stride))))
 (DeviceAllocation 64 $scatter-body $block $capacity)
 (InvariantAxes 64 1)
 ; variant extent
 (ScheduledDeviceLoop 10 65)
 (MemoryBackedge 65 $body-a $xs (BlockOf $xs) $src $result 1)
-(ResultView 65 $result (ViewAt $block (SlotNumber 0) $dims))
+(ResultView 65 $result (ArrayIn (PoolSlot $block (SlotNumber 0)) (LMAD (I32 0) $dims (vec-of $unit-stride))))
 (DeviceAllocation 65 $body-a $block $capacity)
 ; A selected allocation may reserve eight cells for a zero-length result.
 (let $empty (Result (Ev 72) 0))
@@ -205,8 +208,8 @@
 (AssignedBlock $empty-body $empty (BlockOf $empty))
 (AllocatedAt $empty-body (BlockOf $empty) 72 (FillDestination 0))
 (set (CopyCapacity 73 (FillDestination 0)) (CapacityProduct (vec-of (I32 8))))
-(run-schedule (saturate value-types) (saturate storage-facts) (saturate (seq row-loop-allocations loop-memory)))
-(check (ResultView 73 $empty (ViewAt blk (SlotNumber 0) (vec-of (AxisLength $empty 0))))
+(run-schedule (saturate value-types) (saturate storage-facts) (saturate (seq row-loop-allocations loop-memory layout-strides)))
+(check (ResultView 73 $empty (ArrayIn (PoolSlot blk (SlotNumber 0)) (LMAD (I32 0) (vec-of (AxisLength $empty 0)) (vec-of $unit-stride))))
        (= (I32 0) (ArrayDimension $empty 0))
        (DeviceAllocation 73 $empty-body blk (CapacityProduct (vec-of (I32 8)))))
 ; A second parameter viewing the same incoming slot prevents its exchange.
@@ -221,15 +224,15 @@
           (set-insert views (BindView $ys spare)) writers copies commits))) :ruleset row-loop-allocations)
 ; A different body capacity cannot exchange places with the incoming allocation.
 (rule ((= $row-plan (MemoryLoop tree pools entry merges views writers copies commits))
-       (= alloc (BlockArray (BodyBlock arena spare) leaf 1 cap bounds)) (set-contains pools alloc))
+       (= alloc (Alloc (PoolSlot arena spare) (Device) (SlotCapacity leaf 1 cap bounds))) (set-contains pools alloc))
       ((set (BaselineLoopFor 13 3) (MemoryLoop tree
-          (set-insert (set-remove pools alloc) (BlockArray (BodyBlock arena spare) leaf 1 (I32 97) bounds))
+          (set-insert (set-remove pools alloc) (Alloc (PoolSlot arena spare) (Device) (SlotCapacity leaf 1 (I32 97) bounds)))
           entry merges views writers copies commits))) :ruleset row-loop-allocations)
 ; A changed shape needs matching scalar backedges for every affected dimension.
 (rule ((= $row-plan (MemoryLoop tree pools entry merges views writers copies commits))
-       (= commits (set-of (CopyView (ViewAt arena spare live-axes) (ViewAt arena current live-axes)))))
+       (= commits (set-of (CopyView (ArrayIn (PoolSlot arena spare) (LMAD (I32 0) live-axes pitches)) (ArrayIn (PoolSlot arena current) (LMAD (I32 0) live-axes pitches))))))
       ((set (BaselineLoopFor 14 3) (MemoryLoop tree pools entry merges views writers copies
-          (set-of (CopyView (ViewAt arena spare (vec-of (I32 7))) (ViewAt arena current (vec-of (I32 7))))))))
+          (set-of (CopyView (ArrayIn (PoolSlot arena spare) (LMAD (I32 0) (vec-of (I32 7)) (vec-of $unit-stride))) (ArrayIn (PoolSlot arena current) (LMAD (I32 0) (vec-of (I32 7)) (vec-of $unit-stride))))))))
       :ruleset row-loop-allocations)
 (run row-loop-allocations 1)
 (run-schedule inspect-loop-views (saturate double-buffer) (saturate pack-hoisted-blocks) apply-double-buffer)

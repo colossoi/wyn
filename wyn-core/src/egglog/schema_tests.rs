@@ -487,12 +487,12 @@ fn row_loop_storage_is_selected_before_ssa() {
             None,
             r#"
         (check (ScheduledDeviceLoop root n) (MemoryBackedge n body p incoming seed back rank)
-               (DeviceAllocation n body block cap) (ResultView n back (ViewAt block (SlotNumber 0) dims)))
+               (DeviceAllocation n body block cap) (ResultView n back (ArrayIn (PoolSlot block (SlotNumber 0)) (LMAD (I32 0) dims pitches))))
         (check (ArrayField n p seed forwarded out arena) (ArrayField n forwarded s b o arena)
-               (ResultView n forwarded (ViewAt arena (BlockOf forwarded) dims)))
+               (ResultView n forwarded (ArrayIn (PoolSlot arena (BlockOf forwarded)) (LMAD (I32 0) dims pitches))))
         (check (ArrayField n a seed0 back out0 arena) (ArrayField n b seed1 back out1 arena) (!= a b)
                (= back (Result (Ev w) 0)) (= offset (ReturnedBlock n back))
-               (ResultView n back (ViewAt arena offset dims)))
+               (ResultView n back (ArrayIn (PoolSlot arena offset) (LMAD (I32 0) dims pitches))))
     "#,
         )
         .unwrap();
@@ -534,40 +534,40 @@ fn row_loop_storage_is_selected_before_ssa() {
                (= 2 (set-length before)) (= after (set-empty)))
         (check (SelectedEntryResult "grow_row" root rv outs)
                (= plan (BaselineLoopFor root n)) (= plan (PhysicalLoopFor root n))
-               (= plan (MemoryLoop p pools entry merges views (set-of (WriteBlock w arena spare)) copies
-                                   (set-of (CopyView (ResultDescriptor back) (ViewAt arena current axes)))))
+               (= plan (MemoryLoop p pools entry merges views (set-of (WriteBlock w (ArrayIn (PoolSlot arena spare) (LMAD (I32 0) lengths pitches)))) copies
+                                   (set-of (CopyView (ArrayIn (BlockOf back) (LMAD (I32 0) lengths pitches)) (ArrayIn (PoolSlot arena current) (LMAD (I32 0) axes pitches))))))
                (MemoryBackedge n body p current seed back 1)
                (set-contains merges (Merge (AxisLength p 0) (AxisLength seed 0) (AxisLength back 0))))
         (check (SelectedEntryResult "read_after_writer" root rv outs)
                (= (MemoryLoop tree original entry fixed views writers copies before) (BaselineLoopFor root n))
                (= (MemoryLoop tree pools entry merges views writers copies after) (PhysicalLoopFor root n))
                (= 2 (set-length before)) (= after (set-empty)) (= 1 (set-length copies))
-               (set-contains original (BlockArray arena leaf 2 stride bounds))
-               (set-contains original (BlockArray (BodyBlock arena spare) leaf 1 stride bounds))
-               (= pools (set-of (BlockArray arena leaf 4 stride bounds)))
+               (set-contains original (Alloc arena (Device) (SlotCapacity leaf 2 stride bounds)))
+               (set-contains original (Alloc (PoolSlot arena spare) (Device) (SlotCapacity leaf 1 stride bounds)))
+               (= pools (set-of (Alloc arena (Device) (SlotCapacity leaf 4 stride bounds))))
                (MergeParameter n (vec-of 1) seed p back out) (= cur (BlockOf p))
                (set-contains fixed (Merge cur init cur)) (set-contains merges (Merge cur init spare))
                (set-contains merges (Merge spare other cur)))
         (check (= (MemoryLoop tree alloc entry merges views writers copies commits) (PhysicalLoopFor root s))
                (= 2 (set-length entry)) (= 0 (set-length writers)))
         (check (= (MemoryLoop tree pools entry merges views writers copies commits) (PhysicalLoopFor root s))
-               (set-contains pools (BlockArray arena leaf 6 stride axes))
+               (set-contains pools (Alloc arena (Device) (SlotCapacity leaf 6 stride axes)))
                (= 2 (set-length writers)) (= 1 (set-length copies))
                (MergeParameter s (vec-of 0) seed0 p0 result out0)
                (MergeParameter s (vec-of 2) seed2 p2 result out2))
         (check (= (MemoryLoop tree pools entry merges views writers copies commits) (PhysicalLoopFor root s))
                (= 1 (set-length writers))
-               (set-contains copies (CopyView (ViewAt arena (ChooseWord cond l r) dims) dest)))
+               (set-contains copies (CopyView (ArrayIn (PoolSlot arena (ChooseWord cond l r)) (LMAD (I32 0) dims pitches)) dest)))
         (check (= (MemoryLoop p pools entry merges views (set-of (WriteInto w dest)) copies commits) (PhysicalLoopFor root n)) (MemoryBackedge n body p incoming seed back rank)
                (= back (Result (Ev slice) 0)) (FullSliceSite slice) (!= slice w))
         (check (= (MemoryLoop p pools entry merges views (set-of (WriteInto w dest)) copies commits) (PhysicalLoopFor root n)) (AllocatedAt reg block w action)
                (= rid (LoopRegionId reg)) (WitnessMember rid m id 1 w) (WitnessSelectedOp m (OperationId (Choose yes no))))
         (check (= (MemoryLoop p pools entry merges views (set-of (WriteInto w dest)) copies commits) (PhysicalLoopFor root n)) (ScheduledDeviceLoop root n)
-               (= commits (set-empty)) (= pools (set-of (BlockArray arena leaf 2 stride axes))) (= dest (ViewAt arena spare axes))
-               (= entry (set-of (CopyInto seed (ViewAt arena (SlotNumber 0) axes))))
+               (= commits (set-empty)) (= pools (set-of (Alloc arena (Device) (SlotCapacity leaf 2 stride axes)))) (= dest (ArrayIn (PoolSlot arena spare) (LMAD (I32 0) axes pitches)))
+               (= entry (set-of (CopyInto seed (ArrayIn (PoolSlot arena (SlotNumber 0)) (LMAD (I32 0) axes pitches)))))
                (= merges (set-of (Merge incoming (SlotNumber 0) spare) (Merge spare (SlotNumber 1) incoming)))
                (MemoryBackedge n body p incoming seed back rank) (DeviceAllocation n body block capacity)
-               (ResultView n back (ViewAt block (SlotNumber 0) dims)))
+               (ResultView n back (ArrayIn (PoolSlot block (SlotNumber 0)) (LMAD (I32 0) dims pitches))))
     "#,
         )
         .unwrap();
@@ -586,6 +586,161 @@ fn loop_scratch_requires_a_bounded_writer_even_with_equal_result_dimensions() {
 #[test]
 fn allocations_bound_device_choices_and_split_publications() {
     check_publication_facts(include_str!("tests/allocation_axes.egg"));
+}
+
+#[test]
+fn update_of_a_branch_slice_uses_the_bound_and_the_live_length() {
+    let mut program = schedule_fixture(include_str!(
+        "../../../tests/compiler/cases/runtime_array_branches_updated_slice.wyn"
+    ));
+    super::phases::plan_baseline_storage(&mut program).unwrap();
+    program
+        .graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (= ev (Eval id (ApplyWrites w xs steps dest act) args ts certs))
+               (ViewOp dest op base) (RowChoice base c a b)
+               (= host (HostAxisBound base 0))
+               (= host (HostAxisBound dest 0))
+               (= (LiveWithBounds (vec-of host)) (AllocationShape dest)))
+    "#,
+        )
+        .unwrap();
+}
+
+#[test]
+fn branch_uses_the_destination_layout_after_copying_a_strided_arm() {
+    let mut program = schedule_fixture(
+        "entry probe(p: bool, x:i32) i32 =
+         let m = if p then transpose([[x,2,3],[4,5,6]]) else [[x,2],[3,4],[5,6]] in m[1][1]",
+    );
+    super::phases::plan_baseline_storage(&mut program).unwrap();
+    program
+        .graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (JoinEdges s 0 a b 2) (LayoutSource a (Permute axes) source)
+               (BranchStorage op s 0 dst false)
+               (= (CommonLayout s 0) (RowMajor (FreshAxes 2))))
+    "#,
+        )
+        .unwrap();
+}
+
+#[test]
+fn reshape_preserves_offset_and_nonunit_stride_or_materializes() {
+    check_publication_facts(
+        r#"
+        (let $a (Param (Sym 1) (TypeRef 0)))
+        (let $b (Param (Sym 2) (TypeRef 0)))
+        (let $x (Result (Ev 3) 0))
+        (let $y (Result (Ev 4) 0))
+        (let $n (AxisLength $a 0))
+        (let $m (AxisLength $a 1))
+        (let $step (IntLit (TyU32) "3"))
+        (let $start (IntLit (TyU32) "7"))
+        (let $ns (vec-of $n $m))
+        (let $out (vec-of (BoundedExtent (Mul (TyU32) $n $m) (CapacityProduct $ns))))
+        (set (BindingOf $a) (ArrayIn (BlockOf $a)
+            (LMAD $start $ns (vec-of (Mul (TyU32) $m $step) $step))))
+        (set (BindingOf $b) (ArrayIn (BlockOf $b)
+            (LMAD $start $ns (vec-of (Mul (TyU32) $m $zero-stride) $zero-stride))))
+        (LayoutSource $x (Collapse 2) $a)
+        (LayoutSource $y (Collapse 2) $b)
+        (run-schedule (saturate (seq layout-views layout-strides)))
+        (check (= (BindingOf $x) (ArrayIn (BlockOf $a) (LMAD $start $out (vec-of $step)))))
+        (fail (check (= src (CopyTo 3 (BlockOf $x)))))
+        (check (= (BindingOf $y) (ArrayIn (BlockOf $y) (LMAD (I32 0) $out (vec-of $unit-stride))))
+               (Declared (Alloc (BlockOf $y) (Device) (ViewCellsCapacity $b)))
+               (= (CopyTo 4 (BlockOf $y)) (CopyInto $b dst)))
+    "#,
+    );
+}
+
+#[test]
+fn reshape_of_a_permutation_can_fill_the_entry_output() {
+    let scheduled = schedule_fixture(
+        "entry f(xs:[][3]i32) []i32 = flatten(transpose(xs))
+         entry pair(xs:[][3]i32) (i32,[]i32) = (1,flatten(transpose(xs)))
+         entry plain(xs:[][3]i32) []i32 = flatten(xs)
+         entry restored(xs:[][3]i32) [][3]i32 = transpose(transpose(xs))
+         entry restored_update(xs:[]i32) []i32 = map(|x|
+            let a = [[x,2,3],[4,5,6]] in
+            let b = transpose(transpose(a)) with [1]=[x,7,8] in b[1][0], xs)
+         entry twice(xs:[][3]i32) []i32 = flatten(transpose(transpose(xs)))
+         entry nested(xs:[][2][3]i32) [][6]i32 = map(|tile| flatten(transpose(tile)),xs)
+         entry used(xs:[][3]i32) []i32 = map(|x|2*x,flatten(transpose(xs)))
+         entry undo(xs:[][3]i32) []i32 = map(|x|2*x,flatten(transpose(transpose(xs))))
+         entry fixed(xs:[2][3]i32) [6]i32 = flatten(transpose(xs))
+         entry update(xs:[][3]i32) []i32 = let col = transpose(xs)[1] in col with [1]=10
+         entry column(xs:[][3]i32) []i32 = transpose(xs)[1]
+         entry slice(xs:[][3]i32) []i32 = flatten(transpose(xs)[1..3])
+         entry both(xs:[][3]i32) ([3][]i32,[]i32) =
+            let ys = transpose(xs) in (ys,map(|i| i+1,flatten(transpose(ys))))
+         def columns(tile:[2][3]i32) [6]i32 = flatten(transpose(tile))
+         entry mixed(xs:[][2][3]i32, ys:[2][2][3]i32) ([][6]i32,[2][6]i32) =
+            (map(columns,xs),map(columns,ys))",
+    );
+    let mut program = super::phases::prepare_interfaces(scheduled).unwrap();
+    program
+        .graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (LayoutSource result (Collapse 2) view)
+               (LayoutSource view (Permute axes) input)
+               (= (I32 3) (ArrayDimension view 0))
+               (= n (ArrayDimension input 0)) (= n (ArrayDimension view 1))
+               (= (Mul (TyI32) (I32 3) n) (ArrayDimension result 0)))
+        (check (SelectedEntryOutput "f" r 0 (Result (Ev site) 0) t)
+               (WitnessReturnedWriter r id) (WitnessMember r m id 1 site)
+               (LayoutSource (Result (Ev site) 0) (Collapse 2) (Result (Ev p) 0))
+               (WitnessBorrow r p)
+               (= block (BlockOf (Result (Ev site) 0))) (= (CopyInto (Result (Ev p) 0) dst) (CopyTo site block))
+               (Declared (Alloc block (Device) (ViewCellsCapacity (Result (Ev p) 0))))
+               (= (ArrayIn block (LMAD (I32 0) dims (vec-of $unit-stride))) (ArrayBindingFor op site 0))
+               (= 0 (OutputSlotFor r site 0)))
+        (check (SelectedEntryOutput "pair" r 1 (Result (Ev site) 0) t)
+               (WitnessOutputPlacement r site 0 1))
+        (check (EntryAlias "plain" 0 set slot))
+        (check (EntryViewsOnly "plain"))
+        (check (EntryViewsOnly "twice"))
+        (check (EntryViewsOnly "restored"))
+        (check (= (ReplacePrivate (CopyInto (Result (Ev v) 0) dst) index item) (PrivateInitFor s))
+               (= a (IdentityView v))
+               (= (BindingOf a) (BindingOf (Result (Ev v) 0)))
+               (= dst (ArrayIn block layout)) (Declared (Alloc block (Private) cap)))
+        (fail (check (Declared (Alloc block (Private) cap)) (Declared (Alloc block (Device) size))))
+        (check (LayoutSource (Result (Ev n) 0) (Permute axes) a)
+               (= (ArrayIn (BlockOf a) (LMAD (I32 0) (vec-of (AxisLength a 1) (AxisLength a 0))
+                    (vec-of $unit-stride (Mul (TyU32) (AxisLength a 1) $unit-stride)))) (ArrayBindingFor op n 0)))
+        (check (SelectedEntryResult "used" r v outs)
+               (= (CopyInto a dst) (CopyTo s (BlockOf (Result (Ev s) 0)))) (WitnessBuffer r s 0))
+        (check (SelectedEntryResult "undo" r v outs)
+               (= (ArrayIn (BlockOf a) (LMAD (I32 0) ns (vec-of $unit-stride))) (ArrayBindingFor op s 0)) (WitnessBorrow r s))
+        (check (SelectedEntryResult "fixed" r v outs) (WitnessBorrow r s))
+        (check (SelectedEntryOutput "update" r 0 (Result (Ev s) 0) t)
+               (WitnessMember r m id 1 s)
+               (WitnessSelectedOp m (OperationId (ApplyWrites w xs steps col act)))
+               (ViewOp col (IndexAt) a)
+               (= (ArrayIn (BlockOf base) (LMAD off ns ss)) (BindingOf col)))
+        (check (SelectedEntryOutput "column" r 0 (Result (Ev s) 0) t)
+               (= (ArrayIn (BlockOf a) (LMAD (Add (TyU32) zero (Mul (TyU32) (ScalarCast (TyU32) (I32 1)) $unit-stride))
+                    (vec-of (AxisLength a 0)) (vec-of (Mul (TyU32) (AxisLength a 1) $unit-stride)))) (ArrayBindingFor (IndexAt) s 0)))
+        (check (SelectedEntryOutput "slice" r 0 (Result (Ev s) 0) t)
+               (= (CopyInto (Result (Ev n) 0) dst) (CopyTo s (BlockOf (Result (Ev s) 0))))
+               (= (ArrayIn (BlockOf a) (LMAD (Add (TyU32) zero delta) dims strides)) (ArrayBindingFor sub n 0)))
+        (check (SelectedEntryOutput "both" r 0 (Result (Ev s) 0) t)
+               (WitnessBorrow r s) (= (ArrayIn (BlockOf a) (LMAD (I32 0) ns ss)) (ArrayBindingFor op s 0)))
+        (check (= 2 (set-length (ArrayUses a)))
+               (LayoutSource (Result (Ev n) 0) (Permute axes) a)
+               (= (ArrayIn (BlockOf a) (LMAD (I32 0) ns ss)) (ArrayBindingFor op n 0))
+               (= (BorrowArray) (RegionActionFor r (ChangeLayout (Permute axes)) n (IntoDestination))))
+    "#,
+        )
+        .unwrap();
 }
 
 #[test]
@@ -610,6 +765,27 @@ fn allocation_bounds_require_both_loop_invariants() {
             "#,
         )
         .unwrap();
+}
+
+#[test]
+fn private_loop_fields_and_accumulators_share_the_copy_plan() {
+    check_publication_facts(concat!(
+        include_str!("tests/merge_parameters.egg"),
+        r#"
+        (let $owned (TypeRef 10))
+        (set (FixedValueStorage $arr) $owned)
+        (let $f (Var (Sym 12) (TypeRef 11)))
+        (ShapeCallbackBody $f (vec-of (Bind (Sym 11) $arr)) $body)
+        (let $step (CarryStep (FullDomain) $b $f (vec-empty) (IndexedElement 0)))
+        (FixedCarryField 4 (vec-of 0 0) 3)
+        (FixedCarryField 2 (vec-of 1) 3)
+        (RangeLoop 2 (vec-of 1))
+        (run-schedule range-shapes (saturate private-layouts) (saturate private-bounds))
+        (check (= (LoopFieldLayout 4 (vec-of 0 0)) (CopyAs $owned))
+               (= (AccumulatorStorage $step) (CopyAs $owned))
+               (= (LoopFieldLayout 2 (vec-of 1)) (SeedStorage)))
+        "#,
+    ));
 }
 
 #[test]
