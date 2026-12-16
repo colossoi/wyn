@@ -116,9 +116,8 @@
 ; Only a draw that counts a producer's elements needs its logical length.
 (relation DrawOutputLength (String i64))
 (datatype StageInterface (StageDef String i64 i64 Parameters ShaderOutputs))
-(datatype SourceSlot (SourceField i64 String String))
-(sort SourceSlots (Vec SourceSlot))
-(datatype StorageResult (StorageOutput Type i64 i64 SourceSlots) (InputBackedOutput Type i64 i64 SourceSlots))
+; The last operand indexes source result metadata, independent of the storage type.
+(datatype StorageResult (StorageOutput Type i64 i64 i64) (InputBackedOutput Type i64 i64 i64))
 (sort StorageResults (Vec StorageResult))
 (function InputAxis (SymbolId i64) Expr :no-merge)
 (datatype Body (KernelBody String Parameters StorageResults Region) (EmptyBody)

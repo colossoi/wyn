@@ -46,7 +46,7 @@ pub(crate) struct OutputResult {
     pub layout: host::ResultLayout,
     pub element_axes: usize,
     pub shape: host::ResultShape,
-    pub aliases: Vec<(usize, String, host::ResultKind)>,
+    pub aliases: Vec<super::SourceResult>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

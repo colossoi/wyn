@@ -76,9 +76,7 @@ impl<'a> ScalarScope<'a> {
         if let Some(view) = self.arrays.get(&value) {
             views.push(view.clone());
         } else if let Some(fields) = src.physical.returned_fields.get(&term) {
-            let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), types) =
-                b.func().value_ref_type(value)
-            else {
+            let Type::Constructed(TypeName::Tuple(_), types) = b.func().value_ref_type(value) else {
                 return Err(invalid("product return type"));
             };
             for (&i, &field) in fields {
@@ -738,7 +736,7 @@ fn emit_scalar(
             let ty = src.ty(*ty)?;
             let field = if matches!(
                 builder.func().value_ref_type(base),
-                Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _)
+                Type::Constructed(TypeName::Tuple(_), _)
             ) {
                 builder.field(base, index as usize)?
             } else {
@@ -872,7 +870,7 @@ fn emit_scalar(
         ("Tuple", [ty, fields]) => {
             let operands: Vec<_> = scope.operands(src, *fields, builder)?;
             let mut ty = types::strip_existentials(&src.ty(*ty)?).clone();
-            if let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) = &mut ty {
+            if let Type::Constructed(TypeName::Tuple(_), fields) = &mut ty {
                 *fields = operands.iter().map(|v| builder.func().value_ref_type(*v)).collect();
             }
             (

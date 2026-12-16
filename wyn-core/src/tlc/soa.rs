@@ -38,14 +38,21 @@ pub type SoacsAnfNormalized =
 /// Recursively rewrite types so that `Array[Tuple(n)(T1..Tn), v, s]`
 /// becomes `Tuple(n)(Array[soa(T1), v, s], …, Array[soa(Tn), v, s])`.
 ///
-/// Other types are rewritten recursively but their top-level structure is preserved.
+/// Field access is positional by now. Keep names in entry declarations only.
 pub fn soa_type(ty: &Type<TypeName>) -> Type<TypeName> {
     match ty {
         // Entry-backed arrays retain their declared AoS representation. A
         // single storage resource cannot be rewritten into a tuple of arrays
         // without also changing its ABI into multiple buffers. Generated and
         // function-local composite arrays remain eligible for SoA.
-        _ if is_storage_backed_array(ty) => ty.clone(),
+        _ if is_storage_backed_array(ty) => {
+            let mut storage = ty.clone();
+            types::normalize_shader_type(&mut storage);
+            storage
+        }
+        Type::Constructed(TypeName::Record(_), fields) => {
+            types::tuple(fields.iter().map(soa_type).collect())
+        }
         _ if ty.is_array() => {
             let Some(tensor) = ty.as_tensor() else {
                 return ty.clone();

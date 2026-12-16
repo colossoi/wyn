@@ -29,6 +29,14 @@ fn tuple_ty(args: Vec<Type<TypeName>>) -> Type<TypeName> {
 }
 
 #[test]
+fn record_columns_follow_declared_positions() {
+    let record = types::record(vec![("z".into(), i32_ty()), ("a".into(), f32_ty())]);
+    let tuple = tuple_ty(vec![i32_ty(), f32_ty()]);
+    assert_eq!(soa_type(&record), tuple);
+    assert_eq!(soa_type(&array_ty(record, 4)), soa_type(&array_ty(tuple, 4)));
+}
+
+#[test]
 fn test_soa_type_scalar() {
     assert_eq!(soa_type(&i32_ty()), i32_ty());
     assert_eq!(soa_type(&f32_ty()), f32_ty());

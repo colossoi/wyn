@@ -47,6 +47,7 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
                     &src,
                     name,
                     src.text(*owner)?,
+                    &program.metadata.outputs,
                     *inputs,
                     *src.physical
                         .compute_outputs
@@ -61,7 +62,7 @@ pub fn to_ssa(program: Program<HostPrepared>, target: CodegenTarget) -> Result<E
             (stage @ ("VertexBody" | "FragmentBody"), [interface, expr]) => {
                 graphics.push(graphics::lower(
                     &src,
-                    &program.draws,
+                    &program.metadata,
                     name,
                     stage,
                     *interface,

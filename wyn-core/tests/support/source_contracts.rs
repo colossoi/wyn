@@ -529,6 +529,24 @@ mod source_host {
         assert_eq!(module.entry_points.len(), 1);
     }
     #[test]
+    fn record_array_keeps_declared_names_and_offsets() {
+        let output = pipeline("entry rows(xs: []i32) []{z:i32, a:i32} = map(|x| {z=x, a=x+1}, xs)");
+        crate::validate(naga::front::wgsl::parse_str(&output.wgsl).unwrap());
+        let host::ResultLayout::Array {
+            element, stride: 8, ..
+        } = &output.program.interface.source_results[0].layout
+        else {
+            panic!("array of two-field rows");
+        };
+        let host::ResultLayout::Record { fields, .. } = element.as_ref() else {
+            panic!("record expected, got {element:?}");
+        };
+        assert_eq!(
+            fields.iter().map(|f| (f.name.as_str(), f.offset)).collect::<Vec<_>>(),
+            [("z", 0), ("a", 4)]
+        );
+    }
+    #[test]
     fn filter_post_map_record_outputs_reach_wgsl() {
         let output = pipeline(include_str!("../../../testfiles/rust_host_filter_post.wyn"));
         crate::validate(naga::front::wgsl::parse_str(&output.wgsl).unwrap());

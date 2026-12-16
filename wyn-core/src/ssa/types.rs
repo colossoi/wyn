@@ -569,31 +569,10 @@ pub struct Program<Tag, GlobalContext> {
 
 impl<Tag, GlobalContext> Program<Tag, GlobalContext> {
     pub(crate) fn from_parts(
-        mut functions: Vec<Function>,
-        mut entry_points: Vec<EntryPoint>,
+        functions: Vec<Function>,
+        entry_points: Vec<EntryPoint>,
         global_context: GlobalContext,
     ) -> Self {
-        for body in
-            functions.iter_mut().map(|f| &mut f.body).chain(entry_points.iter_mut().map(|e| &mut e.body))
-        {
-            for ty in std::iter::once(&mut body.return_ty)
-                .chain(body.inner.values.values_mut().map(|v| &mut v.ty))
-                .chain(body.places.values_mut().map(|p| &mut p.elem_ty))
-            {
-                normalize_type(ty);
-            }
-        }
-        for entry in &mut entry_points {
-            for ty in entry
-                .inputs
-                .iter_mut()
-                .map(|i| &mut i.ty)
-                .chain(entry.outputs.iter_mut().map(|o| &mut o.ty))
-                .chain(entry.storage_bindings.iter_mut().map(|s| &mut s.elem_ty))
-            {
-                normalize_type(ty);
-            }
-        }
         Self {
             functions,
             entry_points,
@@ -616,26 +595,29 @@ impl<Tag, GlobalContext> Program<Tag, GlobalContext> {
     }
 }
 
-/// Shader layout is positional; source names survive only in the published host ABI.
-fn normalize_type(ty: &mut Type<TypeName>) {
-    if let Type::Constructed(TypeName::Existential(_), args) = ty {
-        if args.len() == 1 {
-            *ty = args.remove(0);
-            return normalize_type(ty);
-        }
-    }
-    if let Type::Constructed(name, args) = ty {
-        if matches!(name, TypeName::Record(_)) {
-            *name = TypeName::Tuple(args.len());
-        }
-        for arg in args {
-            normalize_type(arg);
-        }
-    }
-}
-
 impl Program<stage::BareTag, ()> {
-    pub fn bare(functions: Vec<Function>, entry_points: Vec<EntryPoint>) -> Self {
+    pub fn bare(mut functions: Vec<Function>, mut entry_points: Vec<EntryPoint>) -> Self {
+        for body in
+            functions.iter_mut().map(|f| &mut f.body).chain(entry_points.iter_mut().map(|e| &mut e.body))
+        {
+            for ty in std::iter::once(&mut body.return_ty)
+                .chain(body.inner.values.values_mut().map(|v| &mut v.ty))
+                .chain(body.places.values_mut().map(|p| &mut p.elem_ty))
+            {
+                crate::types::normalize_shader_type(ty);
+            }
+        }
+        for entry in &mut entry_points {
+            for ty in entry
+                .inputs
+                .iter_mut()
+                .map(|i| &mut i.ty)
+                .chain(entry.outputs.iter_mut().map(|o| &mut o.ty))
+                .chain(entry.storage_bindings.iter_mut().map(|s| &mut s.elem_ty))
+            {
+                crate::types::normalize_shader_type(ty);
+            }
+        }
         Self::from_parts(functions, entry_points, ())
     }
 }

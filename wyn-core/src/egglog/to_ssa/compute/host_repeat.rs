@@ -264,7 +264,6 @@ pub(super) fn lower(
         let buffer = buffer(&stages.values, value)?;
         joins.push((target.binding()?.into(), buffer.source()));
         outputs.push(shaped_output(
-            src,
             target,
             vec![buffer.length.clone()],
             None,

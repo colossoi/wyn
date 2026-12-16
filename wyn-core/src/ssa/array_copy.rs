@@ -275,7 +275,7 @@ fn copy_place(
         );
         return end;
     }
-    if let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) = ty {
+    if let Type::Constructed(TypeName::Tuple(_), fields) = ty {
         for (i, field) in fields.iter().enumerate() {
             let index = ValueRef::Const(ConstantValue::U32(i as u32));
             let source = child(body, block, source, index, field);

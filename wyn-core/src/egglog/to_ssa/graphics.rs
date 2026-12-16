@@ -3,7 +3,7 @@ use super::inputs::{bind_inputs, input};
 use super::values::ScalarScope;
 use crate::ast::Span;
 use crate::egglog::extract::{invalid, Decode};
-use crate::egglog::{GraphicsDraws, OptimizeError};
+use crate::egglog::{EntryMetadata, OptimizeError};
 use crate::flow::ExecutionModel;
 use crate::host::{DrawBufferRef, GraphicsInvocation};
 use crate::interface::publish::{output_buffer_name, EntryOutput, EntryPoint, ModulePublisher, OutputHost};
@@ -24,7 +24,7 @@ pub(super) struct GraphicsStage {
 
 pub(super) fn lower(
     src: &Decode<'_>,
-    draws: &GraphicsDraws,
+    metadata: &EntryMetadata,
     name: &str,
     kind: &str,
     interface: TermId,
@@ -34,7 +34,7 @@ pub(super) fn lower(
     let ("StageDef", [owner, ordinal, draw, inputs, outputs]) = src.app(interface)? else {
         return Err(invalid("stage interface"));
     };
-    let stage = draws.invocations.get(src.usize(*draw)?).ok_or_else(|| invalid("draw invocation"))?;
+    let stage = metadata.invocations.get(src.usize(*draw)?).ok_or_else(|| invalid("draw invocation"))?;
     let invocation = GraphicsInvocation {
         topology: stage.topology,
         raster_state: stage.raster_state,
@@ -42,7 +42,7 @@ pub(super) fn lower(
         draw: stage.draw.try_map_buffers(|operand| match operand {
             DrawBufferOperand::Input(input) => Ok(input.clone()),
             DrawBufferOperand::Result { entry, slot } => {
-                let name = draws.producers.get(entry).ok_or_else(|| invalid("draw producer"))?;
+                let name = metadata.producers.get(entry).ok_or_else(|| invalid("draw producer"))?;
                 draw_output(src, name, *slot)
             }
         })?,

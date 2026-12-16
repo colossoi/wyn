@@ -96,11 +96,11 @@ impl FuncBuilder {
             return Ok(value);
         }
         if let (
-            Type::Constructed(from @ (TypeName::Tuple(_) | TypeName::Record(_)), fields),
-            Type::Constructed(to @ (TypeName::Tuple(_) | TypeName::Record(_)), targets),
+            Type::Constructed(TypeName::Tuple(_), fields),
+            Type::Constructed(TypeName::Tuple(_), targets),
         ) = (&ty, target)
         {
-            if from != to || fields.len() != targets.len() {
+            if fields.len() != targets.len() {
                 return Err(BuilderError::InvalidOperand(
                     "expected matching storage product fields".into(),
                 )

@@ -1,5 +1,5 @@
 //! Import TLC as values and region-owned evaluation events.
-use super::{GraphicsDraws, Imported, OptimizeError, Program, FUNDAMENTAL_TYPES};
+use super::{EntryMetadata, Imported, OptimizeError, Program, FUNDAMENTAL_TYPES};
 use crate::ast::Span;
 use crate::binding_layout::{
     extract_io_decoration, extract_sampler_binding, extract_storage_binding, extract_texture_backing,
@@ -53,7 +53,7 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
         Ok(graph)
     })?;
     let mut types = wyn_base::Interner::new();
-    let mut draws = GraphicsDraws::default();
+    let mut metadata = EntryMetadata::default();
     let first_scratch_binding = timing::time("egglog / import TLC", || {
         graph.update(|sink| {
             Ok(Import {
@@ -67,7 +67,7 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
                 definition_symbol: None,
                 region: OpenRegion::default(),
             }
-            .program(source, &mut draws))
+            .program(source, &mut metadata))
         })
     })??;
     if std::env::var_os("WYN_EGGLOG_PROFILE").is_some() {
@@ -87,7 +87,7 @@ pub fn from_tlc(source: &OwnershipApplied) -> Result<Program<Imported>, Optimize
         graph,
         types,
         first_scratch_binding,
-        draws,
+        metadata,
         stage: Imported,
     })
 }
@@ -137,6 +137,7 @@ struct Import<'a, 'db, 't> {
 
 impl Import<'_, '_, '_> {
     fn ty(&mut self, ty: &Type) -> Result<Value, OptimizeError> {
+        let ty = types::strip_existentials(ty);
         if let Type::Constructed(name, args) = ty {
             if args.is_empty() {
                 if let Some((_, head)) = FUNDAMENTAL_TYPES.iter().find(|(primitive, _)| primitive == name) {
@@ -146,6 +147,12 @@ impl Import<'_, '_, '_> {
                 }
             }
         }
+        if let Some(id) = self.types.get(ty) {
+            return Ok(self.sink.add("TypeRef", i64::from(id))?);
+        }
+        let mut positional = ty.clone();
+        types::normalize_shader_type(&mut positional);
+        let ty = &positional;
         let value = self.sink.add("TypeRef", i64::from(self.types.intern(ty)))?;
         if ty.array_variant().is_some_and(types::is_array_variant_view) {
             self.sink.add("StorageArrayType", value)?;
@@ -153,29 +160,21 @@ impl Import<'_, '_, '_> {
         if ty.array_variant().is_some_and(types::is_array_variant_composite) {
             self.sink.add("LocalArrayValueType", value)?;
         }
-        let unwrapped = types::strip_existentials(ty);
-        if unwrapped.is_vec() || unwrapped.is_mat() {
+        if ty.is_vec() || ty.is_mat() {
             self.sink.add("RegisterValueType", value)?;
         }
-        if unwrapped.is_array() {
+        if ty.is_array() {
             self.sink.add("RegularArrayType", value)?;
         }
-        if let Type::Constructed(name @ (TypeName::Tuple(_) | TypeName::Record(_)), fields) = unwrapped {
-            let mut members = Vec::with_capacity(fields.len());
-            for (slot, field) in fields.iter().enumerate() {
-                let field = self.ty(field)?;
-                if matches!(name, TypeName::Tuple(_)) {
-                    self.sink.add("TupleComponent", (value, slot as i64, field))?;
-                }
-                members.push(field);
-            }
+        if let Type::Constructed(TypeName::Tuple(_), fields) = ty {
+            let members = fields.iter().map(|field| self.ty(field)).collect::<Result<_, _>>()?;
             let members = self.vector(members);
             self.sink.set("ProductMembers", value, members)?;
         }
-        if unwrapped.is_array() || types::as_soa_tuple(unwrapped).is_some() {
+        if ty.is_array() || types::as_soa_tuple(ty).is_some() {
             self.sink.add("CollectionType", value)?;
         }
-        let member = types::as_soa_tuple(unwrapped).and_then(|fields| fields.first()).unwrap_or(unwrapped);
+        let member = types::as_soa_tuple(ty).and_then(|fields| fields.first()).unwrap_or(ty);
         if member.is_array() {
             let mut axis = 0_i64;
             let (dimensions, array) = crate::types::rectangular_axes(member);
@@ -190,10 +189,10 @@ impl Import<'_, '_, '_> {
                 axis += 1;
             }
             self.sink.add("CollectionRank", (value, axis))?;
-            if unwrapped.is_array() {
+            if ty.is_array() {
                 let leaf = self.ty(array)?;
                 self.sink.add("RectangularLeaf", (value, leaf))?;
-                if crate::types::collection_element(unwrapped).as_ref() == Some(array) {
+                if crate::types::collection_element(ty).as_ref() == Some(array) {
                     self.sink.add("LeafLane", value)?;
                 }
             }
@@ -204,7 +203,7 @@ impl Import<'_, '_, '_> {
     fn program(
         &mut self,
         source: &OwnershipApplied,
-        draws: &mut GraphicsDraws,
+        metadata: &mut EntryMetadata,
     ) -> Result<u32, OptimizeError> {
         let mut bindings = source.global_context.auto_storage_binding_ids.clone();
         let mut entries = 0;
@@ -362,7 +361,7 @@ impl Import<'_, '_, '_> {
             let body = match (&decl.graphics_group, decl.outputs.as_slice()) {
                 (Some(group), _) => {
                     let interface =
-                        self.graphics_interface(entry, &def.body, group, source, draws, &split)?;
+                        self.graphics_interface(entry, &def.body, group, source, metadata, &split)?;
                     let kind = match decl.entry_kind {
                         EntryKind::Vertex => "VertexBody",
                         EntryKind::Fragment => "FragmentBody",
@@ -386,26 +385,34 @@ impl Import<'_, '_, '_> {
                     let mut outputs = Vec::new();
                     let demanded_output =
                         (decl.buffer_demand && decl.outputs.is_empty()).then_some((&result.ty, None));
-                    let record_fields =
-                        match (decl.outputs.as_slice(), types::strip_existentials(&result.ty)) {
-                            ([output], Type::Constructed(TypeName::Record(_), fields))
-                                if output.attribute.is_none()
-                                    && entry_output_arity(decl, &result.ty) > 1
-                                    && fields.iter().any(|ty| types::strip_existentials(ty).is_array()) =>
-                            {
-                                Some(fields.as_slice())
+                    let record = match decl.outputs.as_slice() {
+                        [crate::interface::EntryOutputDecl { ty, attribute: None }]
+                            if entry_output_arity(decl, &result.ty) > 1 =>
+                        {
+                            match types::strip_existentials(ty) {
+                                Type::Constructed(TypeName::Record(names), fields)
+                                    if fields.iter().any(|ty| types::strip_existentials(ty).is_array()) =>
+                                {
+                                    Some((&names.0, fields.as_slice()))
+                                }
+                                _ => None,
                             }
-                            _ => None,
-                        };
+                        }
+                        _ => None,
+                    };
                     let interface_outputs = decl
                         .outputs
                         .iter()
                         .flat_map(|output| {
-                            let fields = record_fields.unwrap_or_else(|| std::slice::from_ref(&output.ty));
+                            let fields = record
+                                .map(|(_, fields)| fields)
+                                .unwrap_or_else(|| std::slice::from_ref(&output.ty));
                             fields.iter().map(move |ty| (ty, output.attribute.as_ref()))
                         })
                         .chain(demanded_output);
+                    let mut declared = Vec::new();
                     for (i, (ty, attribute)) in interface_outputs.enumerate() {
+                        declared.push(ty);
                         if attribute.is_none() && !decl.buffer_demand {
                             self.sink.add("ImplicitKernelOutput", (name, i as i64))?;
                         }
@@ -416,55 +423,40 @@ impl Import<'_, '_, '_> {
                             None => BindingRef::new(AUTO_STORAGE_SET, bindings.next_id()),
                             _ => return Err(OptimizeError::Unsupported("compute output decoration")),
                         };
-                        let mut aliases = Vec::new();
-                        if let Some(source) = &decl.source_entry {
-                            for field in source
+                        let aliases = if let Some(source) = &decl.source_entry {
+                            source
                                 .outputs
                                 .get(i)
                                 .ok_or(OptimizeError::Unsupported("source output mapping"))?
-                            {
-                                let kind = match field.kind {
-                                    ResultKind::Value => "value",
-                                    ResultKind::TupleField => "tuple",
-                                    ResultKind::RecordField => "record",
-                                };
-                                aliases.push(
-                                    self.sink.add(
-                                        "SourceField",
-                                        (field.index as i64, field.name.as_str(), kind),
-                                    )?,
-                                );
-                            }
-                        } else if !decl.buffer_demand {
-                            let (label, kind) = if decl.outputs.len() == 1 && record_fields.is_none() {
-                                (name.to_owned(), "value")
-                            } else if let Type::Constructed(TypeName::Record(fields), _) =
-                                types::strip_existentials(&result.ty)
-                            {
-                                (
-                                    fields
-                                        .0
-                                        .get(i)
-                                        .ok_or_else(|| {
-                                            OptimizeError::Output(format!("missing result field {i}"))
-                                        })?
-                                        .clone(),
-                                    "record",
-                                )
+                                .clone()
+                        } else if decl.buffer_demand {
+                            vec![]
+                        } else {
+                            let (label, kind) = if decl.outputs.len() == 1 && record.is_none() {
+                                (name.to_owned(), ResultKind::Value)
+                            } else if let Some((names, _)) = record {
+                                (names[i].clone(), ResultKind::RecordField)
                             } else {
-                                (format!("result_{i}"), "tuple")
+                                (format!("result_{i}"), ResultKind::TupleField)
                             };
-                            aliases.push(self.sink.add("SourceField", (i as i64, label.as_str(), kind))?);
-                        }
-                        let aliases = self.vector(aliases);
+                            vec![crate::interface::SourceResult {
+                                index: i,
+                                name: label,
+                                kind,
+                            }]
+                        };
+                        let slot = metadata.outputs.len() as i64;
+                        metadata.outputs.push(super::SourceOutput {
+                            element: types::rectangular_axes(ty).1.clone(),
+                            aliases,
+                        });
                         let ty = self.ty(ty)?;
                         outputs.push(self.sink.add(
                             "StorageOutput",
-                            (ty, i64::from(binding.set), i64::from(binding.binding), aliases),
+                            (ty, i64::from(binding.set), i64::from(binding.binding), slot),
                         )?);
                     }
                     let outputs = self.vector(outputs);
-                    let declared: Vec<_> = decl.outputs.iter().map(|output| &output.ty).collect();
                     if let Some(layout) = self.output_layout(&result.ty, &declared, result.span)? {
                         self.sink.add("EntryOutputLayout", (name, result_region, layout))?;
                     }
@@ -488,7 +480,7 @@ impl Import<'_, '_, '_> {
         body: &TlcTerm,
         group: &GraphicsStageGroup,
         source: &OwnershipApplied,
-        draws: &mut GraphicsDraws,
+        metadata: &mut EntryMetadata,
         split: &LookupMap<SymbolId, Vec<StorageParameterField>>,
     ) -> Result<Value, OptimizeError> {
         let owner = source.symbols.get(group.root).ok_or(OptimizeError::Unsupported("graphics owner"))?;
@@ -508,7 +500,7 @@ impl Import<'_, '_, '_> {
                         "imported draw input with computed extent",
                     ));
                 }
-                DrawBufferOperand::Result { entry, .. } if !draws.producers.contains_key(entry) => {
+                DrawBufferOperand::Result { entry, .. } if !metadata.producers.contains_key(entry) => {
                     let producer = source
                         .defs
                         .iter()
@@ -517,17 +509,17 @@ impl Import<'_, '_, '_> {
                             _ => None,
                         })
                         .ok_or(OptimizeError::Unsupported("draw producer"))?;
-                    draws.producers.insert(*entry, producer.clone());
+                    metadata.producers.insert(*entry, producer.clone());
                 }
                 _ => {}
             }
         }
         if let Some(DrawBufferOperand::Result { entry, slot }) = invocation.draw.counted_buffer_mut() {
-            let producer = &draws.producers[entry];
+            let producer = &metadata.producers[entry];
             self.sink.add("DrawOutputLength", (producer.as_str(), *slot as i64))?;
         }
-        let draw = draws.invocations.len() as i64;
-        draws.invocations.push(invocation);
+        let draw = metadata.invocations.len() as i64;
+        metadata.invocations.push(invocation);
         let decl = &entry.declaration;
         let inputs = self.shader_inputs(entry, body, split)?;
         let mut outputs = Vec::new();
@@ -1234,9 +1226,7 @@ impl Import<'_, '_, '_> {
             }
             return Ok(None);
         }
-        let Type::Constructed(name @ (TypeName::Tuple(_) | TypeName::Record(_)), fields) =
-            types::strip_existentials(ty)
-        else {
+        let Type::Constructed(TypeName::Tuple(_), fields) = types::strip_existentials(ty) else {
             return Ok(None);
         };
         if fields.len() != outputs.len() || !fields.iter().zip(outputs).any(|(f, out)| interleaved(f, out))
@@ -1256,7 +1246,7 @@ impl Import<'_, '_, '_> {
                 types.push(field.clone());
             }
         }
-        let ty = self.ty(&Type::Constructed(name.clone(), types))?;
+        let ty = self.ty(&types::tuple(types))?;
         let fields = self.vector(layouts);
         Ok(Some(self.sink.add("ProductLayout", (ty, fields))?))
     }

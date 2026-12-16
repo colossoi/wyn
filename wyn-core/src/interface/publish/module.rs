@@ -144,7 +144,12 @@ impl ModulePublisher {
                 self.lengths.insert(binding, (index, length));
             }
             if let Some(result) = output.host.result.take() {
-                for (ordinal, name, kind) in result.aliases {
+                for crate::interface::SourceResult {
+                    index: ordinal,
+                    name,
+                    kind,
+                } in result.aliases
+                {
                     self.module.source_results.push(SourceResultBinding {
                         entry: owner.into(),
                         name,

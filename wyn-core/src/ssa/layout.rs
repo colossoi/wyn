@@ -132,14 +132,7 @@ pub fn type_byte_size(ty: &Type) -> Option<u32> {
             let size = tensor.concrete_dim(0)? as u32;
             Some(size * elem_size)
         }
-        Type::Constructed(TypeName::Tuple(arity), args) => {
-            let mut total = 0u32;
-            for i in 0..*arity {
-                total += type_byte_size(&args[i])?;
-            }
-            Some(total)
-        }
-        Type::Constructed(TypeName::Record(_), args) => {
+        Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), args) => {
             let mut total = 0u32;
             for arg in args {
                 total += type_byte_size(arg)?;

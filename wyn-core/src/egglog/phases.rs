@@ -254,8 +254,7 @@ fn populate_fixed_storage(program: &mut Program<Placed>) -> Result<(), OptimizeE
     program.graph.update(|mut db| {
         for id in 0..types.len() as u32 {
             let ty = types::strip_existentials(types.resolve(id));
-            if ty.is_array() || matches!(ty, Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), _))
-            {
+            if ty.is_array() || matches!(ty, Type::Constructed(TypeName::Tuple(_), _)) {
                 if let Some(physical) = fixed_value_storage(ty) {
                     let value = db.add("TypeRef", i64::from(id))?;
                     if ty.is_array() {
@@ -281,7 +280,7 @@ fn fixed_value_storage(ty: &Type) -> Option<Type> {
         let elem = fixed_value_storage(&types::collection_element(ty)?)?;
         return Some(types::sized_array(n, elem));
     }
-    if let Type::Constructed(name @ (TypeName::Tuple(_) | TypeName::Record(_)), fields) = ty {
+    if let Type::Constructed(name @ TypeName::Tuple(_), fields) = ty {
         return Some(Type::Constructed(
             name.clone(),
             fields.iter().map(fixed_value_storage).collect::<Option<_>>()?,

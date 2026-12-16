@@ -140,9 +140,7 @@ impl FuncBuilder {
     }
 
     pub(crate) fn field(&mut self, value: ValueRef, i: usize) -> Result<ValueRef, BuilderError> {
-        let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) =
-            self.func().value_ref_type(value)
-        else {
+        let Type::Constructed(TypeName::Tuple(_), fields) = self.func().value_ref_type(value) else {
             return Err(BuilderError::InvalidOperand("expected product field".into()));
         };
         let ty = fields

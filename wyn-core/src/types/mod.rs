@@ -1093,6 +1093,24 @@ pub fn sized_array_placeholder(size: usize, elem_type: Type) -> Type {
     )
 }
 
+/// Shader layout is positional; source names survive only in the published host ABI.
+pub(crate) fn normalize_shader_type(ty: &mut Type) {
+    if let Type::Constructed(TypeName::Existential(_), args) = ty {
+        if args.len() == 1 {
+            *ty = args.remove(0);
+            return normalize_shader_type(ty);
+        }
+    }
+    if let Type::Constructed(name, args) = ty {
+        if matches!(name, TypeName::Record(_)) {
+            *name = TypeName::Tuple(args.len());
+        }
+        for arg in args {
+            normalize_shader_type(arg);
+        }
+    }
+}
+
 pub fn tuple(types: Vec<Type>) -> Type {
     if types.is_empty() {
         unit()

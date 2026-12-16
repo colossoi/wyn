@@ -597,7 +597,7 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
             };
         }
         match ret_ty {
-            Type::Constructed(TypeName::Tuple(_), args) | Type::Constructed(TypeName::Record(_), args) => {
+            Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), args) => {
                 let parts = match term.map(|t| &t.kind) {
                     Some(TermKind::Tuple(parts)) if parts.len() == args.len() => Some(parts.as_slice()),
                     _ => None,
@@ -1231,7 +1231,8 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
             TermKind::App { func, args } => {
                 let known = catalog().known();
                 if let Some((record, index, replacement)) = crate::tlc::record_update_parts(term) {
-                    let Type::Constructed(TypeName::Record(_), fields) = &record.ty else {
+                    let Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), fields) = &record.ty
+                    else {
                         panic!("record update requires a record");
                     };
                     let original = self.alias_value(record);
@@ -1298,7 +1299,7 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
     /// trees, everything else an empty leaf.
     fn empty_alias_value_for_type(ty: &Type<TypeName>) -> AliasValue {
         match ty {
-            Type::Constructed(TypeName::Tuple(_), args) | Type::Constructed(TypeName::Record(_), args) => {
+            Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), args) => {
                 AliasValue::aggregate(args.iter().map(Self::empty_alias_value_for_type).collect())
             }
             _ => AliasValue::default(),
@@ -1318,16 +1319,12 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
             return Self::empty_alias_value_for_type(ty);
         }
         match ty {
-            Type::Constructed(TypeName::Tuple(_), args) | Type::Constructed(TypeName::Record(_), args) => {
-                AliasValue::aggregate(
-                    args.iter()
-                        .enumerate()
-                        .map(|(i, arg)| {
-                            Self::observing_alias_value_for_type(arg, &diet.component(i), aliases)
-                        })
-                        .collect(),
-                )
-            }
+            Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), args) => AliasValue::aggregate(
+                args.iter()
+                    .enumerate()
+                    .map(|(i, arg)| Self::observing_alias_value_for_type(arg, &diet.component(i), aliases))
+                    .collect(),
+            ),
             _ if types::is_copy(ty) => AliasValue::default(),
             _ => AliasValue::leaf(aliases.clone()),
         }
@@ -1356,7 +1353,7 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
             return;
         }
         match ty {
-            Type::Constructed(TypeName::Tuple(_), args) | Type::Constructed(TypeName::Record(_), args) => {
+            Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), args) => {
                 if value.components.is_none() {
                     *value = Self::empty_alias_value_for_type(ty);
                 }
@@ -1399,7 +1396,7 @@ impl<'p, C: Payload, S: Payload> Builder<'p, C, S> {
     /// owner at the boundary itself.
     fn materialize_all_missing(&mut self, value: &mut AliasValue, ty: &Type<TypeName>, origin: Origin) {
         match ty {
-            Type::Constructed(TypeName::Tuple(_), args) | Type::Constructed(TypeName::Record(_), args) => {
+            Type::Constructed(TypeName::Tuple(_) | TypeName::Record(_), args) => {
                 if value.components.is_none() {
                     *value = Self::empty_alias_value_for_type(ty);
                 }

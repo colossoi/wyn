@@ -77,15 +77,21 @@ impl From<crate::interface::publish::DescriptorError> for OptimizeError {
     }
 }
 
+struct SourceOutput {
+    element: crate::types::Type,
+    aliases: Vec<crate::interface::SourceResult>,
+}
+
 #[derive(Default)]
-struct GraphicsDraws {
+struct EntryMetadata {
+    outputs: Vec<SourceOutput>,
     invocations: Vec<GraphicsInvocation<DrawBufferOperand>>,
     producers: LookupMap<SymbolId, String>,
 }
 
 pub struct Program<Stage> {
     graph: EGraph,
-    draws: GraphicsDraws,
+    metadata: EntryMetadata,
     first_scratch_binding: u32,
     types: wyn_base::Interner<u32, crate::types::Type>,
     stage: Stage,
@@ -95,7 +101,7 @@ impl<Stage> Program<Stage> {
     fn advance<Next>(self, next: impl FnOnce(Stage) -> Next) -> Program<Next> {
         Program {
             graph: self.graph,
-            draws: self.draws,
+            metadata: self.metadata,
             types: self.types,
             first_scratch_binding: self.first_scratch_binding,
             stage: next(self.stage),

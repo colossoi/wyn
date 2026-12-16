@@ -7,9 +7,7 @@ use crate::egglog::extract::{
 };
 use crate::egglog::OptimizeError;
 use crate::flow::ExecutionModel;
-use crate::host::{
-    ComputeStage, DispatchSize, Expr, ResultKind, ResultShape, ScalarExpr, ScalarSource, ScalarType,
-};
+use crate::host::{ComputeStage, DispatchSize, Expr, ResultShape, ScalarExpr, ScalarSource, ScalarType};
 use crate::interface::publish::{
     ComputePhase, EntryInput, EntryOutput, EntryPoint, ModulePublisher, OutputHost, OutputResult,
     StorageBindingDecl,
@@ -69,7 +67,7 @@ enum Destination<'a> {
 struct Target<'a> {
     ty: Type,
     destination: Destination<'a>,
-    output: Option<TermId>,
+    output: Option<(TermId, &'a crate::egglog::SourceOutput)>,
 }
 impl Target<'_> {
     fn binding(&self) -> Result<BindingRef, OptimizeError> {
@@ -84,7 +82,7 @@ impl Target<'_> {
     }
 
     fn output_binding<'d>(&self, src: &'d Decode) -> Result<ArrayBinding<'d>, OptimizeError> {
-        let output = self.output.ok_or_else(|| invalid("entry output"))?;
+        let (output, _) = self.output.ok_or_else(|| invalid("entry output"))?;
         src.external_binding(output)
     }
 
@@ -372,7 +370,6 @@ fn entry_output(
         _ => None,
     };
     shaped_output(
-        src,
         target,
         dimensions,
         length,
@@ -381,7 +378,6 @@ fn entry_output(
 }
 
 fn shaped_output(
-    src: &Decode<'_>,
     target: &Target<'_>,
     dimensions: Vec<ScalarExpr>,
     length: Option<crate::host::BufferLen>,
@@ -400,7 +396,8 @@ fn shaped_output(
         ResultShape::default()
     };
     let storage_ty = storage_value_type(element);
-    let mut layout = result_layout_with_storage(element, &storage_ty);
+    let (_, source) = target.output.ok_or_else(|| invalid("entry result"))?;
+    let mut layout = result_layout_with_storage(&source.element, &storage_ty);
     let mut element_axes = 0;
     if logical.is_array() {
         let mut stride = crate::ssa::layout::storage_elem_stride(&storage_ty)
@@ -428,23 +425,6 @@ fn shaped_output(
             stride,
         };
     }
-    let output = target.output.ok_or_else(|| invalid("entry result"))?;
-    let (_, [_, _, _, aliases]) = src.app(output)? else {
-        return Err(invalid("entry result aliases"));
-    };
-    let mut fields = Vec::new();
-    for &alias in src.vector(*aliases)? {
-        let ("SourceField", [ordinal, label, kind]) = src.app(alias)? else {
-            return Err(invalid("source result"));
-        };
-        let kind = match src.text(*kind)? {
-            "tuple" => ResultKind::TupleField,
-            "record" => ResultKind::RecordField,
-            "value" => ResultKind::Value,
-            _ => return Err(invalid("source result kind")),
-        };
-        fields.push((src.usize(*ordinal)?, src.text(*label)?.into(), kind));
-    }
     Ok(EntryOutput {
         ty: if logical.is_array() {
             types::make_array1(
@@ -467,7 +447,7 @@ fn shaped_output(
                 layout,
                 element_axes,
                 shape,
-                aliases: fields,
+                aliases: source.aliases.clone(),
             }),
             target: None,
         },
@@ -478,6 +458,7 @@ pub(super) fn lower(
     src: &Decode<'_>,
     name: &str,
     owner: &str,
+    sources: &[crate::egglog::SourceOutput],
     inputs: TermId,
     outputs: TermId,
     expr: TermId,
@@ -495,7 +476,7 @@ pub(super) fn lower(
         .unzip();
     let mut targets = Vec::new();
     for &out in src.vector(outputs)? {
-        let (kind, [ty, set, slot, _]) = src.app(out)? else {
+        let (kind, [ty, set, slot, source]) = src.app(out)? else {
             return Err(invalid("storage output"));
         };
         let binding = BindingRef::new(src.u32(*set)?, src.u32(*slot)?);
@@ -506,7 +487,10 @@ pub(super) fn lower(
                 "StorageOutput" => Destination::Buffer(binding),
                 _ => return Err(invalid("entry result backing")),
             },
-            output: Some(out),
+            output: Some((
+                out,
+                sources.get(src.usize(*source)?).ok_or_else(|| invalid("source output"))?,
+            )),
         });
     }
     let lowering = TraversalLowering {

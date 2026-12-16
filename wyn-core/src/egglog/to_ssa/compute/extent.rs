@@ -196,7 +196,7 @@ pub(super) fn leaf(
                     offset +=
                         i as u32 * type_byte_size(ty).ok_or_else(|| invalid("extent element size"))?;
                 } else {
-                    let Type::Constructed(TypeName::Record(_) | TypeName::Tuple(_), fields) = ty else {
+                    let Type::Constructed(TypeName::Tuple(_), fields) = ty else {
                         return Err(invalid("extent product"));
                     };
                     offset += block_layout(ty, layout)

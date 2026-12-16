@@ -31,6 +31,10 @@
       ((TraversalOperation op)) :ruleset collection-semantics)
 (relation RegularArrayType (Type))
 (relation TupleComponent (Type i64 Type))
+(rule ((= fields (ProductMembers t)) (> (vec-length fields) 0))
+      ((TupleComponent t 0 (vec-get fields 0))) :ruleset value-types)
+(rule ((TupleComponent t i ft) (= fields (ProductMembers t)) (< (+ i 1) (vec-length fields)))
+      ((TupleComponent t (+ i 1) (vec-get fields (+ i 1)))) :ruleset value-types)
 
 ; Only the logical source is known before scheduling. A view may alias its
 ; source until explicit allocation decides whether it needs a copy.
