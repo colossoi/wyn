@@ -135,7 +135,10 @@ mod source_pipeline {
         wspirv::dr::load_words(&binary.spirv).expect("valid SPIR-V encoding");
         module
     }
-    fn storage_loads(function: &naga::Function, global: naga::Handle<naga::GlobalVariable>) -> usize {
+    pub(super) fn storage_loads(
+        function: &naga::Function,
+        global: naga::Handle<naga::GlobalVariable>,
+    ) -> usize {
         function
             .expressions
             .iter()
@@ -1642,11 +1645,6 @@ entry composite_constant(index: u32) word64 =
     }
     #[test]
     fn wgsl_gather_computed_array() {
-        // A randomly-indexed computed array is materialized into its own
-        // storage buffer; the consumer reads it by index. The WGSL backend must
-        // emit the gather buffer as a module-scope `var<storage>` and validate
-        // (naga) end-to-end. Three buffers: input `bh` (0), consumer output (1),
-        // gather intermediate (2).
         let wgsl = compile_to_wgsl(include_str!(
             "../../../tests/compiler/library/wgsl_compute_multi_output_runtime_sized_arrays.wyn"
         ))
@@ -1654,16 +1652,26 @@ entry composite_constant(index: u32) word64 =
 
         validate_wgsl(&wgsl);
 
-        assert!(
-            wgsl.contains("@group(0) @binding(2)") && wgsl.contains("var<storage"),
-            "the gather buffer must be declared as a storage binding:\n{wgsl}"
-        );
-        // The producer and consumer share one physical pipeline, so the consumer
-        // indexes the same read_write global selected by that pipeline layout.
-        assert!(
-            wgsl.contains("@group(0) @binding(2) var<storage, read_write> _buf_0_2:")
-                && wgsl.contains("_buf_0_2["),
-            "consumer must read the gather buffer by index:\n{wgsl}"
+        // A gather materializes one intermediate. Its binding number can
+        // change when the host supplies input dimensions in another buffer.
+        let module = naga::front::wgsl::parse_str(&wgsl).unwrap();
+        let intermediates = module
+            .global_variables
+            .iter()
+            .filter(|(global, var)| {
+                let Some(binding) = &var.binding else { return false };
+                matches!(var.space, naga::AddressSpace::Storage {access}
+                if access.contains(naga::StorageAccess::LOAD | naga::StorageAccess::STORE))
+                    && stores_binding(&module, binding.group, binding.binding)
+                    && module
+                        .entry_points
+                        .iter()
+                        .any(|e| super::source_pipeline::storage_loads(&e.function, *global) > 0)
+            })
+            .count();
+        assert_eq!(
+            intermediates, 1,
+            "consumer must read the producer's storage buffer by index:\n{wgsl}"
         );
     }
     #[test]
