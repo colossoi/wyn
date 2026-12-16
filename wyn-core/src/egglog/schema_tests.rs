@@ -1005,3 +1005,20 @@ fn entry_range_uses_the_live_width_for_the_shader() {
         )
         .unwrap();
 }
+
+#[test]
+fn counted_axis_reserves_seed_and_index_without_fixing_live_width() {
+    let mut p = schedule_fixture(
+        "entry rows(n:i32) [][]i32 = loop _rows=[iota(3),iota(3)] for i<n do [iota(i),iota(i)]",
+    );
+    super::phases::plan_baseline_storage(&mut p).unwrap();
+    p.graph
+        .parse_and_run_program(
+            None,
+            r#"
+      (check (IndexedAxis s 1 trips) (= h (EntryCount trips))
+             (= (MaxAxisCapacity (I32 3) h) (HostAxisBound (Result (Ev s) 0) 1)))
+      (fail (check (IndexedAxis s d trips) (InvariantAxis s d)))"#,
+        )
+        .unwrap();
+}

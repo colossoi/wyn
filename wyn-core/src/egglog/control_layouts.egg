@@ -44,6 +44,8 @@
        (= prefix (JoinPrefix s i d)) (< d rank))
       ((set (JoinMode s i) (OffsetHandle))
        (set (JoinPrefix s i (+ d 1)) (vec-push prefix (JoinExtent d)))) :ruleset join-words)
+(rule ((IndexedAxis s d trips))
+      ((set (AxisArgs s 0 d) (vec-of (JoinExtent d)))) :ruleset join-words)
 (rule ((= bound (LoopCapacity s d)))
       ((set (AxisArgs s 0 d) (vec-of (BoundedExtentArg d bound)))) :ruleset join-words)
 (rule ((JoinEdges s i a b rank) (= prefix (JoinPrefix s i d)) (< d rank) (= words (AxisArgs s i d)))

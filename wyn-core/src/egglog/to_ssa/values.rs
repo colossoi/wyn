@@ -608,9 +608,7 @@ impl<'a> ScalarScope<'a> {
             let seed = view.shape.clone();
             for &(d, bound) in &plan.axes {
                 let axis = &mut view.shape.axes[d];
-                if let Some(bound) = bound {
-                    axis.capacity = Some(self.loop_capacity(src, b, Some(&seed), bound)?);
-                }
+                axis.capacity = bound.map(|n| self.loop_capacity(src, b, Some(&seed), n)).transpose()?;
                 initial.push(axis.device);
                 axis.device = b.add_block_param(blocks.header, types::u32()).into();
             }

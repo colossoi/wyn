@@ -85,7 +85,7 @@
 (let $mixed (If (Param (Sym 26) (TyBool)) (AxisLength $m 1) (I32 3)))
 (SeedExtentCase 25 1 $mixed)
 (run-schedule (saturate scalar-planning))
-(fail (check (PreservesSeedExtent 25 1 $mixed)))
+(fail (check (ExtentUsesIndex 25 1 $mixed false)))
 
 ; Supply selected event witnesses, then inspect the baseline before the rewrite.
 (set (OperationId $dense) 100)

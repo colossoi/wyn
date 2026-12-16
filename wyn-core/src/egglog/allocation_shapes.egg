@@ -99,6 +99,9 @@
 (rule ((GrowingAxis site d trips k) (= host (EntryCount trips))
        (= seed (LoopShapeInitial site)) (= n (HostAxisBound seed d)))
       ((set (HostAxisBound (Result (Ev site) 0) d) (GrowingAxisCapacity n host k))) :ruleset storage-sources)
+(rule ((IndexedAxis site d trips) (= host (EntryCount trips))
+       (= seed (LoopShapeInitial site)) (= n (HostAxisBound seed d)))
+      ((set (HostAxisBound (Result (Ev site) 0) d) (MaxAxisCapacity n host))) :ruleset storage-sources)
 (function BoundPrefix (Expr i64) Exprs :no-merge)
 ; Storage bounds follow every array with a bounded first axis, including
 ; intermediate views that supply an update's destination.
