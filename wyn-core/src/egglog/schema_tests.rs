@@ -611,23 +611,37 @@ fn allocations_bound_device_choices_and_split_publications() {
 
 #[test]
 fn update_of_a_branch_slice_uses_the_bound_and_the_live_length() {
-    let mut program = schedule_fixture(include_str!(
-        "../../../tests/compiler/cases/runtime_array_branches_updated_slice.wyn"
-    ));
-    super::phases::plan_baseline_storage(&mut program).unwrap();
-    program
-        .graph
-        .parse_and_run_program(
-            None,
-            r#"
-        (check (= ev (Eval id (ApplyWrites w xs steps dest act) args ts certs))
-               (ViewOp dest op base) (RowChoice base c a b)
-               (= host (HostAxisBound base 0))
-               (= host (HostAxisBound dest 0))
-               (= (LiveWithBounds (vec-of host)) (AllocationShape dest)))
-    "#,
-        )
-        .unwrap();
+    let source = include_str!("../../../tests/compiler/cases/runtime_array_branches_updated_slice.wyn");
+    for (program_text, bound, shape) in [
+        (
+            source.to_owned(),
+            "(Sub (TyI32) host start)",
+            "(EvaluateAxes axes)",
+        ),
+        (
+            source.replace("length(xs)>10", "xs[0]>10"),
+            "host",
+            "(LiveWithBounds (vec-of host))",
+        ),
+    ] {
+        let mut program = schedule_fixture(&program_text);
+        super::phases::plan_baseline_storage(&mut program).unwrap();
+        program
+            .graph
+            .parse_and_run_program(
+                None,
+                &format!(
+                    r#"
+            (check (= ev (Eval id (ApplyWrites w xs steps dest act) args ts certs))
+                   (ViewOp dest op base) (RowChoice base c a b)
+                   (= host (HostAxisBound base 0))
+                   (= {bound} (HostAxisBound dest 0))
+                   (= {shape} (AllocationShape dest)))
+        "#
+                ),
+            )
+            .unwrap();
+    }
 }
 
 #[test]
