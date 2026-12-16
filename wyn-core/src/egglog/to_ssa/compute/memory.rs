@@ -30,11 +30,18 @@ fn storage_bytes(count: Expr, element: &Type) -> Result<BufferLen, OptimizeError
     })
 }
 
+pub(super) struct DimensionSlot {
+    count: ScalarExpr,
+    table: StorageBindingDecl,
+    index: u32,
+    size: u32,
+}
+
 /// Assigns private storage slots for a compute stage and records their host ABI.
 pub(super) struct BindingAllocator<'a> {
     stage: &'a str,
     partials: Option<(BindingRef, &'a Expr)>,
-    dimensions: &'a RefCell<Vec<(ScalarExpr, StorageBindingDecl)>>,
+    dimensions: &'a RefCell<Vec<DimensionSlot>>,
     next: &'a Cell<u32>,
     tasks: RefCell<Vec<ScalarTask>>,
     declarations: RefCell<Vec<StorageBindingDecl>>,
@@ -44,7 +51,7 @@ impl<'a> BindingAllocator<'a> {
     pub(super) fn new(
         stage: &'a str,
         next: &'a mut u32,
-        dimensions: &'a RefCell<Vec<(ScalarExpr, StorageBindingDecl)>>,
+        dimensions: &'a RefCell<Vec<DimensionSlot>>,
         partials: Option<(BindingRef, &'a Expr)>,
     ) -> Self {
         Self {
@@ -173,28 +180,76 @@ impl<'a> BindingAllocator<'a> {
         Ok(b.read_element(table, ValueRef::u32(0), ty)?)
     }
 
+    // All stages of a dispatch share a table of logical input extents.
+    // The host writes each distinct extent once, before its first use.
+    pub(super) fn input_dimension(
+        &self,
+        b: &mut FuncBuilder,
+        count: ScalarExpr,
+        slots: usize,
+    ) -> Result<Dimension, OptimizeError> {
+        if let ScalarExpr::U32(n) = count {
+            return Ok(Dimension::fixed(n));
+        }
+        let mut dimensions = self.dimensions.borrow_mut();
+        let slot = if let Some(slot) = dimensions.iter().find(|slot| slot.count == count) {
+            slot
+        } else {
+            let size = u32::try_from(slots.max(1)).map_err(|_| invalid("input dimensions"))?;
+            let (decl, index) = match dimensions.iter().rev().find(|slot| slot.size > 1) {
+                Some(slot) if size > 1 && slot.index + 1 < slot.size => {
+                    (slot.table.clone(), slot.index + 1)
+                }
+                _ => (
+                    self.reserve(
+                        "dimensions",
+                        &types::u32(),
+                        bytes(ScalarExpr::U32(size), &types::u32())?,
+                        InitialContents::Zeroed,
+                    )?,
+                    0,
+                ),
+            };
+            let offset = index.checked_mul(4).ok_or_else(|| invalid("dimension offset"))?;
+            let (value, ty) = match &count {
+                ScalarExpr::Apply { op, args, .. }
+                    if op == "to-u32" && matches!(args.as_slice(), [ScalarExpr::BufferLength { .. }]) =>
+                {
+                    (args[0].clone(), ScalarType::I32)
+                }
+                _ => (count.clone(), ScalarType::U32),
+            };
+            self.tasks.borrow_mut().push(ScalarTask {
+                stage: self.stage.into(),
+                destination: decl.binding.into(),
+                offset,
+                ty,
+                value,
+                replaces_dispatch: false,
+            });
+            dimensions.push(DimensionSlot {
+                count: count.clone(),
+                table: decl,
+                index,
+                size,
+            });
+            dimensions.last().ok_or_else(|| invalid("dimension slot"))?
+        };
+        let binding = slot.table.binding;
+        if !self.declarations.borrow().iter().any(|d| d.binding == binding) {
+            self.declarations.borrow_mut().push(slot.table.clone());
+        }
+        let table = b.storage_view(binding, &types::u32(), ValueRef::u32(slot.size))?;
+        let value = b.read_element(table, ValueRef::u32(slot.index), &types::u32())?;
+        Ok(Dimension::exact(count, value))
+    }
+
     pub(super) fn dimension(
         &self,
         b: &mut FuncBuilder,
         count: ScalarExpr,
     ) -> Result<Dimension, OptimizeError> {
-        if let ScalarExpr::U32(n) = count {
-            return Ok(Dimension::fixed(n));
-        }
-        if let Some((_, decl)) = self.dimensions.borrow().iter().find(|(n, _)| *n == count) {
-            if !self.declarations.borrow().iter().any(|d| d.binding == decl.binding) {
-                self.declarations.borrow_mut().push(decl.clone());
-            }
-            let table = b.storage_view(decl.binding, &types::u32(), ValueRef::u32(1))?;
-            return Ok(Dimension::exact(
-                count,
-                b.read_element(table, ValueRef::u32(0), &types::u32())?,
-            ));
-        }
-        let device = self.upload(b, &types::u32(), (count.clone(), ScalarType::U32))?;
-        let decl = self.declarations.borrow().last().cloned().ok_or_else(|| invalid("allocated width"))?;
-        self.dimensions.borrow_mut().push((count.clone(), decl));
-        Ok(Dimension::exact(count, device))
+        self.input_dimension(b, count, 0)
     }
 
     pub(super) fn publish_count(

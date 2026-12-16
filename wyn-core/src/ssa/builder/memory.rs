@@ -374,7 +374,7 @@ impl FuncBuilder {
         self.binding_view(binding, length, ty.clone())
     }
 
-    fn binding_view(
+    pub(crate) fn binding_view(
         &mut self,
         binding: BindingRef,
         length: ValueRef,

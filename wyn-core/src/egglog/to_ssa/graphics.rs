@@ -99,7 +99,14 @@ pub(super) fn lower(
             })
         })
         .collect::<Result<Vec<_>, OptimizeError>>()?;
-    let (locals, accesses) = bind_inputs(src, &mut builder, &inputs, &params, &[body])?;
+    let (locals, accesses) = bind_inputs(
+        src,
+        &mut builder,
+        &inputs,
+        &params,
+        &[body],
+        |b, _, binding, ty| Ok(b.input_view(binding, ty)?),
+    )?;
     let value = ScalarScope::new(locals).region(src, body, &mut builder)?;
     for (index, output) in outputs.iter().enumerate() {
         let field = if outputs.len() == 1 {

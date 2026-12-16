@@ -35,6 +35,7 @@ pub(super) fn bind_inputs(
     inputs: &[EntryInput],
     params: &[(SymbolId, Type)],
     roots: &[TermId],
+    mut storage: impl FnMut(&mut FuncBuilder, usize, BindingRef, &Type) -> Result<ValueRef, OptimizeError>,
 ) -> Result<
     (
         LookupMap<SymbolId, ValueRef>,
@@ -61,7 +62,7 @@ pub(super) fn bind_inputs(
             continue;
         }
         let value = if let Some(binding) = input.storage_binding() {
-            let view = builder.input_view(binding, &input.ty)?;
+            let view = storage(builder, i, binding, &input.ty)?;
             if types::strip_existentials(logical).is_array() {
                 view
             } else {

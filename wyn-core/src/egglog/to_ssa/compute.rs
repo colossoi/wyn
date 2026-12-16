@@ -259,30 +259,35 @@ impl<'a> StageBuilder<'a> {
         axes: &[(TermId, Vec<ScalarExpr>)],
         bindings: &BindingAllocator,
     ) -> Result<ScalarScope<'s>, OptimizeError> {
+        let mut arrays = LookupMap::default();
+        let slots = axes.iter().flat_map(|(_, ns)| ns).filter(|n| !matches!(n, ScalarExpr::U32(_))).count();
         let (locals, accesses) = bind_inputs(
             lowering.src,
             &mut self.shader,
             self.inputs,
             lowering.params,
             roots,
-        )?;
-        self.accesses = accesses;
-        let mut scope = ScalarScope::new(locals);
-        for ((sym, _), (param, axes)) in lowering.params.iter().zip(axes) {
-            if let Some(&data) = scope.locals.get(sym).filter(|_| !axes.is_empty()) {
+            |b, i, binding, ty| {
+                let (param, axes) = &axes[i];
+                if axes.is_empty() {
+                    return Ok(b.input_view(binding, ty)?);
+                }
                 let dimensions = axes
                     .iter()
                     .cloned()
-                    .map(|n| bindings.dimension(&mut self.shader, n))
+                    .map(|n| bindings.input_dimension(b, n, slots))
                     .collect::<Result<_, _>>()?;
                 let shape = Shape::from_axes(dimensions)?;
+                let cells = shape.cells(b)?;
+                let data = b.binding_view(binding, cells, ty.clone())?;
                 let layout = lowering.src.external_binding(*param)?.layout;
-                scope.arrays.insert(
-                    data,
-                    layout.allocate(lowering.src, &mut self.shader, data, shape)?,
-                );
-            }
-        }
+                arrays.insert(data, layout.allocate(lowering.src, b, data, shape)?);
+                Ok(data)
+            },
+        )?;
+        self.accesses = accesses;
+        let mut scope = ScalarScope::new(locals);
+        scope.arrays = arrays;
         Ok(scope)
     }
 
