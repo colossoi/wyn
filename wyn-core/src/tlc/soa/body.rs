@@ -478,20 +478,36 @@ impl SoaTransformer<'_, '_> {
         }
     }
 
-    fn bind_operation(&mut self, operation: Term, out: &mut Vec<Statement>) -> Term {
+    // Distributed products need one destination per column. Rebuild the
+    // product at its uses so the writer only sees individual arrays.
+    fn bind_column(
+        &mut self,
+        ty: &Type<TypeName>,
+        span: Span,
+        outputs: &mut Vec<(SymbolId, Type<TypeName>)>,
+        distribute: bool,
+    ) -> Term {
+        if distribute {
+            if let Type::Constructed(TypeName::Tuple(_), fields) = ty {
+                let values = fields.iter().map(|t| self.bind_column(t, span, outputs, true)).collect();
+                return self.pack(values, span);
+            }
+        }
+        let name = self.symbols.alloc("_result".into());
+        outputs.push((name, ty.clone()));
+        self.term(ty.clone(), span, TermKind::Var(VarRef::Symbol(name)))
+    }
+
+    fn bind_operation(&mut self, mut operation: Term, out: &mut Vec<Statement>) -> Term {
+        let distribute = matches!(operation.kind, TermKind::Soac(SoacOp::FlatMap { .. }));
         let types = match &operation.ty {
             Type::Constructed(TypeName::Tuple(_), fields) if fields.len() > 1 => fields.as_slice(),
             ty => std::slice::from_ref(ty),
         };
         let span = operation.span;
-        let (outputs, vars) = types
-            .iter()
-            .map(|ty| {
-                let name = self.symbols.alloc("_result".into());
-                let var = self.term(ty.clone(), span, TermKind::Var(VarRef::Symbol(name)));
-                ((name, ty.clone()), var)
-            })
-            .unzip();
+        let mut outputs = Vec::new();
+        let vars = types.iter().map(|ty| self.bind_column(ty, span, &mut outputs, distribute)).collect();
+        operation.ty = output_type(&outputs);
         out.push(Statement { outputs, operation });
         self.pack(vars, span)
     }

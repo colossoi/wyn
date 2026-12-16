@@ -2,7 +2,6 @@
 
 ; One producer can fill one row directly. The lowest eligible field owns that
 ; destination; the other publications consume the same computed step value.
-(function StorageFieldCount (Type) i64 :merge (max old new))
 (rule ((RegularArrayType t)) ((set (StorageFieldCount t) 1)) :ruleset storage-facts)
 (rule ((TupleComponent t i ft)) ((set (StorageFieldCount t) (+ i 1))) :ruleset storage-facts)
 (relation RowPublication (i64 Operation i64 Type))

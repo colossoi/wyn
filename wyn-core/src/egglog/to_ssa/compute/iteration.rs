@@ -1389,10 +1389,14 @@ impl Lane<'_, '_, '_> {
                     .into();
                 let used = b.push_inst(InstKind::select(ValueRef::u32(0), n, fits), types::u32())?.into();
                 let used = b.integer_cast(used, &types::i32())?;
-                let handle = b.pack(vec![start, used])?;
-                let record = b.pack(vec![handle, side])?;
-                let p = records.element(b, index)?;
-                Ok(b.store(p, record)?)
+                let mut columns = records.iter();
+                for value in [start, used, side] {
+                    SideArray::publish(b, &mut columns, index, value)?;
+                }
+                if columns.next().is_some() {
+                    return Err(invalid("excess row columns"));
+                }
+                Ok(())
             }
             ("AppendAtKey", [key, item]) => {
                 let Aux::Buckets { counts, flag } = aux else {
@@ -1456,6 +1460,24 @@ enum SideArray {
 }
 
 impl SideArray {
+    fn publish<'a>(
+        b: &mut FuncBuilder,
+        columns: &mut impl Iterator<Item = &'a Self>,
+        index: ValueRef,
+        value: ValueRef,
+    ) -> Result<(), OptimizeError> {
+        if let Type::Constructed(TypeName::Tuple(_), fields) = b.func().value_ref_type(value) {
+            for (i, ty) in fields.iter().enumerate() {
+                let field = b.project_field(value, i as u32, ty)?;
+                Self::publish(b, columns, index, field)?;
+            }
+            return Ok(());
+        }
+        let column = columns.next().ok_or_else(|| invalid("missing row column"))?;
+        let place = column.element(b, index)?;
+        Ok(b.store(place, value)?)
+    }
+
     fn element(self, b: &mut FuncBuilder, i: ValueRef) -> Result<PlaceId, OptimizeError> {
         match self {
             Self::View(v) => Ok(b.element_place(v, i)?),
@@ -1513,7 +1535,7 @@ fn copy_private(b: &mut FuncBuilder, view: &ArrayView, ty: &Type) -> Result<Valu
 enum Aux {
     None,
     Rows {
-        records: SideArray,
+        records: Vec<SideArray>,
         cursor: PlaceId,
     },
     Buckets {
@@ -1532,8 +1554,8 @@ impl Aux {
     ) -> Result<Self, OptimizeError> {
         match (roles, fields) {
             (WriteRoles::Destination, 0) => Ok(Self::None),
-            (WriteRoles::Rows, 1) => Ok(Self::Rows {
-                records: side_array(b, 0)?,
+            (WriteRoles::Rows, 1..) => Ok(Self::Rows {
+                records: (0..fields).map(|i| side_array(b, i)).collect::<Result<_, _>>()?,
                 cursor: b.variable(ValueRef::u32(0))?,
             }),
             (WriteRoles::Buckets, 2) => {
