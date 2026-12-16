@@ -1060,3 +1060,24 @@ fn indexed_reductions_require_independent_in_place_writers() {
         )
         .unwrap();
 }
+
+#[test]
+fn shared_map_feeds_independently_named_fold_states() {
+    let mut p = schedule_fixture(
+        "entry folds(xs:[][5]i32) []i32=map(|row|
+           let ys=map(|x|x+1,row) in
+           reduce((+),0,ys)+reduce((*),1,ys)+reduce(|a,b|a|b,0,ys),xs)",
+    );
+    p.graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (WitnessMember r m site 3 n)
+               (WitnessSelectedOp m (OperationId (Screma w xs steps states pubs)))
+               (= 1 (vec-length steps)) (= 3 (vec-length states))
+               (vec-contains pubs (FinalValue 0)) (vec-contains pubs (FinalValue 1))
+               (vec-contains pubs (FinalValue 2)))
+    "#,
+        )
+        .unwrap();
+}
