@@ -12,9 +12,16 @@
 (OutputArray 2 $op 0 $dynamic (Result (Ev 2) 0))
 (CollectionRank $dynamic 2)
 (DynamicCollectionAxis $dynamic 1)
+(let $vec (TypeRef 20))
+(let $vectors (TypeRef 21))
+(StorageWords $vec 4)
+(RectangularLeaf $vectors $vec)
+(CollectionRank $vectors 1)
+(OutputArray 3 $op 0 $vectors (Result (Ev 3) 0))
 (run-schedule (saturate (seq scalar-planning execution-candidates)))
-(check (= (ScratchWords $op 1 0) 72))
-(fail (check (= (ScratchWords $op 2 0) 6)))
+(check (ScratchFootprint $op 3 0 6 24))
+(check (ScratchFootprint $op 1 0 72 72))
+(fail (check (ScratchFootprint $op 2 0 count cost)))
 
 ; The unresolved inner axis prevents an allocation plan, even when the outer width is fixed.
 (run-schedule (saturate storage-facts) (saturate shape-vectors))

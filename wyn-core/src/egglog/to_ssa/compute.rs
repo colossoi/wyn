@@ -60,7 +60,7 @@ enum Destination<'a> {
     Input(BindingRef),
     Workgroup {
         id: u32,
-        words: u32,
+        elements: u32,
     },
 }
 
@@ -117,8 +117,8 @@ impl Target<'_> {
                 let data = b.subview(data, ValueRef::u32(0), cells)?;
                 return src.array_binding(term)?.layout.allocate(src, b, data, shape);
             }
-            Destination::Workgroup { id, words } => {
-                let data = b.fixed_scratch(element, id, words)?;
+            Destination::Workgroup { id, elements } => {
+                let data = b.fixed_scratch(element, id, elements)?;
                 return plan.layout.allocate(src, b, data, shape);
             }
             Destination::Buffer(binding) | Destination::Input(binding) => binding,
@@ -736,8 +736,8 @@ pub(super) fn lower(
                                     output: targets[i].output,
                                 })
                             }
-                            IntermediateStorage::Workgroup { id, words } => {
-                                Destination::Workgroup { id, words }
+                            IntermediateStorage::Workgroup { id, elements } => {
+                                Destination::Workgroup { id, elements }
                             }
                             IntermediateStorage::Borrow => Destination::Borrow,
                             IntermediateStorage::Scratch => Destination::Scratch,

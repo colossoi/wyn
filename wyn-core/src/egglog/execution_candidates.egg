@@ -1,18 +1,21 @@
 (function FixedValueStorage (Type) Type :no-merge)
-(function ScratchWords (Operation i64 i64) i64 :no-merge)
+(relation ScratchFootprint (Operation i64 i64 i64 i64))
+(relation StorageWords (Type i64))
 
 (ruleset execution-candidates)
-; Workgroup views store individual shared scalar leaves (one word each).
+; The workgroup budget is in words. The typed view counts elements.
+(rule ((SharedScalar t)) ((StorageWords t 1)) :ruleset execution-candidates)
 (relation ScratchPrefix (Operation i64 i64 Type i64 i64))
-(rule ((OutputArray site op field t array) (RectangularLeaf t leaf) (SharedScalar leaf)
+(rule ((OutputArray site op field t array)
        (= op (Screma w xs steps states (vec-of (WriteEach (FullDomain) value))))
        (= n (StaticIterationWidth op)) (> n 0) (<= n 4294967295))
       ((ScratchPrefix op site field t 1 n)) :ruleset execution-candidates)
-(rule ((ScratchPrefix op site field t d words) (FixedCollectionAxis t d n)
-       (> n 0) (<= words (/ 4294967295 (max n 1))))
-      ((ScratchPrefix op site field t (+ d 1) (* words n))) :ruleset execution-candidates)
-(rule ((ScratchPrefix op site field t rank words) (CollectionRank t rank))
-      ((set (ScratchWords op site field) words)) :ruleset execution-candidates)
+(rule ((ScratchPrefix op site field t d cells) (FixedCollectionAxis t d n)
+       (> n 0) (<= cells (/ 4294967295 (max n 1))))
+      ((ScratchPrefix op site field t (+ d 1) (* cells n))) :ruleset execution-candidates)
+(rule ((ScratchPrefix op site field t rank cells) (CollectionRank t rank)
+       (RectangularLeaf t leaf) (StorageWords leaf stride) (> stride 0) (<= cells (/ 4294967295 (max 1 stride))))
+      ((ScratchFootprint op site field cells (* cells stride))) :ruleset execution-candidates)
 (relation OutputWriter (Operation i64))
 (rule ((= ev (Eval (Ev site) op args ts certs)) (= d (IterationSpace op))) ((OutputWriter op site)) :ruleset execution-candidates)
 (rule ((BranchDestination op site)) ((OutputWriter op site)) :ruleset execution-candidates)
@@ -47,13 +50,11 @@
 
 ; An ordered workgroup fold can publish any combination of prefixes and totals.
 ; Footprints are expressed in storage words, including alignment of a complete accumulator.
-(relation AccumulatorWords (Type i64))
-(rule ((SharedScalar t)) ((AccumulatorWords t 1)) :ruleset lane-independence)
 (relation CarryPublications (Operation i64 Publications i64 i64 i64))
 (rule ((= e (Eval (Ev site) op args ts certs))
        (= op (Screma w xs steps (vec-of (CarryStep (FullDomain) seed f captures item)) pubs))
        (= (LinearWidth domain) (IterationSpace op)) (IndependentPrefix steps (vec-length steps))
-       (= t (TypeOf seed)) (AccumulatorWords t words))
+       (= t (TypeOf seed)) (StorageWords t words))
       ((CarryPublications op site pubs 0 words 0)) :ruleset lane-independence)
 (rule ((CarryPublications op site pubs i words prefixes) (< i (vec-length pubs)) (= (FinalValue 0) (vec-get pubs i)))
       ((CarryPublications op site pubs (+ i 1) words prefixes)) :ruleset lane-independence)
@@ -61,7 +62,7 @@
        (= (WriteEach (FullDomain) (InclusiveState 0)) (vec-get pubs i)))
       ((CarryPublications op site pubs (+ i 1) words 1)) :ruleset lane-independence)
 (function WorkgroupLanes (i64) i64 :merge (max old new))
-(rule ((AccumulatorWords t words) (> words 0) (<= words 2048)) ((set (WorkgroupLanes words) 2)) :ruleset lane-independence)
+(rule ((StorageWords t words) (> words 0) (<= words 2048)) ((set (WorkgroupLanes words) 2)) :ruleset lane-independence)
 ; Target 8 KiB of shared state. Retain a subgroup where the 16 KiB limit permits.
 (rule ((= lanes (WorkgroupLanes words)) (< lanes 256)
        (<= (* (* 2 lanes) words) (min 4096 (max 2048 (* 32 words)))))
@@ -89,7 +90,7 @@
        (= op (Screma w a steps (vec-of (CarryStep gate (Result (Ev n) 0) f captures value)) pubs))
        (= init (Screma iw ia initsteps (vec-empty) (vec-of (WriteEach (FullDomain) (FromLane v)))))
        (= ev (Eval (Ev n) init args types certs)) (IndependentPrefix initsteps (vec-length initsteps))
-       (= cost (ScratchWords init n 0)) (<= cost 4096))
+       (ScratchFootprint init n 0 cells cost) (<= cost 4096))
       ((CarryInitializer op n)) :ruleset lane-independence)
 
 ; Disjoint length intervals keep the host predicate even after clamping negative lengths to zero.

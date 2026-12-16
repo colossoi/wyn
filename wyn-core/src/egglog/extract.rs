@@ -158,7 +158,7 @@ pub(super) enum IntermediateStorage {
     Scratch,
     Workgroup {
         id: u32,
-        words: u32,
+        elements: u32,
     },
     Input(crate::BindingRef),
 }
@@ -731,8 +731,14 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
         );
     }
     let mut words = Vec::new();
-    for ([op, s, f], n) in mappings(graph, "ScratchWords")? {
-        words.push((extract(op, op_sort.clone())? as i64, num(s), num(f), num(n)));
+    for [op, s, f, count, n] in facts(graph, "ScratchFootprint")? {
+        words.push((
+            extract(op, op_sort.clone())? as i64,
+            num(s),
+            num(f),
+            num(count),
+            num(n),
+        ));
     }
     for ([root, site], layout) in mappings(graph, "PhysicalLoopFor")? {
         plan.memory_loops.insert(
@@ -895,7 +901,7 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
                 db.add("WitnessHostCandidate", prefix)?;
             }
             for w in words {
-                db.add("WitnessWords", w)?;
+                db.add("WitnessFootprint", w)?;
             }
             for (&r, schedule) in &plan.schedules {
                 let mut i = 0i64;
@@ -952,7 +958,7 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
             (n(r) as usize, n(s), n(f) as usize),
             IntermediateStorage::Workgroup {
                 id: n(id) as u32,
-                words: n(w) as u32,
+                elements: n(w) as u32,
             },
         );
     }
