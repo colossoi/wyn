@@ -314,6 +314,7 @@
 (relation ReusableBuiltin (i64 i64))
 (function ReusedPartial (i64) i64 :merge (min old new))
 (relation DefinitionCollection (SymbolId))
+(relation DefinitionExtern (SymbolId))
 
 (relation GeneratedStages ())
 

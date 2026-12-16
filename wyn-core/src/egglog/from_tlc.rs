@@ -1357,7 +1357,10 @@ impl Import<'_, '_, '_> {
                         self.sink.add("DefinitionBuiltin", (owner, id.as_index() as i64))?;
                     }
                 }
-                TermKind::Soac(_) | TermKind::Copy(_) | TermKind::Extern(_) => {
+                TermKind::Extern(_) => {
+                    self.sink.add("DefinitionExtern", owner)?;
+                }
+                TermKind::Soac(_) | TermKind::Copy(_) => {
                     self.sink.add("DefinitionCollection", owner)?;
                 }
                 _ => {}

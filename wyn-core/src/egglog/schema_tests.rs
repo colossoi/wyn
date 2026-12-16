@@ -913,3 +913,20 @@ fn segmented_schedule_separates_rows_from_collective_width() {
             .unwrap();
     }
 }
+
+#[test]
+fn private_row_writers_use_outer_parallelism() {
+    let mut p = schedule_fixture("entry scatter_rows(xs:[]i32) [][4]i32=map(|x|scatter(replicate(4,0i32),[x%4],[x]),xs)
+    entry scatter_loop_rows(xs:[]i32) [][4]i32=map(|x|loop a=replicate(4,0i32) for i<3 do scatter(a,[i],[x+i]),xs)");
+    for name in ["scatter_rows", "scatter_loop_rows"] {
+        p.graph
+            .parse_and_run_program(
+                None,
+                &format!(
+                    r#"(check (SelectedEntryResult "{name}" root result outs)
+            (= (GridStride w 64) (WitnessStagePlan root)))"#
+                ),
+            )
+            .unwrap();
+    }
+}

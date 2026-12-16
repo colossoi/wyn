@@ -45,3 +45,10 @@
       ((set (WitnessStagePlan r) (GridStride width 128))) :ruleset selected-launches)
 (rule ((= sites (RowSites r width false t)) (= sites (WitnessSites r)) (AccumulatorWords t words) (= lanes (WorkgroupLanes words)))
       ((set (WitnessStagePlan r) (Segmented width lanes))) :ruleset selected-launches)
+
+; An uncaptured map callback can do private array work per lane. No
+; operation inside the callback moves across its original control flow.
+(rule ((RowLaunch op s rows body) (= false (HasRowFold op))
+       (= op (Screma w xs (vec-of (InvokeLane gate (Var sym t) (vec-of (IndexedElement 0)))) cs pubs))
+       (DefinitionCollection sym) (= id (OperationId op)) (= width (WidthId rows)))
+      ((WitnessLaunchMember id s width 1)) :ruleset selected-launches)

@@ -26,4 +26,6 @@
 (function UniformRow (SymbolId) bool :merge (and old new))
 (rule ((= r (DefinitionBody f))) ((set (UniformRow f) true)) :ruleset callback-independence)
 (rule ((DefinitionBuiltin f b) (SerialBuiltin b) (LengthBuiltin len) (!= b len)) ((set (UniformRow f) false)) :ruleset callback-independence)
+(rule ((DefinitionExtern f))
+      ((set (UniformRow f) false) (set (LaneIndependent f) false)) :ruleset callback-independence)
 (rule ((DefinitionReference f g) (= false (UniformRow g))) ((set (UniformRow f) false)) :ruleset callback-independence)
