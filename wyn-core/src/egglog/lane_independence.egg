@@ -20,3 +20,10 @@
 (rule ((IndependentPrefix steps i) (< i (vec-length steps))
        (= (InvokeLane (FullDomain) f refs) (vec-get steps i)) (IndependentCallback f) (TotalLaneFunction f))
       ((IndependentPrefix steps (+ i 1))) :ruleset lane-independence)
+
+; Every invocation in a block evaluates the same row. A lane-dependent
+; builtin anywhere in the callback can diverge before a collective barrier.
+(function UniformRow (SymbolId) bool :merge (and old new))
+(rule ((= r (DefinitionBody f))) ((set (UniformRow f) true)) :ruleset callback-independence)
+(rule ((DefinitionBuiltin f b) (SerialBuiltin b) (LengthBuiltin len) (!= b len)) ((set (UniformRow f) false)) :ruleset callback-independence)
+(rule ((DefinitionReference f g) (= false (UniformRow g))) ((set (UniformRow f) false)) :ruleset callback-independence)

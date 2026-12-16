@@ -257,10 +257,8 @@ fn populate_fixed_storage(program: &mut Program<Placed>) -> Result<(), OptimizeE
             if ty.is_array() || matches!(ty, Type::Constructed(TypeName::Tuple(_), _)) {
                 if let Some(physical) = fixed_value_storage(ty) {
                     let value = db.add("TypeRef", i64::from(id))?;
-                    if ty.is_array() {
-                        if let Some(bytes) = crate::ssa::layout::storage_elem_stride(&physical) {
-                            db.add("AccumulatorWords", (value, i64::from(bytes.div_ceil(4))))?;
-                        }
+                    if let Some(bytes) = crate::ssa::layout::storage_elem_stride(&physical) {
+                        db.add("AccumulatorWords", (value, i64::from(bytes.div_ceil(4))))?;
                     }
                     let physical = db.add("TypeRef", i64::from(types.intern(&physical)))?;
                     db.set("FixedValueStorage", value, physical)?;

@@ -46,6 +46,10 @@ pub(super) enum StageExecution {
         width: TermId,
         groups: u32,
     },
+    Segmented {
+        width: TermId,
+        lanes: u32,
+    },
     GridStride {
         width: TermId,
         lanes: u32,
@@ -107,6 +111,7 @@ pub(super) struct PhysicalPlan {
     pub(super) accumulator_storage: LookupMap<TermId, TermId>,
     pub(super) side_extents: LookupMap<(TermId, usize), TermId>,
     pub(super) tiles: LookupMap<TermId, TileSchedule>,
+    pub(super) row_folds: LookupMap<(TermId, i64), i64>,
     pub(super) stages: LookupMap<TermId, StageExecution>,
     pub(super) private_inits: LookupMap<i64, TermId>,
     pub(super) local_execution: LookupSet<(TermId, i64)>,
@@ -349,6 +354,17 @@ pub(super) fn select_schedule(
     for [region, seed] in facts(graph, "WitnessPrivateInitializer")? {
         let tile = plan.tiles.get_mut(&index(region)?).ok_or_else(|| invalid("initializer schedule"))?;
         tile.private_initializer = Some(graph.value_to_base::<i64>(seed));
+    }
+    for ([r, s], inner) in mappings(graph, "RowFold")? {
+        plan.row_folds.insert(
+            (index(r)?, graph.value_to_base::<i64>(s)),
+            graph.value_to_base::<i64>(inner),
+        );
+    }
+    for [r, w, n] in facts(graph, "WitnessSegmented")? {
+        let width = index(w)?;
+        let lanes = u32::try_from(index(n)?).map_err(|_| invalid("workgroup size"))?;
+        plan.stages.insert(index(r)?, StageExecution::Segmented { width, lanes });
     }
     for [r, w, n] in facts(graph, "WitnessGridStride")? {
         let width = index(w)?;

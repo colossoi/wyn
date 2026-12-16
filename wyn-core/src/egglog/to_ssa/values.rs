@@ -18,6 +18,7 @@ type EventEmitter<'a> =
 
 #[derive(Clone, Default)]
 pub(in crate::egglog) struct ScalarScope<'a> {
+    pub(super) segment: Option<(i64, u32)>,
     pub(super) emit_event: Option<&'a EventEmitter<'a>>,
     pub(super) locals: LookupMap<SymbolId, ValueRef>,
     pub(super) arrays: LookupMap<ValueRef, super::compute::ArrayView>,
@@ -49,6 +50,7 @@ impl<'a> ScalarScope<'a> {
         }
         let mut child = Self {
             emit_event: self.emit_event,
+            segment: self.segment,
             arrays: self.arrays.clone(),
             input_choices: self.input_choices.clone(),
             results: self.results.clone(),

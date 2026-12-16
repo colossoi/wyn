@@ -33,7 +33,7 @@
 (sort TilePasses (Vec TileDispatch))
 (datatype PartialStorage (NoPartials) (OnePartialPerGroup))
 (datatype TileSchedule (TilePipeline PartialStorage TilePasses))
-(datatype StageExecution (SingleInvocation) (GridStride i64 i64) (OrderedTiles i64 i64 i64 TileSchedule))
+(datatype StageExecution (SingleInvocation) (Segmented i64 i64) (GridStride i64 i64) (OrderedTiles i64 i64 i64 TileSchedule))
 (function WitnessStagePlan (i64) StageExecution :merge old)
 (relation WitnessStageRoot (i64))
 (ruleset serial-stages)
@@ -153,3 +153,7 @@
 (rule ((WitnessHostCandidate r end export result) (WitnessReturnedWriter r site)
        (WitnessMember r member site arity end) (= sites (WitnessSites r)))
       ((WitnessHostPrefix r (- (set-length sites) 1) export result)) :ruleset selected-storage)
+
+(relation WitnessSegmented (i64 i64 i64))
+(rule ((= (Segmented w lanes) (WitnessStagePlan r)))
+      ((WitnessSegmented r w lanes)) :ruleset serial-stages)

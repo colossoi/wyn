@@ -180,7 +180,9 @@ impl StageExecution {
     fn lanes(self) -> Option<u32> {
         match self {
             Self::SingleInvocation => None,
-            Self::GridStride { lanes, .. } | Self::OrderedTiles { lanes, .. } => Some(lanes),
+            Self::Segmented { lanes, .. }
+            | Self::GridStride { lanes, .. }
+            | Self::OrderedTiles { lanes, .. } => Some(lanes),
         }
     }
 
@@ -203,6 +205,8 @@ impl StageExecution {
                 }
             }
             Self::SingleInvocation => Self::groups_x(1),
+            Self::Segmented { width, .. } => DispatchSize::linear(Expr::Scalar(count(width)?), 1)
+                .map_err(|e| OptimizeError::Output(e.to_string()))?,
             Self::GridStride { width, lanes } => DispatchSize::linear(Expr::Scalar(count(width)?), lanes)
                 .map_err(|e| OptimizeError::Output(e.to_string()))?,
         })
@@ -622,6 +626,12 @@ pub(super) fn lower(
         }
         for &event in events {
             let site = event_number(src.dag, event.id)?;
+            if let StageExecution::Segmented { lanes, .. } = execution {
+                let Some(&inner) = src.physical.row_folds.get(&(region, site)) else {
+                    return Err(invalid("row fold"));
+                };
+                scalars.segment = Some((inner, lanes));
+            }
             if let Some(&(term, ty)) = src.physical.host_loop_bounds.get(&(region, site)) {
                 let value = extent::value(src, &params, &inputs, term)?;
                 scalars.bind(term, bindings.upload(builder, &src.ty(ty)?, value)?);

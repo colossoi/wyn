@@ -884,3 +884,32 @@ fn loop_merge_operands_precede_storage_planning() {
     graph.parse_and_run_program(None, include_str!("tests/merge_parameters.egg")).unwrap();
     assert!(graph.get_function("PhysicalLoopFor").is_none());
 }
+
+#[test]
+fn segmented_schedule_separates_rows_from_collective_width() {
+    let mut p = schedule_fixture(
+        "entry short_rows(xs:[][4]i32) [][4]i32=map(|row|scan((+),0,row),xs)
+    entry ranges(xs:[4]i32,n:i32) []i32=map(|x|reduce((+),0,map(|y|x+y,iota(n))),xs)
+    entry pairs(xs:[][17]i32) [](i32,i32)=map(|row|reduce(|a,b|(a.0+b.0,a.1+b.1),(0,0),map(|x|(x,x*x),row)),xs)
+    entry siblings(xs:[][513]i32) ([]i32,[][513]i32)=(map(|row|reduce((+),0,row),xs),map(|row|scan((+),0,row),xs))
+    entry nested(xs:[][3][17]i32) [][3]i32=map(|rows|map(|row|reduce((+),0,row),rows),xs)",
+    );
+    p.graph
+        .parse_and_run_program(
+            None,
+            r#"(check (SelectedEntryResult "short_rows" root result outs)
+            (= (GridStride w 128) (WitnessStagePlan root)))"#,
+        )
+        .unwrap();
+    for name in ["nested", "ranges", "siblings", "pairs"] {
+        p.graph
+            .parse_and_run_program(
+                None,
+                &format!(
+                    r#"(check (SelectedEntryResult "{name}" root result outs)
+              (= inner (RowFold root site)) (= (Segmented w 256) (WitnessStagePlan root)))"#
+                ),
+            )
+            .unwrap();
+    }
+}

@@ -595,6 +595,7 @@ pub(in crate::egglog::to_ssa) fn local(
         })?);
     }
     traversal.emit_lanes(
+        site,
         &scope,
         b,
         width,
@@ -1124,7 +1125,7 @@ impl TraversalLowering<'_, '_> {
             None
         };
         if let (Some(StageExecution::OrderedTiles { lanes, .. }), Some(pass)) = (execution, pass) {
-            traversal.ordered_tiles(&scope, b, width, &outputs, lanes, pass, bindings)?;
+            traversal.ordered_tiles(&scope, b, width, &outputs, lanes, pass, Some(bindings))?;
         } else {
             let mut captures = std::collections::BTreeMap::<usize, LookupMap<TermId, ValueRef>>::new();
             if execution.is_some() {
@@ -1138,6 +1139,7 @@ impl TraversalLowering<'_, '_> {
                 }
             }
             traversal.emit_lanes(
+                site,
                 &scope,
                 b,
                 width,
@@ -1680,7 +1682,7 @@ impl Traversal<'_> {
         outputs: &[Publication],
         lanes: u32,
         pass: TilePass,
-        bindings: &BindingAllocator,
+        bindings: Option<&BindingAllocator>,
     ) -> Result<(), OptimizeError> {
         let [carry] = self.carries.as_slice() else {
             return Err(invalid("workgroup carry"));
@@ -1691,13 +1693,15 @@ impl Traversal<'_> {
         let uint = types::u32();
         let one = ValueRef::u32(1);
         let zero = ValueRef::u32(0);
-        let totals = bindings.carry_totals(b, &ty)?;
+        let totals = bindings.map(|x| x.carry_totals(b, &ty)).transpose()?.flatten();
         let known = crate::builtins::catalog().known();
         let grid = gpu_index(b, known.num_workgroups)?;
         let global = gpu_index(b, known.thread_id)?;
         let group = b.binary(Divide, global, ValueRef::u32(lanes), &uint)?;
         // All phases use the same contiguous partition, including a short final group.
-        let (start, length) = if matches!(pass, TilePass::Fold | TilePass::Prefix) {
+        let (start, length) = if matches!(pass, TilePass::Whole) {
+            (zero, width)
+        } else if matches!(pass, TilePass::Fold | TilePass::Prefix) {
             (
                 zero,
                 b.array_length(totals.ok_or_else(|| invalid("partial input"))?)?,
@@ -1778,6 +1782,25 @@ impl Traversal<'_> {
             b.push_void_inst(InstKind::ControlBarrier)?;
             let total = b.read_element(bank, ValueRef::u32(lanes - 1), &ty)?;
             b.store(carry.place, total)?;
+            // A private scan result must be visible in full to each lane before reusing the bank.
+            for output in outputs {
+                if let Publication::Each {
+                    items: items @ Items::Local { .. },
+                    ..
+                } = output
+                {
+                    let short = b.binary(Less, remaining, ValueRef::u32(lanes), &types::bool_type())?;
+                    let n = b.push_inst(
+                        InstKind::select(ValueRef::u32(lanes), remaining, short),
+                        uint.clone(),
+                    )?;
+                    b.serial_range(n.into(), |b, i| {
+                        let position = b.binary(Add, base, i, &uint)?;
+                        let value = b.read_element(bank, i, &ty)?;
+                        items.write(b, position, value, scope.scalars)
+                    })?;
+                }
+            }
             b.push_void_inst(InstKind::ControlBarrier)?;
             b.guard_if(active, |b| -> Result<(), OptimizeError> {
                 if matches!(pass, TilePass::Fold | TilePass::Prefix) {
@@ -1789,7 +1812,11 @@ impl Traversal<'_> {
                     return Ok(());
                 }
                 for output in outputs.iter().filter(|_| !matches!(pass, TilePass::Chunks)) {
-                    if let Publication::Each { items, .. } = output {
+                    if let Publication::Each {
+                        items: items @ Items::Views(..),
+                        ..
+                    } = output
+                    {
                         items.write(b, index, prefix, scope.scalars)?;
                     }
                 }
@@ -1865,6 +1892,7 @@ impl Traversal<'_> {
 
     fn emit_lanes(
         &self,
+        site: i64,
         scope: &Scope<'_, '_>,
         b: &mut FuncBuilder,
         width: ValueRef,
@@ -1880,6 +1908,9 @@ impl Traversal<'_> {
         ) -> Result<Option<ValueRef>, OptimizeError>,
         mut publish: impl FnMut(&mut FuncBuilder, &Lane<'_, '_, '_>, ValueRef) -> Result<(), OptimizeError>,
     ) -> Result<(), OptimizeError> {
+        if let Some((_, lanes)) = scope.scalars.segment.filter(|(s, _)| *s == site) {
+            return self.ordered_tiles(scope, b, width, outputs, lanes, TilePass::Whole, None);
+        }
         let arrays = &self.indexed;
         let carries = &self.carries;
         let mut visit = |b: &mut FuncBuilder, index, items, scalars: &ScalarScope| {
@@ -1907,7 +1938,20 @@ impl Traversal<'_> {
                         lane.gated(b, *gate, |b| {
                             let value = lane.published(b, *source, carries)?;
                             let position = if let Some(p) = cursor { b.load(*p)? } else { index };
-                            items.write(b, position, value, lane.scope.scalars)?;
+                            let store =
+                                |b: &mut FuncBuilder| items.write(b, position, value, lane.scope.scalars);
+                            if scope.scalars.segment.is_some() && matches!(items, Items::Views(..)) {
+                                let id = gpu_index(b, crate::builtins::catalog().known().local_id)?;
+                                let leader = b.binary(
+                                    BinaryOperator::Equal,
+                                    id,
+                                    ValueRef::u32(0),
+                                    &types::bool_type(),
+                                )?;
+                                b.guard_if(leader, store)?;
+                            } else {
+                                store(b)?;
+                            }
                             if let Some((p, _)) = self.cursors.get(gate).filter(|(_, last)| *last == field)
                             {
                                 let next = b.binary(
@@ -1942,7 +1986,22 @@ impl Traversal<'_> {
                 let items = self.linear_items(b, &mut values, i)?;
                 visit(b, i, items, &values)
             };
-            if let Some(StageExecution::GridStride { lanes, .. }) = execution {
+            if let Some(StageExecution::Segmented { .. }) = execution {
+                let known = crate::builtins::catalog().known();
+                let group = b.push_inst(
+                    InstKind::Op {
+                        tag: crate::op::OpTag::Intrinsic {
+                            id: known.workgroup_id,
+                            overload_idx: 0,
+                        },
+                        operands: vec![],
+                    },
+                    types::vec(3, types::u32()),
+                )?;
+                let first = b.project_field(group.into(), 0, &types::u32())?;
+                let stride = gpu_index(b, known.num_workgroups)?;
+                b.strided_range(width, first, stride, element)?;
+            } else if let Some(StageExecution::GridStride { lanes, .. }) = execution {
                 let known = crate::builtins::catalog().known();
                 let first = gpu_index(b, known.thread_id)?;
                 let groups = gpu_index(b, known.num_workgroups)?;
