@@ -159,11 +159,22 @@ impl SoaTransformer<'_, '_> {
                 let mut bindings = Bindings::new();
                 let array = bindings.name((**array).clone(), "_soa_array", self.symbols, self.term_ids);
                 let index = bindings.name((**index).clone(), "_soa_index", self.symbols, self.term_ids);
-                let result = self.distribute_index(&array, &index, &term.ty, span);
+                let result = self.distribute_index(&array, &index, None, &term.ty, span);
                 Some(bindings.finish(result, self.term_ids))
             }
             TermKind::App { func, args } => {
                 let id = tlc::var_term_builtin_id(func, self.symbols)?;
+                if id == known.slice
+                    && args.len() == 3
+                    && matches!(args[0].ty, Type::Constructed(TypeName::Tuple(_), _))
+                {
+                    let mut bindings = Bindings::new();
+                    let array = bindings.name(args[0].clone(), "_soa_array", self.symbols, self.term_ids);
+                    let start = bindings.name(args[1].clone(), "_soa_start", self.symbols, self.term_ids);
+                    let end = bindings.name(args[2].clone(), "_soa_end", self.symbols, self.term_ids);
+                    let result = self.distribute_index(&array, &start, Some(&end), &term.ty, span);
+                    return Some(bindings.finish(result, self.term_ids));
+                }
                 if (id == known.array_with || id == known.array_with_in_place)
                     && args.len() == 3
                     && matches!(args[0].ty, Type::Constructed(TypeName::Tuple(_), _))
@@ -211,6 +222,7 @@ impl SoaTransformer<'_, '_> {
         &mut self,
         array: &Term,
         index: &Term,
+        end: Option<&Term>,
         result_ty: &Type<TypeName>,
         span: Span,
     ) -> Term {
@@ -223,7 +235,7 @@ impl SoaTransformer<'_, '_> {
                     .enumerate()
                     .map(|(i, field_ty)| {
                         let component = self.project(array, i, span);
-                        self.distribute_index(&component, index, field_ty, span)
+                        self.distribute_index(&component, index, end, field_ty, span)
                     })
                     .collect();
                 return self.tuple(fields, span);
@@ -231,6 +243,15 @@ impl SoaTransformer<'_, '_> {
         }
         let array = clone_term_with_fresh_ids(array, self.term_ids);
         let index = clone_term_with_fresh_ids(index, self.term_ids);
+        if let Some(end) = end {
+            let end = clone_term_with_fresh_ids(end, self.term_ids);
+            return self.builtin_call(
+                catalog().known().slice,
+                vec![array, index, end],
+                result_ty.clone(),
+                span,
+            );
+        }
         self.term(
             result_ty.clone(),
             span,
