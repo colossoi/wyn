@@ -1052,10 +1052,10 @@ fn indexed_reductions_require_independent_in_place_writers() {
         .parse_and_run_program(
             None,
             r#"
-      (check (SelectedEntryResult "indexed" r v outs) (AtomicLaunch r n w 64 "+"))
-      (check (SelectedEntryResult "combine" r v outs) (AtomicLaunch r n w 64 "+"))
-      (check (SelectedEntryResult "product" r v outs) (AtomicLaunch r n w 64 "*"))
-      (fail (check (SelectedEntryResult "ordered" r v outs) (AtomicLaunch r n w lanes k)))
+      (check (SelectedEntryResult "indexed" r v outs) (IndexedGrid r w 64) (AtomicLaunch r n "+"))
+      (check (SelectedEntryResult "combine" r v outs) (IndexedGrid r w 64) (AtomicLaunch r n "+"))
+      (check (SelectedEntryResult "product" r v outs) (IndexedGrid r w 64) (AtomicLaunch r n "*"))
+      (fail (check (SelectedEntryResult "ordered" r v outs) (IndexedGrid r w lanes)))
     "#,
         )
         .unwrap();
@@ -1077,6 +1077,26 @@ fn shared_map_feeds_independently_named_fold_states() {
                (= 1 (vec-length steps)) (= 3 (vec-length states))
                (vec-contains pubs (FinalValue 0)) (vec-contains pubs (FinalValue 1))
                (vec-contains pubs (FinalValue 2)))
+    "#,
+        )
+        .unwrap();
+}
+
+#[test]
+fn parallel_scatter_requires_distinct_keys() {
+    let mut p = schedule_fixture(
+        "entry write(dest:*[128]i32, shape:(i32,i32)) [128]i32 =
+           let indices=iota(shape.0*shape.1) in scatter(dest,indices,map(|i|i+1,indices))
+         entry collide(dest:*[128]i32, n:i32) [128]i32 =
+           let indices=iota(n) in scatter(dest,map(|i|i%2,indices),indices)",
+    );
+    super::phases::plan_baseline_storage(&mut p).unwrap();
+    p.graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (SelectedEntryResult "write" r v outs) (IndexedGrid r w 64))
+        (fail (check (SelectedEntryResult "collide" r v outs) (IndexedGrid r w lanes)))
     "#,
         )
         .unwrap();

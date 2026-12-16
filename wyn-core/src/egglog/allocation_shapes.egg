@@ -137,9 +137,15 @@
 (rule ((= d (IterationSpace op))) ((set (ShaderDomain op) d)) :ruleset shader-widths)
 ; Width uploads run before branch selection. Only entry-safe expressions may be uploaded.
 (function SelectedDomain (Operation) WriteDomain :merge old)
-; Generated result kernels already have the uniform inputs for the live count.
+; Generated kernels and indexed writers already have the uniform inputs for the live count.
+(relation DeviceCountUser (String Operation))
+(rule ((GeneratedResultKernel name) (ComputeEntryRegion name r) (ActiveRegionMember r (Eval id op args ts cs)))
+      ((DeviceCountUser name op)) :ruleset storage-facts)
+(rule ((ComputeEntryRegion name r) (ActiveRegionMember r (Eval id op args ts cs))
+       (= op (ApplyWrites domain xs steps dest action)))
+      ((DeviceCountUser name op)) :ruleset storage-facts)
 ; Use its host expression for allocation without uploading a duplicate scalar.
-(rule ((GeneratedResultKernel name) (ComputeEntryRegion name r) (Certified r n (RangeSize site))
+(rule ((DeviceCountUser name op) (ComputeEntryRegion name r) (Certified r n (RangeSize site))
        (= h (HostCount n)) (= d (LinearWidth (ExplicitWidth n))) (= d (IterationSpace op))
        (ActiveRegionMember r (Eval id op args ts cs)))
       ((set (SelectedDomain op) d) (set (PublicationCapacity op) h)) :ruleset view-widths)

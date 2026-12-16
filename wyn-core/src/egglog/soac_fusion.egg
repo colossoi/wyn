@@ -111,7 +111,7 @@
       ((InputBindings ys outputs base (+ i 1) inputs (vec-push refs lane))) :ruleset soac-fusion)
 (relation FindInput (Exprs Expr i64))
 (rule ((InputBindings ys outputs base i inputs refs) (< i (vec-length ys)) (= arg (vec-get ys i))
-       (= arg (Param sym ty)) (vec-contains inputs arg))
+       (vec-contains inputs arg))
       ((FindInput inputs arg 0)) :ruleset soac-fusion)
 (rule ((FindInput inputs arg j) (!= (vec-get inputs j) arg))
       ((FindInput inputs arg (+ j 1))) :ruleset soac-fusion)
@@ -248,6 +248,12 @@
        (= op (ApplyWrites domain ys calls dest action))
        (FusionEdge chain w (vec-of source) steps op ys outputs)
        (= source (Param sym ty)) (= dest (Param dst dt)) (!= sym dst))
+      ((IndexedConsumer chain w xs steps bindings calls dest action)) :ruleset soac-fusion)
+; A virtual range has no backing block that could alias the destination.
+(rule ((AlignedConsumer chain w xs steps op bindings (FullDomain))
+       (= op (ApplyWrites domain ys calls dest action))
+       (FusionEdge chain w (vec-of source) steps op ys outputs)
+       (= source (RangeValue t args)) (= dest (Param dst dt)))
       ((IndexedConsumer chain w xs steps bindings calls dest action)) :ruleset soac-fusion)
 (rule ((IndexedConsumer chain w xs steps bindings (vec-empty) dest
                        (AccumulateAt (IndexedElement ki) (IndexedElement vi) seed f (vec-empty)))

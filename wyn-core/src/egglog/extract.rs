@@ -483,7 +483,12 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
     };
     let num = |v| graph.value_to_base::<i64>(v);
     let index = |v| usize::try_from(num(v)).map_err(|_| invalid("plan index"));
-    for [region, site, width, lanes, operator] in facts(graph, "AtomicLaunch")? {
+    for [region, width, lanes] in facts(graph, "IndexedGrid")? {
+        let width = extract(width, expr_sort.clone())?;
+        let lanes = u32::try_from(num(lanes)).map_err(|_| invalid("workgroup size"))?;
+        plan.stages.insert(index(region)?, StageExecution::GridStride { width, lanes });
+    }
+    for [_, site, operator] in facts(graph, "AtomicLaunch")? {
         use crate::ssa::types::AtomicOp;
         let op = match graph.value_to_base::<egglog_engine::sort::S>(operator).to_string().as_str() {
             "+" => AtomicOp::Add,
@@ -494,9 +499,6 @@ pub(super) fn plan_storage(graph: &mut EGraph, selected: &mut Extracted) -> Resu
             "*" => AtomicOp::CompareExchange,
             _ => return Err(invalid("atomic reduction")),
         };
-        let width = extract(width, expr_sort.clone())?;
-        let lanes = u32::try_from(num(lanes)).map_err(|_| invalid("workgroup size"))?;
-        plan.stages.insert(index(region)?, StageExecution::GridStride { width, lanes });
         plan.atomic_writes.insert(num(site), op);
     }
     for ([value], binding) in mappings(graph, "MaterializedBinding")? {
