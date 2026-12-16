@@ -930,3 +930,26 @@ fn private_row_writers_use_outer_parallelism() {
             .unwrap();
     }
 }
+
+#[test]
+fn fold_formals_share_the_seed_capacity() {
+    let mut program = schedule_fixture(
+        "entry main(xs:[]i32) []i32 =
+          let flags = map(|x|map(|b|if x==b then 1 else 0,iota(16)),xs) in
+          reduce(|a,b|map2((+),a,b),replicate(16,0i32),flags)",
+    );
+    super::phases::plan_baseline_storage(&mut program).unwrap();
+    program
+        .graph
+        .parse_and_run_program(
+            None,
+            r#"
+        (check (= state (CarryStep gate seed f xs item)) (ShapeCallbackBody f ps body)
+               (= (Bind x a) (vec-get ps 0)) (= (Bind y b) (vec-get ps 1))
+               (= 16 (FixedAxisCapacity (Param x a) 0))
+               (= 16 (FixedAxisCapacity (Param y b) 0))
+               (ActiveRegionMember body (Eval (Ev site) op args ts cs))
+               (LocalExecution op site))"#,
+        )
+        .unwrap();
+}

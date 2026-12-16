@@ -9,6 +9,22 @@
 (rule ((= state (CarryStep gate seed f xs item))) ((ShapeCallback f)) :ruleset publication-shapes)
 ; A fixed upper bound also applies to gated publications, whose live width may shrink.
 (function FixedAxisCapacity (Expr i64) i64 :merge (min old new))
+; Both inputs of a reduction operator have the neutral element's shape.
+; Only specialize formals when all uses agree on the source of that shape.
+(datatype OperatorUse (CombineWith Expr) (OtherUse))
+(sort FoldSeeds (Set OperatorUse))
+(function FoldInputs (Expr) FoldSeeds :merge (set-union old new))
+(rule ((= state (CarryStep gate seed f xs item)))
+      ((set (FoldInputs f) (set-of (CombineWith seed)))) :ruleset select-iteration)
+(rule ((= step (InvokeLane g f args))) ((set (FoldInputs f) (set-of (OtherUse)))) :ruleset select-iteration)
+(rule ((= action (AccumulateAt idx value f seed caps)))
+      ((set (FoldInputs f) (set-of (OtherUse)))) :ruleset select-iteration)
+(rule ((= op (Call f))) ((set (FoldInputs f) (set-of (OtherUse)))) :ruleset select-iteration)
+(rule ((= seeds (FoldInputs f)) (= 1 (set-length seeds)) (= (CombineWith seed) (set-get seeds 0))
+       (= (I32 n) (ArrayDimension seed d)) (>= n 0) (ShapeCallbackBody f ps body) (>= (vec-length ps) 2)
+       (= (Bind x a) (vec-get ps 0)) (= (Bind y b) (vec-get ps 1)))
+      ((StaticExtent (Param x a) d n) (StaticExtent (Param y b) d n)) :ruleset publication-shapes)
+(rule ((StaticExtent a d n)) ((set (FixedAxisCapacity a d) n)) :ruleset publication-shapes)
 (rule ((= t (TypeOf a)) (FixedCollectionAxis t d n))
       ((set (FixedAxisCapacity a d) n)) :ruleset publication-shapes)
 (rule ((= n (ArrayDimension a d)) (= n (I32 k)))
