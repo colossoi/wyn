@@ -991,3 +991,17 @@ fn collective_width_respects_shared_state_budget() {
             .unwrap();
     }
 }
+
+#[test]
+fn entry_range_uses_the_live_width_for_the_shader() {
+    let mut p = schedule_fixture("entry pixels(w:i32,h:i32) []i32=map(|x|x+1,iota(w*h))");
+    p.graph.parse_and_run_program(None, r#"(GeneratedResultKernel "pixels")"#).unwrap();
+    super::phases::plan_baseline_storage(&mut p).unwrap();
+    p.graph
+        .parse_and_run_program(
+            None,
+            r#"(check (= (LinearWidth (ExplicitWidth n)) (SelectedDomain op))
+           (= h (HostCount n)) (= h (PublicationCapacity op)))"#,
+        )
+        .unwrap();
+}

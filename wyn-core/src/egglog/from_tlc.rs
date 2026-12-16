@@ -377,7 +377,7 @@ impl Import<'_, '_, '_> {
                     self.sink.add("EmptyBody", RawValues(vec![]))?
                 }
                 (None, _) if decl.entry_kind == EntryKind::Compute => {
-                    if decl.buffer_demand {
+                    if decl.source_entry.is_some() {
                         self.sink.add("GeneratedResultKernel", name)?;
                     }
                     let inputs = self.shader_inputs(entry, &def.body, &split)?;
