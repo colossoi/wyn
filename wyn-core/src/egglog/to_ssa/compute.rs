@@ -784,6 +784,9 @@ pub(super) fn lower(
         }
         let published = if let Some(views) = published {
             views
+        } else if targets.is_empty() {
+            // The scheduled events have run. Unit has no value to publish.
+            Vec::new()
         } else {
             let result = scalars.value(src, schedule.result, builder)?;
             lowering.publish_value(
