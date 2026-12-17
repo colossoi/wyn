@@ -9,8 +9,9 @@ use std::time::Instant;
 use thiserror::Error;
 use wyn_core::egglog::{
     from_tlc, fuse, optimize_with_policy, place_with_cost_model, prepare_host, prepare_interfaces,
-    schedule_with_cost_model, to_ssa, with_timings, ScalarOptimization,
+    schedule_with_cost_model, with_timings, ScalarOptimization,
 };
+use wyn_core::gpumem::to_ssa;
 use wyn_core::host::{HostError, Program, ShaderFormat};
 use wyn_core::ssa::stage::Elaborated;
 use wyn_core::tlc::stage::OwnershipApplied;
@@ -227,6 +228,8 @@ enum DriverError {
 
     #[error(transparent)]
     EgglogOptimizationError(#[from] wyn_core::egglog::OptimizeError),
+    #[error(transparent)]
+    PhysicalPlan(#[from] wyn_core::gpumem::PlanError),
 
     #[error("invalid command-line option: {0}")]
     InvalidOption(String),

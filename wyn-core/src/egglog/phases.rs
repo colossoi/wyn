@@ -1,7 +1,7 @@
 //! Rules are registered by phase. This is the production execution order.
 use super::{
-    cost, extract, optimization, Fused, HostPrepared, Imported, InterfacesPrepared, OptimizeError,
-    Optimized, Placed, Program, ScalarOptimization, Scheduled,
+    cost, extract, optimization, Fused, Imported, InterfacesPrepared, Module, OptimizeError, Optimized,
+    Placed, Program, ScalarOptimization, Scheduled,
 };
 use crate::types::{self, Type, TypeExt, TypeName};
 use crate::PipelineTopologyPolicy;
@@ -168,42 +168,19 @@ pub fn schedule_with_cost_model(
     Ok(program.advance(|_| Scheduled(selected)))
 }
 
-pub(super) const STORAGE: &str = concat!(
-    include_str!("allocation_shapes.egg"),
-    include_str!("array_layouts.egg"),
-    include_str!("private_layouts.egg"),
-    include_str!("region_storage.egg"),
-    include_str!("merge_storage.egg"),
-    include_str!("control_layouts.egg")
-);
+pub(super) const STORAGE: &str = include_str!("allocation_shapes.egg");
 pub(super) const SELECT_STORAGE: &str =
     "(run-schedule layout-slots input-slots storage-costs zero-costs (saturate selected-storage))";
 
-pub(super) fn plan_baseline_storage(program: &mut Program<Scheduled>) -> Result<(), OptimizeError> {
+pub(super) fn plan_storage_classes(program: &mut Program<Scheduled>) -> Result<(), OptimizeError> {
     program.graph.parse_and_run_program(None, STORAGE)?;
     program.graph.parse_and_run_program(
         None,
-        "(run-schedule (saturate port-storage) (saturate storage-facts) (saturate shape-vectors) complete-shapes
-        (saturate layout-roots) (saturate (seq layout-views layout-strides)) layout-formals
-        (saturate (seq layout-views layout-strides)) (saturate layout-actions)
-        (saturate allocation-sources) (saturate (seq loop-memory layout-strides)) fixed-loop-axes (saturate (seq number-loop-members layout-strides))
-        (saturate loop-bounds) (saturate rewrite-memory-loops) (saturate loop-allocation) (saturate (seq size-loop-slots rewrite-memory-loops)) (saturate (seq publish-memory-loops allocation-sources))
-        (saturate allocation-sources) range-shapes preferred-shape-source (saturate other-shape-source)
-        bounded-allocation (saturate other-shape-source))",
-    )?;
-    program.graph.parse_and_run_program(
-        None,
-        "(run-schedule (saturate private-layouts) (saturate (seq private-bounds layout-strides)) writer-allocations (saturate private-inits)
-        (saturate join-edges) (saturate join-words) (saturate join-bindings)
-        fixed-capacities view-widths shader-widths host-widths domain-fallback domain-capacities
-        private-results (saturate buffer-results) (saturate copy-back-loops))",
-    )?;
-    program.graph.parse_and_run_program(
-        None,
-        concat!(
-            include_str!("host_captures.egg"),
-            "(run-schedule (saturate (seq host-planning value-reads)) capture-defaults host-captures)"
-        ),
+        "(run-schedule (saturate storage-facts) (saturate shape-vectors) complete-shapes
+          (saturate allocation-sources) range-shapes preferred-shape-source
+          (saturate other-shape-source) bounded-allocation (saturate other-shape-source)
+          fixed-capacities view-widths shader-widths host-widths domain-fallback domain-capacities
+          (saturate (seq host-planning value-reads)))",
     )?;
     program.graph.parse_and_run_program(
         None,
@@ -212,43 +189,21 @@ pub(super) fn plan_baseline_storage(program: &mut Program<Scheduled>) -> Result<
             "(run-schedule (saturate metadata-reads) (saturate (seq entry-storage value-reads)) entry-interference (saturate backing-candidates) (saturate assign-entry-storage) (saturate preserve-entry-outputs))"
         ),
     )?;
-    program.graph.parse_and_run_program(
-        None,
-        concat!(
-            include_str!("loop_allocations.egg"),
-            "(run-schedule (saturate (seq select-updates loop-memory layout-strides)) (saturate (seq row-loop-allocations loop-memory layout-strides)))"
-        ),
-    )?;
     Ok(())
 }
 
 pub fn prepare_interfaces(
     mut program: Program<Scheduled>,
 ) -> Result<Program<InterfacesPrepared>, OptimizeError> {
-    plan_baseline_storage(&mut program)?;
-    program.graph.parse_and_run_program(
-        None,
-        concat!(
-            include_str!("double_buffer.egg"),
-            "(run-schedule inspect-loop-views (saturate double-buffer) (saturate pack-hoisted-blocks) apply-double-buffer lane-bindings)"
-        ),
-    )?;
+    plan_storage_classes(&mut program)?;
     extract::plan_storage(&mut program.graph, &mut program.stage.0)?;
     Ok(program.advance(|stage| InterfacesPrepared(stage.0)))
 }
 
-pub fn prepare_host(
-    mut program: Program<InterfacesPrepared>,
-) -> Result<Program<HostPrepared>, OptimizeError> {
-    program.graph.parse_and_run_program(
-        None,
-        concat!(
-            include_str!("partial_reuse.egg"),
-            "(run-schedule (saturate nested-activations) (saturate partial-reuse))"
-        ),
-    )?;
-    extract::read_partial_reuse(&program.graph, &mut program.stage.0)?;
-    Ok(program.advance(|stage| HostPrepared(stage.0)))
+/// Finish transfer and storage planning, discard the e-graph, and return a
+/// validated physical program that can be inspected or lowered independently.
+pub fn prepare_host(program: Program<InterfacesPrepared>) -> Result<Module, OptimizeError> {
+    super::emit::from_planned(program)
 }
 
 fn populate_fixed_storage(program: &mut Program<Placed>) -> Result<(), OptimizeError> {
@@ -262,8 +217,6 @@ fn populate_fixed_storage(program: &mut Program<Placed>) -> Result<(), OptimizeE
                     if let Some(bytes) = crate::ssa::layout::storage_elem_stride(&physical) {
                         db.add("StorageWords", (value, i64::from(bytes.div_ceil(4))))?;
                     }
-                    let physical = db.add("TypeRef", i64::from(types.intern(&physical)))?;
-                    db.set("FixedValueStorage", value, physical)?;
                 }
             }
         }

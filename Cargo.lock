@@ -3350,6 +3350,7 @@ dependencies = [
  "env_logger",
  "half",
  "itertools 0.14.0",
+ "libm",
  "log",
  "naga 30.0.0",
  "nom",

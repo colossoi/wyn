@@ -1,35 +1,23 @@
 //! Order and captures of the selected regions consumed by shader and host emission.
-use super::extract::{app, event_number, invalid, number, vector, Decode};
+use super::extract::{app, event_number, invalid, number, vector};
+use super::extract::{Body, Statement};
 use super::OptimizeError;
 use crate::{LookupMap, LookupSet};
 use egglog_engine::sort::SetContainer;
 use egglog_engine::{Core, EGraph, FullState, Term, TermDag, TermId, Write};
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy)]
-pub(super) struct Event {
-    pub id: TermId,
-    pub op: TermId,
-    pub args: TermId,
-    pub types: TermId,
-}
-
-pub(super) struct Schedule {
-    pub host: super::extract::Body,
-    pub events: Vec<Event>,
-    pub result: TermId,
-    pub returned_writer: Option<TermId>,
-    pub captures: BTreeSet<(TermId, usize)>,
-}
-
-fn set(dag: &TermDag, id: TermId) -> Result<&[TermId], OptimizeError> {
+pub(super) fn set(dag: &TermDag, id: TermId) -> Result<&[TermId], OptimizeError> {
     match app(dag, id)? {
         ("set-of", members) | ("set-empty", members @ []) => Ok(members),
         _ => Err(invalid("set")),
     }
 }
 
-fn region_parts(dag: &TermDag, id: TermId) -> Result<(&[TermId], &[TermId], TermId), OptimizeError> {
+pub(super) fn region_parts(
+    dag: &TermDag,
+    id: TermId,
+) -> Result<(&[TermId], &[TermId], TermId), OptimizeError> {
     let ("RegionDef", [events, orders, result, _]) = app(dag, id)? else {
         return Err(invalid("region"));
     };
@@ -65,29 +53,6 @@ pub(super) fn validate_scope(
         }
     }
     Ok(())
-}
-
-impl<'a> Decode<'a> {
-    pub(super) fn set(&self, id: TermId) -> Result<&[TermId], OptimizeError> {
-        set(self.dag, id)
-    }
-    pub(super) fn region_parts(&self, id: TermId) -> Result<(&[TermId], &[TermId], TermId), OptimizeError> {
-        region_parts(self.dag, id)
-    }
-
-    pub(super) fn pure_result(&self, region: TermId) -> Result<TermId, OptimizeError> {
-        match self.region_parts(region)? {
-            ([], [], result) => Ok(result),
-            _ => Err(OptimizeError::Unsupported("events in a value-only entry")),
-        }
-    }
-
-    pub(super) fn schedule(&self, id: TermId) -> Result<&'a Schedule, OptimizeError> {
-        let Some(schedule) = self.physical.schedules.get(&id) else {
-            return Err(invalid("selected region schedule"));
-        };
-        Ok(schedule)
-    }
 }
 
 // Stop at lexical boundaries. Egglog determines which of a child's reads are free.
@@ -129,7 +94,7 @@ fn record_regions(
     db: &mut FullState<'_, '_>,
     dag: &TermDag,
     mut work: Vec<TermId>,
-) -> Result<LookupMap<TermId, Schedule>, OptimizeError> {
+) -> Result<LookupMap<TermId, Body>, OptimizeError> {
     let mut schedules = LookupMap::default();
     let mut seen = LookupSet::default();
     let mut recorded_members = LookupSet::default();
@@ -177,7 +142,13 @@ fn record_regions(
                 db.add("WitnessSelectedOp", (member as i64, op as i64))?;
                 record_reads(db, dag, member, &[op, args, certs], &mut work)?;
             }
-            events.push(Event { id, op, args, types });
+            events.push(Statement {
+                site: event_number(dag, id)?,
+                id,
+                op,
+                args: vector(dag, args)?.to_vec(),
+                slots: vector(dag, types)?.to_vec(),
+            });
         }
         for &edge in edges {
             let ("MustPrecede", &[before, after]) = app(dag, edge)? else {
@@ -205,10 +176,10 @@ fn record_regions(
         record_reads(db, dag, region, &[result, args[3]], &mut work)?;
         schedules.insert(
             region,
-            Schedule {
+            Body {
                 host: Default::default(),
-                events,
-                result,
+                statements: events,
+                packed_result: result,
                 returned_writer: None,
                 captures: BTreeSet::new(),
             },
@@ -221,7 +192,7 @@ pub(super) fn plan_schedules(
     graph: &mut EGraph,
     dag: &TermDag,
     roots: impl IntoIterator<Item = TermId>,
-) -> Result<LookupMap<TermId, Schedule>, OptimizeError> {
+) -> Result<LookupMap<TermId, Body>, OptimizeError> {
     // Standalone readouts may use a new DAG on the same graph.
     if graph.get_function("WitnessSites").is_some() {
         for name in graph.get_function_names().into_iter().filter(|n| n.starts_with("Witness")) {
@@ -248,15 +219,15 @@ pub(super) fn plan_schedules(
         );
     })?;
     for (&region, schedule) in &mut schedules {
-        for event in &schedule.events {
+        for event in &schedule.statements {
             let Some(&(rank, _)) = order.get(&(region, event.id)) else {
                 return Err(invalid("rank for selected event"));
             };
-            if rank >= schedule.events.len() as i64 {
+            if rank >= schedule.statements.len() as i64 {
                 return Err(invalid("acyclic event dependencies"));
             }
         }
-        schedule.events.sort_unstable_by_key(|e| order[&(region, e.id)]);
+        schedule.statements.sort_unstable_by_key(|e| order[&(region, e.id)]);
     }
     graph.constructor_enodes("WitnessCapture", |row| {
         let [region, site, slot] = row.children else {

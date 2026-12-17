@@ -20,8 +20,5 @@
 (set (TypeOf $xs) $t)
 (run-schedule (saturate selected-entries) (saturate metadata-reads) (saturate (seq entry-storage value-reads)) entry-interference (saturate backing-candidates) (saturate assign-entry-storage) (saturate preserve-entry-outputs))
 (check (= (EntryResultStorage "echo") (vec-of (InputBackedOutput $t 0 3 0))))
-(check (EntryViewsOnly "echo"))
 (check (= (EntryResultStorage "explicit") $outs))
-(fail (check (EntryViewsOnly "explicit")))
 (check (= (EntryResultStorage "effect") (EntryResultStorage "echo")))
-(fail (check (EntryViewsOnly "effect")))

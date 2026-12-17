@@ -16,6 +16,7 @@ slotmap = "1.0"
 smallvec = "1.13"
 itertools = "0.14.0"
 half = "2.7"
+libm = "0.2"
 wyn-base = { path = "../wyn-base" }
 wyn-host = { path = "../wyn-host" }
 wyn-graph = { path = "../wyn-graph" }

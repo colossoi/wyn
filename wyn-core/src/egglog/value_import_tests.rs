@@ -1,6 +1,7 @@
 use super::{Import, OpenRegion, TlcTerm};
 use crate::ast::{BinaryOp, Span};
-use crate::egglog::extract::{Decode, PhysicalPlan};
+use crate::egglog::emit::scalar_body;
+use crate::egglog::extract::{self, app, index, number, text, vector, Body};
 use crate::egglog::region::plan_schedules;
 use crate::egglog::FUNDAMENTAL_TYPES;
 use crate::op::BinaryOperator;
@@ -12,10 +13,8 @@ use egglog_engine::{EGraph, TermDag, TermId, Write};
 use std::sync::atomic::{AtomicI32, Ordering};
 use wyn_base::Interner;
 
-fn physical(graph: &mut EGraph, dag: &TermDag, root: TermId) -> PhysicalPlan {
-    let mut plan = PhysicalPlan::default();
-    plan.schedules = plan_schedules(graph, dag, [root]).unwrap();
-    plan
+fn physical(graph: &mut EGraph, dag: &TermDag, root: TermId) -> LookupMap<TermId, Body> {
+    plan_schedules(graph, dag, [root]).unwrap()
 }
 
 fn node(
@@ -99,21 +98,13 @@ fn required_atomic_order_survives_erasure_of_the_value_dependency() {
         )
         .unwrap();
     let (dag, term, _) = graph.extract_value(graph.get_sort_by_name("Region").unwrap(), root).unwrap();
-    let arena = types.into_arena();
     let physical = physical(&mut graph, &dag, term);
-    let src = Decode {
-        callables: &Default::default(),
-        dag: &dag,
-        spans: &Default::default(),
-        types: &arena,
-        definitions: &Default::default(),
-        physical: &physical,
-    };
-    let plan = src.schedule(term).unwrap();
-    let [first, second] = plan.events.as_slice() else {
+
+    let plan = &physical[&term];
+    let [first, second] = plan.statements.as_slice() else {
         panic!("expected both atomic evaluations")
     };
-    let ("Result", [returned, _]) = src.app(plan.result).unwrap() else {
+    let ("Result", [returned, _]) = app(&dag, plan.packed_result).unwrap() else {
         panic!("expected the second result")
     };
     assert_ne!(first.id, second.id);
@@ -179,51 +170,42 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
             "(run-schedule (saturate value-types) (saturate scalar-folding))",
         )
         .unwrap();
-    let types = types.into_arena();
     let sort = graph.get_sort_by_name("Region").unwrap().clone();
     for (root, expected, count) in [(roots[0], [0, 0], 1), (roots[1], [0, 1], 2)] {
         let (dag, root, _) = graph.extract_value(&sort, root).unwrap();
         let physical = physical(&mut graph, &dag, root);
-        let src = Decode {
-            callables: &Default::default(),
-            dag: &dag,
-            spans: &Default::default(),
-            types: &types,
-            definitions: &Default::default(),
-            physical: &physical,
-        };
+
         let counter = AtomicI32::new(0);
-        let plan = src.schedule(root).unwrap();
+        let plan = &physical[&root];
         let mut values = LookupMap::default();
-        for event in &plan.events {
-            let ("Call", [callee]) = src.app(event.op).unwrap() else {
+        for event in &plan.statements {
+            let ("Call", [callee]) = app(&dag, event.op).unwrap() else {
                 panic!("unknown test operation")
             };
-            let ("Extern", [_, name]) = src.app(*callee).unwrap() else {
+            let ("Extern", [_, name]) = app(&dag, *callee).unwrap() else {
                 panic!("unknown test callee")
             };
-            assert_eq!(src.text(*name).unwrap(), "atomic_add");
-            let [_, increment] = src.vector(event.args).unwrap() else {
+            assert_eq!(text(&dag, *name).unwrap(), "atomic_add");
+            let [_, increment] = event.args.as_slice() else {
                 panic!("expected atomic_add arguments")
             };
-            let ("I32", [n]) = src.app(*increment).unwrap() else {
+            let ("I32", [n]) = app(&dag, *increment).unwrap() else {
                 panic!("expected increment")
             };
-            let old = counter.fetch_add(src.number(*n).unwrap().try_into().unwrap(), Ordering::SeqCst);
+            let old = counter.fetch_add(number(&dag, *n).unwrap().try_into().unwrap(), Ordering::SeqCst);
             values.insert((event.id, 0), old);
         }
-        let ("Tuple", [_, fields]) = src.app(plan.result).unwrap() else {
+        let ("Tuple", [_, fields]) = app(&dag, plan.packed_result).unwrap() else {
             panic!("expected returned pair")
         };
-        let result: Vec<_> = src
-            .vector(*fields)
+        let result: Vec<_> = vector(&dag, *fields)
             .unwrap()
             .iter()
             .map(|field| {
-                let ("Result", [id, slot]) = src.app(*field).unwrap() else {
+                let ("Result", [id, slot]) = app(&dag, *field).unwrap() else {
                     panic!("expected atomic result")
                 };
-                values[&(*id, src.usize(*slot).unwrap())]
+                values[&(*id, index(&dag, *slot).unwrap())]
             })
             .collect();
         assert_eq!(result, expected);
@@ -263,24 +245,15 @@ fn fundamental_types_round_trip_without_arena_slots() {
     let sort = graph.get_sort_by_name("Type").unwrap();
     for (value, head, ty) in values {
         let (dag, root, _) = graph.extract_value(sort, value).unwrap();
-        let src = Decode {
-            callables: &Default::default(),
-            dag: &dag,
-            spans: &Default::default(),
-            types: &arena,
-            definitions: &Default::default(),
-            physical: &Default::default(),
-        };
-        assert_eq!(src.app(root).unwrap(), (*head, &[][..]));
-        assert_eq!(src.ty(root).unwrap(), ty);
+
+        assert_eq!(crate::egglog::extract::app(&dag, root).unwrap(), (*head, &[][..]));
+        assert_eq!(extract::ty(&dag, &arena, root).unwrap(), ty);
     }
 }
 
 #[test]
 fn imported_scalar_literals_keep_integer_limits_and_float_bits() {
-    use crate::egglog::to_ssa::ScalarScope;
-    use crate::ssa::builder::FuncBuilder;
-    use crate::ssa::types::{ConstantValue, ValueRef};
+    use crate::op::primitive::{FloatValue, IntValue, PrimValue};
     use crate::types::TypeName;
 
     let mut graph = EGraph::default();
@@ -292,12 +265,12 @@ fn imported_scalar_literals_keep_integer_limits_and_float_bits() {
         (
             types::i32(),
             TermKind::IntLit(i32::MIN.to_string()),
-            ConstantValue::I32(i32::MIN),
+            PrimValue::Int(IntValue::I32(i32::MIN)),
         ),
         (
             uint,
             TermKind::IntLit(u32::MAX.to_string()),
-            ConstantValue::U32(u32::MAX),
+            PrimValue::Int(IntValue::I32(-1)),
         ),
     ];
     literals.extend(
@@ -305,7 +278,7 @@ fn imported_scalar_literals_keep_integer_limits_and_float_bits() {
             (
                 types::f32(),
                 TermKind::FloatLit(f32::from_bits(bits)),
-                ConstantValue::F32(bits),
+                PrimValue::Float(FloatValue::F32(bits)),
             )
         }),
     );
@@ -326,35 +299,24 @@ fn imported_scalar_literals_keep_integer_limits_and_float_bits() {
                 .into_iter()
                 .map(|(ty, kind, expected)| {
                     let term = TlcTerm::fresh(&mut ids, ty.clone(), Span::generated(), kind);
-                    Ok((import.region(&term).unwrap().value, ty, expected))
+                    Ok((import.region(&term).unwrap().value, expected))
                 })
                 .collect::<Result<Vec<_>, egglog_engine::Error>>()
         })
         .unwrap();
     let types = types.into_arena();
     let region_sort = graph.get_sort_by_name("Region").unwrap().clone();
-    for (root, ty, expected) in roots {
+    for (root, expected) in roots {
         let (dag, term, _) = graph.extract_value(&region_sort, root).unwrap();
-        let physical = physical(&mut graph, &dag, term);
-        let src = Decode {
-            callables: &Default::default(),
-            dag: &dag,
-            spans: &Default::default(),
-            types: &types,
-            definitions: &Default::default(),
-            physical: &physical,
-        };
-        let mut builder = FuncBuilder::new(vec![], ty);
-        let value = ScalarScope::default().region(&src, term, &mut builder).unwrap();
-        assert_eq!(value, ValueRef::Const(expected));
+        let body = scalar_body(&dag, &types, term, &[]).unwrap();
+        assert_eq!(body.results[0].value, crate::gpumem::SubExp::Constant(expected));
     }
 }
 
 #[test]
 fn protected_division_stays_in_the_taken_block() {
-    use crate::egglog::to_ssa::ScalarScope;
-    use crate::ssa::builder::FuncBuilder;
-    use crate::ssa::types::Terminator;
+    use crate::gpumem::{BasicOp, Exp};
+    use crate::op::primitive::{BinOp, IntType, PrimType};
     use egglog_engine::CommandOutput;
 
     let mut graph = EGraph::default();
@@ -375,35 +337,26 @@ fn protected_division_stays_in_the_taken_block() {
     let Some(CommandOutput::ExtractBest(dag, _, root)) = output.last() else {
         panic!("expected guarded region");
     };
-    let src = Decode {
-        callables: &Default::default(),
+    let body = scalar_body(
         dag,
-        spans: &Default::default(),
-        types: &Interner::new().into_arena(),
-        definitions: &Default::default(),
-        physical: &physical(&mut graph, dag, *root),
+        &Interner::new().into_arena(),
+        *root,
+        &[
+            (SymbolId(1), PrimType::Int(IntType::I32)),
+            (SymbolId(2), PrimType::Bool),
+        ],
+    )
+    .unwrap();
+    assert_eq!(body.stms.len(), 1);
+    let Exp::Match { cases, default, .. } = &body.stms[0].exp else {
+        panic!("expected a guarded operation")
     };
-    let mut b = FuncBuilder::new(vec![types::i32(), types::bool_type()], types::i32());
-    let mut scope = ScalarScope::new(
-        [
-            (SymbolId(1), b.get_param(0).into()),
-            (SymbolId(2), b.get_param(1).into()),
-        ]
-        .into_iter()
-        .collect(),
-    );
-    scope.region(&src, *root, &mut b).unwrap();
-    let f = b.func();
-    let entry = &f.blocks[f.entry];
-    let Terminator::CondBranch {
-        then_target,
-        else_target,
-        ..
-    } = entry.term
-    else {
-        panic!("expected a real branch");
-    };
-    assert!(entry.insts.is_empty());
-    assert_eq!(f.blocks[then_target].insts.len(), 1);
-    assert!(f.blocks[else_target].insts.is_empty());
+    assert_eq!(cases.len(), 1);
+    assert!(default.stms.is_empty());
+    let taken = &cases[0].body;
+    assert_eq!(taken.stms.len(), 1);
+    assert!(matches!(
+        taken.stms[0].exp,
+        Exp::BasicOp(BasicOp::BinOp(BinOp::SQuot(..) | BinOp::SDiv(..), ..))
+    ));
 }

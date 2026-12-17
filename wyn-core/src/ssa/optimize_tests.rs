@@ -364,14 +364,29 @@ entry case_3(x:f32,count:i32) f32 =  loop total = 0.0 for k < count do total + f
         assert_eq!(sites, expected, "case {index}");
         if index == 3 {
             for body in bodies {
-                let scopes = LoopScopes::analyze(&body.inner);
-                for node in body.inner.insts.values() {
-                    if matches!(&node.data, InstKind::Op { tag, .. } if *tag == sqrt) {
-                        assert!(
-                            scopes.scope(node.placement.block().unwrap()).is_some(),
-                            "possibly empty loop must guard sqrt"
-                        );
+                let f = &body.inner;
+                for node in f.insts.values() {
+                    if !matches!(&node.data, InstKind::Op { tag, .. } if *tag == sqrt) {
+                        continue;
                     }
+                    // GPUMem hoists the invariant call under the loop entry predicate.
+                    let Terminator::CondBranch {
+                        cond: ValueRef::Ssa(cond),
+                        then_target,
+                        else_target,
+                        ..
+                    } = f.blocks[f.entry].term
+                    else {
+                        panic!("expected loop entry guard")
+                    };
+                    assert_eq!(node.placement.block(), Some(then_target));
+                    assert_ne!(then_target, else_target);
+                    let guard = &f.insts[f.inst_of_value(cond).unwrap()].data;
+                    assert!(
+                        matches!(guard, InstKind::Op { tag: OpTag::BinOp(BinaryOperator::Less), operands }
+                        if operands.as_slice() == [ValueRef::Const(ConstantValue::I32(0)), f.params[1].into()]),
+                        "expected 0 < count, got {guard:?}"
+                    );
                 }
             }
         }

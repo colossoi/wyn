@@ -25,6 +25,8 @@
 use crate::builtins;
 use crate::BindingRef;
 
+pub mod primitive;
+
 /// Index into the SSA program's table of promoted addressable constants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AddressableConstantId(pub u32);
@@ -375,3 +377,25 @@ impl<R, C> OpTag<R, C> {
         self.try_map_call(&mut |call| Ok::<_, std::convert::Infallible>(map(call))).unwrap()
     }
 }
+
+// Host capabilities and their WHL spellings, shared by import and emission.
+pub(crate) const HOST_BINARY: &[(BinaryOperator, &str)] = &[
+    (BinaryOperator::Add, "add"),
+    (BinaryOperator::Subtract, "sub"),
+    (BinaryOperator::Multiply, "mul"),
+    (BinaryOperator::Divide, "div"),
+    (BinaryOperator::Remainder, "rem"),
+    (BinaryOperator::Equal, "eq"),
+    (BinaryOperator::NotEqual, "ne"),
+    (BinaryOperator::Less, "lt"),
+    (BinaryOperator::LessEqual, "le"),
+    (BinaryOperator::Greater, "gt"),
+    (BinaryOperator::GreaterEqual, "ge"),
+    (BinaryOperator::BitwiseAnd, "and"),
+    (BinaryOperator::LogicalAnd, "and"),
+    (BinaryOperator::BitwiseOr, "or"),
+    (BinaryOperator::LogicalOr, "or"),
+    (BinaryOperator::BitwiseXor, "xor"),
+    (BinaryOperator::ShiftLeft, "shl"),
+    (BinaryOperator::ShiftRight, "shr"),
+];

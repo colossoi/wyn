@@ -1,8 +1,106 @@
 //! End-to-end contracts for the authoritative memory program.
 #[path = "support/pipeline.rs"]
 mod pipeline;
+use std::collections::HashSet;
+use wyn_core::gpumem::{Exp, HostOp, MemInfo, MemOp};
 use wyn_core::host::{ResultKind, ResultLayout, ResultShape};
 use wyn_core::{egglog, CodegenTarget, PipelineTopologyPolicy};
+
+#[test]
+fn gpu_mem_retains_producer_edges_and_nested_dispatches_before_lowering() {
+    let plan = {
+        let source = pipeline::source(
+            "entry repeated(xs:[]i32,ys:[]i32) []i32 =
+               let n = reduce((+),0,xs) + reduce((+),0,ys)
+               in loop a=xs for i<n do map(|x|x+i,a)
+             entry mapped(xs:[]i32) []i32 = map(|x|x+1,xs)",
+        );
+        let p = egglog::from_tlc(&source).unwrap();
+        let p = egglog::fuse(p).unwrap();
+        let p = egglog::optimize_with_policy(p, egglog::ScalarOptimization::Full).unwrap();
+        let p = egglog::place(p, PipelineTopologyPolicy::AllowGenerated).unwrap();
+        let p = egglog::schedule(p).unwrap();
+        egglog::prepare_host(egglog::prepare_interfaces(p).unwrap()).unwrap()
+    };
+    plan.validate().unwrap();
+    let entries: Vec<_> = plan.program.functions.iter().filter(|f| f.entry_point.is_some()).collect();
+    assert_eq!(entries.len(), 2);
+    let repeated = entries.iter().find(|f| f.name == "repeated").unwrap();
+    let mut produced = HashSet::new();
+    let mut blocks = HashSet::new();
+    let mut combined = false;
+    let mut nested = false;
+    let mapped = entries.iter().find(|f| f.name == "mapped").unwrap();
+    let rank_one = mapped.body.stms.iter().any(|stmt| {
+        matches!(&stmt.exp, Exp::Op(op) if matches!(&**op, MemOp::Inner(HostOp::SegOp(_))))
+            && stmt
+                .pattern
+                .iter()
+                .any(|p| matches!(&p.dec, MemInfo::MemArray {memory,..} if memory.lmad.dims.len() == 1))
+    });
+    for stmt in &repeated.body.stms {
+        let inputs = stmt.free_names();
+        let from_producers = inputs.intersection(&produced).count();
+        combined |= from_producers >= 2;
+        if let Exp::Loop { params, body, .. } = &stmt.exp {
+            assert_eq!(params.len(), body.results.len());
+            let (array_slot, input) = params
+                .iter()
+                .enumerate()
+                .find_map(|(i, (p, _))| match &p.dec {
+                    MemInfo::MemArray { memory, .. } => Some((i, memory)),
+                    _ => None,
+                })
+                .expect("array parameter");
+            let block_slot = params
+                .iter()
+                .position(|(p, _)| p.name == input.block && matches!(p.dec, MemInfo::MemMem(_)))
+                .expect("explicit block parameter");
+            let MemInfo::MemArray { memory: output, .. } = &stmt.pattern[array_slot].dec else {
+                panic!()
+            };
+            assert_eq!(output.block, stmt.pattern[block_slot].name);
+            let next = body
+                .stms
+                .iter()
+                .flat_map(|s| &s.pattern)
+                .find(|p| wyn_core::gpumem::SubExp::Var(p.name) == body.results[array_slot].value)
+                .unwrap();
+            let MemInfo::MemArray { memory, .. } = &next.dec else {
+                panic!()
+            };
+            assert_eq!(
+                body.results[block_slot].value,
+                wyn_core::gpumem::SubExp::Var(memory.block)
+            );
+            nested=body.stms.iter().any(|inner|{
+                let inputs=inner.free_names();
+                matches!(&inner.exp,Exp::Op(op) if matches!(&**op,MemOp::Inner(HostOp::SegOp(_)|HostOp::GpuBody(..)))) &&
+                params.iter().any(|(p,_)|inputs.contains(&p.name))
+            });
+        }
+        if matches!(&stmt.exp,Exp::Op(op) if matches!(&**op,MemOp::Alloc{..})) {
+            blocks.extend(stmt.pattern.iter().map(|p| p.name));
+        }
+        let kernel = matches!(&stmt.exp,Exp::Op(op) if matches!(&**op,MemOp::Inner(HostOp::SegOp(_)|HostOp::GpuBody(..))));
+        for field in &stmt.pattern {
+            assert!(!inputs.contains(&field.name));
+            if kernel {
+                if let MemInfo::MemArray { memory, .. } = &field.dec {
+                    assert!(blocks.contains(&memory.block));
+                }
+            }
+            if kernel || from_producers > 0 {
+                produced.insert(field.name);
+            }
+        }
+    }
+    assert!(combined && nested && rank_one, "{plan}");
+    let text = plan.to_string();
+    assert!(text.contains("entry mapped") && text.contains("dispatch") && text.contains("strides"));
+    let module = wyn_core::gpumem::to_ssa(plan, CodegenTarget::Portable).unwrap();
+    assert!(!module.entry_points.is_empty());
+}
 
 #[test]
 fn scalar_entry_survives_direct_memory_emission() {

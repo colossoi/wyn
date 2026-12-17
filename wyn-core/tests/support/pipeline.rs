@@ -64,5 +64,5 @@ pub fn try_lower_with_options(
     let program = egglog::schedule(program)?;
     let program = egglog::prepare_interfaces(program)?;
     let program = egglog::prepare_host(program)?;
-    egglog::to_ssa(program, target)
+    Ok(wyn_core::gpumem::to_ssa(program, target)?)
 }

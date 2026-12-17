@@ -73,31 +73,7 @@ pub struct AddressableConstant {
 // Instructions
 // =============================================================================
 
-/// Atomic operations over a scalar integer place.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AtomicOp {
-    Load,
-    Add,
-    SignedMin,
-    UnsignedMin,
-    SignedMax,
-    UnsignedMax,
-    And,
-    Or,
-    Xor,
-    Exchange,
-    CompareExchange,
-}
-
-impl AtomicOp {
-    pub const fn value_arity(self) -> usize {
-        match self {
-            Self::Load => 0,
-            Self::CompareExchange => 2,
-            _ => 1,
-        }
-    }
-}
+pub use crate::op::primitive::AtomicOp;
 
 /// The kind of operation an instruction performs.
 ///

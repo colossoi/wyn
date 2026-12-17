@@ -230,7 +230,7 @@ impl Import<'_, '_, '_> {
         for builtin in [known.array_with, known.array_with_in_place, known.empty_like] {
             self.sink.add("CopiesExtentBuiltin", builtin.as_index() as i64)?;
         }
-        for &(op, _) in super::HOST_BINARY {
+        for &(op, _) in crate::op::HOST_BINARY {
             let binary = self.sink.add("Binary", op.symbol())?;
             self.sink.add("HostBinary", binary)?;
             let fact = match op.speculation() {

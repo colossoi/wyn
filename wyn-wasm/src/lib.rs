@@ -680,7 +680,7 @@ fn compile_to_wgsl_impl(source: &str, graphics: bool, direct: bool) -> CompileRe
         let program = egglog::schedule(program)?;
         let program = egglog::prepare_interfaces(program)?;
         let program = egglog::prepare_host(program)?;
-        Ok(egglog::to_ssa(program, CodegenTarget::Wgsl)?)
+        Ok(wyn_core::gpumem::to_ssa(program, CodegenTarget::Wgsl)?)
     };
     let ssa = match lower() {
         Ok(s) => s,

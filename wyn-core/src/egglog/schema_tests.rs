@@ -92,14 +92,6 @@ fn check_publication_facts(fixture: &str) {
     }
 }
 
-#[test]
-fn physical_loop_edges_use_the_selected_writer() {
-    check_publication_facts(concat!(
-        include_str!("double_buffer.egg"),
-        include_str!("tests/physical_merge.egg")
-    ));
-}
-
 fn schedule_fixture(source: &str) -> super::Program<super::Scheduled> {
     use super::*;
     let tlc = crate::compile_thru_tlc(source).unwrap();
@@ -141,7 +133,7 @@ fn repeated_ranges_require_a_nonempty_domain() {
         "entry f(n:i32,p:i32) i32 = loop s=0 for _i<n do s+length(iota(12/p))",
     ] {
         let mut program = schedule_fixture(source);
-        super::phases::plan_baseline_storage(&mut program).unwrap();
+        super::phases::plan_storage_classes(&mut program).unwrap();
         program
             .graph
             .parse_and_run_program(
@@ -163,7 +155,7 @@ fn callback_range_keeps_both_execution_guards() {
         "entry f(xs:[]i32,flag:i32,p:i32) []i32 =
             map(|x| x+(if flag>0 then length(iota(12/p)) else 0),xs)",
     );
-    super::phases::plan_baseline_storage(&mut program).unwrap();
+    super::phases::plan_storage_classes(&mut program).unwrap();
     program
         .graph
         .parse_and_run_program(
@@ -181,7 +173,7 @@ fn callback_range_keeps_both_execution_guards() {
 #[test]
 fn lane_dependent_ranges_stay_in_the_callback() {
     let mut program = schedule_fixture("entry f(xs:[]i32) []i32 = map(|x| x+length(iota(12/x)),xs)");
-    super::phases::plan_baseline_storage(&mut program).unwrap();
+    super::phases::plan_storage_classes(&mut program).unwrap();
     program
         .graph
         .parse_and_run_program(
@@ -227,7 +219,7 @@ fn host_counts_require_a_proof_before_speculation() {
 #[test]
 fn unconditional_unsigned_range_uploads_its_width() {
     let mut program = schedule_fixture("entry unsigned_range(n:u32) []u32=map(|i:u32|i+1u32,0u32..<n)");
-    super::phases::plan_baseline_storage(&mut program).unwrap();
+    super::phases::plan_storage_classes(&mut program).unwrap();
     program
         .graph
         .parse_and_run_program(None, "(check (= (HostSizedWidth h) (SelectedDomain op)))")
@@ -242,7 +234,7 @@ fn inactive_branch_does_not_upload_an_unguarded_division() {
          let a = if p>0 then map(|x|x*x,iota(length(xs)/p)) else map(|y|y+1,ys)
          in length(a)+a[0]",
     );
-    super::phases::plan_baseline_storage(&mut program).unwrap();
+    super::phases::plan_storage_classes(&mut program).unwrap();
     program
         .graph
         .parse_and_run_program(
@@ -455,17 +447,21 @@ fn single_array_repeat_has_one_host_merge() {
 }
 
 #[test]
-fn row_loop_storage_is_selected_before_ssa() {
+fn row_loop_schedule_precedes_allocation() {
     use super::*;
     let mut scheduled = schedule_fixture(include_str!(
         "../../../tests/compiler/cases/loop_buffer_selection.wyn"
     ));
     assert!(scheduled.graph.get_function("PhysicalLoopFor").is_none());
-    assert!(scheduled.stage.0.physical.schedules.values().any(|s| s
-        .host
-        .code
-        .iter()
-        .any(|(_, op)| matches!(op, extract::Instruction::Loop { .. }))));
+    assert!(
+        scheduled.stage.0.physical.schedules.values().any(|s| s.host.code.iter().any(|stmt| matches!(
+            stmt.op,
+            extract::Instruction::Control
+        ) && matches!(
+            extract::app(&scheduled.stage.0.dag, s.statements[stmt.statements[0]].op).unwrap().0,
+            "ForRange" | "WhileLoop"
+        )))
+    );
     assert!(scheduled
         .stage
         .0
@@ -473,7 +469,7 @@ fn row_loop_storage_is_selected_before_ssa() {
         .schedules
         .values()
         .map(|s| &s.host)
-        .any(|r| r.code.iter().any(|(_, op)| matches!(op, extract::Instruction::Kernel { .. }))));
+        .any(|r| r.code.iter().any(|stmt| matches!(stmt.op, extract::Instruction::Dispatch(_)))));
     for name in ["previous_indexed", "previous_only", "after_previous"] {
         let check = format!(
             r#"(check (SelectedEntryResult "{name}" root rv outs)
@@ -517,109 +513,18 @@ fn row_loop_storage_is_selected_before_ssa() {
         .iter()
         .map(|(r, p)| (*r, p.host.code.len()))
         .collect::<Vec<_>>();
-    phases::plan_baseline_storage(&mut scheduled).unwrap();
+    phases::plan_storage_classes(&mut scheduled).unwrap();
     for (r, loops) in repeats {
         assert_eq!(scheduled.stage.0.physical.schedules[&r].host.code.len(), loops);
     }
-    let baseline = scheduled.graph.get_size("BaselineLoopFor");
-    scheduled
-        .graph
-        .parse_and_run_program(
-            None,
-            r#"
-        (check (ScheduledDeviceLoop root n) (MemoryBackedge n body p incoming seed back rank)
-               (DeviceAllocation n body block cap) (ResultView n back (ArrayIn (PoolSlot block (SlotNumber 0)) (LMAD (I32 0) dims pitches))))
-        (check (ArrayField n p seed forwarded out arena) (ArrayField n forwarded s b o arena)
-               (ResultView n forwarded (ArrayIn (PoolSlot arena (BlockOf forwarded)) (LMAD (I32 0) dims pitches))))
-        (check (ArrayField n a seed0 back out0 arena) (ArrayField n b seed1 back out1 arena) (!= a b)
-               (= back (Result (Ev w) 0)) (= offset (ReturnedBlock n back))
-               (ResultView n back (ArrayIn (PoolSlot arena offset) (LMAD (I32 0) dims pitches))))
-    "#,
-        )
-        .unwrap();
-    scheduled
-        .graph
-        .parse_and_run_program(
-            None,
-            concat!(
-                include_str!("double_buffer.egg"),
-                "(run-schedule inspect-loop-views (saturate double-buffer) (saturate pack-hoisted-blocks) apply-double-buffer)"
-            ),
-        )
-        .unwrap();
     extract::plan_storage(&mut scheduled.graph, &mut scheduled.stage.0).unwrap();
-    let mut planned = scheduled;
-    for name in ["step_rows", "step_rows_index", "step_rows_map"] {
-        let check = format!(
-            r#"(check (SelectedEntryResult "{name}" entry rv outs)
-            (WitnessMember entry m id arity site) (WitnessSelectedOp m (OperationId (Screma w xs steps states pubs)))
-            (= (InvokeLane gate f args) (vec-get steps 0)) (ShapeCallbackBody f ps body)
-            (ActiveRegionMember body ev) (= ev (Eval (Ev n) op operands ts (set-empty)))
-            (WitnessMember root (LoopEventId ev) eid arity n) (MemoryBackedge n inner p current seed result 1)
-            (= (MemoryLoop p pools initial merges views writers copies commits) (PhysicalLoopFor root n))
-            (= merges (set-of (Merge current (SlotNumber 0) spare) (Merge spare (SlotNumber 1) current)))
-            (= commits (set-empty)))"#
-        );
-        planned.graph.parse_and_run_program(None, &check).unwrap();
-    }
-
-    assert_eq!(planned.graph.get_size("PhysicalLoopFor"), baseline);
-    planned
-        .graph
-        .parse_and_run_program(
-            None,
-            r#"
-        (check (SelectedEntryResult "step_both" root rv outs)
-               (= (MemoryLoop tree original entry fixed views writers copies before) (BaselineLoopFor root n))
-               (= (MemoryLoop tree pools entry merges views writers copies after) (PhysicalLoopFor root n))
-               (= 2 (set-length before)) (= after (set-empty)))
-        (check (SelectedEntryResult "grow_row" root rv outs)
-               (= plan (BaselineLoopFor root n)) (= plan (PhysicalLoopFor root n))
-               (= plan (MemoryLoop p pools entry merges views (set-of (WriteBlock w (ArrayIn (PoolSlot arena spare) (LMAD (I32 0) lengths pitches)))) copies
-                                   (set-of (CopyView (ArrayIn (BlockOf back) (LMAD (I32 0) lengths pitches)) (ArrayIn (PoolSlot arena current) (LMAD (I32 0) axes pitches))))))
-               (MemoryBackedge n body p current seed back 1)
-               (set-contains merges (Merge (AxisLength p 0) (AxisLength seed 0) (AxisLength back 0))))
-        (check (SelectedEntryResult "read_after_writer" root rv outs)
-               (= (MemoryLoop tree original entry fixed views writers copies before) (BaselineLoopFor root n))
-               (= (MemoryLoop tree pools entry merges views writers copies after) (PhysicalLoopFor root n))
-               (= 2 (set-length before)) (= after (set-empty)) (= 1 (set-length copies))
-               (set-contains original (Alloc arena (Device) (SlotCapacity leaf 2 stride bounds)))
-               (set-contains original (Alloc (PoolSlot arena spare) (Device) (SlotCapacity leaf 1 stride bounds)))
-               (= pools (set-of (Alloc arena (Device) (SlotCapacity leaf 4 stride bounds))))
-               (MergeParameter n (vec-of 1) seed p back out) (= cur (BlockOf p))
-               (set-contains fixed (Merge cur init cur)) (set-contains merges (Merge cur init spare))
-               (set-contains merges (Merge spare other cur)))
-        (check (= (MemoryLoop tree alloc entry merges views writers copies commits) (PhysicalLoopFor root s))
-               (= 2 (set-length entry)) (= 0 (set-length writers)))
-        (check (= (MemoryLoop tree pools entry merges views writers copies commits) (PhysicalLoopFor root s))
-               (set-contains pools (Alloc arena (Device) (SlotCapacity leaf 6 stride axes)))
-               (= 2 (set-length writers)) (= 1 (set-length copies))
-               (MergeParameter s (vec-of 0) seed0 p0 result out0)
-               (MergeParameter s (vec-of 2) seed2 p2 result out2))
-        (check (= (MemoryLoop tree pools entry merges views writers copies commits) (PhysicalLoopFor root s))
-               (= 1 (set-length writers))
-               (set-contains copies (CopyView (ArrayIn (PoolSlot arena (ChooseWord cond l r)) (LMAD (I32 0) dims pitches)) dest)))
-        (check (= (MemoryLoop p pools entry merges views (set-of (WriteInto w dest)) copies commits) (PhysicalLoopFor root n)) (MemoryBackedge n body p incoming seed back rank)
-               (= back (Result (Ev slice) 0)) (FullSliceSite slice) (!= slice w))
-        (check (= (MemoryLoop p pools entry merges views (set-of (WriteInto w dest)) copies commits) (PhysicalLoopFor root n)) (AllocatedAt reg block w action)
-               (= rid (LoopRegionId reg)) (WitnessMember rid m id 1 w) (WitnessSelectedOp m (OperationId (Choose yes no))))
-        (check (= (MemoryLoop p pools entry merges views (set-of (WriteInto w dest)) copies commits) (PhysicalLoopFor root n)) (ScheduledDeviceLoop root n)
-               (= commits (set-empty)) (= pools (set-of (Alloc arena (Device) (SlotCapacity leaf 2 stride axes)))) (= dest (ArrayIn (PoolSlot arena spare) (LMAD (I32 0) axes pitches)))
-               (= entry (set-of (CopyInto seed (ArrayIn (PoolSlot arena (SlotNumber 0)) (LMAD (I32 0) axes pitches)))))
-               (= merges (set-of (Merge incoming (SlotNumber 0) spare) (Merge spare (SlotNumber 1) incoming)))
-               (MemoryBackedge n body p incoming seed back rank) (DeviceAllocation n body block capacity)
-               (ResultView n back (ArrayIn (PoolSlot block (SlotNumber 0)) (LMAD (I32 0) dims pitches))))
-    "#,
-        )
-        .unwrap();
+    assert!(scheduled.graph.get_function("PhysicalLoopFor").is_none());
 }
 
 #[test]
 fn loop_scratch_requires_a_bounded_writer_even_with_equal_result_dimensions() {
     check_publication_facts(concat!(
         include_str!("selected_regions.egg"),
-        include_str!("loop_allocations.egg"),
-        include_str!("double_buffer.egg"),
         include_str!("tests/loop_scratch.egg")
     ));
 }
@@ -645,7 +550,7 @@ fn update_of_a_branch_slice_uses_the_bound_and_the_live_length() {
         ),
     ] {
         let mut program = schedule_fixture(&program_text);
-        super::phases::plan_baseline_storage(&mut program).unwrap();
+        super::phases::plan_storage_classes(&mut program).unwrap();
         program
             .graph
             .parse_and_run_program(
@@ -665,53 +570,21 @@ fn update_of_a_branch_slice_uses_the_bound_and_the_live_length() {
 }
 
 #[test]
-fn branch_uses_the_destination_layout_after_copying_a_strided_arm() {
+fn branch_retains_shape_when_one_arm_is_permuted() {
     let mut program = schedule_fixture(
         "entry probe(p: bool, x:i32) i32 =
          let m = if p then transpose([[x,2,3],[4,5,6]]) else [[x,2],[3,4],[5,6]] in m[1][1]",
     );
-    super::phases::plan_baseline_storage(&mut program).unwrap();
+    super::phases::plan_storage_classes(&mut program).unwrap();
     program
         .graph
         .parse_and_run_program(
             None,
             r#"
-        (check (JoinEdges s 0 a b 2) (LayoutSource a (Permute axes) source)
-               (BranchStorage op s 0 dst false)
-               (= (CommonLayout s 0) (RowMajor (FreshAxes 2))))
+        (check (RowChoice (Result (Ev s) 0) c a b) (LayoutSource a (Permute axes) source) (= dims (BranchShape op s 0)))
     "#,
         )
         .unwrap();
-}
-
-#[test]
-fn reshape_preserves_offset_and_nonunit_stride_or_materializes() {
-    check_publication_facts(
-        r#"
-        (let $a (Param (Sym 1) (TypeRef 0)))
-        (let $b (Param (Sym 2) (TypeRef 0)))
-        (let $x (Result (Ev 3) 0))
-        (let $y (Result (Ev 4) 0))
-        (let $n (AxisLength $a 0))
-        (let $m (AxisLength $a 1))
-        (let $step (IntLit (TyU32) "3"))
-        (let $start (IntLit (TyU32) "7"))
-        (let $ns (vec-of $n $m))
-        (let $out (vec-of (BoundedExtent (Mul (TyU32) $n $m) (CapacityProduct $ns))))
-        (set (BindingOf $a) (ArrayIn (BlockOf $a)
-            (LMAD $start $ns (vec-of (Mul (TyU32) $m $step) $step))))
-        (set (BindingOf $b) (ArrayIn (BlockOf $b)
-            (LMAD $start $ns (vec-of (Mul (TyU32) $m $zero-stride) $zero-stride))))
-        (LayoutSource $x (Collapse 2) $a)
-        (LayoutSource $y (Collapse 2) $b)
-        (run-schedule (saturate (seq layout-views layout-strides)))
-        (check (= (BindingOf $x) (ArrayIn (BlockOf $a) (LMAD $start $out (vec-of $step)))))
-        (fail (check (= src (CopyTo 3 (BlockOf $x)))))
-        (check (= (BindingOf $y) (ArrayIn (BlockOf $y) (LMAD (I32 0) $out (vec-of $unit-stride))))
-               (Declared (Alloc (BlockOf $y) (Device) (ViewCellsCapacity $b)))
-               (= (CopyTo 4 (BlockOf $y)) (CopyInto $b dst)))
-    "#,
-    );
 }
 
 #[test]
@@ -753,46 +626,13 @@ fn reshape_of_a_permutation_can_fill_the_entry_output() {
                (WitnessReturnedWriter r id) (WitnessMember r m id 1 site)
                (LayoutSource (Result (Ev site) 0) (Collapse 2) (Result (Ev p) 0))
                (WitnessBorrow r p)
-               (= block (BlockOf (Result (Ev site) 0))) (= (CopyInto (Result (Ev p) 0) dst) (CopyTo site block))
-               (Declared (Alloc block (Device) (ViewCellsCapacity (Result (Ev p) 0))))
-               (= (ArrayIn block (LMAD (I32 0) dims (vec-of $unit-stride))) (ArrayBindingFor op site 0))
                (= 0 (OutputSlotFor r site 0)))
         (check (SelectedEntryOutput "pair" r 1 (Result (Ev site) 0) t)
                (WitnessOutputPlacement r site 0 1))
         (check (EntryAlias "plain" 0 set slot))
-        (check (EntryViewsOnly "plain"))
-        (check (EntryViewsOnly "twice"))
-        (check (EntryViewsOnly "restored"))
-        (check (= (ReplacePrivate (CopyInto (Result (Ev v) 0) dst) index item) (PrivateInitFor s))
-               (= a (IdentityView v))
-               (= (BindingOf a) (BindingOf (Result (Ev v) 0)))
-               (= dst (ArrayIn block layout)) (Declared (Alloc block (Private) cap)))
-        (fail (check (Declared (Alloc block (Private) cap)) (Declared (Alloc block (Device) size))))
-        (check (LayoutSource (Result (Ev n) 0) (Permute axes) a)
-               (= (ArrayIn (BlockOf a) (LMAD (I32 0) (vec-of (AxisLength a 1) (AxisLength a 0))
-                    (vec-of $unit-stride (Mul (TyU32) (AxisLength a 1) $unit-stride)))) (ArrayBindingFor op n 0)))
-        (check (SelectedEntryResult "used" r v outs)
-               (= (CopyInto a dst) (CopyTo s (BlockOf (Result (Ev s) 0)))) (WitnessBuffer r s 0))
-        (check (SelectedEntryResult "undo" r v outs)
-               (= (ArrayIn (BlockOf a) (LMAD (I32 0) ns (vec-of $unit-stride))) (ArrayBindingFor op s 0)) (WitnessBorrow r s))
-        (check (SelectedEntryResult "fixed" r v outs) (WitnessBorrow r s))
-        (check (SelectedEntryOutput "update" r 0 (Result (Ev s) 0) t)
-               (WitnessMember r m id 1 s)
-               (WitnessSelectedOp m (OperationId (ApplyWrites w xs steps col act)))
-               (ViewOp col (IndexAt) a)
-               (= (ArrayIn (BlockOf base) (LMAD off ns ss)) (BindingOf col)))
-        (check (SelectedEntryOutput "column" r 0 (Result (Ev s) 0) t)
-               (= (ArrayIn (BlockOf a) (LMAD (Add (TyU32) zero (Mul (TyU32) (ScalarCast (TyU32) (I32 1)) $unit-stride))
-                    (vec-of (AxisLength a 0)) (vec-of (Mul (TyU32) (AxisLength a 1) $unit-stride)))) (ArrayBindingFor (IndexAt) s 0)))
-        (check (SelectedEntryOutput "slice" r 0 (Result (Ev s) 0) t)
-               (= (CopyInto (Result (Ev n) 0) dst) (CopyTo s (BlockOf (Result (Ev s) 0))))
-               (= (ArrayIn (BlockOf a) (LMAD (Add (TyU32) zero delta) dims strides)) (ArrayBindingFor sub n 0)))
-        (check (SelectedEntryOutput "both" r 0 (Result (Ev s) 0) t)
-               (WitnessBorrow r s) (= (ArrayIn (BlockOf a) (LMAD (I32 0) ns ss)) (ArrayBindingFor op s 0)))
-        (check (= 2 (set-length (ArrayUses a)))
-               (LayoutSource (Result (Ev n) 0) (Permute axes) a)
-               (= (ArrayIn (BlockOf a) (LMAD (I32 0) ns ss)) (ArrayBindingFor op n 0))
-               (= (BorrowArray) (RegionActionFor r (ChangeLayout (Permute axes)) n (IntoDestination))))
+        (check (SelectedEntryOutput "used" r i v t) (WitnessBuffer r s 0)
+               (LayoutSource (Result (Ev s) 0) (Collapse 2) view)
+               (LayoutSource view (Permute axes) input))
     "#,
         )
         .unwrap();
@@ -823,32 +663,6 @@ fn allocation_bounds_require_both_loop_invariants() {
 }
 
 #[test]
-fn private_loop_fields_and_accumulators_share_the_copy_plan() {
-    check_publication_facts(concat!(
-        include_str!("tests/merge_parameters.egg"),
-        r#"
-        (let $owned (TypeRef 10))
-        (set (FixedValueStorage $arr) $owned)
-        (let $f (Var (Sym 12) (TypeRef 11)))
-        (ShapeCallbackBody $f (vec-of (Bind (Sym 11) $arr)) $body)
-        (let $step (CarryStep (FullDomain) $b $f (vec-empty) (IndexedElement 0)))
-        (FixedCarryField 4 (vec-of 0 0) 3)
-        (FixedCarryField 2 (vec-of 1) 3)
-        (RangeLoop 2 (vec-of 1))
-        (run-schedule range-shapes (saturate private-layouts) (saturate private-bounds))
-        (check (= (LoopFieldLayout 4 (vec-of 0 0)) (CopyAs $owned))
-               (= (AccumulatorStorage $step) (CopyAs $owned))
-               (= (LoopFieldLayout 2 (vec-of 1)) (SeedStorage)))
-        "#,
-    ));
-}
-
-#[test]
-fn nested_storage_obeys_result_lifetime_and_requires_every_axis() {
-    check_publication_facts(include_str!("tests/nested_storage.egg"));
-}
-
-#[test]
 fn workgroup_cost_counts_all_stored_axes() {
     check_publication_facts(include_str!("tests/scratch_words.egg"));
 }
@@ -859,7 +673,7 @@ fn conditional_launch_requires_distinct_lengths_after_clamping() {
 }
 
 #[test]
-fn forwarding_an_entry_view_can_elide_only_its_own_dispatch() {
+fn entry_aliases_require_implicit_outputs() {
     check_publication_facts(concat!(
         include_str!("value_reads.egg"),
         include_str!("selected_regions.egg"),
@@ -959,7 +773,7 @@ fn fold_formals_share_the_seed_capacity() {
           let flags = map(|x|map(|b|if x==b then 1 else 0,iota(16)),xs) in
           reduce(|a,b|map2((+),a,b),replicate(16,0i32),flags)",
     );
-    super::phases::plan_baseline_storage(&mut program).unwrap();
+    super::phases::plan_storage_classes(&mut program).unwrap();
     program
         .graph
         .parse_and_run_program(
@@ -969,8 +783,7 @@ fn fold_formals_share_the_seed_capacity() {
                (= (Bind x a) (vec-get ps 0)) (= (Bind y b) (vec-get ps 1))
                (= 16 (FixedAxisCapacity (Param x a) 0))
                (= 16 (FixedAxisCapacity (Param y b) 0))
-               (ActiveRegionMember body (Eval (Ev site) op args ts cs))
-               (LocalExecution op site))"#,
+               (ActiveRegionMember body (Eval (Ev site) op args ts cs)))"#,
         )
         .unwrap();
 }
@@ -1017,7 +830,7 @@ fn collective_width_respects_shared_state_budget() {
 fn entry_range_uses_the_live_width_for_the_shader() {
     let mut p = schedule_fixture("entry pixels(w:i32,h:i32) []i32=map(|x|x+1,iota(w*h))");
     p.graph.parse_and_run_program(None, r#"(GeneratedResultKernel "pixels")"#).unwrap();
-    super::phases::plan_baseline_storage(&mut p).unwrap();
+    super::phases::plan_storage_classes(&mut p).unwrap();
     p.graph
         .parse_and_run_program(
             None,
@@ -1032,7 +845,7 @@ fn counted_axis_reserves_seed_and_index_without_fixing_live_width() {
     let mut p = schedule_fixture(
         "entry rows(n:i32) [][]i32 = loop _rows=[iota(3),iota(3)] for i<n do [iota(i),iota(i)]",
     );
-    super::phases::plan_baseline_storage(&mut p).unwrap();
+    super::phases::plan_storage_classes(&mut p).unwrap();
     p.graph
         .parse_and_run_program(
             None,
@@ -1045,17 +858,16 @@ fn counted_axis_reserves_seed_and_index_without_fixing_live_width() {
 }
 
 #[test]
-fn conditional_private_update_keeps_the_value_handle() {
+fn conditional_update_retains_its_original_operand() {
     let mut p = schedule_fixture(include_str!(
         "../../../tests/compiler/cases/local_storage_20_0.wyn"
     ));
-    super::phases::plan_baseline_storage(&mut p).unwrap();
+    super::phases::plan_storage_classes(&mut p).unwrap();
     p.graph
         .parse_and_run_program(
             None,
             r#"(check
-        (= (JoinArray (ValueHandle) updated original words) (JoinFor s 0))
-        (PrivateOrigin updated original) (BranchStorage op s 0 dst true))"#,
+        (RowChoice (Result (Ev s) 0) c updated original) (= updated (Result (Ev w) 0)) (= e (Eval (Ev w) (ApplyWrites width xs steps original action) args ts cs)))"#,
         )
         .unwrap();
 }
@@ -1068,7 +880,7 @@ fn indexed_reductions_require_independent_in_place_writers() {
          entry product(dest:*[3]i32,xs:[5]i32) [3]i32=reduce_by_index(dest,|a,b|a*b,1i32,map(|x|x%3,xs),xs)
          entry ordered(dest:*[3]i32,xs:[5]i32) [3]i32=reduce_by_index(dest,|a,b|a-b,0i32,map(|x|x%3,xs),xs)"
     );
-    super::phases::plan_baseline_storage(&mut p).unwrap();
+    super::phases::plan_storage_classes(&mut p).unwrap();
     p.graph
         .parse_and_run_program(
             None,
@@ -1111,7 +923,7 @@ fn parallel_scatter_requires_distinct_keys() {
          entry collide(dest:*[128]i32, n:i32) [128]i32 =
            let indices=iota(n) in scatter(dest,map(|i|i%2,indices),indices)",
     );
-    super::phases::plan_baseline_storage(&mut p).unwrap();
+    super::phases::plan_storage_classes(&mut p).unwrap();
     p.graph
         .parse_and_run_program(
             None,
@@ -1147,22 +959,20 @@ fn independent_device_results_need_no_host_reads() {
 }
 
 #[test]
-fn branch_writers_return_independent_blocks() {
+fn branch_writers_return_independent_values() {
     let mut p = schedule_fixture(
         // A common domain selects a host branch. Distinct domains can
         // instead select a single kernel with a conditional launch size.
         "entry main(b:bool,xs:[]i32) []i32 =
            if b then map(|x|x+1,xs) else map(|y|y*2,xs)",
     );
-    super::phases::plan_baseline_storage(&mut p).unwrap();
+    super::phases::plan_storage_classes(&mut p).unwrap();
     p.graph
         .parse_and_run_program(
             None,
             "
         (check (HostCode r) (HostBranch r s test x y v)
-               (= (ArrayIn left l) (BindingOf x))
-               (= (ArrayIn right m) (BindingOf y)) (!= left right)
-               (Declared (Alloc left (Device) a)) (Declared (Alloc right (Device) b)))",
+               (!= x y))",
         )
         .unwrap();
 }
@@ -1339,13 +1149,13 @@ fn local_updates_keep_small_loop_state_private() {
           let next = positions with [a] = positions[a] + 1.0 in
           next with [b] = positions[b] - 1.0",
     );
-    super::phases::plan_baseline_storage(&mut p).unwrap();
+    super::phases::plan_storage_classes(&mut p).unwrap();
     p.graph
         .parse_and_run_program(
             None,
             r#"
-        (check (LoopState s binder body seed back) (= (CopyAs t) (LoopFieldLayout s (vec-empty))))
-        (fail (check (= plan (BaselineLoopFor root s))))
+        (check (LoopState s binder body seed back) (FixedCarryField s (vec-empty) 32))
+        (fail (check (HostLoop r s acc body n)))
     "#,
         )
         .unwrap();
@@ -1383,14 +1193,14 @@ fn range_rows_need_only_outer_storage() {
     let mut p = schedule_fixture(include_str!(
         "../../../tests/compiler/cases/memory_ir_loop_carries.wyn"
     ));
-    phases::plan_baseline_storage(&mut p).unwrap();
+    phases::plan_storage_classes(&mut p).unwrap();
     p.graph
         .parse_and_run_program(
             None,
             r#"
-        (check (LocalExecution op s) (= op (ApplyWrites d xs steps dest action))
+        (check (= ev (Eval (Ev s) (ApplyWrites d xs steps dest action) args ts cs))
                (CollectionRank (TypeOf dest) 2)
-               (= (FixedCapacity (vec-of (I32 2)) (vec-of (I32 2))) (PrivateCapacity op s 0)))
+               (= 2 (FixedAxisCapacity dest 0)))
     "#,
         )
         .unwrap();

@@ -9,7 +9,7 @@
 //! - `ir`: Generic SSA representation and structural transformations.
 //! - `types`: Wyn-specific `InstKind`, `Program`, and the
 //!   concrete `FuncBody = Function<InstKind, Type>` instantiation.
-//! - `builder`: `FuncBuilder` used by `egglog::to_ssa`.
+//! - `builder`: `FuncBuilder` used by `gpumem::to_ssa`.
 //! - `reachability`: whole-module function definition pruning.
 //! - `backend_validation`: Concrete type representation checks for backend emission.
 //! - `layout`: Type byte-size helpers for SPIR-V memory operations.

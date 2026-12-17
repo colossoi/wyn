@@ -1,4 +1,3 @@
-(function FixedValueStorage (Type) Type :no-merge)
 (relation ScratchFootprint (Operation i64 i64 i64 i64))
 (relation StorageWords (Type i64))
 

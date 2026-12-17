@@ -157,3 +157,30 @@
 (ruleset domain-capacities)
 (rule ((= (LinearWidth (OuterLength a)) (SelectedDomain op)) (= bound (HostAxisBound a 0)))
       ((set (PublicationCapacity op) bound)) :ruleset domain-capacities)
+
+(function DirectRowField (Operation i64 i64) i64 :merge (min old new))
+
+; One producer can fill one row directly. The lowest eligible field owns that
+; destination; the other publications consume the same computed step value.
+(relation RowPublication (i64 Operation i64 Type))
+(rule ((= e (Eval (Ev site) op args ts certs)) (= op (Screma w xs steps states pubs))
+       (= 1 (vec-length pubs)) (= t (vec-get ts 0)) (RegularArrayType t) (CollectionRank t rank) (> rank 1))
+      ((RowPublication site op 0 t)) :ruleset storage-facts)
+(rule ((OutputArray site op field t array) (= op (Screma w xs steps states pubs))
+       (> (vec-length pubs) 1) (< field (vec-length pubs)) (CollectionRank t rank) (> rank 1))
+      ((RowPublication site op field t)) :ruleset storage-facts)
+(rule ((RowPublication site op field t) (= op (Screma w xs steps states pubs))
+       (= (WriteEach (FullDomain) (FromLane (StepValue i))) (vec-get pubs field))
+       (= (InvokeLane (FullDomain) f refs) (vec-get steps i))
+       (ShapeCallbackBody f ps (RegionDef es os (Result id 0) proofs))
+       (= inner (Eval id (Screma w1 xs1 steps1 (vec-empty) pubs1) args ts cs))
+       (set-contains es inner) (= 1 (vec-length pubs1))
+       (= (WriteEach (FullDomain) value) (vec-get pubs1 0)))
+      ((set (DirectRowField op site i) field)) :ruleset storage-facts)
+; The selected merge carries its live shape across both edges.
+(rule ((SelectedArrayField site param seed back out leaf rank) (CapacityView seed) (CapacityView back))
+      ((ProducedView out) (CapacityView out)) :ruleset storage-sources)
+(rule ((SelectedArrayField site param seed back out leaf rank) (CapacityView seed))
+      ((ProducedView param) (CapacityView param)) :ruleset storage-sources)
+(rule ((SelectedArrayField site param seed back out leaf rank) (OutputArray writer op i t back))
+      ((MaterializesOutput op writer)) :ruleset storage-sources)

@@ -30,7 +30,8 @@ fn scheduling_costs_control_collective_launches_after_placement() {
             .unwrap();
             let program = egglog::prepare_interfaces(program).unwrap();
             let module =
-                egglog::to_ssa(egglog::prepare_host(program).unwrap(), CodegenTarget::Portable).unwrap();
+                wyn_core::gpumem::to_ssa(egglog::prepare_host(program).unwrap(), CodegenTarget::Portable)
+                    .unwrap();
             wyn_core::lower_ssa_to_spirv(module.clone()).unwrap();
             let output = lower_ssa_to_wgsl_with_program(module).unwrap();
             naga::valid::Validator::new(

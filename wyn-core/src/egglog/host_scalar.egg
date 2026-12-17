@@ -136,3 +136,9 @@
 (rule ((HostRegionDemand r) (= r (RegionDef events orders value proofs)) (HostValue value)
        (= events (HostEvaluations r)))
       ((HostRegion r)) :ruleset host-planning)
+
+(rule ((ReadSteps ev pos steps i) (< i (vec-length steps)) (= (InvokeLane gate f refs) (vec-get steps i)))
+      ((ShapeCallback f)) :ruleset host-planning)
+(rule ((ShapeCallback f) (= f (Var sym ft)) (= (RegionDef es os (Lambda ty ps body) proofs) (DefinitionBody sym)))
+      ((ShapeCallbackBody f ps body)) :ruleset host-planning)
+(rule ((ShapeCallback f) (= f (Lambda ty ps body))) ((ShapeCallbackBody f ps body)) :ruleset host-planning)

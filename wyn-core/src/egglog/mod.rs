@@ -1,37 +1,13 @@
-//! The mid-end owns the egglog graph from TLC import through SSA extraction.
-use crate::host::GraphicsInvocation;
-use crate::interface::DrawBufferOperand;
-use crate::op::BinaryOperator;
-use crate::ssa::builder::BuilderError;
+//! The mid-end owns the egglog graph from TLC import through physical planning.
+use crate::gpumem::{EntryMetadata, Module, SourceOutput};
 use crate::types::TypeName;
-use crate::{LookupMap, SymbolId};
 use egglog_engine::EGraph;
 
-// Host capabilities and their WHL spellings, shared by import and emission.
-const HOST_BINARY: &[(BinaryOperator, &str)] = &[
-    (BinaryOperator::Add, "add"),
-    (BinaryOperator::Subtract, "sub"),
-    (BinaryOperator::Multiply, "mul"),
-    (BinaryOperator::Divide, "div"),
-    (BinaryOperator::Remainder, "rem"),
-    (BinaryOperator::Equal, "eq"),
-    (BinaryOperator::NotEqual, "ne"),
-    (BinaryOperator::Less, "lt"),
-    (BinaryOperator::LessEqual, "le"),
-    (BinaryOperator::Greater, "gt"),
-    (BinaryOperator::GreaterEqual, "ge"),
-    (BinaryOperator::BitwiseAnd, "and"),
-    (BinaryOperator::LogicalAnd, "and"),
-    (BinaryOperator::BitwiseOr, "or"),
-    (BinaryOperator::LogicalOr, "or"),
-    (BinaryOperator::BitwiseXor, "xor"),
-    (BinaryOperator::ShiftLeft, "shl"),
-    (BinaryOperator::ShiftRight, "shr"),
-];
-
 pub mod cost;
+mod emit;
 mod extract;
 mod from_tlc;
+mod interface;
 mod loop_benchmark;
 mod migration;
 mod optimization;
@@ -39,10 +15,8 @@ mod phases;
 pub use phases::*;
 mod fusion;
 mod region;
-mod to_ssa;
 
 pub use from_tlc::{from_tlc, TlcTerm};
-pub use to_ssa::to_ssa;
 
 const FUNDAMENTAL_TYPES: &[(TypeName, &str)] = &[
     (TypeName::Bool, "TyBool"),
@@ -64,30 +38,12 @@ const FUNDAMENTAL_TYPES: &[(TypeName, &str)] = &[
 pub enum OptimizeError {
     #[error("egglog optimization: {0}")]
     Engine(#[from] egglog_engine::Error),
-    #[error("SSA lowering: {0}")]
-    Ssa(#[from] BuilderError),
+    #[error(transparent)]
+    Plan(#[from] crate::gpumem::PlanError),
     #[error("unsupported in the egglog mid-end: {0}")]
     Unsupported(&'static str),
     #[error("egglog output: {0}")]
     Output(String),
-}
-
-impl From<crate::interface::publish::DescriptorError> for OptimizeError {
-    fn from(error: crate::interface::publish::DescriptorError) -> Self {
-        Self::Output(error.to_string())
-    }
-}
-
-struct SourceOutput {
-    element: crate::types::Type,
-    aliases: Vec<crate::interface::SourceResult>,
-}
-
-#[derive(Default)]
-struct EntryMetadata {
-    outputs: Vec<SourceOutput>,
-    invocations: Vec<GraphicsInvocation<DrawBufferOperand>>,
-    producers: LookupMap<SymbolId, String>,
 }
 
 pub struct Program<Stage> {
@@ -117,7 +73,6 @@ pub struct Placed;
 /// The extracted computation, event order, and launch are fixed for each selected compute region.
 pub struct Scheduled(extract::Extracted);
 pub struct InterfacesPrepared(extract::Extracted);
-pub struct HostPrepared(extract::Extracted);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScalarOptimization {
