@@ -4,7 +4,11 @@ use super::rep::Rep;
 use super::syntax::{Body, Certs, GBody, Lambda, Name, Shape, Type, VName};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum HostOp<R: Rep> {
+pub enum NoOp {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum HostOp<R: Rep, Other = NoOp> {
+    OtherOp(Other),
     SegOp(SegOp<R>),
     SizeOp(SizeOp),
     /// Sequential code executing on one GPU thread.

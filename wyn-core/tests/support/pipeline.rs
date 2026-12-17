@@ -62,7 +62,6 @@ pub fn try_lower_with_options(
     let program = egglog::optimize_with_policy(program, policy)?;
     let program = egglog::place(program, topology)?;
     let program = egglog::schedule(program)?;
-    let program = egglog::prepare_interfaces(program)?;
-    let program = egglog::prepare_host(program)?;
+    let program = wyn_core::gpumem::explicit_allocations(program)?;
     Ok(wyn_core::gpumem::to_ssa(program, target)?)
 }

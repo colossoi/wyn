@@ -1,6 +1,6 @@
 //! Core syntax shared by the GPU and explicit-memory representations.
 use super::expressions::{Exp, SubExp};
-use super::rep::{GpuMem, Rep};
+use super::rep::{Gpu, Rep};
 use crate::ast::Span;
 use crate::op::primitive::PrimType;
 use crate::SymbolId;
@@ -208,4 +208,7 @@ pub struct Program<R: Rep> {
     pub functions: Vec<FunDef<R>>,
 }
 
-pub type GpuMemProgram = Program<GpuMem>;
+pub type DeclType = TypeBase<Shape, Uniqueness>;
+pub type ExtType = TypeBase<ExtShape, NoUniqueness>;
+pub type DeclExtType = TypeBase<ExtShape, Uniqueness>;
+pub type GpuProgram = Program<Gpu>;

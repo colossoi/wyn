@@ -75,7 +75,16 @@ pub(super) fn emit_prim(
     fresh: &mut Fresh,
     aux: &StmAux<()>,
 ) -> (SubExp, PrimType) {
-    let mut emit = |x: &PrimExp<VName>| emit_prim(x, stms, fresh, aux);
+    emit_prim_with(x, stms, &mut || fresh.name(), aux)
+}
+
+pub(in crate::gpumem) fn emit_prim_with(
+    x: &PrimExp<VName>,
+    stms: &mut Stms<GpuMem>,
+    fresh: &mut impl FnMut() -> VName,
+    aux: &StmAux<()>,
+) -> (SubExp, PrimType) {
+    let mut emit = |x: &PrimExp<VName>| emit_prim_with(x, stms, fresh, aux);
     let (exp, ty) = match x {
         PrimExp::Value(v) => return (SubExp::Constant(*v), v.ty()),
         PrimExp::Leaf(name, ty) => return (SubExp::Var(*name), *ty),
@@ -108,7 +117,7 @@ pub(super) fn emit_prim(
             *ty,
         ),
     };
-    let name = fresh.name();
+    let name = fresh();
     stms.push(Statement {
         pattern: vec![PatElem {
             name,
@@ -338,6 +347,7 @@ macro_rules! name_walk {
                         MemOp::Alloc { bytes, space } => { bytes.$visit(f); space.$visit(f); }
                         MemOp::Inner(HostOp::SegOp(seg)) => seg.$visit(f),
                         MemOp::Inner(HostOp::GpuBody(types, body)) => { types.$visit(f); body.$visit(f); }
+                        MemOp::Inner(HostOp::OtherOp(x)) => match *x {},
                         MemOp::Inner(HostOp::SizeOp(size)) => match size {
                             SizeOp::CmpSizeLe(_, _, x) => x.$visit(f),
                             SizeOp::CalcNumBlocks { width, block_size, .. } => { width.$visit(f); block_size.$visit(f); }
@@ -510,6 +520,7 @@ pub(super) fn children(exp: &mut Exp<GpuMem>, mut f: impl FnMut(Child<'_>)) {
                 };
                 f(Child::Kernel(kernel));
             }
+            MemOp::Inner(HostOp::OtherOp(x)) => match *x {},
             MemOp::Inner(HostOp::SizeOp(_)) | MemOp::Alloc { .. } => {}
         },
     }

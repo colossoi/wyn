@@ -80,18 +80,7 @@ impl Allocate for Builder<'_> {
         }
     }
 }
-/// The size reduction is a thread kernel, irrespective of the original
-/// allocation's space. Only compile-time dimensions fit in private storage.
-pub(super) fn thread_space(element: PrimType, shape: &Shape, constants: &HashSet<VName>) -> Space {
-    if shape
-        .iter()
-        .all(|s| matches!(s, SubExp::Constant(_)) || matches!(s, SubExp::Var(v) if constants.contains(v)))
-    {
-        Space::Scalar(shape.clone(), element)
-    } else {
-        Space::Named("device".into())
-    }
-}
+pub(super) use crate::gpumem::allocations::thread_space;
 
 impl Builder<'_> {
     /// Allocate fresh producers from their element types and shapes.

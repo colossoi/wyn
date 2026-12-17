@@ -15,9 +15,6 @@
 
 ; Publishing a view copies it at the entry boundary. Consumers inside
 ; the region must still see its original block and strides.
-(ruleset layout-slots)
-(rule ((WitnessField r i site op 0) (LayoutSource (Result (Ev site) 0) (Permute axes) a))
-      ((set (WitnessFieldSpace r i) (BorrowedSlot))) :ruleset layout-slots)
 ; A reshape of a contiguous parameter keeps its input binding. An arbitrary
 ; permutation may require materialization and cannot promise that alias here.
 (rule ((BackingEvent r (Eval (Ev s) (ChangeLayout (Collapse n)) args ts certs))

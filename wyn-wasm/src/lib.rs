@@ -678,8 +678,7 @@ fn compile_to_wgsl_impl(source: &str, graphics: bool, direct: bool) -> CompileRe
         let program = egglog::optimize(program)?;
         let program = egglog::place(program, topology)?;
         let program = egglog::schedule(program)?;
-        let program = egglog::prepare_interfaces(program)?;
-        let program = egglog::prepare_host(program)?;
+        let program = wyn_core::gpumem::explicit_allocations(program)?;
         Ok(wyn_core::gpumem::to_ssa(program, CodegenTarget::Wgsl)?)
     };
     let ssa = match lower() {

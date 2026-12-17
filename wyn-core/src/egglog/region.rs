@@ -1,6 +1,6 @@
 //! Order and captures of the selected regions consumed by shader and host emission.
 use super::extract::{app, event_number, invalid, number, vector};
-use super::extract::{Body, Statement};
+use super::extract::{Event, Region};
 use super::OptimizeError;
 use crate::{LookupMap, LookupSet};
 use egglog_engine::sort::SetContainer;
@@ -94,7 +94,7 @@ fn record_regions(
     db: &mut FullState<'_, '_>,
     dag: &TermDag,
     mut work: Vec<TermId>,
-) -> Result<LookupMap<TermId, Body>, OptimizeError> {
+) -> Result<LookupMap<TermId, Region>, OptimizeError> {
     let mut schedules = LookupMap::default();
     let mut seen = LookupSet::default();
     let mut recorded_members = LookupSet::default();
@@ -142,13 +142,7 @@ fn record_regions(
                 db.add("WitnessSelectedOp", (member as i64, op as i64))?;
                 record_reads(db, dag, member, &[op, args, certs], &mut work)?;
             }
-            events.push(Statement {
-                site: event_number(dag, id)?,
-                id,
-                op,
-                args: vector(dag, args)?.to_vec(),
-                slots: vector(dag, types)?.to_vec(),
-            });
+            events.push(member);
         }
         for &edge in edges {
             let ("MustPrecede", &[before, after]) = app(dag, edge)? else {
@@ -176,12 +170,12 @@ fn record_regions(
         record_reads(db, dag, region, &[result, args[3]], &mut work)?;
         schedules.insert(
             region,
-            Body {
-                host: Default::default(),
-                statements: events,
+            Region {
+                checks: vec![],
+                entry: None,
+                members: events,
                 packed_result: result,
                 returned_writer: None,
-                captures: BTreeSet::new(),
             },
         );
     }
@@ -192,7 +186,7 @@ pub(super) fn plan_schedules(
     graph: &mut EGraph,
     dag: &TermDag,
     roots: impl IntoIterator<Item = TermId>,
-) -> Result<LookupMap<TermId, Body>, OptimizeError> {
+) -> Result<LookupMap<TermId, Region>, OptimizeError> {
     // Standalone readouts may use a new DAG on the same graph.
     if graph.get_function("WitnessSites").is_some() {
         for name in graph.get_function_names().into_iter().filter(|n| n.starts_with("Witness")) {
@@ -219,25 +213,19 @@ pub(super) fn plan_schedules(
         );
     })?;
     for (&region, schedule) in &mut schedules {
-        for event in &schedule.statements {
-            let Some(&(rank, _)) = order.get(&(region, event.id)) else {
+        let mut ranked = Vec::with_capacity(schedule.members.len());
+        for &member in &schedule.members {
+            let id = Event::read(dag, member)?.id;
+            let Some(&key) = order.get(&(region, id)) else {
                 return Err(invalid("rank for selected event"));
             };
-            if rank >= schedule.statements.len() as i64 {
+            if key.0 >= schedule.members.len() as i64 {
                 return Err(invalid("acyclic event dependencies"));
             }
+            ranked.push((key, member));
         }
-        schedule.statements.sort_unstable_by_key(|e| order[&(region, e.id)]);
+        ranked.sort_unstable_by_key(|(key, _)| *key);
+        schedule.members = ranked.into_iter().map(|(_, member)| member).collect();
     }
-    graph.constructor_enodes("WitnessCapture", |row| {
-        let [region, site, slot] = row.children else {
-            unreachable!("WitnessCapture schema")
-        };
-        let region = n(*region) as usize;
-        let Some(schedule) = schedules.get_mut(&region) else {
-            unreachable!("capture for selected region {region}")
-        };
-        schedule.captures.insert((n(*site) as usize, n(*slot) as usize));
-    })?;
     Ok(schedules)
 }

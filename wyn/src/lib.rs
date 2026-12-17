@@ -8,8 +8,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 use thiserror::Error;
 use wyn_core::egglog::{
-    from_tlc, fuse, optimize_with_policy, place_with_cost_model, prepare_host, prepare_interfaces,
-    schedule_with_cost_model, with_timings, ScalarOptimization,
+    from_tlc, fuse, optimize_with_policy, place_with_cost_model, schedule_with_cost_model, with_timings,
+    ScalarOptimization,
 };
 use wyn_core::gpumem::to_ssa;
 use wyn_core::host::{HostError, Program, ShaderFormat};
@@ -844,8 +844,7 @@ fn compile_egglog(
         };
         let program = place_with_cost_model(program, topology, gpu_costs)?;
         let program = schedule_with_cost_model(program, subgroups, gpu_costs)?;
-        let program = prepare_interfaces(program)?;
-        let program = prepare_host(program)?;
+        let program = wyn_core::gpumem::explicit_allocations(program)?;
         let ssa = to_ssa(
             program,
             match target {

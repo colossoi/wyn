@@ -47,6 +47,7 @@ impl Expand<'_> {
                             }
                         }
                         MemOp::Inner(HostOp::GpuBody(_, body)) => self.rebase(&mut body.stms, offsets)?,
+                        MemOp::Inner(HostOp::OtherOp(x)) => match *x {},
                         MemOp::Alloc { .. } | MemOp::Inner(HostOp::SizeOp(_)) => {}
                     }
                     for p in &mut *pat {
@@ -332,9 +333,7 @@ impl Builder<'_> {
             name: memory.block,
             dec: MemInfo::MemMem(space),
         }];
-        for x in std::iter::once(&mut memory.lmad.offset)
-            .chain(memory.lmad.dims.iter_mut().map(|d| &mut d.stride))
-        {
+        for x in memory.lmad.context_mut() {
             let name = self.fresh.name();
             context.push(PatElem {
                 name,
@@ -347,7 +346,7 @@ impl Builder<'_> {
 
     fn context(&mut self, memory: &ArrayIn) -> Vec<SubExp> {
         let mut args = vec![SubExp::Var(memory.block)];
-        for x in std::iter::once(&memory.lmad.offset).chain(memory.lmad.dims.iter().map(|d| &d.stride)) {
+        for x in memory.lmad.context() {
             let aux = self.aux();
             args.push(emit_prim(&x.0, &mut self.prefix, self.fresh, &aux).0);
         }

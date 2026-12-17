@@ -4,7 +4,7 @@ use super::{
     region::region_parts,
     OptimizeError,
 };
-use crate::gpumem::{EntryInterface, Output, Stage};
+use crate::gpu::{EntryInterface, Output, Stage};
 use crate::host::BufferLen;
 use crate::interface::publish::{EntryInput, EntryOutput, InputHost, OutputHost};
 use crate::interface::{

@@ -1,7 +1,7 @@
 //! Rules are registered by phase. This is the production execution order.
 use super::{
-    cost, extract, optimization, Fused, Imported, InterfacesPrepared, Module, OptimizeError, Optimized,
-    Placed, Program, ScalarOptimization, Scheduled,
+    cost, extract, optimization, Fused, Imported, Module, OptimizeError, Optimized, Placed, Program,
+    ScalarOptimization,
 };
 use crate::types::{self, Type, TypeExt, TypeName};
 use crate::PipelineTopologyPolicy;
@@ -144,19 +144,29 @@ pub(super) const SELECT_LAUNCH: &str = concat!(
         (saturate (seq kernel-uses value-reads)) (saturate scalar-graph) (saturate migrate)
         (saturate (seq transfer-uses kernel-uses value-reads)))");
 
-pub fn schedule(program: Program<Placed>) -> Result<Program<Scheduled>, OptimizeError> {
+/// Last Egglog boundary. Only the typed, unallocated GPU module escapes.
+pub fn schedule(program: Program<Placed>) -> Result<Module, OptimizeError> {
     schedule_with_cost_model(program, false, cost::CostModel::default())
 }
 pub fn schedule_with_cost_model(
     mut program: Program<Placed>,
     _subgroups: bool,
     costs: cost::CostModel,
-) -> Result<Program<Scheduled>, OptimizeError> {
+) -> Result<Module, OptimizeError> {
+    let (mut dag, mut selected) = select(&mut program, costs)?;
+    plan_storage_classes(&mut program)?;
+    extract::read_interfaces(&program.graph, &mut dag, &mut selected)?;
+    super::emit::decode(program, &dag, &selected)
+}
+pub(super) fn select(
+    program: &mut Program<Placed>,
+    costs: cost::CostModel,
+) -> Result<(egglog_engine::TermDag, extract::SelectedFacts), OptimizeError> {
     costs.validate().map_err(|message| OptimizeError::Output(message.into()))?;
     for source in [include_str!("integer_bounds.egg"), CANDIDATES] {
         program.graph.parse_and_run_program(None, source)?;
     }
-    populate_fixed_storage(&mut program)?;
+    populate_fixed_storage(program)?;
     program.graph.parse_and_run_program(None, "(run-schedule (saturate select-iteration) (saturate destination-boundaries)
                        (saturate (seq value-types collection-semantics row-shapes array-shapes scalar-planning))
                        (saturate ranked-domains) (saturate scalar-planning)
@@ -165,14 +175,12 @@ pub fn schedule_with_cost_model(
     let selected = timing::time("egglog / select schedule", || {
         extract::select_schedule(&mut program.graph, costs.resident_workgroups)
     })?;
-    Ok(program.advance(|_| Scheduled(selected)))
+    Ok(selected)
 }
 
 pub(super) const STORAGE: &str = include_str!("allocation_shapes.egg");
-pub(super) const SELECT_STORAGE: &str =
-    "(run-schedule layout-slots input-slots storage-costs zero-costs (saturate selected-storage))";
 
-pub(super) fn plan_storage_classes(program: &mut Program<Scheduled>) -> Result<(), OptimizeError> {
+pub(super) fn plan_storage_classes(program: &mut Program<Placed>) -> Result<(), OptimizeError> {
     program.graph.parse_and_run_program(None, STORAGE)?;
     program.graph.parse_and_run_program(
         None,
@@ -190,20 +198,6 @@ pub(super) fn plan_storage_classes(program: &mut Program<Scheduled>) -> Result<(
         ),
     )?;
     Ok(())
-}
-
-pub fn prepare_interfaces(
-    mut program: Program<Scheduled>,
-) -> Result<Program<InterfacesPrepared>, OptimizeError> {
-    plan_storage_classes(&mut program)?;
-    extract::plan_storage(&mut program.graph, &mut program.stage.0)?;
-    Ok(program.advance(|stage| InterfacesPrepared(stage.0)))
-}
-
-/// Finish transfer and storage planning, discard the e-graph, and return a
-/// validated physical program that can be inspected or lowered independently.
-pub fn prepare_host(program: Program<InterfacesPrepared>) -> Result<Module, OptimizeError> {
-    super::emit::from_planned(program)
 }
 
 fn populate_fixed_storage(program: &mut Program<Placed>) -> Result<(), OptimizeError> {

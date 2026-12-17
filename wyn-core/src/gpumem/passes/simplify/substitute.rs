@@ -374,6 +374,7 @@ impl Engine<'_> {
                 }
                 MemOp::Inner(HostOp::SegOp(op)) => self.seg_op(op),
                 MemOp::Inner(HostOp::GpuBody(ts, _)) => self.types(ts),
+                MemOp::Inner(HostOp::OtherOp(x)) => match *x {},
                 MemOp::Inner(HostOp::SizeOp(op)) => {
                     match op {
                         SizeOp::CmpSizeLe(_, _, x) => self.sub(x),

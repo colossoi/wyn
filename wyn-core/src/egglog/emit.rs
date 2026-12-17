@@ -1,19 +1,15 @@
-//! Bind the selected region DAG directly into the explicit-memory syntax.
+//! Decode selected Egglog constructors into GPU, before assigning any memory.
 mod compact;
 mod views;
 mod writes;
-use super::extract::{
-    app, index, invalid, number, text, ty, vector, Extraction, Instruction, IntermediateStorage, Kernel,
-    StageExecution, Statement, TileGrid, TilePass,
-};
+use super::extract::{app, index, invalid, number, text, ty, vector, Event, Kernel, SelectedFacts};
 use super::region::region_parts;
-use super::{interface, InterfacesPrepared, OptimizeError, Program};
+use super::{interface, OptimizeError, Placed, Program};
 use crate::ast::Span;
 use crate::builtins::catalog;
-use crate::gpumem::{
-    self as mem, ArrayIn, Attr, BasicOp, Body, Case, Diet, DimIndex, EntryPointType, Exp, Ext, GpuMem,
-    HostOp, KernelResult, Lmad, MemInfo, MemOp, MemReturn, NoUniqueness, Param, PatElem, SegOp, Space,
-    SubExp, SubExpRes, Uniqueness, VName,
+use crate::gpu::{
+    self as gpu, Attr, BasicOp, Body, Case, Diet, DimIndex, EntryPointType, Exp, Ext, Gpu, HostOp,
+    KernelResult, NoUniqueness, Param, PatElem, SegOp, SubExp, SubExpRes, Uniqueness, VName,
 };
 use crate::interface::array_layout::buffer_length;
 use crate::op::primitive::{
@@ -33,22 +29,18 @@ type Tag = OpTag<BindingRef, String>;
 struct Source<'a> {
     dag: &'a TermDag,
     types: &'a IdArena<u32, Type>,
-    spans: &'a LookupMap<TermId, Span>,
-    definitions: &'a LookupMap<TermId, TermId>,
-    plan: &'a Extraction,
+    plan: &'a SelectedFacts,
 }
 #[derive(Default)]
 struct Names {
-    next: u32,
+    supply: gpu::builder::VNameSource,
     types: LookupMap<VName, Type>,
     intrinsics: LookupMap<String, (Tag, Vec<Type>)>,
     reusable: LookupMap<(Tag, Type, Vec<Type>), String>,
 }
 impl Names {
     fn fresh(&mut self) -> VName {
-        let n = SymbolId(self.next);
-        self.next += 1;
-        n
+        self.supply.fresh()
     }
     fn typed(&mut self, t: &Type) -> VName {
         let n = self.fresh();
@@ -62,7 +54,6 @@ struct Value {
     atom: SubExp,
     ty: Type,
     shape: Vec<SubExp>,
-    storage: Option<ArrayIn>,
 }
 fn integer(n: i64) -> SubExp {
     SubExp::Constant(PrimValue::Int(IntValue::I64(n)))
@@ -127,7 +118,6 @@ impl Value {
             atom,
             ty,
             shape: vec![],
-            storage: None,
         }
     }
     fn name(&self) -> Result<VName> {
@@ -136,57 +126,33 @@ impl Value {
             _ => Err(invalid("named value")),
         }
     }
-    fn dec<U>(&self, uniqueness: U) -> Result<mem::MemBound<U>> {
-        let element = primitive(&self.ty)?;
-        Ok(match &self.storage {
-            Some(memory) => MemInfo::MemArray {
-                element,
-                shape: self.shape.clone(),
-                uniqueness,
-                memory: memory.clone(),
-            },
-            None => MemInfo::MemPrim(element),
-        })
-    }
-    fn returns<U>(
-        &self,
-        uniqueness: U,
-        block: Option<usize>,
-    ) -> Result<MemInfo<mem::ExtSize, U, MemReturn>> {
-        let element = primitive(&self.ty)?;
-        Ok(match &self.storage {
-            Some(array) => {
-                let lmad = array.lmad.as_free();
-                let memory = match block {
-                    Some(i) => MemReturn::ReturnsNewBlock(Space::Default, i, lmad),
-                    None => MemReturn::ReturnsInBlock(array.block, lmad),
-                };
-                MemInfo::MemArray {
-                    element,
-                    shape: self.shape.iter().copied().map(Ext::Free).collect(),
-                    uniqueness,
-                    memory,
-                }
-            }
-            None => MemInfo::MemPrim(element),
-        })
-    }
-    fn value_type(&self) -> Result<mem::Type> {
+    fn dec<U>(&self, uniqueness: U) -> Result<gpu::TypeBase<gpu::Shape, U>> {
         let t = primitive(&self.ty)?;
         Ok(if self.shape.is_empty() {
-            mem::Type::Prim(t)
+            gpu::TypeBase::Prim(t)
         } else {
-            mem::Type::Array(t, self.shape.clone(), NoUniqueness)
+            gpu::TypeBase::Array(t, self.shape.clone(), uniqueness)
         })
     }
+    fn returns<U>(&self, uniqueness: U) -> Result<gpu::TypeBase<gpu::ExtShape, U>> {
+        let t = primitive(&self.ty)?;
+        Ok(if self.shape.is_empty() {
+            gpu::TypeBase::Prim(t)
+        } else {
+            gpu::TypeBase::Array(t, self.shape.iter().copied().map(Ext::Free).collect(), uniqueness)
+        })
+    }
+    fn value_type(&self) -> Result<gpu::Type> {
+        self.dec(NoUniqueness)
+    }
     fn interface_type(&self) -> Result<EntryPointType> {
-        Ok(EntryPointType::Transparent(mem::ValueType {
+        Ok(EntryPointType::Transparent(gpu::ValueType {
             rank: self.shape.len(),
             element: primitive(&self.ty)?,
             signedness: if unsigned(types::rectangular_axes(&self.ty).1) {
-                mem::Signedness::Unsigned
+                gpu::Signedness::Unsigned
             } else {
-                mem::Signedness::Signed
+                gpu::Signedness::Signed
             },
         }))
     }
@@ -194,21 +160,19 @@ impl Value {
 fn result(value: SubExp) -> SubExpRes {
     SubExpRes { certs: vec![], value }
 }
-fn aliases(i: usize) -> mem::RetAls {
-    mem::RetAls {
+fn aliases(i: usize) -> gpu::RetAls {
+    gpu::RetAls {
         param_aliases: vec![],
         other_aliases: vec![i],
     }
 }
 #[derive(Clone, Default)]
-struct Scope {
+struct Operands {
     symbols: LookupMap<SymbolId, Value>,
     parameters: LookupMap<SymbolId, Vec<Value>>,
     products: LookupMap<(TermId, usize), Vec<Value>>,
     results: LookupMap<(TermId, usize), Value>,
     values: LookupMap<TermId, Value>,
-    input_blocks: LookupMap<BindingRef, ArrayIn>,
-    output_blocks: LookupMap<usize, VName>,
     entry_outputs: usize,
     row_index: Option<SubExp>,
     columns: LookupMap<VName, Vec<Value>>,
@@ -217,17 +181,15 @@ struct Scope {
 struct Builder<'a, 'b> {
     src: &'a Source<'a>,
     names: &'b mut Names,
-    scope: Scope,
-    stms: mem::Stms<GpuMem>,
+    scope: Operands,
+    stms: gpu::Stms<Gpu>,
     span: Span,
 }
-impl mem::allocations::Builder for Builder<'_, '_> {
-    fn fresh(&mut self) -> VName {
-        self.names.fresh()
-    }
-    fn statement(&mut self, pattern: mem::Pat<mem::LetDecMem>, exp: Exp<GpuMem>) {
-        self.emit(pattern, exp, Default::default());
-    }
+#[derive(Default)]
+struct LoopSizes {
+    params: Vec<(gpu::FParam<Gpu>, SubExp)>,
+    pattern: gpu::Pat<gpu::Type>,
+    results: Vec<SubExpRes>,
 }
 impl<'a> Builder<'a, '_> {
     fn child(&mut self) -> Builder<'a, '_> {
@@ -239,56 +201,48 @@ impl<'a> Builder<'a, '_> {
             span: self.span,
         }
     }
-    fn finish(self, values: &[Value]) -> Body<GpuMem> {
+    fn finish(self, values: &[Value]) -> Body<Gpu> {
         Body {
             dec: (),
             stms: self.stms,
             results: values.iter().map(|v| result(v.atom)).collect(),
         }
     }
-    fn emit(&mut self, pattern: mem::Pat<mem::LetDecMem>, exp: Exp<GpuMem>, attrs: mem::Attrs) {
-        self.stms.push(mem::Statement {
+    fn emit(&mut self, pattern: gpu::Pat<gpu::Type>, exp: Exp<Gpu>, attrs: gpu::Attrs) {
+        self.stms.push(gpu::Statement {
             pattern,
             exp,
-            aux: mem::StmAux {
+            aux: gpu::StmAux {
                 dec: (),
                 attrs,
                 certs: vec![],
-                provenance: mem::Provenance {
+                provenance: gpu::Provenance {
                     callers: vec![],
                     location: self.span,
                 },
             },
         });
     }
-    fn bind(&mut self, values: Vec<Value>, exp: Exp<GpuMem>, attrs: mem::Attrs) -> Result<Vec<Value>> {
+    fn bind(&mut self, values: Vec<Value>, exp: Exp<Gpu>, attrs: gpu::Attrs) -> Result<Vec<Value>> {
         self.bind_with(vec![], values, exp, attrs)
     }
     fn bind_with(
         &mut self,
-        mut pattern: mem::Pat<mem::LetDecMem>,
+        mut pattern: gpu::Pat<gpu::Type>,
         mut values: Vec<Value>,
-        exp: Exp<GpuMem>,
-        attrs: mem::Attrs,
+        exp: Exp<Gpu>,
+        attrs: gpu::Attrs,
     ) -> Result<Vec<Value>> {
         // A result used as a kernel dimension must be available outside the kernel.
         // Keep the original operand when a loop forwards an extent unchanged.
         if let Exp::Loop { params, body, .. } = &exp {
             for v in &mut values {
-                if let Some(a) = &mut v.storage {
-                    let original = v.shape.clone();
-                    for dim in &mut v.shape {
-                        if let Some(i) = pattern.iter().position(|p| *dim == SubExp::Var(p.name)) {
-                            let (p, init) = &params[i];
-                            if body.results[i].value == SubExp::Var(p.name)
-                                || body.results[i].value == *init
-                            {
-                                *dim = *init;
-                            }
+                for dim in &mut v.shape {
+                    if let Some(i) = pattern.iter().position(|p| *dim == SubExp::Var(p.name)) {
+                        let (p, init) = &params[i];
+                        if body.results[i].value == SubExp::Var(p.name) || body.results[i].value == *init {
+                            *dim = *init;
                         }
-                    }
-                    if original != v.shape && a.lmad == Lmad::dense(&original) {
-                        a.lmad = Lmad::dense(&v.shape);
                     }
                 }
             }
@@ -309,7 +263,7 @@ impl<'a> Builder<'a, '_> {
         self.emit(
             vec![PatElem {
                 name,
-                dec: MemInfo::MemPrim(primitive(&ty)?),
+                dec: gpu::TypeBase::Prim(primitive(&ty)?),
             }],
             Exp::BasicOp(op),
             Default::default(),
@@ -333,27 +287,11 @@ impl<'a> Builder<'a, '_> {
         }
         Ok(self.scalar(extent_type(), BasicOp::BinOp(op, x, y))?.atom)
     }
-    fn allocate_array(&mut self, t: &Type, shape: &[SubExp], space: Space) -> Result<ArrayIn> {
-        mem::allocations::Builder::allocate(self, primitive(t)?, shape, space)
-            .map_err(|e| OptimizeError::Output(e.to_string()))
-    }
-    fn array(
-        &mut self,
-        ty: Type,
-        shape: Vec<SubExp>,
-        block: Option<VName>,
-        space: Space,
-        exp: Exp<GpuMem>,
-    ) -> Result<Value> {
-        let memory = match block {
-            Some(b) => ArrayIn::dense(b, &shape),
-            None => self.allocate_array(&ty, &shape, space)?,
-        };
+    fn array(&mut self, ty: Type, shape: Vec<SubExp>, exp: Exp<Gpu>) -> Result<Value> {
         let name = self.names.typed(&ty);
         let value = Value {
             atom: SubExp::Var(name),
             ty,
-            storage: Some(memory),
             shape,
         };
         self.emit(
@@ -382,7 +320,7 @@ impl<'a> Builder<'a, '_> {
                     vec![self.convert(x.clone(), extent_type())?.atom]
                 };
                 let op = BasicOp::Scratch(primitive(&t)?, shape.clone());
-                return self.array(t, shape, None, Space::Default, Exp::BasicOp(op));
+                return self.array(t, shape, Exp::BasicOp(op));
             }
             if catalog()
                 .get(*id)
@@ -396,7 +334,7 @@ impl<'a> Builder<'a, '_> {
                 let mut shape = vec![width];
                 shape.extend(&x.shape);
                 let op = BasicOp::Replicate(vec![width], x.atom);
-                return self.array(t, shape, None, Space::Default, Exp::BasicOp(op));
+                return self.array(t, shape, Exp::BasicOp(op));
             }
         }
         // CSE keys calls by callee. Preserve overload and ABI type identity
@@ -413,7 +351,7 @@ impl<'a> Builder<'a, '_> {
         } else {
             register()
         };
-        let ret = MemInfo::MemPrim(primitive(&t)?);
+        let ret = gpu::TypeBase::Prim(primitive(&t)?);
         let name = self.names.typed(&t);
         let exp = Exp::Apply {
             function,
@@ -424,7 +362,7 @@ impl<'a> Builder<'a, '_> {
         self.emit(
             vec![PatElem {
                 name,
-                dec: MemInfo::MemPrim(primitive(&t)?),
+                dec: gpu::TypeBase::Prim(primitive(&t)?),
             }],
             exp,
             Default::default(),
@@ -595,7 +533,7 @@ impl<'a> Builder<'a, '_> {
         }
         let d = self.src.dag;
         let old = self.span;
-        if let Some(&s) = self.src.spans.get(&id) {
+        if let Some(&s) = self.src.plan.spans.get(&id) {
             self.span = s
         }
         let literal = |x, t| Value::scalar(SubExp::Constant(x), t);
@@ -604,7 +542,7 @@ impl<'a> Builder<'a, '_> {
                 let s = symbol(d, *sym)?;
                 if let Some(v) = self.scope.symbols.get(&s) {
                     v.clone()
-                } else if let Some(&r) = self.src.definitions.get(sym) {
+                } else if let Some(&r) = self.src.plan.definitions.get(sym) {
                     self.region_value(r)?
                 } else {
                     return Err(OptimizeError::Output(format!("unbound {}", d.to_string(id))));
@@ -725,13 +663,11 @@ impl<'a> Builder<'a, '_> {
                 }
                 let element = match args.first() {
                     Some(v) => v.value_type()?,
-                    None => mem::Type::Prim(primitive(&t)?),
+                    None => gpu::Type::Prim(primitive(&t)?),
                 };
                 self.array(
                     t,
                     dims,
-                    None,
-                    Space::Default,
                     Exp::BasicOp(BasicOp::ArrayLit(args.iter().map(|x| x.atom).collect(), element)),
                 )?
             }
@@ -750,8 +686,6 @@ impl<'a> Builder<'a, '_> {
                 self.array(
                     self.ty(*t)?,
                     vec![length],
-                    None,
-                    Space::Default,
                     Exp::BasicOp(BasicOp::Iota {
                         length,
                         start,
@@ -770,14 +704,6 @@ impl<'a> Builder<'a, '_> {
         self.span = old;
         self.scope.values.insert(id, v.clone());
         Ok(v)
-    }
-    fn dense(&mut self, value: Value) -> Result<Value> {
-        if value.storage.as_ref().is_some_and(|a| a.lmad != Lmad::dense(&value.shape)) {
-            let op = BasicOp::Manifest(value.name()?, (0..value.shape.len()).collect());
-            self.array(value.ty, value.shape, None, Space::Default, Exp::BasicOp(op))
-        } else {
-            Ok(value)
-        }
     }
     fn projected(&self, id: TermId) -> Result<Option<&[Value]>> {
         let d = self.src.dag;
@@ -834,28 +760,49 @@ impl<'a> Builder<'a, '_> {
             } else {
                 id
             };
-            let mut values = child.fields(id, count)?;
+            let values = child.fields(id, count)?;
             if values.len() != count {
                 return Err(invalid("branch arity"));
             }
-            values = values.into_iter().map(|v| child.dense(v)).collect::<Result<_>>()?;
             let body = child.finish(&values);
             Ok((values, body))
         };
         let (mut out, mut yes) = arm(a)?;
         let (other, mut no) = arm(b)?;
-        let mut bounds = out.iter().map(|v| v.dec(NoUniqueness)).collect::<Result<Vec<_>>>()?;
-        let others = other.iter().map(|v| v.dec(NoUniqueness)).collect::<Result<Vec<_>>>()?;
-        let (pattern, returns) = mem::allocations::join(self, &mut yes, &mut no, &mut bounds, &others)
-            .ok_or_else(|| invalid("branch result type"))?;
-        for (value, bound) in out.iter_mut().zip(bounds) {
-            if let MemInfo::MemArray { shape, memory, .. } = bound {
-                value.storage = Some(memory);
-                value.shape = shape;
+        let mut pattern = vec![];
+        let mut left = vec![];
+        let mut right = vec![];
+        let mut returns = vec![];
+        for (a, b) in out.iter_mut().zip(&other) {
+            if primitive(&a.ty)? != primitive(&b.ty)? || a.shape.len() != b.shape.len() {
+                return Err(invalid("branch result rank"));
             }
+            let mut ty = a.returns(NoUniqueness)?;
+            if let gpu::ExtType::Array(_, dims, _) = &mut ty {
+                for ((dim, x), y) in dims.iter_mut().zip(&mut a.shape).zip(&b.shape) {
+                    if x != y {
+                        let name = self.names.typed(&extent_type());
+                        *dim = Ext::Ext(pattern.len());
+                        pattern.push(PatElem {
+                            name,
+                            dec: gpu::Type::Prim(PrimType::Int(IntType::I64)),
+                        });
+                        left.push(result(*x));
+                        right.push(result(*y));
+                        *x = SubExp::Var(name);
+                    }
+                }
+            }
+            returns.push(ty);
         }
-        let dec = mem::MatchDec {
-            sort: mem::MatchSort::Normal,
+        yes.results.splice(..0, left);
+        no.results.splice(..0, right);
+        returns.splice(
+            ..0,
+            pattern.iter().map(|_| gpu::ExtType::Prim(PrimType::Int(IntType::I64))),
+        );
+        let dec = gpu::MatchDec {
+            sort: gpu::MatchSort::Normal,
             returns,
         };
         let exp = Exp::Match {
@@ -897,7 +844,7 @@ impl<'a> Builder<'a, '_> {
                 args,
             )?]),
             ("Var", [s, _]) | ("Closure", [_, s, _, _]) => {
-                let Some(&region) = self.src.definitions.get(s) else {
+                let Some(&region) = self.src.plan.definitions.get(s) else {
                     return Err(invalid("linked definition"));
                 };
                 let mut actuals = args.to_vec();
@@ -997,7 +944,6 @@ impl<'a> Builder<'a, '_> {
             atom: SubExp::Var(n),
             ty,
             shape,
-            storage: None,
         })
     }
     fn read(&mut self, a: &Value, i: SubExp) -> Result<Value> {
@@ -1034,16 +980,10 @@ impl<'a> Builder<'a, '_> {
             length,
             stride: integer(1),
         }));
-        let Some(array) = &a.storage else {
-            return Err(invalid("array binding"));
-        };
-        let mut memory = array.clone();
-        memory.lmad = memory.lmad.slice(&[DimIndex::Fix(i)]).ok_or_else(|| invalid("row rank"))?;
         let row = Value {
             atom: a.atom,
             ty: t.clone(),
             shape: rest.to_vec(),
-            storage: Some(memory),
         };
         Ok(self
             .bind(
@@ -1059,67 +999,92 @@ impl<'a> Builder<'a, '_> {
         self.value(id)
     }
     fn region(&mut self, r: TermId) -> Result<()> {
-        let Some(body) = self.src.plan.schedules.get(&r) else {
+        let Some(body) = self.src.plan.regions.get(&r) else {
             return Err(invalid("region schedule"));
         };
-        if body.host.code.is_empty() {
-            for e in &body.statements {
-                self.event(r, e, None)?
+        let plan = self.src.plan;
+        let mut emitted = crate::LookupSet::default();
+        let mut pending = vec![];
+        for member in body.members.iter().copied().map(Some).chain(std::iter::once(None)) {
+            let event = member.map(|m| Event::read(self.src.dag, m)).transpose()?;
+            let site = event.map(|e| e.site);
+            if let Some(prefixes) = plan.prefixes.get(&(r, site)) {
+                for &v in prefixes {
+                    if emitted.insert(v) {
+                        self.dispatch(
+                            r,
+                            body,
+                            &Kernel {
+                                outputs: vec![v],
+                                ..Default::default()
+                            },
+                            &[],
+                        )?;
+                    }
+                }
             }
-            return Ok(());
+            let Some(e) = event else { break };
+            let key = (r, e.site);
+            if let Some(k) = plan.launches.get(&key) {
+                self.dispatch(r, body, k, &[e])?;
+            } else if let Some(&v) = plan.scalars.get(&key) {
+                self.event(r, &e, None)?;
+                self.value(v)?;
+            } else if body.entry.is_some()
+                && !plan.host_loops.contains_key(&key)
+                && !plan.host_branches.contains(&key)
+            {
+                pending.push(e);
+            } else {
+                self.event(r, &e, None)?;
+            }
         }
-        for stmt in &body.host.code {
-            match &stmt.op {
-                Instruction::Dispatch(k) => {
-                    let mut segmented = false;
-                    for &i in &stmt.statements {
-                        let e = &body.statements[i];
-                        let is_segment = matches!(app(self.src.dag, e.op)?.0, "Screma" | "ApplyWrites");
-                        self.event(r, e, is_segment.then_some(k))?;
-                        segmented |= is_segment;
-                    }
-                    if !segmented {
-                        let roots = k
-                            .outputs
-                            .as_deref()
-                            .unwrap_or_else(|| std::slice::from_ref(&body.packed_result));
-                        let mut child = self.child();
-                        let mut roots = roots.to_vec();
-                        if let [root] = roots.as_slice() {
-                            if let Some(fields) = child.src.plan.returned_fields.get(root).filter(|fs| {
-                                fs.len() > 1 && fs.len() == child.scope.entry_outputs && k.outputs.is_none()
-                            }) {
-                                roots = fields.values().copied().collect()
-                            }
-                        }
-                        let values = child.values(&roots)?;
-                        let ts = values.iter().map(Value::value_type).collect::<Result<_>>()?;
-                        let nested = child.finish(&values);
-                        let exp = Exp::Op(Box::new(MemOp::Inner(HostOp::GpuBody(ts, nested))));
-                        let out = self.bind(values, exp, grid_attrs(k, 1))?;
-                        for (&id, v) in roots.iter().zip(out) {
-                            self.scope.values.insert(id, v);
-                        }
-                    }
+        if let Some(k) = &body.entry {
+            self.dispatch(r, body, k, &pending)?;
+        }
+        Ok(())
+    }
+
+    fn dispatch(
+        &mut self,
+        r: TermId,
+        body: &super::extract::Region,
+        k: &Kernel,
+        events: &[Event<'_>],
+    ) -> Result<()> {
+        let mut segmented = false;
+        for e in events {
+            let is_segment = matches!(app(self.src.dag, e.op)?.0, "Screma" | "ApplyWrites");
+            self.event(r, e, is_segment.then_some(k))?;
+            segmented |= is_segment;
+        }
+        if !segmented {
+            let roots = (!k.outputs.is_empty())
+                .then_some(k.outputs.as_slice())
+                .unwrap_or_else(|| std::slice::from_ref(&body.packed_result));
+            let mut child = self.child();
+            let mut roots = roots.to_vec();
+            if let [root] = roots.as_slice() {
+                if let Some(fields) = child.src.plan.returned_fields.get(root).filter(|fs| {
+                    fs.len() > 1 && fs.len() == child.scope.entry_outputs && k.outputs.is_empty()
+                }) {
+                    roots = fields.values().copied().collect()
                 }
-                Instruction::Scalar(id) => {
-                    for &i in &stmt.statements {
-                        self.event(r, &body.statements[i], None)?
-                    }
-                    self.value(*id)?;
-                }
-                Instruction::Control => {
-                    for &i in &stmt.statements {
-                        self.event(r, &body.statements[i], None)?
-                    }
-                }
+            }
+            let values = child.values(&roots)?;
+            let ts = values.iter().map(Value::value_type).collect::<Result<_>>()?;
+            let nested = child.finish(&values);
+            let exp = Exp::Op(Box::new(HostOp::GpuBody(ts, nested)));
+            let out = self.bind(values, exp, grid_attrs(k, 1))?;
+            for (&id, v) in roots.iter().zip(out) {
+                self.scope.values.insert(id, v);
             }
         }
         Ok(())
     }
-    fn event(&mut self, r: TermId, e: &Statement, kernel: Option<&Kernel>) -> Result<()> {
+    fn event(&mut self, r: TermId, e: &Event<'_>, kernel: Option<&Kernel>) -> Result<()> {
         let d = self.src.dag;
-        if let Some(&s) = self.src.spans.get(&e.id) {
+        if let Some(&s) = self.src.plan.spans.get(&e.id) {
             self.span = s
         }
         let ts = e.slots.iter().map(|&t| self.ty(t)).collect::<Result<Vec<_>>>()?;
@@ -1145,7 +1110,6 @@ impl<'a> Builder<'a, '_> {
                             atom: SubExp::Var(n),
                             ty: self.ty(*t)?,
                             shape: vec![self.width(*len)?],
-                            storage: None,
                         };
                         inputs.push(v);
                     } else {
@@ -1165,8 +1129,8 @@ impl<'a> Builder<'a, '_> {
                 self.traversal(&traversal, kernel, ts)?
             }
             ("ForRange" | "WhileLoop", [p, i, body]) => {
-                if let Some(header) = self.src.plan.host_loops.get(&(r, e.site)) {
-                    self.host_loop(header, e, *i, *body)?
+                if let Some(&(condition, merges)) = self.src.plan.host_loops.get(&(r, e.site)) {
+                    self.host_loop(r, condition, merges, e, *i, *body)?
                 } else {
                     self.loop_body(e, *p, *i, *body, product_arity(&ts))?
                 }
@@ -1179,7 +1143,7 @@ impl<'a> Builder<'a, '_> {
                 if let ("Builtin", [_, builtin, _]) = app(d, *f)? {
                     let id = index(d, *builtin)?;
                     if id == catalog().known().slice.as_index() {
-                        let [source, start, end] = e.args.as_slice() else {
+                        let [source, start, end] = e.args else {
                             return Err(invalid("slice operands"));
                         };
                         let mut a = self.value(*source)?;
@@ -1197,10 +1161,6 @@ impl<'a> Builder<'a, '_> {
                             stride: integer(1),
                         }];
                         let source = a.name()?;
-                        let Some(mem) = a.storage.as_mut() else {
-                            return Err(invalid("slice storage"));
-                        };
-                        mem.lmad = mem.lmad.slice(&slice).ok_or_else(|| invalid("slice rank"))?;
                         a.shape[0] = length;
                         a.ty = ts[0].clone();
                         self.bind(
@@ -1209,13 +1169,13 @@ impl<'a> Builder<'a, '_> {
                             Default::default(),
                         )?
                     } else if id == catalog().known().length.as_index() {
-                        let [source] = e.args.as_slice() else {
+                        let [source] = e.args else {
                             return Err(invalid("length operands"));
                         };
                         let n = self.column_width(*source)?;
                         vec![self.convert(Value::scalar(n, extent_type()), ts[0].clone())?]
                     } else {
-                        let args = self.values(&e.args)?;
+                        let args = self.values(e.args)?;
                         vec![self.call(*f, &args)?]
                     }
                 } else {
@@ -1275,42 +1235,63 @@ impl<'a> Builder<'a, '_> {
     }
     fn host_loop(
         &mut self,
-        header: &super::extract::HostLoop,
-        event: &Statement,
+        r: TermId,
+        condition: TermId,
+        merges: TermId,
+        event: &Event<'_>,
         i: TermId,
         body: TermId,
     ) -> Result<Vec<Value>> {
         let d = self.src.dag;
-        let mut context = mem::allocations::LoopContext::default();
+        let mut context = LoopSizes::default();
         let mut params = vec![];
         let mut initial = vec![];
         let mut bindings = vec![];
         let mut seeds = vec![];
-        for field in &header.fields {
-            let seed = self.value(field.seed)?;
-            let seed = self.dense(seed)?;
+        let mut outputs = vec![];
+        let mut backedges = vec![];
+        for &id in vector(d, merges)? {
+            let ("Merge", &[parameter, seed, back]) = app(d, id)? else {
+                return Err(invalid("host merge"));
+            };
+            let (seed, back) = self
+                .src
+                .plan
+                .scalar_merges
+                .get(&(r, event.site, parameter))
+                .copied()
+                .unwrap_or((seed, back));
+            let output = *self
+                .src
+                .plan
+                .loop_outputs
+                .get(&(event.site, parameter))
+                .ok_or_else(|| invalid("merge output"))?;
+            outputs.push(output);
+            backedges.push((parameter, back));
+            let seed = self.value(seed)?;
             seeds.push(seed.clone());
             let (param, out) = self.loop_param(seed, &mut context, &mut params)?;
-            bindings.push((field.parameter, param));
+            bindings.push((parameter, param));
             initial.push(out);
         }
         let mut child;
         let form = if event.args.len() > 1 {
-            let bound = self.value(header.condition)?.atom;
+            let bound = self.value(condition)?.atom;
             let index = self.names.typed(&types::i32());
             child = self.child();
             child.scope.symbols.insert(binder(d, i)?, Value::scalar(SubExp::Var(index), types::i32()));
-            mem::LoopForm::For {
+            gpu::LoopForm::For {
                 index,
                 ty: IntType::I32,
                 bound,
             }
         } else {
             let mut init = self.child();
-            for (field, seed) in header.fields.iter().zip(&seeds) {
-                init.scope.values.insert(field.parameter, seed.clone());
+            for (&(parameter, _), seed) in backedges.iter().zip(&seeds) {
+                init.scope.values.insert(parameter, seed.clone());
             }
-            let test = init.value(header.condition)?;
+            let test = init.value(condition)?;
             let stms = init.stms;
             self.stms.extend(stms);
             let name = self.names.typed(&types::bool_type());
@@ -1318,24 +1299,23 @@ impl<'a> Builder<'a, '_> {
                 Param {
                     name,
                     attrs: Default::default(),
-                    dec: MemInfo::MemPrim(PrimType::Bool),
+                    dec: gpu::TypeBase::Prim(PrimType::Bool),
                 },
                 test.atom,
             ));
             initial.push(test);
             child = self.child();
-            mem::LoopForm::While(name)
+            gpu::LoopForm::While(name)
         };
         child.scope.values.extend(bindings);
         child.region(body)?;
-        let mut back =
-            header.fields.iter().map(|field| child.value(field.back)).collect::<Result<Vec<_>>>()?;
-        if matches!(form, mem::LoopForm::While(_)) {
+        let mut back = backedges.iter().map(|&(_, id)| child.value(id)).collect::<Result<Vec<_>>>()?;
+        if matches!(form, gpu::LoopForm::While(_)) {
             child.scope.values.clear();
-            for (field, v) in header.fields.iter().zip(&back) {
-                child.scope.values.insert(field.parameter, v.clone());
+            for (&(parameter, _), v) in backedges.iter().zip(&back) {
+                child.scope.values.insert(parameter, v.clone());
             }
-            back.push(child.value(header.condition)?);
+            back.push(child.value(condition)?);
         }
         let (body, params, pattern) = child.finish_loop(context, params, back)?;
         let mut values = self.bind_with(
@@ -1344,26 +1324,39 @@ impl<'a> Builder<'a, '_> {
             Exp::Loop { params, form, body },
             [Attr::Name("host_loop".into())].into_iter().collect(),
         )?;
-        values.truncate(header.fields.len());
-        for (f, v) in header.fields.iter().zip(&values) {
-            self.scope.values.insert(f.output, v.clone());
+        values.truncate(outputs.len());
+        for (output, v) in outputs.into_iter().zip(&values) {
+            self.scope.values.insert(output, v.clone());
         }
         Ok(values)
     }
     fn loop_param(
         &mut self,
         mut out: Value,
-        ctx: &mut mem::allocations::LoopContext,
-        params: &mut Vec<(mem::FParam<GpuMem>, SubExp)>,
+        ctx: &mut LoopSizes,
+        params: &mut Vec<(gpu::FParam<Gpu>, SubExp)>,
     ) -> Result<(Value, Value)> {
         let name = self.names.typed(&out.ty);
         let mut param = out.clone();
         param.atom = SubExp::Var(name);
-        if let Some(storage) = &mut out.storage {
-            let (input, dims, result) = ctx.array(self, storage.block, &mut out.shape);
-            param.storage = Some(input);
-            param.shape = dims;
-            *storage = result;
+        for (dim, out_dim) in param.shape.iter_mut().zip(&mut out.shape) {
+            let name = self.names.typed(&extent_type());
+            let output = self.names.typed(&extent_type());
+            let ty = PrimType::Int(IntType::I64);
+            ctx.params.push((
+                Param {
+                    name,
+                    attrs: Default::default(),
+                    dec: gpu::DeclType::Prim(ty),
+                },
+                *dim,
+            ));
+            ctx.pattern.push(PatElem {
+                name: output,
+                dec: gpu::Type::Prim(ty),
+            });
+            *dim = SubExp::Var(name);
+            *out_dim = SubExp::Var(output);
         }
         params.push((
             Param {
@@ -1377,24 +1370,18 @@ impl<'a> Builder<'a, '_> {
     }
 
     fn finish_loop(
-        mut self,
-        mut ctx: mem::allocations::LoopContext,
-        params: Vec<(mem::FParam<GpuMem>, SubExp)>,
+        self,
+        mut ctx: LoopSizes,
+        params: Vec<(gpu::FParam<Gpu>, SubExp)>,
         back: Vec<Value>,
-    ) -> Result<(
-        Body<GpuMem>,
-        Vec<(mem::FParam<GpuMem>, SubExp)>,
-        mem::Pat<mem::LetDecMem>,
-    )> {
+    ) -> Result<(Body<Gpu>, Vec<(gpu::FParam<Gpu>, SubExp)>, gpu::Pat<gpu::Type>)> {
         let mut results = vec![];
         for (v, (p, _)) in back.into_iter().zip(&params) {
-            let v = self.dense(v)?;
-            match (&v.storage, &p.dec) {
-                (Some(a), MemInfo::MemArray { shape, .. }) if shape.len() == v.shape.len() => {
-                    ctx.backedge(a, &v.shape)
+            if let gpu::DeclType::Array(_, shape, _) = &p.dec {
+                if shape.len() != v.shape.len() {
+                    return Err(invalid("loop array rank"));
                 }
-                (None, MemInfo::MemPrim(_)) => (),
-                _ => return Err(invalid("loop array rank")),
+                ctx.results.extend(v.shape.iter().copied().map(result));
             }
             results.push(result(v.atom));
         }
@@ -1416,7 +1403,7 @@ impl<'a> Builder<'a, '_> {
 
     fn loop_body(
         &mut self,
-        e: &Statement,
+        e: &Event<'_>,
         p: TermId,
         i: TermId,
         body: TermId,
@@ -1425,17 +1412,17 @@ impl<'a> Builder<'a, '_> {
         let d = self.src.dag;
         let seeds = self.fields(e.args[0], count)?;
         let key = binder(d, p)?;
-        let mut context = mem::allocations::LoopContext::default();
+        let mut context = LoopSizes::default();
         let mut params = vec![];
         let mut inputs = Vec::new();
         let mut outputs = Vec::new();
         for seed in &seeds {
-            let seed = self.dense(seed.clone())?;
+            let seed = seed.clone();
             let (param, out) = self.loop_param(seed, &mut context, &mut params)?;
             inputs.push(param);
             outputs.push(out);
         }
-        let bind = |scope: &mut Scope, values: Vec<Value>| {
+        let bind = |scope: &mut Operands, values: Vec<Value>| {
             if let [v] = values.as_slice() {
                 scope.symbols.insert(key, v.clone());
             } else {
@@ -1448,7 +1435,7 @@ impl<'a> Builder<'a, '_> {
             let index = self.names.typed(&types::i32());
             child = self.child();
             child.scope.symbols.insert(binder(d, i)?, Value::scalar(SubExp::Var(index), types::i32()));
-            mem::LoopForm::For {
+            gpu::LoopForm::For {
                 index,
                 ty: IntType::I32,
                 bound,
@@ -1464,17 +1451,17 @@ impl<'a> Builder<'a, '_> {
                 Param {
                     name,
                     attrs: Default::default(),
-                    dec: MemInfo::MemPrim(PrimType::Bool),
+                    dec: gpu::TypeBase::Prim(PrimType::Bool),
                 },
                 test.atom,
             ));
             child = self.child();
-            mem::LoopForm::While(name)
+            gpu::LoopForm::While(name)
         };
         bind(&mut child.scope, inputs);
         child.region(body)?;
         let mut results = child.fields(region_parts(d, body)?.2, count)?;
-        if matches!(form, mem::LoopForm::While(_)) {
+        if matches!(form, gpu::LoopForm::While(_)) {
             bind(&mut child.scope, results.clone());
             child.scope.values.clear();
             let test = child.region_value(i)?;
@@ -1569,7 +1556,7 @@ impl<'a> Builder<'a, '_> {
             })
             .collect()
     }
-    fn combine(&mut self, state: TermId) -> Result<(mem::SegBinOp<GpuMem>, Value)> {
+    fn combine(&mut self, state: TermId) -> Result<(gpu::SegBinOp<Gpu>, Value)> {
         let d = self.src.dag;
         let ("CarryStep", [_, seed, f, captures, _]) = app(d, state)? else {
             return Err(invalid("carry"));
@@ -1578,16 +1565,11 @@ impl<'a> Builder<'a, '_> {
         let mut args = vec![];
         let mut params = vec![];
         for _ in 0..2 {
-            // Both operands are live throughout the combine. Their views
-            // cannot alias one another or the immutable neutral value.
             let name = self.names.typed(&seed.ty);
-            let mut operand = Value {
+            let operand = Value {
                 atom: SubExp::Var(name),
                 ..seed.clone()
             };
-            if seed.storage.is_some() {
-                operand.storage = Some(self.allocate_array(&seed.ty, &seed.shape, Space::Default)?);
-            }
             params.push(Param {
                 name,
                 attrs: Default::default(),
@@ -1598,14 +1580,14 @@ impl<'a> Builder<'a, '_> {
         args.extend(self.values(vector(d, *captures)?)?);
         let mut child = self.child();
         let value = child.call(*f, &args)?;
-        let lambda = mem::Lambda {
+        let lambda = gpu::Lambda {
             params,
             return_types: vec![value.value_type()?],
             body: child.finish(&[value]),
         };
         Ok((
-            mem::SegBinOp {
-                commutativity: mem::Commutativity::Noncommutative,
+            gpu::SegBinOp {
+                commutativity: gpu::Commutativity::Noncommutative,
                 lambda,
                 neutral: vec![seed.atom],
                 shape: vec![],
@@ -1614,34 +1596,34 @@ impl<'a> Builder<'a, '_> {
         ))
     }
     fn grid(&mut self, kernel: Option<&Kernel>) -> Result<(u32, SubExp)> {
-        let (lanes, groups) = match kernel.map(|k| k.execution) {
-            Some(
-                StageExecution::GridStride { width, lanes } | StageExecution::Segmented { width, lanes },
-            ) => {
-                let width = self.width(width)?;
-                let blocks = self.arithmetic(
-                    BinOp::UDivUp(IntType::I64, Safety::Safe),
-                    width,
-                    integer(lanes.into()),
-                )?;
-                (
-                    lanes,
-                    self.arithmetic(BinOp::UMin(IntType::I64), blocks, integer(65_535))?,
-                )
-            }
-            Some(StageExecution::OrderedTiles { width, lanes, groups }) => {
-                self.width(width)?;
-                (lanes, integer(groups.into()))
-            }
-            _ => (1, integer(1)),
+        let Some(k) = kernel else {
+            return Ok((1, integer(1)));
         };
-        Ok((lanes, groups))
+        let Some(width) = k.width else {
+            return Ok((1, integer(1)));
+        };
+        let lanes = k.lanes;
+        if let Some(groups) = k.groups {
+            self.width(width)?;
+            return Ok((lanes, integer(groups.into())));
+        }
+
+        let width = self.width(width)?;
+        let blocks = self.arithmetic(
+            BinOp::UDivUp(IntType::I64, Safety::Safe),
+            width,
+            integer(lanes.into()),
+        )?;
+        Ok((
+            lanes,
+            self.arithmetic(BinOp::UMin(IntType::I64), blocks, integer(65_535))?,
+        ))
     }
     fn local_fold(&mut self, t: &Traversal<'_>) -> Result<Vec<Value>> {
         let d = self.src.dag;
         let index = self.names.typed(&types::u32());
         let mut params = vec![];
-        let mut context = mem::allocations::LoopContext::default();
+        let mut context = LoopSizes::default();
         let mut outputs = vec![];
         let mut operands = vec![];
         for &state in t.states {
@@ -1649,7 +1631,6 @@ impl<'a> Builder<'a, '_> {
                 return Err(invalid("carry"));
             };
             let seed = self.value(*seed)?;
-            let seed = self.dense(seed)?;
             let (param, output) = self.loop_param(seed, &mut context, &mut params)?;
             outputs.push(output);
             operands.push((*f, param, self.values(vector(d, *captures)?)?));
@@ -1666,7 +1647,7 @@ impl<'a> Builder<'a, '_> {
             values.push(child.call(f, &args)?);
         }
         let (body, params, pattern) = child.finish_loop(context, params, values)?;
-        let form = mem::LoopForm::For {
+        let form = gpu::LoopForm::For {
             index,
             ty: IntType::I64,
             bound: t.width,
@@ -1685,7 +1666,7 @@ impl<'a> Builder<'a, '_> {
         ts: Vec<Type>,
     ) -> Result<Vec<Value>> {
         let d = self.src.dag;
-        if kernel.is_none_or(|k| matches!(k.execution, StageExecution::SingleInvocation)) {
+        if kernel.is_none_or(|k| k.width.is_none()) {
             for &output in t.outputs {
                 if let ("WriteEach", [gate, _]) = app(d, output)? {
                     if app(d, *gate)?.0 == "WhereTrue" || !t.states.is_empty() {
@@ -1709,7 +1690,7 @@ impl<'a> Builder<'a, '_> {
         }
         if let Some(i) = self.scope.row_index {
             if t.states.is_empty()
-                && self.src.plan.schedules.get(&t.r).is_some_and(|s| {
+                && self.src.plan.regions.get(&t.r).is_some_and(|s| {
                     s.returned_writer == Some(t.event.id)
                         || matches!(app(d,s.packed_result),Ok(("Result",[id,_])) if *id==t.event.id)
                 })
@@ -1719,7 +1700,7 @@ impl<'a> Builder<'a, '_> {
             }
         }
         let mut tail = vec![];
-        if t.outputs.len() == 1 && self.src.plan.direct_rows.contains_key(&(t.event.op, t.event.site, 0)) {
+        if t.outputs.len() == 1 && self.src.plan.direct_rows.contains(&(t.event.op, t.event.site, 0)) {
             if let Some(&axes) = self.src.plan.allocation_tails.get(&(t.event.site, 0, 2)) {
                 for &axis in vector(d, axes)? {
                     tail.push(self.width(axis)?);
@@ -1727,15 +1708,48 @@ impl<'a> Builder<'a, '_> {
             }
         }
         let (lanes, groups) = self.grid(kernel)?;
-        let schedule = kernel.and_then(|k| k.tile.as_ref());
-        let passes = schedule.map_or(&[(TilePass::Whole, TileGrid::GroupGrid)][..], |s| &s.passes);
-        let chunk = if schedule.is_some_and(|s| s.partial_per_group) {
+        let schedule = kernel.and_then(|k| k.tile);
+        let (partial_per_group, passes) = if let Some(tile) = schedule {
+            let ("TilePipeline", [storage, dispatches]) = app(d, tile)? else {
+                return Err(invalid("tile pipeline"));
+            };
+            let partial = match app(d, *storage)? {
+                ("OnePartialPerGroup", []) => true,
+                ("NoPartials", []) => false,
+                _ => return Err(invalid("partial storage")),
+            };
+            (partial, vector(d, *dispatches)?)
+        } else {
+            (false, &[][..])
+        };
+        let chunk = if partial_per_group {
             self.arithmetic(BinOp::UDivUp(IntType::I64, Safety::Safe), t.width, groups)?
         } else {
             t.width
         };
         let mut previous = vec![];
-        for &(pass, grid) in passes {
+        for dispatch in passes.iter().copied().map(Some).chain(schedule.is_none().then_some(None)) {
+            let (pass, blocks) = if let Some(id) = dispatch {
+                let (grid, [op]) = app(d, id)? else {
+                    return Err(invalid("tile dispatch"));
+                };
+                let blocks = match grid {
+                    "OneGroup" => integer(1),
+                    "GroupGrid" => groups,
+                    _ => return Err(invalid("tile grid")),
+                };
+                let pass = match app(d, *op)? {
+                    ("WholeTile", []) => TilePass::Whole,
+                    ("ChunkTotals", []) => TilePass::Chunks,
+                    ("FoldTotals", []) => TilePass::Fold,
+                    ("PrefixTotals", []) => TilePass::Prefix,
+                    ("ScanWithGroupPrefix", []) => TilePass::SeededPrefixes,
+                    _ => return Err(invalid("tile operation")),
+                };
+                (pass, blocks)
+            } else {
+                (TilePass::Whole, groups)
+            };
             let mut ops = vec![];
             let mut seeds = vec![];
             for &state in t.states {
@@ -1758,7 +1772,7 @@ impl<'a> Builder<'a, '_> {
             };
             dims.extend(&tail);
             let flat = self.names.typed(&types::u32());
-            let space = mem::SegSpace {
+            let space = gpu::SegSpace {
                 flat,
                 dimensions: dims.iter().map(|&n| (self.names.typed(&types::u32()), n)).collect(),
             };
@@ -1867,24 +1881,20 @@ impl<'a> Builder<'a, '_> {
                 }
                 TilePass::Whole => child.row(t, i)?,
             };
-            let body = mem::KernelBody {
+            let body = gpu::KernelBody {
                 dec: (),
                 stms: child.stms,
                 results: rows
                     .iter()
-                    .map(|v| KernelResult::Returns(mem::ResultManifest::MaySimplify, vec![], v.atom))
+                    .map(|v| KernelResult::Returns(gpu::ResultManifest::MaySimplify, vec![], v.atom))
                     .collect(),
             };
             let row_types = rows.iter().map(Value::value_type).collect::<Result<Vec<_>>>()?;
-            let blocks = match grid {
-                TileGrid::OneGroup => integer(1),
-                TileGrid::GroupGrid => groups,
-            };
-            let level = mem::SegLevel::Thread(
-                mem::SegVirt::Virtualized,
-                Some(mem::KernelGrid {
-                    num_blocks: mem::NumBlocks(blocks),
-                    block_size: mem::BlockSize(integer(lanes.into())),
+            let level = gpu::SegLevel::Thread(
+                gpu::SegVirt::Virtualized,
+                Some(gpu::KernelGrid {
+                    num_blocks: gpu::NumBlocks(blocks),
+                    block_size: gpu::BlockSize(integer(lanes.into())),
                 }),
             );
             let reduced = if scan { 0 } else { ops.len() };
@@ -1910,15 +1920,9 @@ impl<'a> Builder<'a, '_> {
                     };
                     fields.get(j).cloned().ok_or_else(|| invalid("result field"))?
                 };
-                let storage = if shape.is_empty() {
-                    None
-                } else {
-                    Some(self.destination(t, j, &ty, &shape, partial)?)
-                };
                 values.push(Value {
                     atom: row.atom,
                     shape,
-                    storage,
                     ty,
                 });
             }
@@ -1926,20 +1930,20 @@ impl<'a> Builder<'a, '_> {
             if schedule.is_some() {
                 attrs.insert(Attr::Name(format!("{pass:?}")));
             }
-            previous = self.bind(values, Exp::Op(Box::new(MemOp::Inner(HostOp::SegOp(seg)))), attrs)?;
+            previous = self.bind(values, Exp::Op(Box::new(HostOp::SegOp(seg))), attrs)?;
         }
         Ok(previous)
     }
     fn select(
         &mut self,
         test: Value,
-        yes: Body<GpuMem>,
-        no: Body<GpuMem>,
+        yes: Body<Gpu>,
+        no: Body<Gpu>,
         values: Vec<Value>,
     ) -> Result<Vec<Value>> {
-        let dec = mem::MatchDec {
-            sort: mem::MatchSort::Normal,
-            returns: values.iter().map(|v| v.returns(NoUniqueness, None)).collect::<Result<_>>()?,
+        let dec = gpu::MatchDec {
+            sort: gpu::MatchSort::Normal,
+            returns: values.iter().map(|v| v.returns(NoUniqueness)).collect::<Result<_>>()?,
         };
         self.bind(
             values,
@@ -1955,56 +1959,18 @@ impl<'a> Builder<'a, '_> {
             Default::default(),
         )
     }
-    fn destination(
-        &mut self,
-        t: &Traversal<'_>,
-        j: usize,
-        ty: &Type,
-        shape: &[SubExp],
-        partial: bool,
-    ) -> Result<ArrayIn> {
-        let plan = self.src.plan;
-        let e = t.event;
-        if partial {
-            return self.allocate_array(ty, shape, Space::Default);
-        }
-        let mut space = Space::Default;
-        match plan.intermediate.get(&(t.r, e.site, j)) {
-            Some(IntermediateStorage::Input(binding)) => {
-                return self
-                    .scope
-                    .input_blocks
-                    .get(binding)
-                    .cloned()
-                    .ok_or_else(|| invalid("borrowed input"))
-            }
-            Some(IntermediateStorage::Borrow) => {
-                return t
-                    .inputs
-                    .first()
-                    .and_then(|v| v.storage.as_ref())
-                    .cloned()
-                    .ok_or_else(|| invalid("borrowed array"))
-            }
-            Some(IntermediateStorage::Workgroup { id, elements }) => {
-                space = Space::Named(format!("workgroup_{id}_{elements}"))
-            }
-            Some(IntermediateStorage::Output(index)) => {
-                if let Some(&block) = self.scope.output_blocks.get(index) {
-                    return Ok(ArrayIn::dense(block, shape));
-                }
-                let block = self.allocate_array(ty, shape, Space::Default)?.block;
-                self.scope.output_blocks.insert(*index, block);
-                return Ok(ArrayIn::dense(block, shape));
-            }
-            Some(IntermediateStorage::Scratch) | None => {}
-        }
-        self.allocate_array(ty, shape, space)
-    }
+}
+#[derive(Debug, Clone, Copy)]
+enum TilePass {
+    Whole,
+    Chunks,
+    Fold,
+    Prefix,
+    SeededPrefixes,
 }
 struct Traversal<'a> {
     r: TermId,
-    event: &'a Statement,
+    event: &'a Event<'a>,
     inputs: Vec<Value>,
     steps: &'a [TermId],
     states: &'a [TermId],
@@ -2018,8 +1984,8 @@ fn state_input(d: &TermDag, states: &[TermId], k: TermId) -> Result<TermId> {
     };
     Ok(*x)
 }
-fn grid_attrs(k: &Kernel, lanes: u32) -> mem::Attrs {
-    let mut attrs = mem::Attrs::new();
+fn grid_attrs(k: &Kernel, lanes: u32) -> gpu::Attrs {
+    let mut attrs = gpu::Attrs::new();
     attrs.insert(Attr::Compound("lanes".into(), vec![Attr::Int(lanes.into())]));
     if let Some(grid) = k.grid {
         attrs.insert(Attr::Compound(
@@ -2063,18 +2029,18 @@ fn function(
     src: &Source<'_>,
     names: &mut Names,
     name: &str,
-    abi: &mut mem::EntryInterface,
+    abi: &mut gpu::EntryInterface,
     root: Option<TermId>,
-) -> Result<mem::FunDef<GpuMem>> {
+) -> Result<gpu::FunDef<Gpu>> {
     let mut b = Builder {
         src,
         names,
-        scope: Scope::default(),
+        scope: Operands::default(),
         stms: vec![],
         span: Span::generated(),
     };
     let mut params = vec![];
-    let mut entry = mem::EntryPoint {
+    let mut entry = gpu::EntryPoint {
         name: name.to_owned(),
         params: vec![],
         results: vec![],
@@ -2122,42 +2088,24 @@ fn function(
                 params.push(Param {
                     name,
                     attrs: Default::default(),
-                    dec: MemInfo::MemPrim(PrimType::Int(IntType::I64)),
+                    dec: gpu::TypeBase::Prim(PrimType::Int(IntType::I64)),
                 });
                 SubExp::Var(name)
             };
             shape.push(n);
         }
-        let storage = if shape.is_empty() {
-            None
-        } else {
-            let block = b.names.fresh();
-            params.push(Param {
-                name: block,
-                attrs: Default::default(),
-                dec: MemInfo::MemMem(Space::Default),
-            });
-            if let Some(binding) = input.storage_binding() {
-                b.scope.input_blocks.insert(binding, ArrayIn::dense(block, &shape));
-            }
-            Some(ArrayIn {
-                block,
-                lmad: Lmad::dense(&shape),
-            })
-        };
         let n = b.names.typed(ty);
         let v = Value {
             atom: SubExp::Var(n),
             ty: ty.clone(),
             shape,
-            storage,
         };
         params.push(Param {
             name: n,
             attrs: Default::default(),
             dec: v.dec(Uniqueness::Nonunique)?,
         });
-        entry.params.push(mem::EntryParam {
+        entry.params.push(gpu::EntryParam {
             name: input.name.clone(),
             uniqueness: Uniqueness::Nonunique,
             ty: v.interface_type()?,
@@ -2168,15 +2116,15 @@ fn function(
     let mut values = vec![];
     if let Some(r) = root {
         b.scope.entry_outputs = abi.outputs.len();
-        let schedule = &src.plan.schedules[&r];
+        let schedule = &src.plan.regions[&r];
         if src.plan.host_entries.contains(name) {
-            for e in &schedule.statements {
-                b.event(r, e, None)?;
+            for &member in &schedule.members {
+                b.event(r, &Event::read(src.dag, member)?, None)?;
             }
         } else {
             b.region(r)?;
         }
-        for &size in &schedule.host.checks {
+        for &size in &schedule.checks {
             let width = b.value(size)?;
             if width.ty == types::i32() {
                 let zero = SubExp::Constant(PrimValue::Int(IntValue::I32(0)));
@@ -2185,17 +2133,17 @@ fn function(
                     BasicOp::CmpOp(CmpOp::Sle(IntType::I32), zero, width.atom),
                 )?;
                 let msg = vec![
-                    mem::ErrorMsgPart::String("negative array length".into()),
-                    mem::ErrorMsgPart::Value(PrimType::Int(IntType::I32), width.atom),
+                    gpu::ErrorMsgPart::String("negative array length".into()),
+                    gpu::ErrorMsgPart::Value(PrimType::Int(IntType::I32), width.atom),
                 ];
                 b.scalar(types::unit(), BasicOp::Assert(check.atom, msg))?;
             }
         }
         let id = schedule.packed_result;
         let count = match &abi.stage {
-            mem::Stage::Compute => abi.outputs.len(),
-            mem::Stage::Vertex { outputs, .. } | mem::Stage::Fragment { outputs, .. } => outputs.len(),
-            mem::Stage::Empty => 0,
+            gpu::Stage::Compute => abi.outputs.len(),
+            gpu::Stage::Vertex { outputs, .. } | gpu::Stage::Fragment { outputs, .. } => outputs.len(),
+            gpu::Stage::Empty => 0,
         };
         if count > 0 {
             values = b.fields(id, count)?;
@@ -2204,60 +2152,16 @@ fn function(
             return Err(invalid("entry result count"));
         }
     }
-    // The public buffer descriptor cannot carry a slice offset or permutation.
-    // Copy views into their declared output unless Egglog proved input backing.
-    for (v, output) in values.iter_mut().zip(&abi.outputs) {
-        let Some(array) = &v.storage else { continue };
-        if output.input_backed {
-            continue;
-        }
-        if b.scope.input_blocks.values().any(|m| m.block == array.block)
-            || array.lmad != Lmad::dense(&v.shape)
-        {
-            let op = BasicOp::Manifest(v.name()?, (0..v.shape.len()).collect());
-            *v = b.array(
-                v.ty.clone(),
-                v.shape.clone(),
-                None,
-                Space::Default,
-                Exp::BasicOp(op),
-            )?;
-        }
-    }
-    let mut blocks = vec![];
+    let mut return_types = vec![];
     for v in &values {
-        if let Some(a) = &v.storage {
-            if !params.iter().any(|p| p.name == a.block) && !blocks.contains(&a.block) {
-                blocks.push(a.block)
-            }
-        }
-    }
-    let mut return_types = blocks
-        .iter()
-        .enumerate()
-        .map(|(i, _)| (MemInfo::MemMem(Space::Default), aliases(i)))
-        .collect::<Vec<_>>();
-    for v in &values {
-        let position = v.storage.as_ref().and_then(|a| blocks.iter().position(|&n| n == a.block));
-        let mut als = aliases(return_types.len());
-        if let Some(array) = &v.storage {
-            als.param_aliases = params
-                .iter()
-                .enumerate()
-                .filter_map(|(i, p)| {
-                    matches!(&p.dec,MemInfo::MemArray{memory,..} if memory.block==array.block).then_some(i)
-                })
-                .collect();
-        }
-        return_types.push((v.returns(Uniqueness::Nonunique, position)?, als));
-        entry.results.push(mem::EntryResult {
+        return_types.push((v.returns(Uniqueness::Nonunique)?, aliases(return_types.len())));
+        entry.results.push(gpu::EntryResult {
             ty: v.interface_type()?,
             uniqueness: Uniqueness::Nonunique,
         });
     }
-    let mut body = b.finish(&values);
-    body.results.splice(..0, blocks.into_iter().map(|n| result(SubExp::Var(n))));
-    Ok(mem::FunDef {
+    let body = b.finish(&values);
+    Ok(gpu::FunDef {
         entry_point: Some(entry),
         attrs: if src.plan.host_entries.contains(name) {
             [Attr::Name("host".into())].into_iter().collect()
@@ -2271,34 +2175,31 @@ fn function(
     })
 }
 
-pub(super) fn from_planned(program: Program<InterfacesPrepared>) -> Result<mem::Module> {
+pub(super) fn decode(
+    program: Program<Placed>,
+    dag: &TermDag,
+    selected: &SelectedFacts,
+) -> Result<gpu::Module> {
     let Program {
         graph,
         metadata,
         first_scratch_binding,
         types,
-        stage: InterfacesPrepared(selected),
+        stage: Placed,
     } = program;
     drop(graph);
     let src = Source {
-        dag: &selected.dag,
+        dag,
         types: types.arena(),
-        spans: &selected.spans,
-        definitions: &selected.definitions,
-        plan: &selected.physical,
+        plan: selected,
     };
-    for (symbol, _) in &selected.functions {
-        if !src.definitions.contains_key(symbol) {
-            return Err(invalid("linked function definition"));
-        }
-    }
     let mut names = Names::default();
     let mut entries = LookupMap::default();
     let mut functions = vec![];
     if selected.entries.is_empty() {
         return Err(invalid("program entry"));
     }
-    for entry in selected.entries {
+    for &entry in &selected.entries {
         let ("EntryDef", [key, _]) = app(src.dag, entry)? else {
             return Err(invalid("entry definition"));
         };
@@ -2308,8 +2209,9 @@ pub(super) fn from_planned(program: Program<InterfacesPrepared>) -> Result<mem::
         functions.push(function(&src, &mut names, name, &mut abi, root)?);
         entries.insert(name.to_owned(), abi);
     }
-    Ok(mem::Module {
-        program: mem::GpuMemProgram {
+    Ok(gpu::Module {
+        names: names.supply,
+        program: gpu::GpuProgram {
             opaque_types: vec![],
             constants: vec![],
             functions,
@@ -2327,18 +2229,16 @@ pub(super) fn scalar_body(
     types: &IdArena<u32, Type>,
     root: TermId,
     params: &[(SymbolId, PrimType)],
-) -> Result<Body<GpuMem>> {
+) -> Result<Body<Gpu>> {
     let src = Source {
         dag,
         types,
-        spans: &Default::default(),
-        definitions: &Default::default(),
         plan: &Default::default(),
     };
     let mut b = Builder {
         src: &src,
         names: &mut Names::default(),
-        scope: Scope::default(),
+        scope: Operands::default(),
         stms: vec![],
         span: Span::generated(),
     };

@@ -1,5 +1,5 @@
-//! The mid-end owns the egglog graph from TLC import through physical planning.
-use crate::gpumem::{EntryMetadata, Module, SourceOutput};
+//! The mid-end owns the egglog graph from TLC import through GPU extraction.
+use crate::gpu::{EntryMetadata, Module, SourceOutput};
 use crate::types::TypeName;
 use egglog_engine::EGraph;
 
@@ -70,9 +70,6 @@ pub struct Imported;
 pub struct Fused;
 pub struct Optimized;
 pub struct Placed;
-/// The extracted computation, event order, and launch are fixed for each selected compute region.
-pub struct Scheduled(extract::Extracted);
-pub struct InterfacesPrepared(extract::Extracted);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScalarOptimization {

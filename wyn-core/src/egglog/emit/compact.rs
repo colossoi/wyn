@@ -1,8 +1,8 @@
 //! Ordered, bounded publications for a single-invocation traversal.
 use super::{
-    app, grid_attrs, index, integer, invalid, mem, primitive, result, types, vector, BasicOp, BinOp,
-    Builder, DimIndex, Exp, HostOp, IntType, IntValue, Kernel, Lmad, MemOp, OptimizeError, Overflow, Param,
-    PrimValue, Result, Safety, SubExp, TermId, Traversal, Type, Uniqueness, Value,
+    app, gpu, grid_attrs, index, integer, invalid, primitive, result, types, vector, BasicOp, BinOp,
+    Builder, DimIndex, Exp, HostOp, IntType, IntValue, Kernel, OptimizeError, Overflow, Param, PrimValue,
+    Result, Safety, SubExp, TermId, Traversal, Type, Uniqueness, Value,
 };
 
 fn word(n: i32) -> SubExp {
@@ -45,7 +45,7 @@ impl Builder<'_, '_> {
             let mut yes = self.child();
             let updated = yes.publish(t, i, rest, publication, steps, carried)?;
             let yes = yes.finish(&updated);
-            let no = mem::Body {
+            let no = gpu::Body {
                 dec: (),
                 stms: vec![],
                 results: carried.iter().map(|v| result(v.atom)).collect(),
@@ -137,15 +137,8 @@ impl Builder<'_, '_> {
                     shape.push(self.width(axis)?);
                 }
             }
-            let storage = self.destination(t, j, ty, &shape, false)?;
             let scratch = BasicOp::Scratch(primitive(ty)?, shape.clone());
-            initial.push(self.array(
-                ty.clone(),
-                shape,
-                Some(storage.block),
-                mem::Space::Default,
-                Exp::BasicOp(scratch),
-            )?);
+            initial.push(self.array(ty.clone(), shape, Exp::BasicOp(scratch))?);
         }
         let publication = Publication {
             writes: &sources,
@@ -174,7 +167,7 @@ impl Builder<'_, '_> {
         let index = self.names.typed(&types::u32());
         let mut body = self.child();
         let updated = body.publish(t, SubExp::Var(index), &gates, &publication, vec![], &carried)?;
-        let form = mem::LoopForm::For {
+        let form = gpu::LoopForm::For {
             index,
             ty: IntType::I32,
             bound: t.width,
@@ -189,10 +182,7 @@ impl Builder<'_, '_> {
             let mut shader = self.child();
             let outputs = shader.bind(initial.clone(), exp, Default::default())?;
             let ts = outputs.iter().map(Value::value_type).collect::<Result<_>>()?;
-            exp = Exp::Op(Box::new(MemOp::Inner(HostOp::GpuBody(
-                ts,
-                shader.finish(&outputs),
-            ))));
+            exp = Exp::Op(Box::new(HostOp::GpuBody(ts, shader.finish(&outputs))));
             attrs = grid_attrs(k, 1);
         }
         let mut values = self.bind(initial, exp, attrs)?;
@@ -210,10 +200,6 @@ impl Builder<'_, '_> {
                     }],
                 );
                 array.shape[0] = count.atom;
-                let Some(storage) = &mut array.storage else {
-                    return Err(invalid("compact buffer"));
-                };
-                storage.lmad = Lmad::dense(&array.shape);
                 *array = self
                     .bind(vec![array.clone()], Exp::BasicOp(op), Default::default())?
                     .pop()

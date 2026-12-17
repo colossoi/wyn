@@ -1,15 +1,15 @@
-//! Lower selected indexed writes using the destination chosen by memory planning.
+//! Bind indexed writes as segmented histograms.
 use super::{
-    app, grid_attrs, integer, invalid, mem, result, types, vector, Attr, BasicOp, Builder, Exp, HostOp,
-    Kernel, KernelResult, MemOp, NoUniqueness, OptimizeError, Param, Result, SegOp, Statement, SubExp,
-    TermId, Traversal, Type, Value,
+    app, gpu, grid_attrs, integer, invalid, result, types, vector, Attr, BasicOp, Builder, Event, Exp,
+    HostOp, Kernel, KernelResult, NoUniqueness, OptimizeError, Param, Result, SegOp, SubExp, TermId, Type,
+    Value,
 };
 
 impl Builder<'_, '_> {
     pub(super) fn writes(
         &mut self,
         r: TermId,
-        event: &Statement,
+        event: &Event<'_>,
         kernel: Option<&Kernel>,
         [domain, xs, steps, dest, action]: [TermId; 5],
         ts: &[Type],
@@ -33,26 +33,9 @@ impl Builder<'_, '_> {
             ("AccumulateAt", [key, item, seed, f, captures]) => (*key, *item, Some((*seed, *f, *captures))),
             _ => return Err(OptimizeError::Unsupported("variable number of writes per lane")),
         };
-        let t = Traversal {
-            r,
-            event,
-            inputs: vec![dst.clone()],
-            steps,
-            states: &[],
-            outputs: &[],
-            width,
-        };
-        let target = self.destination(&t, 0, ty, &dst.shape, false)?;
-        let block = target.block;
-        if dst.storage.as_ref() != Some(&target) {
+        if !self.src.plan.in_place.contains(&(r, event.site)) {
             let copy = BasicOp::Manifest(dst.name()?, (0..dst.shape.len()).collect());
-            dst = self.array(
-                ty.clone(),
-                dst.shape,
-                Some(block),
-                mem::Space::Default,
-                Exp::BasicOp(copy),
-            )?;
+            dst = self.array(ty.clone(), dst.shape, Exp::BasicOp(copy))?;
         }
         let (lanes, groups) = self.grid(kernel)?;
         let axis = self.names.typed(&types::u32());
@@ -84,7 +67,7 @@ impl Builder<'_, '_> {
             args.extend(row.values(vector(dag, captures)?)?);
             let mut child = row.child();
             let v = child.call(f, &args)?;
-            let lambda = mem::Lambda {
+            let lambda = gpu::Lambda {
                 params,
                 return_types: vec![v.value_type()?],
                 body: child.finish(&[v]),
@@ -99,29 +82,29 @@ impl Builder<'_, '_> {
                 })
             };
             let params = vec![param()?, param()?];
-            let body = mem::Body {
+            let body = gpu::Body {
                 dec: (),
                 stms: vec![],
                 results: vec![result(SubExp::Var(params[1].name))],
             };
             (
                 vec![],
-                mem::Lambda {
+                gpu::Lambda {
                     params,
                     return_types: vec![item.value_type()?],
                     body,
                 },
             )
         };
-        let body = mem::KernelBody {
+        let body = gpu::KernelBody {
             dec: (),
             stms: row.stms,
             results: [key.atom, item.atom]
                 .into_iter()
-                .map(|x| KernelResult::Returns(mem::ResultManifest::MaySimplify, vec![], x))
+                .map(|x| KernelResult::Returns(gpu::ResultManifest::MaySimplify, vec![], x))
                 .collect(),
         };
-        let histogram = mem::HistOp {
+        let histogram = gpu::HistOp {
             shape: vec![length],
             race_factor: integer(1),
             destinations: vec![dst.name()?],
@@ -129,14 +112,14 @@ impl Builder<'_, '_> {
             op_shape: vec![],
             op: op.1,
         };
-        let level = mem::SegLevel::Thread(
-            mem::SegVirt::Virtualized,
-            Some(mem::KernelGrid {
-                num_blocks: mem::NumBlocks(groups),
-                block_size: mem::BlockSize(integer(lanes.into())),
+        let level = gpu::SegLevel::Thread(
+            gpu::SegVirt::Virtualized,
+            Some(gpu::KernelGrid {
+                num_blocks: gpu::NumBlocks(groups),
+                block_size: gpu::BlockSize(integer(lanes.into())),
             }),
         );
-        let space = mem::SegSpace {
+        let space = gpu::SegSpace {
             flat: self.names.fresh(),
             dimensions: vec![(axis, width)],
         };
@@ -147,10 +130,6 @@ impl Builder<'_, '_> {
             body,
             vec![histogram],
         );
-        self.bind(
-            vec![dst],
-            Exp::Op(Box::new(MemOp::Inner(HostOp::SegOp(seg)))),
-            attrs,
-        )
+        self.bind(vec![dst], Exp::Op(Box::new(HostOp::SegOp(seg))), attrs)
     }
 }

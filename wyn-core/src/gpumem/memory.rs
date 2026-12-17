@@ -1,6 +1,6 @@
 //! Memory decorations for statements, parameters and results.
-use super::expressions::{PrimExp, SubExp};
-use super::syntax::{Ext, ExtSize, NoUniqueness, Shape, Space, Type, Uniqueness, VName};
+use super::{Ext, ExtSize, NoUniqueness, Shape, Space, Type, Uniqueness, VName};
+use super::{PrimExp, SubExp};
 use crate::op::primitive::PrimType;
 
 /// A layout expression has a signed 64-bit result in element units. Intermediate

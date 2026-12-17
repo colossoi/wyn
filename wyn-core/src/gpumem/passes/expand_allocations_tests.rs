@@ -805,3 +805,43 @@ fn dynamic_captures_get_fresh_device_memory_shared_across_physical_threads() {
     let amount = p.iter().find(|s| s.pattern.iter().any(|pat| pat.name == one)).unwrap();
     assert_eq!(amount.exp, Exp::BasicOp(BasicOp::BinOp(MUL, var(12), n(8))));
 }
+
+#[test]
+fn only_device_loop_allocations_hoist_to_the_iteration_bound() {
+    for (space, hoisted) in [
+        (Space::Named("device".into()), true),
+        (Space::Default, true),
+        (Space::Named("shared".into()), false),
+        (Space::Scalar(vec![n(8)], I64), false),
+    ] {
+        let stmt = Statement {
+            aux: aux(),
+            pattern: vec![],
+            exp: Exp::Loop {
+                params: vec![],
+                form: LoopForm::For {
+                    index: SymbolId(4),
+                    ty: IntType::I64,
+                    bound: n(64),
+                },
+                body: Body {
+                    dec: (),
+                    stms: vec![scratch(space.clone(), var(4)).remove(0)],
+                    results: vec![],
+                },
+            },
+        };
+        let result = run(vec![stmt]).unwrap();
+        let Exp::Loop { body, .. } = &result.last().unwrap().exp else {
+            panic!()
+        };
+        if hoisted {
+            assert_eq!(bytes(&result[0]), n(64));
+            assert_eq!(result[0].pattern[0].dec, MemInfo::MemMem(space));
+            assert!(body.stms.is_empty());
+        } else {
+            assert_eq!(result.len(), 1);
+            assert_eq!(bytes(&body.stms[0]), var(4));
+        }
+    }
+}

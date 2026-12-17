@@ -34,6 +34,7 @@ pub mod name_registry;
 pub mod tlc;
 
 pub mod egglog;
+pub mod gpu;
 pub mod gpumem;
 /// Portable host programs and shader interface metadata.
 pub use wyn_host as host;
@@ -263,9 +264,8 @@ pub use polytype::Context as PolytypeContext;
 //       egglog::fuse(...)                -> Fused
 //       egglog::optimize(...)            -> Optimized
 //       egglog::place(...)               -> Placed
-//       egglog::schedule(...)            -> Scheduled
-//       egglog::prepare_interfaces(...)  -> InterfacesPrepared
-//       egglog::prepare_host(...)        -> gpumem::Module
+//       egglog::schedule(...)             -> gpu::Module
+//       gpumem::explicit_allocations(...) -> gpumem::Module
 //       gpumem::to_ssa(program, target)   -> ssa::stage::Elaborated
 //
 // Backend:
@@ -719,8 +719,7 @@ pub(crate) fn compile_thru_ssa_with_policy(
     let program = egglog::optimize_with_policy(program, policy)?;
     let program = egglog::place(program, PipelineTopologyPolicy::AllowGenerated)?;
     let program = egglog::schedule(program)?;
-    let program = egglog::prepare_interfaces(program)?;
-    let program = egglog::prepare_host(program)?;
+    let program = gpumem::explicit_allocations(program)?;
     Ok(gpumem::to_ssa(program, target)?)
 }
 

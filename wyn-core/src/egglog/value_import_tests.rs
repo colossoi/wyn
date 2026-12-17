@@ -1,7 +1,7 @@
 use super::{Import, OpenRegion, TlcTerm};
 use crate::ast::{BinaryOp, Span};
 use crate::egglog::emit::scalar_body;
-use crate::egglog::extract::{self, app, index, number, text, vector, Body};
+use crate::egglog::extract::{self, app, index, number, text, vector, Region};
 use crate::egglog::region::plan_schedules;
 use crate::egglog::FUNDAMENTAL_TYPES;
 use crate::op::BinaryOperator;
@@ -13,7 +13,7 @@ use egglog_engine::{EGraph, TermDag, TermId, Write};
 use std::sync::atomic::{AtomicI32, Ordering};
 use wyn_base::Interner;
 
-fn physical(graph: &mut EGraph, dag: &TermDag, root: TermId) -> LookupMap<TermId, Body> {
+fn physical(graph: &mut EGraph, dag: &TermDag, root: TermId) -> LookupMap<TermId, Region> {
     plan_schedules(graph, dag, [root]).unwrap()
 }
 
@@ -101,9 +101,11 @@ fn required_atomic_order_survives_erasure_of_the_value_dependency() {
     let physical = physical(&mut graph, &dag, term);
 
     let plan = &physical[&term];
-    let [first, second] = plan.statements.as_slice() else {
+    let [a, b] = plan.members.as_slice() else {
         panic!("expected both atomic evaluations")
     };
+    let first = extract::Event::read(&dag, *a).unwrap();
+    let second = extract::Event::read(&dag, *b).unwrap();
     let ("Result", [returned, _]) = app(&dag, plan.packed_result).unwrap() else {
         panic!("expected the second result")
     };
@@ -178,7 +180,8 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
         let counter = AtomicI32::new(0);
         let plan = &physical[&root];
         let mut values = LookupMap::default();
-        for event in &plan.statements {
+        for &member in &plan.members {
+            let event = extract::Event::read(&dag, member).unwrap();
             let ("Call", [callee]) = app(&dag, event.op).unwrap() else {
                 panic!("unknown test operation")
             };
@@ -186,7 +189,7 @@ fn shared_atomic_term_has_one_evaluation_per_call_occurrence() {
                 panic!("unknown test callee")
             };
             assert_eq!(text(&dag, *name).unwrap(), "atomic_add");
-            let [_, increment] = event.args.as_slice() else {
+            let [_, increment] = event.args else {
                 panic!("expected atomic_add arguments")
             };
             let ("I32", [n]) = app(&dag, *increment).unwrap() else {

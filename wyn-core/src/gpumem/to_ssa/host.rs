@@ -918,7 +918,14 @@ impl Host<'_> {
             };
             shader.values.insert(input.name, value);
         }
+        // Dispatch boundaries transport a block separately from the
+        // offset and strides needed to index the view in that block.
         let mut live = std::collections::HashSet::new();
+        for input in &phase.scope.inputs {
+            if let Some(memory) = &input.memory {
+                live.extend(memory.lmad.free_names());
+            }
+        }
         for (x, _, _) in &phase.stores {
             if let SubExp::Var(n) = x {
                 live.insert(*n);
@@ -961,12 +968,8 @@ impl Host<'_> {
                 }
             }
             for p in &s.pattern {
-                if let MemInfo::MemArray { shape, .. } = &p.dec {
-                    for x in shape {
-                        if let SubExp::Var(v) = x {
-                            live.insert(*v);
-                        }
-                    }
+                if let MemInfo::MemArray { memory, .. } = &p.dec {
+                    live.extend(memory.lmad.free_names());
                 }
             }
             code.push((s, current));

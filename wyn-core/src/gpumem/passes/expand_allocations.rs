@@ -144,6 +144,7 @@ impl Expand<'_> {
                 Exp::Op(op) => match &mut **op {
                     MemOp::Inner(HostOp::SegOp(seg)) => self.kernel(seg, &stm.aux, &mut output)?,
                     MemOp::Inner(HostOp::GpuBody(_, body)) => self.transform(&mut body.stms)?,
+                    MemOp::Inner(HostOp::OtherOp(x)) => match *x {},
                     MemOp::Alloc { .. } | MemOp::Inner(HostOp::SizeOp(_)) => {}
                 },
                 Exp::Apply { .. } | Exp::BasicOp(_) => {}
@@ -208,11 +209,14 @@ impl Expand<'_> {
             if s.aux.certs.is_empty() {
                 if let Exp::Op(op) = &mut s.exp {
                     if let MemOp::Alloc {
-                        space: Space::Default,
+                        space,
                         bytes: bytes @ SubExp::Var(_),
                     } = op.as_mut()
                     {
-                        if let Some(size) = bound(*bytes) {
+                        if let Some(size) = bound(*bytes).filter(|_| {
+                            matches!(space, Space::Default)
+                                || matches!(space, Space::Named(s) if s == "device")
+                        }) {
                             *bytes = super::walk::emit_prim(&size, outer, self.fresh, &s.aux).0;
                             outer.push(s);
                             continue;

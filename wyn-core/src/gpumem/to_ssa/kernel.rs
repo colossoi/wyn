@@ -325,6 +325,9 @@ impl Shader<'_> {
                 }
                 return Ok(());
             };
+            // The accumulator LMAD already references the physical thread
+            // before the first element of this segment is read.
+            self.values.insert(space.flat, first);
             let mut acc = vec![];
             for op in ops {
                 for (x, p) in op.neutral.iter().zip(&op.lambda.params) {

@@ -6,7 +6,7 @@ mod double_buffer;
 mod entry_point_memory;
 mod expand_allocations;
 mod explicit_allocations;
-mod layout;
+pub(super) mod layout;
 mod lift_allocations;
 mod lower_allocations;
 mod memory_block_merging;
@@ -15,7 +15,7 @@ mod walk;
 
 use super::GpuMemProgram;
 pub use expand_allocations::ExpansionError;
-pub(super) use walk::visit_bodies;
+pub(super) use walk::{emit_prim_with, visit_bodies};
 use walk::{rename, used_names, visit_kernel_bodies, Fresh};
 
 /// Optimize an explicitly allocated program. Each pass preserves the
@@ -56,3 +56,5 @@ pub(super) fn optimize_with_types(
     *types = fresh.types;
     Ok(program)
 }
+
+pub(crate) use layout::alias as alias_source;

@@ -19,10 +19,24 @@ fn gpu_mem_retains_producer_edges_and_nested_dispatches_before_lowering() {
         let p = egglog::fuse(p).unwrap();
         let p = egglog::optimize_with_policy(p, egglog::ScalarOptimization::Full).unwrap();
         let p = egglog::place(p, PipelineTopologyPolicy::AllowGenerated).unwrap();
-        let p = egglog::schedule(p).unwrap();
-        egglog::prepare_host(egglog::prepare_interfaces(p).unwrap()).unwrap()
+        let p: wyn_core::gpu::Module = egglog::schedule(p).unwrap();
+        let mapped = p.program.functions.iter().find(|f| f.name == "mapped").unwrap();
+        assert!(mapped.body.stms.iter().any(
+            |stm| matches!(&stm.exp,Exp::Op(op) if matches!(&**op,HostOp::SegOp(_)))
+                && stm
+                    .pattern
+                    .iter()
+                    .any(|p| matches!(&p.dec,wyn_core::gpu::Type::Array(_,shape,_) if shape.len()==1))
+        ));
+        wyn_core::gpumem::explicit_allocations(p).unwrap()
     };
     plan.validate().unwrap();
+    assert!(plan
+        .program
+        .functions
+        .iter()
+        .flat_map(|f| &f.body.stms)
+        .any(|s| matches!(&s.exp,Exp::Op(op) if matches!(&**op,MemOp::Alloc{..}))));
     let entries: Vec<_> = plan.program.functions.iter().filter(|f| f.entry_point.is_some()).collect();
     assert_eq!(entries.len(), 2);
     let repeated = entries.iter().find(|f| f.name == "repeated").unwrap();
@@ -132,8 +146,7 @@ fn packed_product_arrays_pass_through_common_allocation() {
         let program = egglog::optimize(program).unwrap();
         let program = egglog::place(program, PipelineTopologyPolicy::AllowGenerated).unwrap();
         let program = egglog::schedule(program).unwrap();
-        let program = egglog::prepare_interfaces(program).unwrap();
-        egglog::prepare_host(program).unwrap();
+        wyn_core::gpumem::explicit_allocations(program).unwrap();
     }
 }
 
@@ -349,4 +362,29 @@ fn source_array_products_preserve_result_grouping() {
         .source_results
         .iter()
         .all(|result| result.kind == ResultKind::TupleField));
+}
+
+#[test]
+fn indexed_entry_keeps_the_consumed_input_block() {
+    let source = pipeline::source(
+        "entry indexed(dest:*[3]i32,xs:[5]i32) [3]i32=reduce_by_index(dest,(+),0i32,map(|x|x%3,xs),xs)",
+    );
+    let p = egglog::optimize(egglog::fuse(egglog::from_tlc(&source).unwrap()).unwrap()).unwrap();
+    let p = egglog::place(p, PipelineTopologyPolicy::AllowGenerated).unwrap();
+    let module = wyn_core::gpumem::explicit_allocations(egglog::schedule(p).unwrap()).unwrap();
+    let f = module.program.functions.iter().find(|f| f.name == "indexed").unwrap();
+    let (
+        MemInfo::MemArray {
+            memory: wyn_core::gpumem::MemReturn::ReturnsInBlock(block, _),
+            ..
+        },
+        aliases,
+    ) = f.return_types.last().unwrap()
+    else {
+        panic!("expected in-place result")
+    };
+    assert!(aliases
+        .param_aliases
+        .iter()
+        .any(|&i| matches!(&f.params[i].dec,MemInfo::MemArray{memory,..} if memory.block==*block)));
 }

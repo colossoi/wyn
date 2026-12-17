@@ -47,6 +47,12 @@ pub(super) fn free(node: &impl Names) -> Set {
     uses
 }
 
+impl crate::gpumem::Lmad {
+    pub(in crate::gpumem) fn free_names(&self) -> HashSet<VName> {
+        free(self)
+    }
+}
+
 impl Statement<GpuMem> {
     /// All external operands, including captures, certificates, and layout expressions.
     pub fn free_names(&self) -> HashSet<VName> {
@@ -309,6 +315,7 @@ impl Analysis {
                     };
                     consumed.extend(self.forward(&kernel.stms));
                 }
+                MemOp::Inner(HostOp::OtherOp(x)) => match *x {},
                 MemOp::Alloc { .. } | MemOp::Inner(HostOp::SizeOp(_)) => {}
             },
         }
@@ -398,6 +405,7 @@ impl Analysis {
                         };
                         self.backward(kernel, live.clone());
                     }
+                    MemOp::Inner(HostOp::OtherOp(x)) => match *x {},
                     MemOp::Alloc { .. } | MemOp::Inner(HostOp::SizeOp(_)) => {}
                 },
                 Exp::BasicOp(_) | Exp::Apply { .. } => {}

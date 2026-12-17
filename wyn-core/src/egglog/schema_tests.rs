@@ -92,7 +92,7 @@ fn check_publication_facts(fixture: &str) {
     }
 }
 
-fn schedule_fixture(source: &str) -> super::Program<super::Scheduled> {
+fn schedule_fixture(source: &str) -> super::Program<super::Placed> {
     use super::*;
     let tlc = crate::compile_thru_tlc(source).unwrap();
     let imported = from_tlc(&tlc).unwrap();
@@ -101,7 +101,9 @@ fn schedule_fixture(source: &str) -> super::Program<super::Scheduled> {
         crate::PipelineTopologyPolicy::AllowGenerated,
     )
     .unwrap();
-    schedule(placed).unwrap()
+    let mut p = placed;
+    phases::select(&mut p, Default::default()).unwrap();
+    p
 }
 
 #[test]
@@ -453,23 +455,6 @@ fn row_loop_schedule_precedes_allocation() {
         "../../../tests/compiler/cases/loop_buffer_selection.wyn"
     ));
     assert!(scheduled.graph.get_function("PhysicalLoopFor").is_none());
-    assert!(
-        scheduled.stage.0.physical.schedules.values().any(|s| s.host.code.iter().any(|stmt| matches!(
-            stmt.op,
-            extract::Instruction::Control
-        ) && matches!(
-            extract::app(&scheduled.stage.0.dag, s.statements[stmt.statements[0]].op).unwrap().0,
-            "ForRange" | "WhileLoop"
-        )))
-    );
-    assert!(scheduled
-        .stage
-        .0
-        .physical
-        .schedules
-        .values()
-        .map(|s| &s.host)
-        .any(|r| r.code.iter().any(|stmt| matches!(stmt.op, extract::Instruction::Dispatch(_)))));
     for name in ["previous_indexed", "previous_only", "after_previous"] {
         let check = format!(
             r#"(check (SelectedEntryResult "{name}" root rv outs)
@@ -505,19 +490,7 @@ fn row_loop_schedule_precedes_allocation() {
         "#,
         )
         .unwrap();
-    let repeats = scheduled
-        .stage
-        .0
-        .physical
-        .schedules
-        .iter()
-        .map(|(r, p)| (*r, p.host.code.len()))
-        .collect::<Vec<_>>();
     phases::plan_storage_classes(&mut scheduled).unwrap();
-    for (r, loops) in repeats {
-        assert_eq!(scheduled.stage.0.physical.schedules[&r].host.code.len(), loops);
-    }
-    extract::plan_storage(&mut scheduled.graph, &mut scheduled.stage.0).unwrap();
     assert!(scheduled.graph.get_function("PhysicalLoopFor").is_none());
 }
 
@@ -611,7 +584,8 @@ fn reshape_of_a_permutation_can_fill_the_entry_output() {
          entry mixed(xs:[][2][3]i32, ys:[2][2][3]i32) ([][6]i32,[2][6]i32) =
             (map(columns,xs),map(columns,ys))",
     );
-    let mut program = super::phases::prepare_interfaces(scheduled).unwrap();
+    let mut program = scheduled;
+    super::phases::plan_storage_classes(&mut program).unwrap();
     program
         .graph
         .parse_and_run_program(
@@ -625,12 +599,11 @@ fn reshape_of_a_permutation_can_fill_the_entry_output() {
         (check (SelectedEntryOutput "f" r 0 (Result (Ev site) 0) t)
                (WitnessReturnedWriter r id) (WitnessMember r m id 1 site)
                (LayoutSource (Result (Ev site) 0) (Collapse 2) (Result (Ev p) 0))
-               (WitnessBorrow r p)
                (= 0 (OutputSlotFor r site 0)))
         (check (SelectedEntryOutput "pair" r 1 (Result (Ev site) 0) t)
-               (WitnessOutputPlacement r site 0 1))
+(= 1 (OutputSlotFor r site 0)))
         (check (EntryAlias "plain" 0 set slot))
-        (check (SelectedEntryOutput "used" r i v t) (WitnessBuffer r s 0)
+(check (SelectedEntryOutput "used" r i v t) (WitnessMember r m id n s)
                (LayoutSource (Result (Ev s) 0) (Collapse 2) view)
                (LayoutSource view (Permute axes) input))
     "#,
@@ -681,15 +654,6 @@ fn entry_aliases_require_implicit_outputs() {
         include_str!("entry_backing.egg"),
         include_str!("tests/entry_backing.egg")
     ));
-}
-
-#[test]
-fn selected_workgroup_budget_spills_only_fields_that_do_not_fit() {
-    let program = concat!(
-        include_str!("selected_regions.egg"),
-        include_str!("tests/selected_storage.egg")
-    );
-    EGraph::default().parse_and_run_program(None, program).unwrap();
 }
 
 #[test]
@@ -800,7 +764,8 @@ fn authored_grid_preserves_axes_and_partial_count() {
         }
     }
     let optimized = optimize(fuse(from_tlc(&tlc).unwrap()).unwrap()).unwrap();
-    let mut p = schedule(place(optimized, crate::PipelineTopologyPolicy::AllowGenerated).unwrap()).unwrap();
+    let mut p = place(optimized, crate::PipelineTopologyPolicy::AllowGenerated).unwrap();
+    super::phases::select(&mut p, Default::default()).unwrap();
     for name in ["mapped", "reduced", "scanned"] {
         p.graph
             .parse_and_run_program(
@@ -943,10 +908,7 @@ fn check_placement(source: &str, check: &str, reads: usize) {
             &format!("(check (SelectedEntryResult name r rv outs) (HostCode r) {check})"),
         )
         .unwrap_or_else(|e| panic!("{source}: {e}"));
-    assert_eq!(
-        p.stage.0.physical.schedules.values().map(|s| &s.host).map(|p| p.reads.len()).sum::<usize>(),
-        reads
-    );
+    assert_eq!(p.graph.get_size("ReadOnHost"), reads);
 }
 
 #[test]
@@ -1000,7 +962,8 @@ fn shared_fold_allocations() {
     let p = schedule_fixture(include_str!(
         "../../../tests/compiler/cases/shared_fold_components.wyn"
     ));
-    super::phases::prepare_interfaces(p).unwrap();
+    let mut p = p;
+    super::phases::plan_storage_classes(&mut p).unwrap();
 }
 
 #[test]

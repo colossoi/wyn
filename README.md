@@ -205,8 +205,7 @@ place. Structural changes refresh proofs for affected functions and their
 dependent callers. Scope and effect proofs determine where computations can be
 shared, inlined, moved, or fused.
 
-The public pass order is enforced by typed checkpoints in
-[egglog/mod.rs](wyn-core/src/egglog/mod.rs):
+The public pass order follows the typed checkpoints in [Egglog](wyn-core/src/egglog/phases.rs), [GPU](wyn-core/src/gpu/mod.rs) and [GPUMem](wyn-core/src/gpumem/mod.rs).
 
 | Pass | Responsibility |
 | --- | --- |
@@ -214,25 +213,24 @@ The public pass order is enforced by typed checkpoints in
 | `egglog::fuse` | Inline required helpers, compose compatible traversals and accumulator scopes on the live graph, and simplify and hoist until graph edits reach a fixed point. |
 | `egglog::optimize_with_policy` / `optimize` | Simplify authoritative statements before placement: fold constants, forward values, share common expressions, remove dead work, and perform legal code motion. `Full` additionally inlines nonrecursive helpers; `optimize` selects `Full`. |
 | `egglog::place` / `place_with_cost_model` | Apply the topology policy and portable cost model, distribute eligible nested traversals, fuse explicit axis transforms, and derive host regions and loop execution choices. |
-| `egglog::schedule` / `schedule_with_cost_model` | Commit logical execution choices for surviving parallel operations. The cost-model variant also accepts native subgroup support; default scheduling uses portable collectives. |
-| `egglog::prepare_interfaces` | Validate memory capabilities and bindings after executable rewrites and logical scheduling. |
-| `egglog::prepare_host` | Compute liveness on the Rust graph, solve reuse and scan epilogue eligibility, and freeze storage, launch, and kernel choices in the Rust execution plan. |
-| `egglog::to_ssa` | Lower the memory IR and frozen plan to shader SSA and host operations, including concrete buffer identities, allocations, copies, dispatch dependencies, and source result layouts. |
+| `egglog::schedule` / `schedule_with_cost_model` | Extract the selected computation and entry interfaces into a `gpu::Module` containing `Program<Gpu>`. |
+| `gpumem::explicit_allocations` | Assign memory blocks and layouts, including the storage returned by loops, branches and entry functions. |
+| `gpumem::to_ssa` | Optimize the explicit memory program and emit shader SSA and host operations. |
 
-Egglog rules derive transformation and reuse legality, speculation and retry
-safety, atomic and subgroup eligibility, and kernel policy choices. Rust supplies
-cost calculations and uses concrete storage types and buffer identities during
-allocation and coalescing.
+The Egglog graph and extracted term DAG are private to scheduling. GPU statements
+bind typed results and express dependencies through names. Both GPU and GPUMem
+use the same statement, expression and kernel syntax. GPUMem adds memory
+decorations and allocation operations. Wyn entry interfaces accompany both
+programs so the shader ABI survives optimization.
 
-The main implementation boundaries are:
+The main implementation boundaries are listed below.
 
 | Responsibility | Sources |
 | --- | --- |
-| Executable graph and edits | [graph.rs](wyn-core/src/egglog/graph.rs), [memory_ir.rs](wyn-core/src/memory_ir.rs), [call_graph.rs](wyn-core/src/memory_ir/call_graph.rs), [dataflow/edit.rs](wyn-core/src/egglog/dataflow/edit.rs) |
-| Dependencies, scopes, liveness, and resources | [analysis/scopes.rs](wyn-core/src/egglog/analysis/scopes.rs), [analysis/liveness.rs](wyn-core/src/egglog/analysis/liveness.rs), [analysis/dataflow.egg](wyn-core/src/egglog/analysis/dataflow.egg), [analysis/resources.egg](wyn-core/src/egglog/analysis/resources.egg) |
-| Fusion and scalar simplification | [fusion/parallel.rs](wyn-core/src/egglog/fusion/parallel.rs), [fusion/mod.rs](wyn-core/src/egglog/fusion/mod.rs), [scalar/simplify.egg](wyn-core/src/egglog/scalar/simplify.egg), [memory.rs](wyn-core/src/egglog/memory.rs) |
-| Shapes, placement, and physical policies | [planning.rs](wyn-core/src/egglog/planning.rs), [planning/graph.egg](wyn-core/src/egglog/planning/graph.egg), [planning/choices.egg](wyn-core/src/egglog/planning/choices.egg), [planning/legality.egg](wyn-core/src/egglog/planning/legality.egg), [planning/execution.egg](wyn-core/src/egglog/planning/execution.egg) |
-| Host preparation and SSA emission | [execution.rs](wyn-core/src/egglog/execution.rs), [host.rs](wyn-core/src/egglog/host.rs), [to_ssa/entry.rs](wyn-core/src/egglog/to_ssa/entry.rs), [to_ssa/kernels.rs](wyn-core/src/egglog/to_ssa/kernels.rs) |
+| Event order and launch selection | [region.rs](wyn-core/src/egglog/region.rs), [selected_regions.egg](wyn-core/src/egglog/selected_regions.egg), [kernels.egg](wyn-core/src/egglog/kernels.egg) |
+| GPU extraction | [extract.rs](wyn-core/src/egglog/extract.rs), [emit.rs](wyn-core/src/egglog/emit.rs) |
+| Shared syntax and GPU operations | [syntax.rs](wyn-core/src/gpu/syntax.rs), [expressions.rs](wyn-core/src/gpu/expressions.rs), [op.rs](wyn-core/src/gpu/op.rs) |
+| Explicit memory and SSA | [allocate.rs](wyn-core/src/gpumem/allocate.rs), [passes.rs](wyn-core/src/gpumem/passes.rs), [to_ssa.rs](wyn-core/src/gpumem/to_ssa.rs) |
 
 Rule schedules settle prerequisites such as availability and effects before
 selecting plans that depend on them. In the release migration benchmark, TinyPorto

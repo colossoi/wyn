@@ -1,39 +1,26 @@
 //! Explicit memory representation of the scheduled program.
 //!
 //! [`optimize`] transforms a typed, explicitly allocated [`GpuMemProgram`].
+mod allocate;
+pub use allocate::explicit_allocations;
 pub(crate) mod allocations;
-mod expressions;
-mod gpu;
 mod memory;
 mod module;
 mod passes;
 mod rep;
-mod syntax;
 mod to_ssa;
 
-pub use expressions::{
-    BasicOp, Case, DimIndex, DimSplice, ErrorMsgPart, Exp, FlatDimIndex, FlatSlice, LoopForm, MatchDec,
-    MatchSort, NewShape, OpaqueOp, PrimExp, Slice, SubExp, WithAccInput,
-};
-pub use gpu::{
-    BlockSize, Commutativity, HistOp, HostOp, KernelBody, KernelGrid, KernelResult, NumBlocks,
-    ResultManifest, SegBinOp, SegLevel, SegOp, SegSpace, SegVirt, SizeClass, SizeOp,
-};
+pub use crate::gpu::*;
+pub(crate) use crate::gpu::{EntryInterface, Output, SourceOutput, Stage};
+pub type Module = crate::gpu::Module<GpuMem>;
+pub type GpuMemProgram = Program<GpuMem>;
 pub use memory::{
     ArrayIn, BodyReturns, BranchTypeMem, ExpReturns, ExtLmad, FParamMem, FunReturns, IndexExp, LParamMem,
     LetDecMem, Lmad, LmadDim, MemBind, MemBound, MemInfo, MemOp, MemReturn, RetTypeMem,
 };
+pub use module::PlanError;
 pub use passes::{optimize, ExpansionError};
-pub use rep::{GpuMem, Op, Rep};
-pub use syntax::{
-    Attr, Attrs, Body, Certs, ConstructorPayload, Diet, EntryParam, EntryPoint, EntryPointType,
-    EntryResult, Ext, ExtShape, ExtSize, FParam, FunDef, GBody, GpuMemProgram, LParam, Lambda, Name,
-    NoUniqueness, OpaqueType, Param, Pat, PatElem, Program, Provenance, RecordFields, RetAls, Shape,
-    Signedness, Space, Statement, StmAux, Stms, SubExpRes, Type, TypeBase, Uniqueness, VName, ValueType,
-};
-
-pub(crate) use module::{EntryInterface, EntryMetadata, Output, SourceOutput, Stage};
-pub use module::{Module, PlanError};
+pub use rep::GpuMem;
 
 /// Optimize the physical program before emitting target-specific SSA.
 pub fn to_ssa(

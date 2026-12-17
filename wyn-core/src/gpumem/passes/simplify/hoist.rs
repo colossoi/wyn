@@ -98,6 +98,7 @@ impl Engine<'_> {
             Exp::Op(op) => match &**op {
                 MemOp::Alloc { bytes, .. } => eval::integer(*bytes).is_some_and(|n| n >= 0),
                 MemOp::Inner(HostOp::GpuBody(_, b)) => body_safe(b),
+                MemOp::Inner(HostOp::OtherOp(x)) => match *x {},
                 MemOp::Inner(HostOp::SizeOp(_) | HostOp::SegOp(_)) => true,
             },
             Exp::Match { cases, default, .. } => {

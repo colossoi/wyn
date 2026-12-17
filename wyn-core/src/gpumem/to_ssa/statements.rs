@@ -98,6 +98,7 @@ impl Shader<'_> {
                     self.allocations.insert(p.name, space.clone());
                     return Ok(());
                 }
+                MemOp::Inner(HostOp::OtherOp(x)) => match *x {},
                 MemOp::Inner(HostOp::SizeOp(op)) => {
                     return Err(invalid(format!("unresolved size operation {op:?}")))
                 }

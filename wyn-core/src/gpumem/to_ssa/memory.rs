@@ -190,7 +190,9 @@ impl Shader<'_> {
             }
             fixed_bindings.insert(input.block, target);
             fixed_bindings.insert(param.name, target);
-            self.arrays.insert(param.name, crate::gpumem::ArrayIn::dense(dst.block, shape));
+            let mut layout = input.clone();
+            layout.block = dst.block;
+            self.arrays.insert(param.name, layout);
         }
         Ok(fixed_bindings)
     }

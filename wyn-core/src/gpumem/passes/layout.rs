@@ -5,10 +5,10 @@ use crate::gpumem::{
 };
 use crate::op::primitive::{BinOp, IntType, IntValue, Overflow, PrimType, PrimValue};
 
-pub(super) type Size = IndexExp<VName>;
+pub(in crate::gpumem) type Size = IndexExp<VName>;
 pub(super) const I64: PrimType = PrimType::Int(IntType::I64);
 
-pub(super) fn index(x: SubExp) -> Size {
+pub(in crate::gpumem) fn index(x: SubExp) -> Size {
     IndexExp(match x {
         SubExp::Var(v) => PrimExp::Leaf(v, I64),
         SubExp::Constant(n) => PrimExp::Value(n),
@@ -27,7 +27,7 @@ pub(super) fn constant(x: &Size) -> Option<i64> {
     }
 }
 
-pub(super) fn add(x: Size, y: Size) -> Size {
+pub(in crate::gpumem) fn add(x: Size, y: Size) -> Size {
     match (constant(&x), constant(&y)) {
         (Some(0), _) => y,
         (_, Some(0)) => x,
@@ -40,7 +40,7 @@ pub(super) fn add(x: Size, y: Size) -> Size {
     }
 }
 
-pub(super) fn mul(x: &Size, y: Size) -> Size {
+pub(in crate::gpumem) fn mul(x: &Size, y: Size) -> Size {
     match (constant(x), constant(&y)) {
         (Some(1), _) => y,
         (_, Some(1)) => x.clone(),
@@ -195,7 +195,7 @@ pub(super) fn reshape(lmad: &Lmad, shape: &[SubExp]) -> Option<Lmad> {
     })
 }
 
-pub(super) fn alias(op: &BasicOp) -> Option<VName> {
+pub(crate) fn alias(op: &BasicOp) -> Option<VName> {
     match op {
         BasicOp::SubExp(SubExp::Var(x))
         | BasicOp::Opaque(_, SubExp::Var(x))
@@ -292,6 +292,15 @@ impl Lmad {
     /// Apply a prefix of fixed and ranged indices, preserving trailing dimensions.
     pub fn slice(&self, indices: &[DimIndex<SubExp>]) -> Option<Self> {
         slice(self, indices)
+    }
+
+    /// The offset and one stride per dimension form the layout context.
+    /// The logical shape travels with the array type.
+    pub(in crate::gpumem) fn context(&self) -> impl Iterator<Item = &IndexExp<VName>> {
+        std::iter::once(&self.offset).chain(self.dims.iter().map(|d| &d.stride))
+    }
+    pub(in crate::gpumem) fn context_mut(&mut self) -> impl Iterator<Item = &mut IndexExp<VName>> {
+        std::iter::once(&mut self.offset).chain(self.dims.iter_mut().map(|d| &mut d.stride))
     }
 
     /// Row-major layout in elements, starting at the beginning of a block.

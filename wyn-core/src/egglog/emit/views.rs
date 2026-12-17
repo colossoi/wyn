@@ -1,18 +1,18 @@
-//! Materialize only when the index function cannot express the requested view.
+//! Preserve logical views for the explicit allocation pass.
 use super::{
-    app, index, integer, invalid, mem, vector, BasicOp, BinOp, Builder, Exp, IntType, Overflow, Result,
-    Space, Statement, TermId, Type, Value,
+    app, gpu, index, integer, invalid, vector, BasicOp, BinOp, Builder, Event, Exp, IntType, Overflow,
+    Result, TermId, Type, Value,
 };
 
 impl Builder<'_, '_> {
     pub(super) fn change_layout(
         &mut self,
-        event: &Statement,
+        event: &Event<'_>,
         layout: TermId,
         ty: &Type,
     ) -> Result<Vec<Value>> {
         let dag = self.src.dag;
-        let [source] = event.args.as_slice() else {
+        let [source] = event.args else {
             return Err(invalid("layout operand"));
         };
         let mut value = self.value(*source)?;
@@ -40,8 +40,8 @@ impl Builder<'_, '_> {
                 value.shape.splice(..remove, [total]);
                 BasicOp::Reshape(
                     name,
-                    mem::NewShape {
-                        splices: vec![mem::DimSplice {
+                    gpu::NewShape {
+                        splices: vec![gpu::DimSplice {
                             start: 0,
                             remove,
                             insert: vec![total],
@@ -52,23 +52,6 @@ impl Builder<'_, '_> {
             }
             _ => return Err(invalid("layout change")),
         };
-        let Some(memory) = &value.storage else {
-            return Err(invalid("view source"));
-        };
-        let (op, storage) = if let Some(view) = memory.view(&op) {
-            (op, view)
-        } else {
-            let copy = BasicOp::Manifest(name, (0..memory.lmad.dims.len()).collect());
-            let BasicOp::Reshape(_, shape) = op else {
-                return Err(invalid("permutation"));
-            };
-            let source = self.value(*source)?;
-            let dense = self.array(source.ty, source.shape, None, Space::Default, Exp::BasicOp(copy))?;
-            let op = BasicOp::Reshape(dense.name()?, shape);
-            let view = dense.storage.and_then(|m| m.view(&op)).ok_or_else(|| invalid("dense reshape"))?;
-            (op, view)
-        };
-        value.storage = Some(storage);
         value.ty = ty.clone();
         self.bind(vec![value], Exp::BasicOp(op), Default::default())
     }
